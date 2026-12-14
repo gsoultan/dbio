@@ -1,0 +1,16 @@
+[package]
+name = "dbio"
+description = "Fast, allocation-free database drivers for Rust, written from the wire protocols up."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["postgres"]
+postgres = ["dep:dbio-postgres"]
+
+[dependencies]
+dbio-core.workspace = true
+dbio-postgres = { workspace = true, optional = true }

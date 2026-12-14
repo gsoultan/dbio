@@ -1,0 +1,55 @@
+# Benchmarks
+
+The workloads of caduceus's `benchmarks/driver_test.go`, the same SQL on one
+connection with one caller, so a number is the driver's cost with no pool or
+queueing in it:
+
+| workload | what |
+| :--- | :--- |
+| QueryRow | `SELECT $1::int8 + 1`, one row |
+| Rows100 | 100 rows of `(int4, text, timestamptz, numeric)`, every column decoded |
+| Transaction | `BEGIN`, one parameterized `INSERT`, `COMMIT` |
+| TransactionBatch10 | `BEGIN`, ten `INSERT`s sent together, `COMMIT` |
+| Batch10 | ten `SELECT $1::int8 * 2` sent together |
+| Copy1000 | 1000 `(int8, text)` rows by binary COPY |
+| Insert1000InTransaction | 1000 `INSERT`s pipelined in one transaction |
+
+PostgreSQL 16.15 on the same 4-core Linux machine as the client, over
+127.0.0.1, `sslmode=disable`. caduceus v0.3 on Go 1.27.5, tokio-postgres
+0.7 on tokio's current-thread runtime (caduceus's `benchmarks/rust/postgres`),
+dbio-postgres from this repository. The three ran in turn, three rounds;
+each cell is the median.
+
+**Wall** is time per operation, the server's share of each round trip
+included, which no driver can change. **CPU** is the client process's own user
+plus system time per operation (`getrusage`): the driver's cost alone.
+
+| workload | caduceus wall | dbio wall | caduceus CPU | dbio CPU | tokio-postgres CPU | allocs: caduceus / dbio / tokio-postgres |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 41.9 µs | **40.2 µs** | 28.8 µs | **15.8 µs** (−45%) | 18.4 µs | 1 / **0** / 10 |
+| Rows100 | 118.0 µs | **109.9 µs** | 54.1 µs | **25.5 µs** (−53%) | 45.0 µs | 105 / **0** / 318 |
+| Transaction | 113.1 µs | **90.8 µs** | 70.8 µs | **30.3 µs** (−57%) | 56.6 µs | 1 / **0** / 23 |
+| TransactionBatch10 | 163.9 µs | **113.0 µs** | 94.3 µs | **31.5 µs** (−67%) | 103.9 µs | 2 / **0** / 147 |
+| Batch10 | 68.1 µs | **59.4 µs** | 39.8 µs | **16.8 µs** (−58%) | 73.5 µs | 2 / **0** / 135 |
+| Copy1000 | 1.40 ms | **1.30 ms** | 154.9 µs | **60.2 µs** (−61%) | 127.8 µs | 2 / **0** / 76 |
+| Insert1000InTransaction | 3.08 ms | **2.13 ms** | 418.9 µs | **136.7 µs** (−67%) | — | 2 / **0** / — |
+
+Rows100 reads the text column as `&str`, borrowed from the read buffer.
+Read as `String` instead (`Rows100Owned`), as Go must, it costs one
+allocation per row and about 2 µs more CPU per 100 rows.
+
+## Running it
+
+    # dbio
+    DATABASE_URL='postgres://user:pass@127.0.0.1:5432/db?sslmode=disable' \
+        cargo run --release -p dbio-bench [filter]
+
+    # caduceus, from its repository
+    cd benchmarks && DATABASE_URL=... go test -run x \
+        -bench 'QueryRow$/^caduceus$|Rows100/^caduceus$|Transaction/^caduceus$|Batch10/^caduceus$|Copy1000/^caduceus$|Insert1000InTransaction/^caduceus$' \
+        -benchtime 2s .
+
+    # tokio-postgres, from caduceus's repository
+    cd benchmarks/rust/postgres && DATABASE_URL=... cargo run --release
+
+`BENCH_SECS` sets how long each dbio workload runs (2 seconds by default).

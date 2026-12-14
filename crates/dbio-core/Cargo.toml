@@ -1,0 +1,10 @@
+[package]
+name = "dbio-core"
+description = "Shared building blocks for the dbio database drivers: buffers, hashing, pooling."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

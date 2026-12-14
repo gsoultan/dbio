@@ -1,0 +1,9 @@
+[package]
+name = "dbio-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dbio-postgres.workspace = true
+libc = "0.2"

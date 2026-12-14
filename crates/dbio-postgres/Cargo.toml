@@ -1,0 +1,32 @@
+[package]
+name = "dbio-postgres"
+description = "A PostgreSQL driver written from the protocol up: zero allocations per statement once warm, binary formats, a statement cache, pipelined batches, binary COPY and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["postgres", "postgresql", "database", "driver", "sql"]
+categories = ["database"]
+
+[features]
+default = []
+# TLS through rustls, with the Mozilla root store for sslmode=verify-full.
+tls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pki-types"]
+chrono = ["dep:chrono"]
+uuid = ["dep:uuid"]
+
+[dependencies]
+dbio-core.workspace = true
+sha2 = "0.11"
+hmac = "0.13"
+md-5 = "0.11"
+base64 = "0.23"
+getrandom = "0.4"
+chrono = { version = "0.4", optional = true, default-features = false, features = ["std"] }
+uuid = { version = "1", optional = true, default-features = false, features = ["std"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-pki-types = { version = "1.12", optional = true, features = ["std"] }
+webpki-roots = { version = "1", optional = true }
+
+[dev-dependencies]
