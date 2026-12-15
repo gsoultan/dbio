@@ -176,6 +176,7 @@ name = "dbio-mysql"
 version = "0.1.0"
 dependencies = [
  "dbio-core",
+ "kinetio",
  "rand_core",
  "rsa",
  "sha1 0.10.7",

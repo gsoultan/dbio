@@ -11,6 +11,10 @@ repository.workspace = true
 default = ["postgres"]
 postgres = ["dep:dbio-postgres"]
 mysql = ["dep:dbio-mysql"]
+# TLS for the enabled drivers (rustls).
+tls = ["dbio-postgres?/tls", "dbio-mysql?/tls"]
+# The async API on the kinetio runtime for the enabled drivers (Linux).
+kinetio = ["dbio-postgres?/kinetio", "dbio-mysql?/kinetio"]
 
 [dependencies]
 dbio-core.workspace = true

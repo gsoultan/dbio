@@ -45,7 +45,6 @@ fn allocs(mut f: impl FnMut(i64)) -> u64 {
 }
 
 // One test, so the counter sees one thread only.
-// One test, so the counter sees one thread only.
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("MYSQL_URL").ok().filter(|u| !u.is_empty()) else { return };
@@ -142,4 +141,63 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "batch");
 
     c.execute(format!("DROP TABLE {table}").as_str(), &()).unwrap();
+
+    #[cfg(all(feature = "kinetio", target_os = "linux"))]
+    kinetio_steady_state(&cfg);
+}
+
+/// The same paths on the kinetio API, which share the protocol code, and
+/// kinetio's own I/O, which allocates nothing per operation either.
+#[cfg(all(feature = "kinetio", target_os = "linux"))]
+fn kinetio_steady_state(cfg: &dbio_mysql::Config) {
+    use dbio_mysql::kinetio::Conn;
+    kinetio::block_on(async {
+        let mut c = Conn::connect_config(cfg).await.unwrap();
+        macro_rules! count {
+            ($what:literal, |$i:ident| $body:expr) => {{
+                for $i in 0..10i64 {
+                    $body;
+                }
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+                for $i in 0..100i64 {
+                    $body;
+                }
+                ON.store(false, Ordering::SeqCst);
+                assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, $what);
+            }};
+        }
+        count!("kinetio query_scalar", |i| {
+            let v: i64 = c.query_scalar("SELECT ? + 1", &(i,)).await.unwrap();
+            assert_eq!(v, i + 1);
+        });
+        let seq = "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < ?) \
+                   SELECT n, CONCAT('customer-', n) FROM s";
+        count!("kinetio rows", |_i| {
+            let mut rows = c.query(seq, &(100i64,)).await.unwrap();
+            let mut k = 0;
+            while let Some(r) = rows.next().await.unwrap() {
+                let _: i64 = r.get(0).unwrap();
+                let _: &str = r.get(1).unwrap();
+                k += 1;
+            }
+            assert_eq!(k, 100);
+        });
+        count!("kinetio transaction", |i| {
+            let mut tx = c.transaction().await.unwrap();
+            tx.execute("SELECT ?", &(i,)).await.unwrap();
+            tx.commit().await.unwrap();
+        });
+        count!("kinetio batch", |_i| {
+            let mut b = c.batch();
+            for i in 0..10i64 {
+                b.add("SELECT ? * 2", &(i,)).await;
+            }
+            let mut r = b.send().await.unwrap();
+            for i in 0..10i64 {
+                assert_eq!(r.query_scalar::<i64>().await.unwrap(), i * 2);
+            }
+            r.finish().await.unwrap();
+        });
+    });
 }

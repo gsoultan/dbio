@@ -4,11 +4,12 @@ use crate::auth;
 use crate::cache::{Cache, Statement, StmtInfo};
 use crate::config::{Config, Host, SslMode};
 use crate::error::{DbError, Error, Result};
-use crate::io::{Io, Stream};
+use crate::io::Io;
 use crate::proto::*;
 use crate::row::{Column, FromRow, Params, Row, Slots, Span, split_binary_row, split_text_row};
-use crate::types::{Format, FromSql};
-use std::net::{TcpStream, ToSocketAddrs};
+use crate::types::Format;
+use dbio_core::connect::Connect;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,21 +62,36 @@ impl CancelToken {
     /// Asks the server to stop the running statement. It may already have
     /// finished; nothing tells which.
     pub fn cancel(&self) -> Result<()> {
-        let mut c = Conn::connect_config(&self.config)?;
+        dbio_core::transport::block_on(self.send::<crate::io::Stream>())
+    }
+
+    /// Sends `KILL QUERY` over a new connection on `S`.
+    pub(crate) async fn send<S: Connect>(&self) -> Result<()> {
+        let mut c = Core::<S>::connect_config(&self.config).await?;
         let sql = format!("KILL QUERY {}", self.connection_id);
-        c.execute(sql.as_str(), &())?;
-        c.close()
+        let r = c.execute(StatementRef::Sql(&sql), &()).await;
+        let _ = c.close().await;
+        r.map(drop)
     }
 }
 
-/// A connection to a MySQL or MariaDB server.
-///
-/// Statements with parameters are prepared once and cached by their SQL
-/// text, then run with `COM_STMT_EXECUTE`, whose rows arrive in the binary
-/// format; statements without parameters go as text queries, one round trip
-/// with nothing to prepare.
-pub struct Conn {
-    pub(crate) io: Io,
+/// Replies that work dropped unfinished still has coming, to be read and
+/// discarded before the connection's next command.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Owed {
+    /// The rest of a result set whose rows were being read, then any
+    /// results after it; the next packet carries `seq`.
+    Rows { seq: u8 },
+    /// A whole reply to a command, whose first packet carries `seq`.
+    Reply { seq: u8 },
+}
+
+/// The protocol state of a connection over a transport `S`: everything a
+/// connection does, written once as `async` code. The blocking
+/// [`Conn`](crate::Conn) runs it over a blocking socket; the kinetio one
+/// over kinetio's.
+pub(crate) struct Core<S> {
+    pub(crate) io: Io<S>,
     pub(crate) cache: Cache,
     pub(crate) spans: Vec<Span>,
     /// A text query's columns: the first `text_n` of them. The list is never
@@ -102,9 +118,10 @@ pub struct Conn {
     pub(crate) batch_buf: Vec<u8>,
     pub(crate) batch_slots: Vec<(Source, u8)>,
     pub(crate) scratch: String,
+    pub(crate) owed: VecDeque<Owed>,
 }
 
-impl std::fmt::Debug for Conn {
+impl<S> std::fmt::Debug for Core<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Conn")
             .field("server_version", &self.server_version)
@@ -115,30 +132,33 @@ impl std::fmt::Debug for Conn {
     }
 }
 
-fn open(host: &Host, timeout: Option<Duration>) -> Result<Stream> {
+async fn open<S: Connect>(host: &Host, timeout: Option<Duration>) -> Result<S> {
     match host {
-        Host::Tcp(h, port) => {
-            let mut last = None;
-            for addr in (h.as_str(), *port).to_socket_addrs()? {
-                let r = match timeout {
-                    Some(t) => TcpStream::connect_timeout(&addr, t),
-                    None => TcpStream::connect(addr),
-                };
-                match r {
-                    Ok(s) => {
-                        s.set_nodelay(true)?;
-                        return Ok(Stream::Tcp(s));
-                    }
-                    Err(e) => last = Some(e),
-                }
-            }
-            Err(Error::Io(last.unwrap_or_else(|| std::io::ErrorKind::NotFound.into())))
-        }
+        Host::Tcp(h, port) => Ok(S::connect_tcp(h, *port, timeout).await?),
         #[cfg(unix)]
-        Host::Unix(path) => Ok(Stream::Unix(std::os::unix::net::UnixStream::connect(path)?)),
+        Host::Unix(path) => Ok(S::connect_unix(path).await?),
         #[cfg(not(unix))]
         Host::Unix(_) => Err(Error::Config("Unix sockets are not supported on this platform")),
     }
+}
+
+#[cfg(feature = "tls")]
+async fn start_tls<S: Connect>(config: &Config, host: &str, stream: S) -> Result<S> {
+    crate::tls::connect(config, host, stream).await
+}
+
+#[cfg(not(feature = "tls"))]
+async fn start_tls<S: Connect>(_: &Config, _: &str, _: S) -> Result<S> {
+    Err(Error::Config("TLS needs this crate's tls feature"))
+}
+
+/// Where a login stands after the server's handshake.
+struct Login {
+    nonce: Vec<u8>,
+    plugin: String,
+    seq: u8,
+    tls: bool,
+    unix: bool,
 }
 
 /// The server's initial handshake.
@@ -185,18 +205,12 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
     Ok(Handshake { version, connection_id, nonce, caps, plugin })
 }
 
-impl Conn {
-    /// Connects with a URL (`mysql://user:pass@host:3306/db?ssl-mode=...`) or
-    /// a Go DSN (`user:pass@tcp(host:3306)/db?...`).
-    pub fn connect(params: &str) -> Result<Conn> {
-        Self::connect_config(&params.parse()?)
-    }
-
+impl<S: Connect> Core<S> {
     /// Connects with a [`Config`].
-    pub fn connect_config(config: &Config) -> Result<Conn> {
-        let stream = open(&config.host, config.connect_timeout)?;
-        stream.set_timeouts(config.connect_timeout)?;
-        let mut conn = Conn {
+    pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
+        let mut stream: S = open(&config.host, config.connect_timeout).await?;
+        stream.set_timeout(config.connect_timeout)?;
+        let mut conn = Core {
             io: Io::new(stream),
             cache: Cache::new(config.statement_cache_capacity),
             spans: Vec::with_capacity(16),
@@ -219,20 +233,44 @@ impl Conn {
             batch_buf: Vec::new(),
             batch_slots: Vec::new(),
             scratch: String::new(),
+            owed: VecDeque::new(),
         };
-        if let Err(e) = conn.login(config) {
+        let login = match conn.greet(config).await {
+            Ok(l) => l,
+            Err(e) => {
+                conn.io.stream.shutdown();
+                return Err(e);
+            }
+        };
+        if login.tls {
+            if conn.io.has_buffered() {
+                return Err(Error::Protocol("the server sent data before the TLS handshake"));
+            }
+            let host = match &config.host {
+                Host::Tcp(h, _) => h.as_str(),
+                Host::Unix(_) => "localhost",
+            };
+            let io = conn.io;
+            let seq = io.seq;
+            let stream = start_tls(config, host, io.stream).await?;
+            conn = Core { io: Io::new(stream), ..conn };
+            conn.io.seq = seq;
+        }
+        if let Err(e) = conn.login(config, login).await {
             conn.broken = true;
             conn.io.stream.shutdown();
             return Err(e);
         }
-        conn.io.stream.set_timeouts(config.io_timeout)?;
+        conn.io.stream.set_timeout(config.io_timeout)?;
         conn.io.logged_in();
         Ok(conn)
     }
 
-    fn login(&mut self, config: &Config) -> Result<()> {
+    /// Reads the server's handshake and agrees the capabilities, sending
+    /// the SSL request if TLS is to start.
+    async fn greet(&mut self, config: &Config) -> Result<Login> {
         self.io.seq = 0;
-        let (s, e) = self.io.read_packet()?;
+        let (s, e) = self.io.read_packet().await?;
         let p = &self.io.buf()[s..e];
         if p.first() == Some(&ERR) {
             return Err(Error::Db(Box::new(DbError::parse(p))));
@@ -267,19 +305,24 @@ impl Conn {
             });
         }
         let mut seq = 1u8;
-        if self.caps & CLIENT_SSL != 0 {
+        let tls = self.caps & CLIENT_SSL != 0;
+        if tls {
             let at = self.io.begin();
             self.login_header();
             self.io.finish(at, seq);
             seq += 1;
-            self.io.flush()?;
-            self.start_tls(config)?;
+            self.io.flush().await?;
         }
-        let secure = unix || self.caps & CLIENT_SSL != 0;
-
         let plugin = if h.plugin.is_empty() { auth::NATIVE.to_owned() } else { h.plugin };
+        Ok(Login { nonce: h.nonce, plugin, seq, tls, unix })
+    }
+
+    /// Answers the handshake and authenticates.
+    async fn login(&mut self, config: &Config, login: Login) -> Result<()> {
+        let Login { nonce, plugin, seq, tls, unix } = login;
+        let secure = unix || tls;
         let mut key_asked = false;
-        let answer = self.auth_answer(config, &plugin, &h.nonce, secure, &mut key_asked)?;
+        let answer = self.auth_answer(config, &plugin, &nonce, secure, &mut key_asked)?;
         let at = self.io.begin();
         self.login_header();
         let w = &mut self.io.wbuf;
@@ -300,8 +343,8 @@ impl Conn {
             w.push(0);
         }
         self.io.finish(at, seq);
-        self.io.flush()?;
-        self.authenticate(config, plugin, h.nonce, secure, key_asked)
+        self.io.flush().await?;
+        self.authenticate(config, plugin, nonce, secure, key_asked).await
     }
 
     fn login_header(&mut self) {
@@ -310,29 +353,6 @@ impl Conn {
         w.extend_from_slice(&MAX_PACKET.to_le_bytes());
         w.push(self.config.collation);
         w.extend_from_slice(&[0; 23]);
-    }
-
-    #[cfg(feature = "tls")]
-    fn start_tls(&mut self, config: &Config) -> Result<()> {
-        if self.io.has_buffered() {
-            return Err(Error::Protocol("the server sent data before the TLS handshake"));
-        }
-        let placeholder = Stream::Tcp(match &self.io.stream {
-            Stream::Tcp(s) => s.try_clone()?,
-            _ => return Err(Error::Protocol("TLS over a socket that is not TCP")),
-        });
-        let Stream::Tcp(sock) = std::mem::replace(&mut self.io.stream, placeholder) else { unreachable!() };
-        let host = match &config.host {
-            Host::Tcp(h, _) => h.as_str(),
-            Host::Unix(_) => "localhost",
-        };
-        self.io.stream = Stream::Tls(Box::new(crate::tls::connect(config, host, sock)?));
-        Ok(())
-    }
-
-    #[cfg(not(feature = "tls"))]
-    fn start_tls(&mut self, _: &Config) -> Result<()> {
-        Err(Error::Config("TLS needs this crate's tls feature"))
     }
 
     /// A plugin's first answer to the nonce.
@@ -399,7 +419,7 @@ impl Conn {
         Ok(if ask_inline { Some(vec![1]) } else { None })
     }
 
-    fn authenticate(
+    async fn authenticate(
         &mut self,
         config: &Config,
         mut plugin: String,
@@ -408,7 +428,7 @@ impl Conn {
         mut key_asked: bool,
     ) -> Result<()> {
         loop {
-            let (s, e) = self.io.read_packet()?;
+            let (s, e) = self.io.read_packet().await?;
             let p = self.io.buf()[s..e].to_vec();
             let reply = match p.first() {
                 Some(&OK) => {
@@ -452,7 +472,7 @@ impl Conn {
             self.io.wbuf.extend_from_slice(&reply);
             let seq = self.io.seq;
             self.io.finish(at, seq);
-            self.io.flush()?;
+            self.io.flush().await?;
         }
     }
 
@@ -469,14 +489,76 @@ impl Conn {
         e
     }
 
+    /// Fails on a closed connection; otherwise reads what dropped work
+    /// still has coming, so a new command can be written.
     #[inline]
-    pub(crate) fn check(&self) -> Result<()> {
-        if self.broken { Err(Error::Closed) } else { Ok(()) }
+    pub(crate) async fn check(&mut self) -> Result<()> {
+        if self.io.interrupted {
+            // A future was dropped while it waited on the socket.
+            self.broken = true;
+        }
+        if self.broken {
+            return Err(Error::Closed);
+        }
+        if !self.owed.is_empty() {
+            self.settle().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads and discards every reply [`Core::owed`] lists, sending first
+    /// whatever is queued.
+    #[cold]
+    pub(crate) async fn settle(&mut self) -> Result<()> {
+        if !self.io.wbuf.is_empty() {
+            let seq = self.io.seq;
+            if let Err(e) = self.io.flush().await {
+                return Err(self.fatal(e));
+            }
+            self.io.seq = seq;
+        }
+        while let Some(o) = self.owed.pop_front() {
+            match o {
+                Owed::Rows { seq } => {
+                    self.io.seq = seq;
+                    self.skip_rows().await?;
+                }
+                Owed::Reply { seq } => {
+                    self.io.seq = seq;
+                    match self.read_head(Source::Text).await {
+                        Ok(Head::Rows) => self.skip_rows().await?,
+                        Ok(Head::Done) => {}
+                        Err(e) if e.is_fatal() => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads to the end of a result set's rows, and any results after it.
+    async fn skip_rows(&mut self) -> Result<()> {
+        loop {
+            let (s, e) = self.recv().await?;
+            let p = &self.io.buf()[s..e];
+            if is_end(p) {
+                let status = self.end_status(s, e)?;
+                self.status = status;
+                if status & STATUS_MORE_RESULTS != 0 {
+                    let _ = self.drain_results().await;
+                }
+                return Ok(());
+            }
+            if p.first() == Some(&ERR) {
+                return Ok(());
+            }
+        }
     }
 
     #[inline]
-    pub(crate) fn recv(&mut self) -> Result<(usize, usize)> {
-        match self.io.read_packet() {
+    pub(crate) async fn recv(&mut self) -> Result<(usize, usize)> {
+        match self.io.read_packet().await {
             Ok(v) => Ok(v),
             Err(e) => Err(self.fatal(e)),
         }
@@ -484,7 +566,7 @@ impl Conn {
 
     /// Writes a COM_QUERY.
     #[inline]
-    pub(crate) fn write_query(io: &mut Io, sql: &[u8]) {
+    pub(crate) fn write_query(io: &mut Io<S>, sql: &[u8]) {
         let at = io.begin();
         io.wbuf.push(COM_QUERY);
         io.wbuf.extend_from_slice(sql);
@@ -511,22 +593,22 @@ impl Conn {
     /// Sends what is buffered and reads the replies to the `BEGIN` sent in
     /// front of it, leaving the command's reply to be read.
     #[inline]
-    pub(crate) fn send(&mut self, begins: u8) -> Result<()> {
+    pub(crate) async fn send(&mut self, begins: u8) -> Result<()> {
         // The reply carries the sequence number after the command's last
         // packet, which is not 1 when a large command was split.
         let seq = self.io.seq;
-        if let Err(e) = self.io.flush() {
+        if let Err(e) = self.io.flush().await {
             return Err(self.fatal(e));
         }
-        self.read_begins(begins)?;
+        self.read_begins(begins).await?;
         self.io.seq = seq;
         Ok(())
     }
 
-    pub(crate) fn read_begins(&mut self, begins: u8) -> Result<()> {
+    pub(crate) async fn read_begins(&mut self, begins: u8) -> Result<()> {
         for _ in 0..begins {
             self.io.seq = 1;
-            let (s, e) = self.recv()?;
+            let (s, e) = self.recv().await?;
             let p = &self.io.buf()[s..e];
             match p.first() {
                 Some(&OK) => self.status = parse_ok(p)?.status,
@@ -555,15 +637,15 @@ impl Conn {
     /// Reads the first packet of a result: an OK, an error, or the number of
     /// columns, whose definitions are then read into `src`.
     #[inline]
-    pub(crate) fn read_head(&mut self, src: Source) -> Result<Head> {
-        let (s, e) = self.recv()?;
+    pub(crate) async fn read_head(&mut self, src: Source) -> Result<Head> {
+        let (s, e) = self.recv().await?;
         let p = &self.io.buf()[s..e];
         match p.first() {
             Some(&OK) => {
                 let ok = parse_ok(p).map_err(|e| self.fatal(e))?;
                 self.set_ok(ok);
                 if ok.status & STATUS_MORE_RESULTS != 0 {
-                    self.drain_results()?;
+                    self.drain_results().await?;
                 }
                 Ok(Head::Done)
             }
@@ -575,7 +657,7 @@ impl Conn {
                     Ok(n) if at == p.len() && n > 0 && n < 4096 => n as usize,
                     _ => return Err(self.fatal(Error::Protocol("malformed result header"))),
                 };
-                self.read_columns(n, src)?;
+                self.read_columns(n, src).await?;
                 Ok(Head::Rows)
             }
             None => Err(self.fatal(Error::Protocol("empty packet"))),
@@ -583,9 +665,9 @@ impl Conn {
     }
 
     /// Reads `n` column definitions into `src`'s list, reusing what it holds.
-    fn read_columns(&mut self, n: usize, src: Source) -> Result<()> {
+    async fn read_columns(&mut self, n: usize, src: Source) -> Result<()> {
         for i in 0..n {
-            let (s, e) = self.recv()?;
+            let (s, e) = self.recv().await?;
             let p = &self.io.buf()[s..e];
             let cols = match src {
                 Source::Text => &mut self.text_cols,
@@ -602,15 +684,15 @@ impl Conn {
             Source::Text => self.text_n = n,
             Source::Stmt(slot) => self.cache.info_mut(slot).columns.truncate(n),
         }
-        self.skip_eof()
+        self.skip_eof().await
     }
 
     /// Reads the EOF after column definitions, which servers send unless
     /// CLIENT_DEPRECATE_EOF was agreed.
     #[inline]
-    fn skip_eof(&mut self) -> Result<()> {
+    async fn skip_eof(&mut self) -> Result<()> {
         if self.caps & CLIENT_DEPRECATE_EOF == 0 {
-            let (s, e) = self.recv()?;
+            let (s, e) = self.recv().await?;
             if !is_end(&self.io.buf()[s..e]) {
                 return Err(self.fatal(Error::Protocol("expected EOF after column definitions")));
             }
@@ -620,9 +702,9 @@ impl Conn {
 
     /// Reads and discards the results that follow one flagged with
     /// SERVER_MORE_RESULTS_EXISTS, as a stored procedure's CALL sends.
-    pub(crate) fn drain_results(&mut self) -> Result<()> {
+    pub(crate) async fn drain_results(&mut self) -> Result<()> {
         loop {
-            let (s, e) = self.recv()?;
+            let (s, e) = self.recv().await?;
             let p = &self.io.buf()[s..e];
             let more = match p.first() {
                 Some(&OK) => parse_ok(p).map_err(|e| self.fatal(e))?.status,
@@ -631,11 +713,11 @@ impl Conn {
                     let mut at = 0;
                     let n = lenenc_int(p, &mut at).map_err(|e| self.fatal(e))?;
                     for _ in 0..n {
-                        self.recv()?;
+                        self.recv().await?;
                     }
-                    self.skip_eof()?;
+                    self.skip_eof().await?;
                     loop {
-                        let (s, e) = self.recv()?;
+                        let (s, e) = self.recv().await?;
                         let p = &self.io.buf()[s..e];
                         if is_end(p) {
                             break self.end_status(s, e)?;
@@ -673,33 +755,36 @@ impl Conn {
     // ---- statements ------------------------------------------------------
 
     /// Runs a text query, leaving its rows, if any, to be read.
-    pub(crate) fn run_text(&mut self, sql: &str) -> Result<Head> {
-        self.check()?;
+    pub(crate) async fn run_text(&mut self, sql: &str) -> Result<Head> {
+        self.check().await?;
         let begins = self.write_begin();
         Self::write_query(&mut self.io, sql.as_bytes());
-        self.send(begins)?;
-        self.read_head(Source::Text)
+        self.send(begins).await?;
+        self.read_head(Source::Text).await
     }
 
     /// The cache slot for `sql`, prepared if it is not cached.
     #[inline]
-    pub(crate) fn slot_for(&mut self, sql: &str) -> Result<u32> {
+    pub(crate) async fn slot_for(&mut self, sql: &str) -> Result<u32> {
         match self.cache.lookup(sql) {
             Some(slot) => Ok(slot),
-            None => self.prepare_slot(sql, false),
+            None => self.prepare_slot(sql, false).await,
         }
     }
 
-    /// Writes a COM_STMT_CLOSE, which has no reply, to go out with the next command.
+    /// Writes a COM_STMT_CLOSE, which has no reply, to go out with the next
+    /// command. It keeps the sequence number a reply still owed expects.
     pub(crate) fn write_close(&mut self, id: u32) {
+        let seq = self.io.seq;
         let at = self.io.begin();
         self.io.wbuf.push(COM_STMT_CLOSE);
         self.io.wbuf.extend_from_slice(&id.to_le_bytes());
         self.io.finish(at, 0);
+        self.io.seq = seq;
     }
 
-    pub(crate) fn prepare_slot(&mut self, sql: &str, pin: bool) -> Result<u32> {
-        self.check()?;
+    pub(crate) async fn prepare_slot(&mut self, sql: &str, pin: bool) -> Result<u32> {
+        self.check().await?;
         if !pin {
             if let Some(id) = self.cache.evict() {
                 self.write_close(id);
@@ -710,8 +795,8 @@ impl Conn {
         self.io.wbuf.push(COM_STMT_PREPARE);
         self.io.wbuf.extend_from_slice(sql.as_bytes());
         self.io.finish(at, 0);
-        self.send(begins)?;
-        let (s, e) = self.recv()?;
+        self.send(begins).await?;
+        let (s, e) = self.recv().await?;
         let p = &self.io.buf()[s..e];
         match p.first() {
             Some(&OK) if p.len() >= 9 => {}
@@ -723,19 +808,19 @@ impl Conn {
         let params = u16::from_le_bytes([p[7], p[8]]) as usize;
         if params > 0 {
             for _ in 0..params {
-                self.recv()?;
+                self.recv().await?;
             }
-            self.skip_eof()?;
+            self.skip_eof().await?;
         }
         let mut columns = vec![Column::default(); ncols];
         for c in &mut columns {
-            let (s, e) = self.recv()?;
+            let (s, e) = self.recv().await?;
             if let Err(e) = c.parse(&self.io.buf()[s..e]) {
                 return Err(self.fatal(e));
             }
         }
         if ncols > 0 {
-            self.skip_eof()?;
+            self.skip_eof().await?;
         }
         Ok(self.cache.insert(StmtInfo { id, sql: sql.into(), params, columns }, pin))
     }
@@ -773,251 +858,248 @@ impl Conn {
 
     /// Executes the statement in `slot` and reads the head of its result.
     #[inline]
-    pub(crate) fn exec<P: Params + ?Sized>(&mut self, slot: u32, params: &P) -> Result<Head> {
+    pub(crate) async fn exec<P: Params + ?Sized>(&mut self, slot: u32, params: &P) -> Result<Head> {
         let begins = self.write_execute(slot, params)?;
-        self.send(begins)?;
-        self.read_head(Source::Stmt(slot))
+        self.send(begins).await?;
+        self.read_head(Source::Stmt(slot)).await
     }
 
-    /// Runs `sql`: as a text query without parameters, else prepared and
-    /// executed, preparing it again once if the server lost it.
+    /// Runs a statement: SQL without parameters as a text query, else
+    /// prepared and executed, preparing it again once if the server lost it.
     #[inline]
-    pub(crate) fn run<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<(Source, Head)> {
+    pub(crate) async fn run<P: Params + ?Sized>(
+        &mut self,
+        stmt: StatementRef<'_>,
+        params: &P,
+    ) -> Result<(Source, Head)> {
+        let sql = match stmt {
+            StatementRef::Sql(sql) => sql,
+            StatementRef::Prepared(st) => {
+                self.check().await?;
+                let slot = self.cache.resolve(st).ok_or_else(|| Error::Config("the statement was closed"))?;
+                return self.exec(slot, params).await.map(|h| (Source::Stmt(slot), h));
+            }
+        };
         if params.count() == 0 {
-            return self.run_text(sql).map(|h| (Source::Text, h));
+            return self.run_text(sql).await.map(|h| (Source::Text, h));
         }
-        self.check()?;
-        let slot = self.slot_for(sql)?;
-        match self.exec(slot, params) {
+        self.check().await?;
+        let slot = self.slot_for(sql).await?;
+        match self.exec(slot, params).await {
             Err(Error::Db(e)) if e.code == ER_NEED_REPREPARE || e.code == ER_UNKNOWN_STMT_HANDLER => {
                 if let Some(id) = self.cache.remove(slot) {
                     if e.code == ER_NEED_REPREPARE {
                         self.write_close(id);
                     }
                 }
-                let slot = self.prepare_slot(sql, false)?;
-                self.exec(slot, params).map(|h| (Source::Stmt(slot), h))
+                let slot = self.prepare_slot(sql, false).await?;
+                self.exec(slot, params).await.map(|h| (Source::Stmt(slot), h))
             }
             r => r.map(|h| (Source::Stmt(slot), h)),
         }
     }
 
-    // ---- the public statement API ---------------------------------------
+    // ---- what the public API runs -----------------------------------------
 
-    /// Runs a statement and returns the rows it affected. A statement that
-    /// returns rows has them read and discarded.
-    pub fn execute<S: ToStatement + ?Sized, P: Params + ?Sized>(&mut self, stmt: &S, params: &P) -> Result<u64> {
-        match stmt.run(self, params)? {
+    pub(crate) async fn execute<P: Params + ?Sized>(&mut self, stmt: StatementRef<'_>, params: &P) -> Result<u64> {
+        match self.run(stmt, params).await? {
             (_, Head::Done) => Ok(self.affected_rows),
-            (src, Head::Rows) => Rows::new(self, src).finish(),
+            (src, Head::Rows) => RawRows::new(self, src).finish().await,
         }
     }
 
-    /// Runs a query and returns its rows, read from the socket as they are
-    /// asked for.
-    pub fn query<S: ToStatement + ?Sized, P: Params + ?Sized>(&mut self, stmt: &S, params: &P) -> Result<Rows<'_>> {
-        let (src, head) = stmt.run(self, params)?;
-        let mut rows = Rows::new(self, src);
+    pub(crate) async fn query<P: Params + ?Sized>(
+        &mut self,
+        stmt: StatementRef<'_>,
+        params: &P,
+    ) -> Result<RawRows<'_, S>> {
+        let (src, head) = self.run(stmt, params).await?;
+        let mut rows = RawRows::new(self, src);
         rows.done = head == Head::Done;
         Ok(rows)
     }
 
-    /// Runs a query that must return exactly one row.
-    pub fn query_one<T: FromRow, S: ToStatement + ?Sized, P: Params + ?Sized>(
+    pub(crate) async fn query_opt<T: FromRow, P: Params + ?Sized>(
         &mut self,
-        stmt: &S,
-        params: &P,
-    ) -> Result<T> {
-        self.query_opt(stmt, params)?.ok_or_else(|| Error::NoRows)
-    }
-
-    /// Runs a query that returns at most one row.
-    pub fn query_opt<T: FromRow, S: ToStatement + ?Sized, P: Params + ?Sized>(
-        &mut self,
-        stmt: &S,
+        stmt: StatementRef<'_>,
         params: &P,
     ) -> Result<Option<T>> {
-        let mut rows = self.query(stmt, params)?;
-        let v = match rows.next()? {
-            Some(row) => Some(T::from_row(&row)?),
+        let mut rows = self.query(stmt, params).await?;
+        let first = match rows.next().await? {
+            Some(row) => Some(T::from_row(&row)),
             None => return Ok(None),
         };
-        if rows.next()?.is_some() {
+        let more = rows.next().await?.is_some();
+        rows.finish().await?;
+        if more {
             return Err(Error::TooManyRows);
         }
-        Ok(v)
+        first.transpose()
     }
 
-    /// Runs a query that returns exactly one row of one column.
-    pub fn query_scalar<T: for<'a> FromSql<'a>, S: ToStatement + ?Sized, P: Params + ?Sized>(
+    pub(crate) async fn for_each<P: Params + ?Sized, F>(
         &mut self,
-        stmt: &S,
-        params: &P,
-    ) -> Result<T> {
-        self.query_one::<(T,), S, P>(stmt, params).map(|(v,)| v)
-    }
-
-    /// Calls `f` on each row, returning how many there were.
-    pub fn for_each<S: ToStatement + ?Sized, P: Params + ?Sized, F>(
-        &mut self,
-        stmt: &S,
+        stmt: StatementRef<'_>,
         params: &P,
         mut f: F,
     ) -> Result<u64>
     where
         F: FnMut(&Row<'_>) -> Result<()>,
     {
-        let mut rows = self.query(stmt, params)?;
+        let mut rows = self.query(stmt, params).await?;
         let mut n = 0;
-        while let Some(row) = rows.next()? {
-            f(&row)?;
-            n += 1;
+        let mut user_err = None;
+        while let Some(row) = rows.next().await? {
+            if user_err.is_none() {
+                match f(&row) {
+                    Ok(()) => n += 1,
+                    Err(e) => user_err = Some(e),
+                }
+            }
         }
-        Ok(n)
+        user_err.map_or(Ok(n), Err)
     }
 
-    /// Collects every row.
-    pub fn query_all<T: FromRow, S: ToStatement + ?Sized, P: Params + ?Sized>(
+    pub(crate) async fn query_all<T: FromRow, P: Params + ?Sized>(
         &mut self,
-        stmt: &S,
+        stmt: StatementRef<'_>,
         params: &P,
     ) -> Result<Vec<T>> {
         let mut out = Vec::new();
-        let mut rows = self.query(stmt, params)?;
-        while let Some(row) = rows.next()? {
-            out.push(T::from_row(&row)?);
+        let mut rows = self.query(stmt, params).await?;
+        let mut err = None;
+        while let Some(row) = rows.next().await? {
+            if err.is_none() {
+                match T::from_row(&row) {
+                    Ok(v) => out.push(v),
+                    Err(e) => err = Some(e),
+                }
+            }
         }
-        Ok(out)
+        err.map_or(Ok(out), Err)
     }
 
-    /// Prepares a statement and keeps it until
-    /// [`close_statement`](Conn::close_statement), outside the cache's LRU.
-    pub fn prepare(&mut self, sql: &str) -> Result<Statement> {
-        let slot = self.prepare_slot(sql, true)?;
+    pub(crate) async fn prepare(&mut self, sql: &str) -> Result<Statement> {
+        let slot = self.prepare_slot(sql, true).await?;
         Ok(self.cache.handle(slot))
     }
 
-    /// The parameter count and the columns of a prepared statement.
-    pub fn describe_statement(&self, stmt: Statement) -> Option<(usize, &[Column])> {
+    pub(crate) fn describe_statement(&self, stmt: Statement) -> Option<(usize, &[Column])> {
         let slot = self.cache.resolve(stmt)?;
         let info = self.cache.info(slot);
         Some((info.params, &info.columns))
     }
 
-    /// Closes a statement from [`Conn::prepare`] on the server.
-    pub fn close_statement(&mut self, stmt: Statement) -> Result<()> {
+    pub(crate) fn close_statement(&mut self, stmt: Statement) {
         if let Some(slot) = self.cache.resolve(stmt) {
             if let Some(id) = self.cache.remove(slot) {
                 self.write_close(id);
             }
         }
-        Ok(())
     }
 
-    /// Closes every cached statement on the server.
-    pub fn clear_statement_cache(&mut self) -> Result<()> {
+    pub(crate) fn clear_statement_cache(&mut self) {
         for id in self.cache.clear() {
             self.write_close(id);
         }
-        Ok(())
     }
 
     // ---- the session ----------------------------------------------------
 
-    /// The rows the last statement affected.
-    pub fn affected_rows(&self) -> u64 {
+    pub(crate) fn affected_rows(&self) -> u64 {
         self.affected_rows
     }
 
-    /// The AUTO_INCREMENT value the last INSERT generated.
-    pub fn last_insert_id(&self) -> u64 {
+    pub(crate) fn last_insert_id(&self) -> u64 {
         self.last_insert_id
     }
 
-    /// The warnings the last statement raised.
-    pub fn warnings(&self) -> u16 {
+    pub(crate) fn warnings(&self) -> u16 {
         self.warnings
     }
 
-    /// The server's thread id for this connection.
-    pub fn connection_id(&self) -> u32 {
+    pub(crate) fn connection_id(&self) -> u32 {
         self.connection_id
     }
 
-    /// The server's version, without MariaDB's `5.5.5-` prefix.
-    pub fn server_version(&self) -> &str {
+    pub(crate) fn server_version(&self) -> &str {
         &self.server_version
     }
 
-    /// Whether the server is MariaDB.
-    pub fn is_mariadb(&self) -> bool {
+    pub(crate) fn is_mariadb(&self) -> bool {
         self.mariadb
     }
 
-    /// The server status flags of the last reply, such as [`STATUS_IN_TRANS`].
-    pub fn status_flags(&self) -> u16 {
+    pub(crate) fn status_flags(&self) -> u16 {
         self.status
     }
 
-    /// Whether the server is in a transaction.
-    pub fn in_transaction(&self) -> bool {
-        self.status & STATUS_IN_TRANS != 0 || self.pending_begin
+    pub(crate) fn in_transaction(&self) -> bool {
+        self.tx_depth > 0 || self.pending_begin || (self.status & STATUS_IN_TRANS != 0 && self.owed.is_empty())
     }
 
-    /// A handle that cancels this connection's running statement.
-    pub fn cancel_token(&self) -> CancelToken {
+    pub(crate) fn cancel_token(&self) -> CancelToken {
         CancelToken { config: self.config.clone(), connection_id: self.connection_id }
     }
 
-    /// Whether the connection can no longer be used.
-    pub fn is_closed(&self) -> bool {
-        self.broken
+    pub(crate) fn is_closed(&self) -> bool {
+        self.broken || self.io.interrupted
     }
 
-    /// Checks, without a round trip and without waiting, that the server has
-    /// not closed the connection.
-    pub fn check_conn(&mut self) -> bool {
-        if self.broken || self.io.has_buffered() || !self.io.stream.idle_ok() {
+    /// Whether the connection is idle, with no transaction, nothing queued
+    /// and nothing unread: what a pool may lend again as it is.
+    pub(crate) fn is_idle(&self) -> bool {
+        !self.is_closed()
+            && self.tx_depth == 0
+            && !self.pending_begin
+            && self.status & STATUS_IN_TRANS == 0
+            && self.owed.is_empty()
+    }
+
+    pub(crate) fn check_conn(&mut self) -> bool {
+        if self.is_closed() || self.io.has_buffered() || !self.io.stream.idle_ok() {
             self.broken = true;
         }
         !self.broken
     }
 
-    fn simple(&mut self, cmd: u8) -> Result<()> {
-        self.check()?;
+    pub(crate) async fn simple(&mut self, cmd: u8) -> Result<()> {
+        self.check().await?;
         let at = self.io.begin();
         self.io.wbuf.push(cmd);
         self.io.finish(at, 0);
-        self.send(0)?;
-        match self.read_head(Source::Text)? {
+        self.send(0).await?;
+        match self.read_head(Source::Text).await? {
             Head::Done => Ok(()),
             Head::Rows => Err(self.fatal(Error::Protocol("rows in reply to a command"))),
         }
     }
 
-    /// Makes a round trip.
-    pub fn ping(&mut self) -> Result<()> {
-        self.simple(COM_PING)
-    }
-
-    /// Resets the session: rolls back any transaction, drops temporary
-    /// tables, user variables and prepared statements, as a fresh login
-    /// would, without one.
-    pub fn reset(&mut self) -> Result<()> {
-        self.simple(COM_RESET_CONNECTION)?;
+    pub(crate) async fn reset(&mut self) -> Result<()> {
+        self.simple(COM_RESET_CONNECTION).await?;
         // The server closed every prepared statement itself.
         self.cache.clear();
         self.pending_begin = false;
         Ok(())
     }
 
-    /// Ends the session.
-    pub fn close(mut self) -> Result<()> {
-        self.quit()
+    /// Sends what is queued if the socket takes it at once, as dropped
+    /// values need: a rollback queued by a dropped transaction must reach
+    /// the server now. A send that would wait leaves the connection closed.
+    pub(crate) fn flush_now(&mut self) {
+        if self.io.wbuf.is_empty() {
+            return;
+        }
+        let seq = self.io.seq;
+        if dbio_core::transport::poll_once(self.io.flush()).is_none() {
+            self.broken = true;
+        }
+        self.io.seq = seq;
     }
 
-    fn quit(&mut self) -> Result<()> {
-        if self.broken {
+    pub(crate) async fn close(&mut self) -> Result<()> {
+        if self.is_closed() {
+            self.broken = true;
             return Ok(());
         }
         self.broken = true;
@@ -1025,72 +1107,74 @@ impl Conn {
         let at = self.io.begin();
         self.io.wbuf.push(COM_QUIT);
         self.io.finish(at, 0);
-        let r = self.io.flush();
+        let r = self.io.flush().await;
         self.io.stream.shutdown();
         r
     }
-}
 
-impl Drop for Conn {
-    fn drop(&mut self) {
-        let _ = self.quit();
+    /// Ends the session without waiting: what `Drop` can do.
+    pub(crate) fn close_now(&mut self) {
+        let _ = dbio_core::transport::poll_once(self.close());
     }
 }
 
+/// A statement to run, as [`ToStatement`] names it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum StatementRef<'a> {
+    /// SQL text, cached by the connection.
+    Sql(&'a str),
+    /// A statement from `prepare`.
+    Prepared(Statement),
+}
+
 /// What can name a statement to run: SQL text, cached by the connection, or
-/// a [`Statement`] from [`Conn::prepare`].
+/// a [`Statement`] from `prepare`.
 pub trait ToStatement {
     #[doc(hidden)]
-    fn run<P: Params + ?Sized>(&self, conn: &mut Conn, params: &P) -> Result<(Source, Head)>;
+    fn statement(&self) -> StatementRef<'_>;
 }
 
 impl ToStatement for str {
     #[inline]
-    fn run<P: Params + ?Sized>(&self, conn: &mut Conn, params: &P) -> Result<(Source, Head)> {
-        conn.run(self, params)
+    fn statement(&self) -> StatementRef<'_> {
+        StatementRef::Sql(self)
     }
 }
 
 impl ToStatement for String {
     #[inline]
-    fn run<P: Params + ?Sized>(&self, conn: &mut Conn, params: &P) -> Result<(Source, Head)> {
-        conn.run(self, params)
+    fn statement(&self) -> StatementRef<'_> {
+        StatementRef::Sql(self)
     }
 }
 
 impl ToStatement for Statement {
     #[inline]
-    fn run<P: Params + ?Sized>(&self, conn: &mut Conn, params: &P) -> Result<(Source, Head)> {
-        conn.check()?;
-        let slot = conn.cache.resolve(*self).ok_or_else(|| Error::Config("the statement was closed"))?;
-        conn.exec(slot, params).map(|h| (Source::Stmt(slot), h))
+    fn statement(&self) -> StatementRef<'_> {
+        StatementRef::Prepared(*self)
     }
 }
 
-/// The rows of a query, read from the socket as they are asked for.
-///
-/// Dropping it before the end reads and discards the rest, so the
-/// connection is ready for the next statement.
-pub struct Rows<'c> {
-    conn: &'c mut Conn,
+/// The rows of a result over any transport, read as they are asked for.
+pub(crate) struct RawRows<'c, S> {
+    pub(crate) conn: &'c mut Core<S>,
     src: Source,
     pub(crate) done: bool,
     count: u64,
 }
 
-impl<'c> Rows<'c> {
-    pub(crate) fn new(conn: &'c mut Conn, src: Source) -> Self {
+impl<'c, S: Connect> RawRows<'c, S> {
+    pub(crate) fn new(conn: &'c mut Core<S>, src: Source) -> Self {
         Self { conn, src, done: false, count: 0 }
     }
 
-    /// The next row, or `None` after the last.
     #[inline]
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<Row<'_>>> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Row<'_>>> {
         if self.done {
             return Ok(None);
         }
-        let (s, e) = match self.conn.recv() {
+        let (s, e) = match self.conn.recv().await {
             Ok(v) => v,
             Err(e) => {
                 self.done = true;
@@ -1103,7 +1187,7 @@ impl<'c> Rows<'c> {
             let status = conn.end_status(s, e)?;
             conn.status = status;
             if status & STATUS_MORE_RESULTS != 0 {
-                conn.drain_results()?;
+                conn.drain_results().await?;
             }
             return Ok(None);
         }
@@ -1132,27 +1216,34 @@ impl<'c> Rows<'c> {
         Ok(Some(Row { body, spans: &conn.spans, columns, format }))
     }
 
-    /// The result's columns.
-    pub fn columns(&self) -> &[Column] {
+    pub(crate) fn columns(&self) -> &[Column] {
         match self.src {
             Source::Text => &self.conn.text_cols[..self.conn.text_n],
             Source::Stmt(slot) => &self.conn.cache.info(slot).columns,
         }
     }
 
-    /// Reads to the end and returns how many rows there were.
-    pub fn finish(mut self) -> Result<u64> {
-        while self.next()?.is_some() {}
+    pub(crate) async fn finish(&mut self) -> Result<u64> {
+        while self.next().await?.is_some() {}
         Ok(self.count)
     }
-}
 
-impl Drop for Rows<'_> {
-    fn drop(&mut self) {
+    /// Reads the rest, ignoring errors other than the connection's own.
+    pub(crate) async fn drain(&mut self) {
         while !self.done {
-            if self.next().is_err() {
+            if self.next().await.is_err() {
                 break;
             }
+        }
+    }
+
+    /// What dropping unread rows does without waiting: the rest of the
+    /// result is read before the connection's next command.
+    pub(crate) fn abandon(&mut self) {
+        if !self.done {
+            self.done = true;
+            let seq = self.conn.io.seq;
+            self.conn.owed.push_back(Owed::Rows { seq });
         }
     }
 }

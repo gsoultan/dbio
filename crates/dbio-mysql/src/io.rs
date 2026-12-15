@@ -6,7 +6,7 @@
 //! place in the read buffer, so a caller always sees one contiguous payload.
 
 use crate::error::{Error, Result};
-use std::io::{Read, Write};
+use dbio_core::transport::{self, Transport};
 
 pub(crate) use dbio_core::stream::Stream;
 
@@ -22,8 +22,8 @@ const BUF_KEEP: usize = 1024 * 1024;
 const MAX_PAYLOAD: usize = 1 << 30;
 const MAX_LOGIN_PAYLOAD: usize = 1 << 16;
 
-pub(crate) struct Io {
-    pub(crate) stream: Stream,
+pub(crate) struct Io<S> {
+    pub(crate) stream: S,
     rbuf: Vec<u8>,
     rpos: usize,
     rend: usize,
@@ -31,10 +31,14 @@ pub(crate) struct Io {
     /// The sequence number the next packet read must carry.
     pub(crate) seq: u8,
     max_payload: usize,
+    /// Set while a read or write waits. Still set at the next call, it
+    /// means the future that waited was dropped part-way through an
+    /// exchange, and where the connection stands is unknown.
+    pub(crate) interrupted: bool,
 }
 
-impl Io {
-    pub(crate) fn new(stream: Stream) -> Self {
+impl<S: Transport> Io<S> {
+    pub(crate) fn new(stream: S) -> Self {
         Self {
             stream,
             rbuf: vec![0; READ_BUF],
@@ -43,6 +47,7 @@ impl Io {
             wbuf: Vec::with_capacity(8 * 1024),
             seq: 0,
             max_payload: MAX_LOGIN_PAYLOAD,
+            interrupted: false,
         }
     }
 
@@ -97,8 +102,10 @@ impl Io {
 
     /// Writes out everything buffered.
     #[inline]
-    pub(crate) fn flush(&mut self) -> Result<()> {
-        let r = self.stream.write_all(&self.wbuf).and_then(|()| self.stream.flush());
+    pub(crate) async fn flush(&mut self) -> Result<()> {
+        self.interrupted = true;
+        let r = transport::write_all(&mut self.stream, &self.wbuf).await;
+        self.interrupted = false;
         self.wbuf.clear();
         if self.wbuf.capacity() > BUF_KEEP {
             self.wbuf.shrink_to(8 * 1024);
@@ -114,7 +121,7 @@ impl Io {
     /// The next packet's payload, as where it sits in [`Io::buf`]. It stays
     /// there until the next call.
     #[inline]
-    pub(crate) fn read_packet(&mut self) -> Result<(usize, usize)> {
+    pub(crate) async fn read_packet(&mut self) -> Result<(usize, usize)> {
         loop {
             let avail = self.rend - self.rpos;
             if avail >= 4 {
@@ -124,7 +131,7 @@ impl Io {
                     return Err(Error::Protocol("packet out of sequence"));
                 }
                 if len == MAX_PART {
-                    return self.read_parts();
+                    return self.read_parts().await;
                 }
                 if len > self.max_payload {
                     return Err(Error::Protocol("packet larger than allowed"));
@@ -135,21 +142,20 @@ impl Io {
                     self.rpos = start + len;
                     return Ok((start, self.rpos));
                 }
-                self.fill(4 + len)?;
+                self.fill(4 + len).await?;
             } else {
-                self.fill(4)?;
+                self.fill(4).await?;
             }
         }
     }
 
     /// Reads a payload split into parts, dropping each later part's header
     /// so that the payload lies whole after the first.
-    #[cold]
-    fn read_parts(&mut self) -> Result<(usize, usize)> {
+    async fn read_parts(&mut self) -> Result<(usize, usize)> {
         let mut total = 0usize;
         let mut header = 0usize;
         loop {
-            self.fill(header + 4)?;
+            self.fill(header + 4).await?;
             let h = self.rpos + header;
             let b = &self.rbuf[h..h + 4];
             let len = b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16;
@@ -165,7 +171,7 @@ impl Io {
             if total > self.max_payload {
                 return Err(Error::Protocol("packet larger than allowed"));
             }
-            self.fill(4 + total)?;
+            self.fill(4 + total).await?;
             header = 4 + total;
             if len < MAX_PART {
                 break;
@@ -177,8 +183,7 @@ impl Io {
     }
 
     /// Reads until at least `need` bytes are buffered from `rpos`.
-    #[cold]
-    fn fill(&mut self, need: usize) -> Result<()> {
+    async fn fill(&mut self, need: usize) -> Result<()> {
         if self.rpos == self.rend {
             self.rpos = 0;
             self.rend = 0;
@@ -195,14 +200,15 @@ impl Io {
                 self.rbuf.resize(need.next_power_of_two().max(READ_BUF), 0);
             }
         }
+        self.interrupted = true;
         while self.rend - self.rpos < need {
-            match self.stream.read(&mut self.rbuf[self.rend..]) {
+            match transport::read(&mut self.stream, &mut self.rbuf[self.rend..]).await {
                 Ok(0) => return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into())),
                 Ok(n) => self.rend += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(Error::Io(e)),
             }
         }
+        self.interrupted = false;
         Ok(())
     }
 }

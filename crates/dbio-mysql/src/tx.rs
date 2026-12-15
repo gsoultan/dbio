@@ -1,8 +1,8 @@
 //! Transactions and savepoints.
 
-use crate::conn::Conn;
+use crate::conn::{Core, Owed};
 use crate::error::{Error, Result};
-use std::ops::{Deref, DerefMut};
+use dbio_core::connect::Connect;
 
 /// An isolation level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub struct TxOptions {
 }
 
 impl TxOptions {
-    fn isolation_sql(&self) -> &'static str {
+    pub(crate) fn isolation_sql(&self) -> &'static str {
         match self.isolation {
             None => "",
             Some(IsolationLevel::ReadUncommitted) => "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
@@ -41,7 +41,7 @@ impl TxOptions {
         }
     }
 
-    fn begin_sql(&self) -> &'static str {
+    pub(crate) fn begin_sql(&self) -> &'static str {
         match (self.consistent_snapshot, self.read_only) {
             (false, false) => "BEGIN",
             (false, true) => "START TRANSACTION READ ONLY",
@@ -51,136 +51,83 @@ impl TxOptions {
     }
 }
 
-/// A transaction, or a savepoint inside one. It dereferences to the
-/// [`Conn`], so every statement method runs inside it.
-///
-/// `BEGIN` is not sent when the transaction starts: it travels in front of
-/// the first statement, in the same write, so a transaction costs one round
-/// trip fewer, and one that runs nothing sends nothing. MySQL runs each
-/// command it is sent whatever happened to the one before, so should that
-/// `BEGIN` fail, the statement behind it has run outside a transaction: the
-/// statement returns [`Error::TxNotBegun`] and the connection is closed.
-///
-/// Unlike PostgreSQL, a statement that fails inside a MySQL transaction
-/// does not abort it; a deadlock rolls the whole transaction back.
-///
-/// Dropping a transaction that was neither committed nor rolled back rolls
-/// it back at once, so a pooled connection never goes back idle in a
-/// transaction holding locks.
-pub struct Transaction<'c> {
-    conn: &'c mut Conn,
-    depth: u32,
-    done: bool,
-}
-
-impl Conn {
-    /// Starts a transaction, or a savepoint if one is already open.
-    pub fn transaction(&mut self) -> Result<Transaction<'_>> {
-        self.transaction_with(TxOptions::default())
-    }
-
-    /// Starts a transaction with the given characteristics. Inside a
-    /// transaction this starts a savepoint, and the options are ignored.
-    pub fn transaction_with(&mut self, opts: TxOptions) -> Result<Transaction<'_>> {
-        self.check()?;
+impl<S: Connect> Core<S> {
+    /// Starts a transaction, or a savepoint inside one, and returns its depth.
+    pub(crate) async fn begin(&mut self, opts: TxOptions) -> Result<u32> {
+        self.check().await?;
         let depth = self.tx_depth + 1;
         if depth == 1 {
             self.pending_begin = true;
             self.isolation_sql = opts.isolation_sql();
             self.begin_sql = opts.begin_sql();
         } else {
-            self.savepoint_cmd("SAVEPOINT ", depth)?;
+            self.savepoint_cmd("SAVEPOINT ", depth).await?;
         }
         self.tx_depth = depth;
-        Ok(Transaction { conn: self, depth, done: false })
+        Ok(depth)
     }
 
-    /// Runs `f` in a transaction, committing if it returns `Ok` and rolling
-    /// back if it returns an error or panics.
-    pub fn transaction_fn<T, E: From<Error>>(
-        &mut self,
-        f: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
-        let mut tx = self.transaction()?;
-        let v = f(&mut tx)?;
-        tx.commit()?;
-        Ok(v)
-    }
-
-    fn savepoint_cmd(&mut self, verb: &str, depth: u32) -> Result<()> {
-        use std::fmt::Write;
-        let mut sql = std::mem::take(&mut self.scratch);
-        sql.clear();
-        let _ = write!(sql, "{verb}dbio_sp_{depth}");
-        let r = self.run_text(&sql).map(|_| ());
+    async fn savepoint_cmd(&mut self, verb: &str, depth: u32) -> Result<()> {
+        let sql = self.savepoint_sql(verb, depth);
+        let r = self.run_text(&sql).await.map(|_| ());
         self.scratch = sql;
         r
     }
 
-    fn end_tx(&mut self, sql: &str) -> Result<()> {
-        self.run_text(sql).map(|_| ())
+    /// `verb` and the savepoint's name, in the connection's reused string.
+    fn savepoint_sql(&mut self, verb: &str, depth: u32) -> String {
+        use std::fmt::Write;
+        let mut sql = std::mem::take(&mut self.scratch);
+        sql.clear();
+        let _ = write!(sql, "{verb}dbio_sp_{depth}");
+        sql
     }
-}
 
-impl Transaction<'_> {
-    /// Commits.
-    pub fn commit(mut self) -> Result<()> {
-        self.done = true;
-        self.conn.tx_depth = self.depth - 1;
-        if self.depth > 1 {
-            return self.conn.savepoint_cmd("RELEASE SAVEPOINT ", self.depth);
+    pub(crate) async fn commit(&mut self, depth: u32) -> Result<()> {
+        self.tx_depth = depth - 1;
+        if depth > 1 {
+            return self.savepoint_cmd("RELEASE SAVEPOINT ", depth).await;
         }
-        if std::mem::take(&mut self.conn.pending_begin) {
+        if std::mem::take(&mut self.pending_begin) {
             return Ok(());
         }
-        self.conn.end_tx("COMMIT")
+        self.run_text("COMMIT").await.map(|_| ())
     }
 
-    /// Rolls back.
-    pub fn rollback(mut self) -> Result<()> {
-        self.done = true;
-        self.rollback_inner()
-    }
-
-    fn rollback_inner(&mut self) -> Result<()> {
-        self.conn.tx_depth = self.depth - 1;
-        if self.conn.broken {
+    pub(crate) async fn rollback(&mut self, depth: u32) -> Result<()> {
+        self.tx_depth = depth - 1;
+        if self.is_closed() {
             return Err(Error::Closed);
         }
-        if self.depth > 1 {
-            self.conn.savepoint_cmd("ROLLBACK TO SAVEPOINT ", self.depth)?;
-            return self.conn.savepoint_cmd("RELEASE SAVEPOINT ", self.depth);
+        if depth > 1 {
+            self.savepoint_cmd("ROLLBACK TO SAVEPOINT ", depth).await?;
+            return self.savepoint_cmd("RELEASE SAVEPOINT ", depth).await;
         }
-        if std::mem::take(&mut self.conn.pending_begin) {
+        if std::mem::take(&mut self.pending_begin) {
             return Ok(());
         }
-        self.conn.end_tx("ROLLBACK")
+        self.run_text("ROLLBACK").await.map(|_| ())
     }
 
-    /// Starts a savepoint inside this transaction.
-    pub fn savepoint(&mut self) -> Result<Transaction<'_>> {
-        self.conn.transaction()
-    }
-}
-
-impl Deref for Transaction<'_> {
-    type Target = Conn;
-    fn deref(&self) -> &Conn {
-        self.conn
-    }
-}
-
-impl DerefMut for Transaction<'_> {
-    fn deref_mut(&mut self) -> &mut Conn {
-        self.conn
-    }
-}
-
-impl Drop for Transaction<'_> {
-    fn drop(&mut self) {
-        if !self.done && self.rollback_inner().is_err() {
-            // Whatever state the session is in is unknown now: never reuse it.
-            self.conn.broken = true;
+    /// What dropping an unsettled transaction does without waiting: the
+    /// rollback is queued, and its replies read before the next command.
+    pub(crate) fn rollback_later(&mut self, depth: u32) {
+        self.tx_depth = depth - 1;
+        if self.is_closed() {
+            return;
         }
+        let seq = self.io.seq;
+        if depth > 1 {
+            for verb in ["ROLLBACK TO SAVEPOINT ", "RELEASE SAVEPOINT "] {
+                let sql = self.savepoint_sql(verb, depth);
+                Self::write_query(&mut self.io, sql.as_bytes());
+                self.scratch = sql;
+                self.owed.push_back(Owed::Reply { seq: 1 });
+            }
+        } else if !std::mem::take(&mut self.pending_begin) {
+            Self::write_query(&mut self.io, b"ROLLBACK");
+            self.owed.push_back(Owed::Reply { seq: 1 });
+        }
+        self.io.seq = seq;
     }
 }
