@@ -338,7 +338,13 @@ fn statements_and_the_cache() {
 #[test]
 fn large_values_cross_the_packet_limit() {
     let mut c = conn!();
-    // A payload over 16 MiB is split into packets each way.
+    // A payload over 16 MiB is split into packets each way. The server must
+    // allow packets that large; MariaDB's default is 16 MiB.
+    let max: i64 = c.query_scalar("SELECT @@max_allowed_packet", &()).unwrap();
+    if max < 32 << 20 {
+        eprintln!("max_allowed_packet is {max}; skipping (set it to 32M or more)");
+        return;
+    }
     let big = vec![b'z'; (1 << 24) + 1000];
     let n: i64 = c.query_scalar("SELECT LENGTH(?)", &(big.as_slice(),)).unwrap();
     assert_eq!(n as usize, big.len());
