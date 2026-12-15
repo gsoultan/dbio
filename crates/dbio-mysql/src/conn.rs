@@ -1,0 +1,1252 @@
+//! The connection: login, the text and binary protocols, and results.
+
+use crate::auth;
+use crate::cache::{Cache, Statement, StmtInfo};
+use crate::config::{Config, Host, SslMode};
+use crate::error::{DbError, Error, Result};
+use crate::io::Io;
+use crate::proto::*;
+use crate::row::{Column, FromRow, Params, Row, Slots, Span, split_binary_row, split_text_row};
+use crate::types::Format;
+use dbio_core::connect::Connect;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The capabilities asked for whatever the configuration.
+const WANTED: u32 = CLIENT_LONG_PASSWORD
+    | CLIENT_LONG_FLAG
+    | CLIENT_PROTOCOL_41
+    | CLIENT_TRANSACTIONS
+    | CLIENT_SECURE_CONNECTION
+    | CLIENT_MULTI_RESULTS
+    | CLIENT_PS_MULTI_RESULTS
+    | CLIENT_PLUGIN_AUTH
+    | CLIENT_PLUGIN_AUTH_LENENC
+    | CLIENT_DEPRECATE_EOF;
+
+/// The largest packet the client says it will send, as the server caps it.
+const MAX_PACKET: u32 = 1 << 30;
+
+/// Error numbers after which a cached statement is prepared again.
+const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
+const ER_NEED_REPREPARE: u16 = 1615;
+
+/// Where a result's columns are kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[doc(hidden)]
+pub enum Source {
+    /// A text query's, in the connection's own list.
+    Text,
+    /// A prepared statement's, in its cache slot.
+    Stmt(u32),
+}
+
+/// The start of a result: done already, or this many columns to come.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[doc(hidden)]
+pub enum Head {
+    Done,
+    Rows,
+}
+
+/// A handle that cancels the statement a connection is running, with
+/// `KILL QUERY` over a connection of its own.
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    config: Arc<Config>,
+    connection_id: u32,
+}
+
+impl CancelToken {
+    /// Asks the server to stop the running statement. It may already have
+    /// finished; nothing tells which.
+    pub fn cancel(&self) -> Result<()> {
+        dbio_core::transport::block_on(self.send::<crate::io::Stream>())
+    }
+
+    /// Sends `KILL QUERY` over a new connection on `S`.
+    pub(crate) async fn send<S: Connect>(&self) -> Result<()> {
+        let mut c = Core::<S>::connect_config(&self.config).await?;
+        let sql = format!("KILL QUERY {}", self.connection_id);
+        let r = c.execute(StatementRef::Sql(&sql), &()).await;
+        let _ = c.close().await;
+        r.map(drop)
+    }
+}
+
+/// Replies that work dropped unfinished still has coming, to be read and
+/// discarded before the connection's next command.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+pub(crate) enum Owed {
+    /// The rest of a result set whose rows were being read, then any
+    /// results after it; the next packet carries `seq`.
+    Rows { seq: u8 },
+    /// A whole reply to a command, whose first packet carries `seq`.
+    Reply { seq: u8 },
+}
+
+/// The protocol state of a connection over a transport `S`: everything a
+/// connection does, written once as `async` code. The blocking
+/// [`Conn`](crate::Conn) runs it over a blocking socket; the kinetio one
+/// over kinetio's.
+pub(crate) struct Core<S> {
+    pub(crate) io: Io<S>,
+    pub(crate) cache: Cache,
+    pub(crate) spans: Vec<Span>,
+    /// A text query's columns: the first `text_n` of them. The list is never
+    /// shortened, so that the names' memory is reused.
+    text_cols: Vec<Column>,
+    text_n: usize,
+    pub(crate) status: u16,
+    pub(crate) broken: bool,
+    pub(crate) tx_depth: u32,
+    /// Set while a transaction's `BEGIN` waits to go out with its first statement.
+    pub(crate) pending_begin: bool,
+    /// The statements that start the transaction: an optional `SET
+    /// TRANSACTION`, then `START TRANSACTION`.
+    pub(crate) isolation_sql: &'static str,
+    pub(crate) begin_sql: &'static str,
+    pub(crate) caps: u32,
+    affected_rows: u64,
+    last_insert_id: u64,
+    warnings: u16,
+    connection_id: u32,
+    server_version: String,
+    mariadb: bool,
+    config: Arc<Config>,
+    pub(crate) batch_buf: Vec<u8>,
+    pub(crate) batch_slots: Vec<(Source, u8)>,
+    pub(crate) scratch: String,
+    pub(crate) owed: VecDeque<Owed>,
+}
+
+impl<S> std::fmt::Debug for Core<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conn")
+            .field("server_version", &self.server_version)
+            .field("connection_id", &self.connection_id)
+            .field("status", &self.status)
+            .field("broken", &self.broken)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn open<S: Connect>(host: &Host, timeout: Option<Duration>) -> Result<S> {
+    match host {
+        Host::Tcp(h, port) => Ok(S::connect_tcp(h, *port, timeout).await?),
+        #[cfg(unix)]
+        Host::Unix(path) => Ok(S::connect_unix(path).await?),
+        #[cfg(not(unix))]
+        Host::Unix(_) => Err(Error::Config("Unix sockets are not supported on this platform")),
+    }
+}
+
+#[cfg(feature = "tls")]
+async fn start_tls<S: Connect>(config: &Config, host: &str, stream: S) -> Result<S> {
+    crate::tls::connect(config, host, stream).await
+}
+
+#[cfg(not(feature = "tls"))]
+async fn start_tls<S: Connect>(_: &Config, _: &str, _: S) -> Result<S> {
+    Err(Error::Config("TLS needs this crate's tls feature"))
+}
+
+/// Where a login stands after the server's handshake.
+struct Login {
+    nonce: Vec<u8>,
+    plugin: String,
+    seq: u8,
+    tls: bool,
+    unix: bool,
+}
+
+/// The server's initial handshake.
+struct Handshake {
+    version: String,
+    connection_id: u32,
+    nonce: Vec<u8>,
+    caps: u32,
+    plugin: String,
+}
+
+fn parse_handshake(p: &[u8]) -> Result<Handshake> {
+    let bad = || Error::Protocol("malformed handshake");
+    if p.first() != Some(&10) {
+        return Err(Error::Protocol("unsupported protocol version"));
+    }
+    let end = p[1..].iter().position(|&b| b == 0).ok_or_else(bad)?;
+    let version = String::from_utf8_lossy(&p[1..1 + end]).into_owned();
+    let rest = p.get(2 + end..).ok_or_else(bad)?;
+    if rest.len() < 4 + 8 + 1 + 2 {
+        return Err(bad());
+    }
+    let connection_id = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    let mut nonce = rest[4..12].to_vec();
+    let mut caps = u16::from_le_bytes([rest[13], rest[14]]) as u32;
+    let rest = &rest[15..];
+    let mut plugin = String::new();
+    if rest.len() >= 16 {
+        caps |= (u16::from_le_bytes([rest[3], rest[4]]) as u32) << 16;
+        let nonce_len = rest[5] as usize;
+        let mut rest = &rest[16..];
+        if caps & CLIENT_SECURE_CONNECTION != 0 {
+            let n = 13usize.max(nonce_len.saturating_sub(8)).min(rest.len());
+            let part = &rest[..n];
+            let part = &part[..part.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)];
+            nonce.extend_from_slice(part);
+            rest = &rest[n..];
+        }
+        if caps & CLIENT_PLUGIN_AUTH != 0 {
+            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            plugin = String::from_utf8_lossy(&rest[..end]).into_owned();
+        }
+    }
+    Ok(Handshake { version, connection_id, nonce, caps, plugin })
+}
+
+impl<S: Connect> Core<S> {
+    /// Connects with a [`Config`].
+    pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
+        let mut stream: S = open(&config.host, config.connect_timeout).await?;
+        stream.set_timeout(config.connect_timeout)?;
+        let mut conn = Core {
+            io: Io::new(stream),
+            cache: Cache::new(config.statement_cache_capacity),
+            spans: Vec::with_capacity(16),
+            text_cols: Vec::new(),
+            text_n: 0,
+            status: 0,
+            broken: false,
+            tx_depth: 0,
+            pending_begin: false,
+            isolation_sql: "",
+            begin_sql: "",
+            caps: 0,
+            affected_rows: 0,
+            last_insert_id: 0,
+            warnings: 0,
+            connection_id: 0,
+            server_version: String::new(),
+            mariadb: false,
+            config: Arc::new(config.clone()),
+            batch_buf: Vec::new(),
+            batch_slots: Vec::new(),
+            scratch: String::new(),
+            owed: VecDeque::new(),
+        };
+        let login = match conn.greet(config).await {
+            Ok(l) => l,
+            Err(e) => {
+                conn.io.stream.shutdown();
+                return Err(e);
+            }
+        };
+        if login.tls {
+            if conn.io.has_buffered() {
+                return Err(Error::Protocol("the server sent data before the TLS handshake"));
+            }
+            let host = match &config.host {
+                Host::Tcp(h, _) => h.as_str(),
+                Host::Unix(_) => "localhost",
+            };
+            let io = conn.io;
+            let seq = io.seq;
+            let stream = start_tls(config, host, io.stream).await?;
+            conn = Core { io: Io::new(stream), ..conn };
+            conn.io.seq = seq;
+        }
+        if let Err(e) = conn.login(config, login).await {
+            conn.broken = true;
+            conn.io.stream.shutdown();
+            return Err(e);
+        }
+        conn.io.stream.set_timeout(config.io_timeout)?;
+        conn.io.logged_in();
+        Ok(conn)
+    }
+
+    /// Reads the server's handshake and agrees the capabilities, sending
+    /// the SSL request if TLS is to start.
+    async fn greet(&mut self, config: &Config) -> Result<Login> {
+        self.io.seq = 0;
+        let (s, e) = self.io.read_packet().await?;
+        let p = &self.io.buf()[s..e];
+        if p.first() == Some(&ERR) {
+            return Err(Error::Db(Box::new(DbError::parse(p))));
+        }
+        let h = parse_handshake(p)?;
+        if h.caps & CLIENT_PROTOCOL_41 == 0 || h.caps & CLIENT_SECURE_CONNECTION == 0 {
+            return Err(Error::Protocol("the server is older than 4.1, which this driver does not speak"));
+        }
+        self.connection_id = h.connection_id;
+        self.mariadb = h.version.contains("MariaDB");
+        self.server_version = h.version.strip_prefix("5.5.5-").unwrap_or(&h.version).to_owned();
+
+        let mut caps = WANTED;
+        if config.database.is_some() {
+            caps |= CLIENT_CONNECT_WITH_DB;
+        }
+        if config.found_rows {
+            caps |= CLIENT_FOUND_ROWS;
+        }
+        let unix = matches!(config.host, Host::Unix(_));
+        let want_tls = !unix && config.ssl_mode != SslMode::Disabled && cfg!(feature = "tls");
+        if want_tls && h.caps & CLIENT_SSL != 0 {
+            caps |= CLIENT_SSL;
+        }
+        self.caps = caps & (h.caps | CLIENT_SSL);
+        let required = !unix && config.ssl_mode != SslMode::Disabled && config.ssl_mode != SslMode::Preferred;
+        if required && self.caps & CLIENT_SSL == 0 {
+            return Err(if cfg!(feature = "tls") {
+                Error::Config("TLS is required and the server does not offer it")
+            } else {
+                Error::Config("TLS is required and this build has no tls feature")
+            });
+        }
+        let mut seq = 1u8;
+        let tls = self.caps & CLIENT_SSL != 0;
+        if tls {
+            let at = self.io.begin();
+            self.login_header();
+            self.io.finish(at, seq);
+            seq += 1;
+            self.io.flush().await?;
+        }
+        let plugin = if h.plugin.is_empty() { auth::NATIVE.to_owned() } else { h.plugin };
+        Ok(Login { nonce: h.nonce, plugin, seq, tls, unix })
+    }
+
+    /// Answers the handshake and authenticates.
+    async fn login(&mut self, config: &Config, login: Login) -> Result<()> {
+        let Login { nonce, plugin, seq, tls, unix } = login;
+        let secure = unix || tls;
+        let mut key_asked = false;
+        let answer = self.auth_answer(config, &plugin, &nonce, secure, &mut key_asked)?;
+        let at = self.io.begin();
+        self.login_header();
+        let w = &mut self.io.wbuf;
+        w.extend_from_slice(config.user.as_bytes());
+        w.push(0);
+        if self.caps & CLIENT_PLUGIN_AUTH_LENENC != 0 {
+            put_lenenc_bytes(w, &answer);
+        } else {
+            w.push(answer.len() as u8);
+            w.extend_from_slice(&answer);
+        }
+        if self.caps & CLIENT_CONNECT_WITH_DB != 0 {
+            w.extend_from_slice(config.database.as_deref().unwrap_or_default().as_bytes());
+            w.push(0);
+        }
+        if self.caps & CLIENT_PLUGIN_AUTH != 0 {
+            w.extend_from_slice(plugin.as_bytes());
+            w.push(0);
+        }
+        self.io.finish(at, seq);
+        self.io.flush().await?;
+        self.authenticate(config, plugin, nonce, secure, key_asked).await
+    }
+
+    fn login_header(&mut self) {
+        let w = &mut self.io.wbuf;
+        w.extend_from_slice(&self.caps.to_le_bytes());
+        w.extend_from_slice(&MAX_PACKET.to_le_bytes());
+        w.push(self.config.collation);
+        w.extend_from_slice(&[0; 23]);
+    }
+
+    /// A plugin's first answer to the nonce.
+    fn auth_answer(
+        &self,
+        config: &Config,
+        plugin: &str,
+        nonce: &[u8],
+        secure: bool,
+        key_asked: &mut bool,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        match plugin {
+            auth::NATIVE => auth::scramble_native(nonce, &config.password, &mut out),
+            auth::CACHING_SHA2 => auth::scramble_sha256(nonce, &config.password, &mut out),
+            auth::SHA256 => {
+                return self.full_answer(config, nonce, secure, true, key_asked).map(Option::unwrap_or_default);
+            }
+            auth::CLEARTEXT => {
+                if !config.allow_cleartext_passwords {
+                    return Err(Error::Auth(
+                        "the server asks for the password in cleartext; allow it with allow-cleartext-passwords",
+                    ));
+                }
+                if !secure {
+                    return Err(Error::Auth("the server asks for the password in cleartext, refused without TLS"));
+                }
+                out.extend_from_slice(config.password.as_bytes());
+                out.push(0);
+            }
+            _ => return Err(Error::Auth("the server asks for an authentication plugin this driver does not know")),
+        }
+        Ok(out)
+    }
+
+    /// The whole password: as it is over a secure connection, else encrypted
+    /// under the server's RSA key. `None` asks the server for its key.
+    fn full_answer(
+        &self,
+        config: &Config,
+        nonce: &[u8],
+        secure: bool,
+        ask_inline: bool,
+        key_asked: &mut bool,
+    ) -> Result<Option<Vec<u8>>> {
+        if config.password.is_empty() {
+            return Ok(Some(vec![0]));
+        }
+        if secure {
+            let mut v = config.password.as_bytes().to_vec();
+            v.push(0);
+            return Ok(Some(v));
+        }
+        if let Some(path) = &config.server_public_key {
+            let pem = std::fs::read(path).map_err(|_| Error::Config("cannot read the server public key file"))?;
+            return auth::encrypt_password(nonce, &config.password, &pem).map(Some);
+        }
+        if !config.allow_public_key_retrieval {
+            return Err(Error::Auth(
+                "logging in without TLS needs the server's public key: use TLS, set server-public-key, or allow-public-key-retrieval",
+            ));
+        }
+        *key_asked = true;
+        Ok(if ask_inline { Some(vec![1]) } else { None })
+    }
+
+    async fn authenticate(
+        &mut self,
+        config: &Config,
+        mut plugin: String,
+        mut nonce: Vec<u8>,
+        secure: bool,
+        mut key_asked: bool,
+    ) -> Result<()> {
+        loop {
+            let (s, e) = self.io.read_packet().await?;
+            let p = self.io.buf()[s..e].to_vec();
+            let reply = match p.first() {
+                Some(&OK) => {
+                    self.status = parse_ok(&p)?.status;
+                    return Ok(());
+                }
+                Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(&p)))),
+                Some(&EOF) => {
+                    // AuthSwitchRequest: another plugin, with a fresh nonce.
+                    let rest = &p[1..];
+                    let end =
+                        rest.iter().position(|&b| b == 0).ok_or_else(|| Error::Protocol("malformed auth switch"))?;
+                    plugin = String::from_utf8_lossy(&rest[..end]).into_owned();
+                    let n = &rest[end + 1..];
+                    nonce = n[..n.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)].to_vec();
+                    self.auth_answer(config, &plugin, &nonce, secure, &mut key_asked)?
+                }
+                Some(&AUTH_MORE) => {
+                    let data = &p[1..];
+                    match (plugin.as_str(), data) {
+                        (auth::CACHING_SHA2, [3]) => continue, // fast path accepted; OK follows
+                        (auth::CACHING_SHA2, [4]) => {
+                            self.full_answer(config, &nonce, secure, false, &mut key_asked)?.unwrap_or_else(|| vec![2])
+                        }
+                        (auth::CACHING_SHA2 | auth::SHA256, key) => {
+                            // A key the client did not ask for is refused: whoever
+                            // stands between the two could send their own and read
+                            // the password.
+                            if !key_asked {
+                                return Err(Error::Auth("the server sent a public key the client did not ask for"));
+                            }
+                            key_asked = false;
+                            auth::encrypt_password(&nonce, &config.password, key)?
+                        }
+                        _ => return Err(Error::Protocol("unexpected authentication data")),
+                    }
+                }
+                _ => return Err(Error::Protocol("unexpected packet during login")),
+            };
+            let at = self.io.begin();
+            self.io.wbuf.extend_from_slice(&reply);
+            let seq = self.io.seq;
+            self.io.finish(at, seq);
+            self.io.flush().await?;
+        }
+    }
+
+    // ---- plumbing --------------------------------------------------------
+
+    /// Marks the connection unusable after an error that leaves it in an
+    /// unknown state.
+    #[cold]
+    pub(crate) fn fatal(&mut self, e: Error) -> Error {
+        if e.is_fatal() {
+            self.broken = true;
+            self.io.stream.shutdown();
+        }
+        e
+    }
+
+    /// Fails on a closed connection; otherwise reads what dropped work
+    /// still has coming, so a new command can be written.
+    #[inline]
+    pub(crate) async fn check(&mut self) -> Result<()> {
+        if self.io.interrupted {
+            // A future was dropped while it waited on the socket.
+            self.broken = true;
+        }
+        if self.broken {
+            return Err(Error::Closed);
+        }
+        if !self.owed.is_empty() {
+            self.settle().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads and discards every reply [`Core::owed`] lists, sending first
+    /// whatever is queued.
+    #[cold]
+    pub(crate) async fn settle(&mut self) -> Result<()> {
+        if !self.io.wbuf.is_empty() {
+            let seq = self.io.seq;
+            if let Err(e) = self.io.flush().await {
+                return Err(self.fatal(e));
+            }
+            self.io.seq = seq;
+        }
+        while let Some(o) = self.owed.pop_front() {
+            match o {
+                Owed::Rows { seq } => {
+                    self.io.seq = seq;
+                    self.skip_rows().await?;
+                }
+                Owed::Reply { seq } => {
+                    self.io.seq = seq;
+                    match self.read_head(Source::Text).await {
+                        Ok(Head::Rows) => self.skip_rows().await?,
+                        Ok(Head::Done) => {}
+                        Err(e) if e.is_fatal() => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads to the end of a result set's rows, and any results after it.
+    async fn skip_rows(&mut self) -> Result<()> {
+        loop {
+            let (s, e) = self.recv().await?;
+            let p = &self.io.buf()[s..e];
+            if is_end(p) {
+                let status = self.end_status(s, e)?;
+                self.status = status;
+                if status & STATUS_MORE_RESULTS != 0 {
+                    let _ = self.drain_results().await;
+                }
+                return Ok(());
+            }
+            if p.first() == Some(&ERR) {
+                return Ok(());
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) async fn recv(&mut self) -> Result<(usize, usize)> {
+        match self.io.read_packet().await {
+            Ok(v) => Ok(v),
+            Err(e) => Err(self.fatal(e)),
+        }
+    }
+
+    /// Writes a COM_QUERY.
+    #[inline]
+    pub(crate) fn write_query(io: &mut Io<S>, sql: &[u8]) {
+        let at = io.begin();
+        io.wbuf.push(COM_QUERY);
+        io.wbuf.extend_from_slice(sql);
+        io.finish(at, 0);
+    }
+
+    /// Writes the deferred `BEGIN` in front of the command about to be
+    /// written, returning how many replies it will draw.
+    #[inline]
+    pub(crate) fn write_begin(&mut self) -> u8 {
+        if !self.pending_begin {
+            return 0;
+        }
+        self.pending_begin = false;
+        let mut n = 1;
+        if !self.isolation_sql.is_empty() {
+            Self::write_query(&mut self.io, self.isolation_sql.as_bytes());
+            n += 1;
+        }
+        Self::write_query(&mut self.io, self.begin_sql.as_bytes());
+        n
+    }
+
+    /// Sends what is buffered and reads the replies to the `BEGIN` sent in
+    /// front of it, leaving the command's reply to be read.
+    #[inline]
+    pub(crate) async fn send(&mut self, begins: u8) -> Result<()> {
+        // The reply carries the sequence number after the command's last
+        // packet, which is not 1 when a large command was split.
+        let seq = self.io.seq;
+        if let Err(e) = self.io.flush().await {
+            return Err(self.fatal(e));
+        }
+        self.read_begins(begins).await?;
+        self.io.seq = seq;
+        Ok(())
+    }
+
+    pub(crate) async fn read_begins(&mut self, begins: u8) -> Result<()> {
+        for _ in 0..begins {
+            self.io.seq = 1;
+            let (s, e) = self.recv().await?;
+            let p = &self.io.buf()[s..e];
+            match p.first() {
+                Some(&OK) => self.status = parse_ok(p)?.status,
+                Some(&ERR) => {
+                    // The command behind it runs regardless, outside a
+                    // transaction: nothing after it can be trusted.
+                    self.broken = true;
+                    self.io.stream.shutdown();
+                    return Err(Error::TxNotBegun);
+                }
+                _ => return Err(self.fatal(Error::Protocol("unexpected reply to BEGIN"))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Records an OK packet.
+    #[inline]
+    fn set_ok(&mut self, ok: OkPacket) {
+        self.affected_rows = ok.affected_rows;
+        self.last_insert_id = ok.last_insert_id;
+        self.status = ok.status;
+        self.warnings = ok.warnings;
+    }
+
+    /// Reads the first packet of a result: an OK, an error, or the number of
+    /// columns, whose definitions are then read into `src`.
+    #[inline]
+    pub(crate) async fn read_head(&mut self, src: Source) -> Result<Head> {
+        let (s, e) = self.recv().await?;
+        let p = &self.io.buf()[s..e];
+        match p.first() {
+            Some(&OK) => {
+                let ok = parse_ok(p).map_err(|e| self.fatal(e))?;
+                self.set_ok(ok);
+                if ok.status & STATUS_MORE_RESULTS != 0 {
+                    self.drain_results().await?;
+                }
+                Ok(Head::Done)
+            }
+            Some(&ERR) => Err(Error::Db(Box::new(DbError::parse(p)))),
+            Some(&LOCAL_INFILE) => Err(self.fatal(Error::Protocol("LOCAL INFILE was not asked for"))),
+            Some(_) => {
+                let mut at = 0;
+                let n = match lenenc_int(p, &mut at) {
+                    Ok(n) if at == p.len() && n > 0 && n < 4096 => n as usize,
+                    _ => return Err(self.fatal(Error::Protocol("malformed result header"))),
+                };
+                self.read_columns(n, src).await?;
+                Ok(Head::Rows)
+            }
+            None => Err(self.fatal(Error::Protocol("empty packet"))),
+        }
+    }
+
+    /// Reads `n` column definitions into `src`'s list, reusing what it holds.
+    async fn read_columns(&mut self, n: usize, src: Source) -> Result<()> {
+        for i in 0..n {
+            let (s, e) = self.recv().await?;
+            let p = &self.io.buf()[s..e];
+            let cols = match src {
+                Source::Text => &mut self.text_cols,
+                Source::Stmt(slot) => &mut self.cache.info_mut(slot).columns,
+            };
+            if cols.len() <= i {
+                cols.push(Column::default());
+            }
+            if let Err(e) = cols[i].parse(p) {
+                return Err(self.fatal(e));
+            }
+        }
+        match src {
+            Source::Text => self.text_n = n,
+            Source::Stmt(slot) => self.cache.info_mut(slot).columns.truncate(n),
+        }
+        self.skip_eof().await
+    }
+
+    /// Reads the EOF after column definitions, which servers send unless
+    /// CLIENT_DEPRECATE_EOF was agreed.
+    #[inline]
+    async fn skip_eof(&mut self) -> Result<()> {
+        if self.caps & CLIENT_DEPRECATE_EOF == 0 {
+            let (s, e) = self.recv().await?;
+            if !is_end(&self.io.buf()[s..e]) {
+                return Err(self.fatal(Error::Protocol("expected EOF after column definitions")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads and discards the results that follow one flagged with
+    /// SERVER_MORE_RESULTS_EXISTS, as a stored procedure's CALL sends.
+    pub(crate) async fn drain_results(&mut self) -> Result<()> {
+        loop {
+            let (s, e) = self.recv().await?;
+            let p = &self.io.buf()[s..e];
+            let more = match p.first() {
+                Some(&OK) => parse_ok(p).map_err(|e| self.fatal(e))?.status,
+                Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
+                _ => {
+                    let mut at = 0;
+                    let n = lenenc_int(p, &mut at).map_err(|e| self.fatal(e))?;
+                    for _ in 0..n {
+                        self.recv().await?;
+                    }
+                    self.skip_eof().await?;
+                    loop {
+                        let (s, e) = self.recv().await?;
+                        let p = &self.io.buf()[s..e];
+                        if is_end(p) {
+                            break self.end_status(s, e)?;
+                        }
+                        if p.first() == Some(&ERR) {
+                            return Err(Error::Db(Box::new(DbError::parse(p))));
+                        }
+                    }
+                }
+            };
+            self.status = more;
+            if more & STATUS_MORE_RESULTS == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The status in the packet that ends a result set.
+    #[inline]
+    fn end_status(&mut self, s: usize, e: usize) -> Result<u16> {
+        let p = &self.io.buf()[s..e];
+        if self.caps & CLIENT_DEPRECATE_EOF != 0 {
+            match parse_ok(p) {
+                Ok(ok) => {
+                    self.warnings = ok.warnings;
+                    Ok(ok.status)
+                }
+                Err(e) => Err(self.fatal(e)),
+            }
+        } else {
+            Ok(parse_eof_status(p))
+        }
+    }
+
+    // ---- statements ------------------------------------------------------
+
+    /// Runs a text query, leaving its rows, if any, to be read.
+    pub(crate) async fn run_text(&mut self, sql: &str) -> Result<Head> {
+        self.check().await?;
+        let begins = self.write_begin();
+        Self::write_query(&mut self.io, sql.as_bytes());
+        self.send(begins).await?;
+        self.read_head(Source::Text).await
+    }
+
+    /// The cache slot for `sql`, prepared if it is not cached.
+    #[inline]
+    pub(crate) async fn slot_for(&mut self, sql: &str) -> Result<u32> {
+        match self.cache.lookup(sql) {
+            Some(slot) => Ok(slot),
+            None => self.prepare_slot(sql, false).await,
+        }
+    }
+
+    /// Writes a COM_STMT_CLOSE, which has no reply, to go out with the next
+    /// command. It keeps the sequence number a reply still owed expects.
+    pub(crate) fn write_close(&mut self, id: u32) {
+        let seq = self.io.seq;
+        let at = self.io.begin();
+        self.io.wbuf.push(COM_STMT_CLOSE);
+        self.io.wbuf.extend_from_slice(&id.to_le_bytes());
+        self.io.finish(at, 0);
+        self.io.seq = seq;
+    }
+
+    pub(crate) async fn prepare_slot(&mut self, sql: &str, pin: bool) -> Result<u32> {
+        self.check().await?;
+        if !pin {
+            if let Some(id) = self.cache.evict() {
+                self.write_close(id);
+            }
+        }
+        let begins = self.write_begin();
+        let at = self.io.begin();
+        self.io.wbuf.push(COM_STMT_PREPARE);
+        self.io.wbuf.extend_from_slice(sql.as_bytes());
+        self.io.finish(at, 0);
+        self.send(begins).await?;
+        let (s, e) = self.recv().await?;
+        let p = &self.io.buf()[s..e];
+        match p.first() {
+            Some(&OK) if p.len() >= 9 => {}
+            Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
+            _ => return Err(self.fatal(Error::Protocol("malformed reply to a prepare"))),
+        }
+        let id = u32::from_le_bytes([p[1], p[2], p[3], p[4]]);
+        let ncols = u16::from_le_bytes([p[5], p[6]]) as usize;
+        let params = u16::from_le_bytes([p[7], p[8]]) as usize;
+        if params > 0 {
+            for _ in 0..params {
+                self.recv().await?;
+            }
+            self.skip_eof().await?;
+        }
+        let mut columns = vec![Column::default(); ncols];
+        for c in &mut columns {
+            let (s, e) = self.recv().await?;
+            if let Err(e) = c.parse(&self.io.buf()[s..e]) {
+                return Err(self.fatal(e));
+            }
+        }
+        if ncols > 0 {
+            self.skip_eof().await?;
+        }
+        Ok(self.cache.insert(StmtInfo { id, sql: sql.into(), params, columns }, pin))
+    }
+
+    /// Writes a COM_STMT_EXECUTE for the statement in `slot`.
+    #[inline]
+    pub(crate) fn write_execute<P: Params + ?Sized>(&mut self, slot: u32, params: &P) -> Result<u8> {
+        let info = self.cache.info(slot);
+        let (id, n) = (info.id, info.params);
+        if params.count() != n {
+            return Err(Error::ParamCount { expected: n, got: params.count() });
+        }
+        let mark = self.io.wbuf.len();
+        let begins = self.write_begin();
+        let at = self.io.begin();
+        let w = &mut self.io.wbuf;
+        w.push(COM_STMT_EXECUTE);
+        w.extend_from_slice(&id.to_le_bytes());
+        w.extend_from_slice(&[0, 1, 0, 0, 0]); // no cursor; one iteration
+        if n > 0 {
+            let nulls = w.len();
+            w.resize(nulls + n.div_ceil(8), 0);
+            w.push(1); // types follow
+            let types = w.len();
+            w.resize(types + 2 * n, 0);
+            if let Err(e) = params.encode(w, Slots::new(types, nulls)) {
+                self.io.wbuf.truncate(mark);
+                self.pending_begin |= begins > 0;
+                return Err(e);
+            }
+        }
+        self.io.finish(at, 0);
+        Ok(begins)
+    }
+
+    /// Executes the statement in `slot` and reads the head of its result.
+    #[inline]
+    pub(crate) async fn exec<P: Params + ?Sized>(&mut self, slot: u32, params: &P) -> Result<Head> {
+        let begins = self.write_execute(slot, params)?;
+        self.send(begins).await?;
+        self.read_head(Source::Stmt(slot)).await
+    }
+
+    /// Runs a statement: SQL without parameters as a text query, else
+    /// prepared and executed, preparing it again once if the server lost it.
+    #[inline]
+    pub(crate) async fn run<P: Params + ?Sized>(
+        &mut self,
+        stmt: StatementRef<'_>,
+        params: &P,
+    ) -> Result<(Source, Head)> {
+        let sql = match stmt {
+            StatementRef::Sql(sql) => sql,
+            StatementRef::Prepared(st) => {
+                self.check().await?;
+                let slot = self.cache.resolve(st).ok_or_else(|| Error::Config("the statement was closed"))?;
+                return self.exec(slot, params).await.map(|h| (Source::Stmt(slot), h));
+            }
+        };
+        if params.count() == 0 {
+            return self.run_text(sql).await.map(|h| (Source::Text, h));
+        }
+        self.check().await?;
+        let slot = self.slot_for(sql).await?;
+        match self.exec(slot, params).await {
+            Err(Error::Db(e)) if e.code == ER_NEED_REPREPARE || e.code == ER_UNKNOWN_STMT_HANDLER => {
+                if let Some(id) = self.cache.remove(slot) {
+                    if e.code == ER_NEED_REPREPARE {
+                        self.write_close(id);
+                    }
+                }
+                let slot = self.prepare_slot(sql, false).await?;
+                self.exec(slot, params).await.map(|h| (Source::Stmt(slot), h))
+            }
+            r => r.map(|h| (Source::Stmt(slot), h)),
+        }
+    }
+
+    // ---- what the public API runs -----------------------------------------
+
+    pub(crate) async fn execute<P: Params + ?Sized>(&mut self, stmt: StatementRef<'_>, params: &P) -> Result<u64> {
+        match self.run(stmt, params).await? {
+            (_, Head::Done) => Ok(self.affected_rows),
+            (src, Head::Rows) => RawRows::new(self, src).finish().await,
+        }
+    }
+
+    pub(crate) async fn query<P: Params + ?Sized>(
+        &mut self,
+        stmt: StatementRef<'_>,
+        params: &P,
+    ) -> Result<RawRows<'_, S>> {
+        let (src, head) = self.run(stmt, params).await?;
+        let mut rows = RawRows::new(self, src);
+        rows.done = head == Head::Done;
+        Ok(rows)
+    }
+
+    pub(crate) async fn query_opt<T: FromRow, P: Params + ?Sized>(
+        &mut self,
+        stmt: StatementRef<'_>,
+        params: &P,
+    ) -> Result<Option<T>> {
+        let mut rows = self.query(stmt, params).await?;
+        let first = match rows.next().await? {
+            Some(row) => Some(T::from_row(&row)),
+            None => return Ok(None),
+        };
+        let more = rows.next().await?.is_some();
+        rows.finish().await?;
+        if more {
+            return Err(Error::TooManyRows);
+        }
+        first.transpose()
+    }
+
+    pub(crate) async fn for_each<P: Params + ?Sized, F>(
+        &mut self,
+        stmt: StatementRef<'_>,
+        params: &P,
+        mut f: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(&Row<'_>) -> Result<()>,
+    {
+        let mut rows = self.query(stmt, params).await?;
+        let mut n = 0;
+        let mut user_err = None;
+        while let Some(row) = rows.next().await? {
+            if user_err.is_none() {
+                match f(&row) {
+                    Ok(()) => n += 1,
+                    Err(e) => user_err = Some(e),
+                }
+            }
+        }
+        user_err.map_or(Ok(n), Err)
+    }
+
+    pub(crate) async fn query_all<T: FromRow, P: Params + ?Sized>(
+        &mut self,
+        stmt: StatementRef<'_>,
+        params: &P,
+    ) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        let mut rows = self.query(stmt, params).await?;
+        let mut err = None;
+        while let Some(row) = rows.next().await? {
+            if err.is_none() {
+                match T::from_row(&row) {
+                    Ok(v) => out.push(v),
+                    Err(e) => err = Some(e),
+                }
+            }
+        }
+        err.map_or(Ok(out), Err)
+    }
+
+    pub(crate) async fn prepare(&mut self, sql: &str) -> Result<Statement> {
+        let slot = self.prepare_slot(sql, true).await?;
+        Ok(self.cache.handle(slot))
+    }
+
+    pub(crate) fn describe_statement(&self, stmt: Statement) -> Option<(usize, &[Column])> {
+        let slot = self.cache.resolve(stmt)?;
+        let info = self.cache.info(slot);
+        Some((info.params, &info.columns))
+    }
+
+    pub(crate) fn close_statement(&mut self, stmt: Statement) {
+        if let Some(slot) = self.cache.resolve(stmt) {
+            if let Some(id) = self.cache.remove(slot) {
+                self.write_close(id);
+            }
+        }
+    }
+
+    pub(crate) fn clear_statement_cache(&mut self) {
+        for id in self.cache.clear() {
+            self.write_close(id);
+        }
+    }
+
+    // ---- the session ----------------------------------------------------
+
+    pub(crate) fn affected_rows(&self) -> u64 {
+        self.affected_rows
+    }
+
+    pub(crate) fn last_insert_id(&self) -> u64 {
+        self.last_insert_id
+    }
+
+    pub(crate) fn warnings(&self) -> u16 {
+        self.warnings
+    }
+
+    pub(crate) fn connection_id(&self) -> u32 {
+        self.connection_id
+    }
+
+    pub(crate) fn server_version(&self) -> &str {
+        &self.server_version
+    }
+
+    pub(crate) fn is_mariadb(&self) -> bool {
+        self.mariadb
+    }
+
+    pub(crate) fn status_flags(&self) -> u16 {
+        self.status
+    }
+
+    pub(crate) fn in_transaction(&self) -> bool {
+        self.tx_depth > 0 || self.pending_begin || (self.status & STATUS_IN_TRANS != 0 && self.owed.is_empty())
+    }
+
+    pub(crate) fn cancel_token(&self) -> CancelToken {
+        CancelToken { config: self.config.clone(), connection_id: self.connection_id }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.broken || self.io.interrupted
+    }
+
+    /// Whether the connection is idle, with no transaction, nothing queued
+    /// and nothing unread: what a pool may lend again as it is.
+    pub(crate) fn is_idle(&self) -> bool {
+        !self.is_closed()
+            && self.tx_depth == 0
+            && !self.pending_begin
+            && self.status & STATUS_IN_TRANS == 0
+            && self.owed.is_empty()
+    }
+
+    pub(crate) fn check_conn(&mut self) -> bool {
+        if self.is_closed() || self.io.has_buffered() || !self.io.stream.idle_ok() {
+            self.broken = true;
+        }
+        !self.broken
+    }
+
+    pub(crate) async fn simple(&mut self, cmd: u8) -> Result<()> {
+        self.check().await?;
+        let at = self.io.begin();
+        self.io.wbuf.push(cmd);
+        self.io.finish(at, 0);
+        self.send(0).await?;
+        match self.read_head(Source::Text).await? {
+            Head::Done => Ok(()),
+            Head::Rows => Err(self.fatal(Error::Protocol("rows in reply to a command"))),
+        }
+    }
+
+    pub(crate) async fn reset(&mut self) -> Result<()> {
+        self.simple(COM_RESET_CONNECTION).await?;
+        // The server closed every prepared statement itself.
+        self.cache.clear();
+        self.pending_begin = false;
+        Ok(())
+    }
+
+    /// Sends what is queued if the socket takes it at once, as dropped
+    /// values need: a rollback queued by a dropped transaction must reach
+    /// the server now. A send that would wait leaves the connection closed.
+    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn flush_now(&mut self) {
+        if self.io.wbuf.is_empty() {
+            return;
+        }
+        let seq = self.io.seq;
+        if dbio_core::transport::poll_once(self.io.flush()).is_none() {
+            self.broken = true;
+        }
+        self.io.seq = seq;
+    }
+
+    pub(crate) async fn close(&mut self) -> Result<()> {
+        if self.is_closed() {
+            self.broken = true;
+            return Ok(());
+        }
+        self.broken = true;
+        self.io.wbuf.clear();
+        let at = self.io.begin();
+        self.io.wbuf.push(COM_QUIT);
+        self.io.finish(at, 0);
+        let r = self.io.flush().await;
+        self.io.stream.shutdown();
+        r
+    }
+
+    /// Ends the session without waiting: what `Drop` can do.
+    pub(crate) fn close_now(&mut self) {
+        let _ = dbio_core::transport::poll_once(self.close());
+    }
+}
+
+/// A statement to run, as [`ToStatement`] names it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum StatementRef<'a> {
+    /// SQL text, cached by the connection.
+    Sql(&'a str),
+    /// A statement from `prepare`.
+    Prepared(Statement),
+}
+
+/// What can name a statement to run: SQL text, cached by the connection, or
+/// a [`Statement`] from `prepare`.
+pub trait ToStatement {
+    #[doc(hidden)]
+    fn statement(&self) -> StatementRef<'_>;
+}
+
+impl ToStatement for str {
+    #[inline]
+    fn statement(&self) -> StatementRef<'_> {
+        StatementRef::Sql(self)
+    }
+}
+
+impl ToStatement for String {
+    #[inline]
+    fn statement(&self) -> StatementRef<'_> {
+        StatementRef::Sql(self)
+    }
+}
+
+impl ToStatement for Statement {
+    #[inline]
+    fn statement(&self) -> StatementRef<'_> {
+        StatementRef::Prepared(*self)
+    }
+}
+
+/// The rows of a result over any transport, read as they are asked for.
+pub(crate) struct RawRows<'c, S> {
+    pub(crate) conn: &'c mut Core<S>,
+    src: Source,
+    pub(crate) done: bool,
+    count: u64,
+}
+
+impl<'c, S: Connect> RawRows<'c, S> {
+    pub(crate) fn new(conn: &'c mut Core<S>, src: Source) -> Self {
+        Self { conn, src, done: false, count: 0 }
+    }
+
+    #[inline]
+    pub(crate) async fn next(&mut self) -> Result<Option<Row<'_>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let (s, e) = match self.conn.recv().await {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Err(e);
+            }
+        };
+        let conn = &mut *self.conn;
+        if is_end(&conn.io.buf()[s..e]) {
+            self.done = true;
+            let status = conn.end_status(s, e)?;
+            conn.status = status;
+            if status & STATUS_MORE_RESULTS != 0 {
+                conn.drain_results().await?;
+            }
+            return Ok(None);
+        }
+        let body = &conn.io.buf()[s..e];
+        if body.first() == Some(&ERR) {
+            self.done = true;
+            return Err(Error::Db(Box::new(DbError::parse(body))));
+        }
+        let (columns, format, r) = match self.src {
+            Source::Text => {
+                let cols = &conn.text_cols[..conn.text_n];
+                (cols, Format::Text, split_text_row(body, cols.len(), &mut conn.spans))
+            }
+            Source::Stmt(slot) => {
+                let cols = &conn.cache.info(slot).columns[..];
+                (cols, Format::Binary, split_binary_row(body, cols, &mut conn.spans))
+            }
+        };
+        if let Err(err) = r {
+            self.done = true;
+            // The socket is shut when the connection is dropped.
+            conn.broken = true;
+            return Err(err);
+        }
+        self.count += 1;
+        Ok(Some(Row { body, spans: &conn.spans, columns, format }))
+    }
+
+    pub(crate) fn columns(&self) -> &[Column] {
+        match self.src {
+            Source::Text => &self.conn.text_cols[..self.conn.text_n],
+            Source::Stmt(slot) => &self.conn.cache.info(slot).columns,
+        }
+    }
+
+    pub(crate) async fn finish(&mut self) -> Result<u64> {
+        while self.next().await?.is_some() {}
+        Ok(self.count)
+    }
+
+    /// Reads the rest, ignoring errors other than the connection's own.
+    pub(crate) async fn drain(&mut self) {
+        while !self.done {
+            if self.next().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// What dropping unread rows does without waiting: the rest of the
+    /// result is read before the connection's next command.
+    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn abandon(&mut self) {
+        if !self.done {
+            self.done = true;
+            let seq = self.conn.io.seq;
+            self.conn.owed.push_back(Owed::Rows { seq });
+        }
+    }
+}

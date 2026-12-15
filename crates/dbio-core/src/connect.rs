@@ -1,0 +1,100 @@
+//! Opening a [`Transport`]: TCP, a Unix socket, and the switch to TLS.
+
+use crate::transport::Transport;
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+/// A [`Transport`] the drivers can open and manage.
+pub trait Connect: Transport + Sized {
+    /// Connects over TCP, trying each address `host` resolves to, with
+    /// Nagle's algorithm off.
+    fn connect_tcp(host: &str, port: u16, timeout: Option<Duration>) -> impl Future<Output = io::Result<Self>>;
+
+    /// Connects to a Unix socket.
+    fn connect_unix(path: &Path) -> impl Future<Output = io::Result<Self>>;
+
+    /// Makes the TLS handshake over this TCP connection.
+    #[cfg(feature = "tls")]
+    fn start_tls(
+        self,
+        options: &crate::tls::TlsOptions,
+        server_name: &str,
+    ) -> impl Future<Output = Result<Self, crate::tls::TlsError>>;
+
+    /// Whether this is a plain TCP connection, which TLS can start on.
+    fn is_tcp(&self) -> bool;
+
+    /// Fails reads and writes that wait longer than `d`.
+    fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()>;
+
+    /// Whether the peer has neither closed the connection nor sent anything
+    /// unasked, found without waiting. Used before lending an idle connection.
+    fn idle_ok(&mut self) -> bool;
+
+    /// Closes the connection without waiting, sending TLS close_notify
+    /// first where it can.
+    fn shutdown(&mut self);
+}
+
+impl Connect for crate::stream::Stream {
+    async fn connect_tcp(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<Self> {
+        use std::net::{TcpStream, ToSocketAddrs};
+        let mut last = None;
+        for addr in (host, port).to_socket_addrs()? {
+            let r = match timeout {
+                Some(t) => TcpStream::connect_timeout(&addr, t),
+                None => TcpStream::connect(addr),
+            };
+            match r {
+                Ok(s) => {
+                    s.set_nodelay(true)?;
+                    return Ok(Self::Tcp(s));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
+    }
+
+    async fn connect_unix(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self::Unix(std::os::unix::net::UnixStream::connect(path)?))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    async fn start_tls(
+        self,
+        options: &crate::tls::TlsOptions,
+        server_name: &str,
+    ) -> Result<Self, crate::tls::TlsError> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tls(Box::new(crate::tls::connect(options, server_name, s)?))),
+            _ => Err(crate::tls::TlsError::Config("TLS needs a TCP connection")),
+        }
+    }
+
+    fn is_tcp(&self) -> bool {
+        matches!(self, Self::Tcp(_))
+    }
+
+    fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
+        self.set_timeouts(d)
+    }
+
+    fn idle_ok(&mut self) -> bool {
+        crate::stream::Stream::idle_ok(self)
+    }
+
+    fn shutdown(&mut self) {
+        crate::stream::Stream::shutdown(self)
+    }
+}

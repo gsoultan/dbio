@@ -1,0 +1,143 @@
+//! Transactions and savepoints.
+
+use crate::conn::Core;
+use crate::error::{Error, Result};
+use crate::proto;
+use dbio_core::connect::Connect;
+use std::borrow::Cow;
+
+/// An isolation level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsolationLevel {
+    /// `READ UNCOMMITTED`, which PostgreSQL runs as `READ COMMITTED`.
+    ReadUncommitted,
+    /// `READ COMMITTED`.
+    ReadCommitted,
+    /// `REPEATABLE READ`.
+    RepeatableRead,
+    /// `SERIALIZABLE`.
+    Serializable,
+}
+
+/// A transaction's characteristics. Only these declared values reach the
+/// `BEGIN` text, so nothing a caller passes is interpolated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxOptions {
+    /// The isolation level, or the session's default.
+    pub isolation: Option<IsolationLevel>,
+    /// `READ ONLY`.
+    pub read_only: bool,
+    /// `DEFERRABLE`, which matters only for a serializable read-only one.
+    pub deferrable: bool,
+}
+
+impl TxOptions {
+    pub(crate) fn write_begin(&self, w: &mut Vec<u8>) {
+        w.extend_from_slice(b"BEGIN");
+        if let Some(l) = self.isolation {
+            w.extend_from_slice(match l {
+                IsolationLevel::ReadUncommitted => b" ISOLATION LEVEL READ UNCOMMITTED" as &[u8],
+                IsolationLevel::ReadCommitted => b" ISOLATION LEVEL READ COMMITTED",
+                IsolationLevel::RepeatableRead => b" ISOLATION LEVEL REPEATABLE READ",
+                IsolationLevel::Serializable => b" ISOLATION LEVEL SERIALIZABLE",
+            });
+        }
+        if self.read_only {
+            w.extend_from_slice(b" READ ONLY");
+        }
+        if self.deferrable {
+            w.extend_from_slice(b" DEFERRABLE");
+        }
+    }
+}
+
+pub(crate) fn savepoint_name(depth: u32) -> String {
+    format!("dbio_sp_{depth}")
+}
+
+impl<S: Connect> Core<S> {
+    /// Starts a transaction, or a savepoint inside one, and returns its depth.
+    pub(crate) async fn begin(&mut self, opts: TxOptions) -> Result<u32> {
+        self.check()?;
+        let depth = self.tx_depth + 1;
+        if depth == 1 {
+            self.pending_begin = Some(opts);
+        } else {
+            self.batch_execute(&format!("SAVEPOINT {}", savepoint_name(depth))).await?;
+        }
+        self.tx_depth = depth;
+        Ok(depth)
+    }
+
+    pub(crate) async fn commit(&mut self, depth: u32) -> Result<()> {
+        self.tx_depth = depth - 1;
+        if depth > 1 {
+            return self.batch_execute(&format!("RELEASE SAVEPOINT {}", savepoint_name(depth))).await;
+        }
+        if self.pending_begin.take().is_some() {
+            return Ok(());
+        }
+        if self.begin_failed {
+            self.begin_failed = false;
+            return Err(Error::TxNotBegun);
+        }
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        proto::query(&mut self.io.wbuf, &["COMMIT"]);
+        self.flush().await?;
+        let (tag, s, e) = self.recv().await?;
+        let rolled_back = match tag {
+            b'C' => self.body(s, e).starts_with(b"ROLLBACK"),
+            _ => return Err(self.unexpected(tag, s, e).await),
+        };
+        let (s, _) = self.expect(b'Z').await?;
+        self.status = self.body(s, s + 1)[0];
+        if rolled_back { Err(Error::TxRolledBack) } else { Ok(()) }
+    }
+
+    pub(crate) async fn rollback(&mut self, depth: u32) -> Result<()> {
+        match self.rollback_sql(depth) {
+            Ok(Some(sql)) => self.batch_execute(&sql).await,
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What dropping an unsettled transaction does without waiting: the
+    /// rollback is queued, to go out ahead of the connection's next
+    /// statement, and its reply skipped.
+    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn rollback_later(&mut self, depth: u32) {
+        if let Ok(Some(sql)) = self.rollback_sql(depth) {
+            let begin = self.pending_begin.take();
+            debug_assert!(begin.is_none());
+            proto::query(&mut self.io.wbuf, &[&sql]);
+            self.owed += 1;
+        }
+    }
+
+    /// Settles the bookkeeping of a rollback to `depth` and returns the SQL
+    /// still to run, if any.
+    fn rollback_sql(&mut self, depth: u32) -> Result<Option<Cow<'static, str>>> {
+        self.tx_depth = depth - 1;
+        if depth > 1 {
+            if self.begin_failed || self.is_closed() {
+                return Ok(None);
+            }
+            let sp = savepoint_name(depth);
+            return Ok(Some(format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}").into()));
+        }
+        if self.pending_begin.take().is_some() {
+            return Ok(None);
+        }
+        if self.begin_failed {
+            self.begin_failed = false;
+            return Ok(None);
+        }
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        Ok(Some(Cow::Borrowed("ROLLBACK")))
+    }
+}

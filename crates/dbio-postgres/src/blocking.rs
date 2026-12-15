@@ -1,0 +1,186 @@
+//! The blocking API: [`Conn`] and what it lends, over std sockets.
+
+use crate::batch::RawBatch;
+use crate::cache::Statement;
+use crate::config::Config;
+use crate::conn::{CancelToken, Core, Notification, RawRows, ToStatement};
+use crate::copy::RawCopyIn;
+use crate::error::{DbError, Error, Result};
+use crate::io::Stream;
+use crate::row::{Column, FromRow, Params, Row};
+use crate::tx::TxOptions;
+use crate::types::FromSql;
+use std::ops::{Deref, DerefMut};
+
+/// A connection to a PostgreSQL server, over a blocking socket.
+///
+/// Every statement goes through the extended protocol with its parameters
+/// bound on the server, never interpolated. A statement run for the first
+/// time is described once and kept prepared on the server; every later run
+/// is one write and one round trip, and allocates nothing. Columns of the
+/// common types come back in binary.
+///
+/// A `Conn` is `Send`, not `Sync`: use it from one thread at a time, or take
+/// connections from a [`Pool`](crate::Pool).
+#[derive(Debug)]
+pub struct Conn {
+    pub(crate) core: Core<Stream>,
+}
+
+impl Conn {
+    conn_api!(; blocking);
+
+    /// Runs `f` in a transaction, committing if it returns `Ok` and rolling
+    /// back if it returns an error or panics.
+    pub fn transaction_fn<T, E: From<Error>>(
+        &mut self,
+        f: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let mut tx = self.transaction()?;
+        let v = f(&mut tx)?;
+        tx.commit()?;
+        Ok(v)
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.core.close_now();
+    }
+}
+
+/// The rows of a query, read from the socket as they are asked for.
+///
+/// Dropping it before the end reads and discards the rest, so the
+/// connection is ready for the next statement.
+pub struct Rows<'c> {
+    pub(crate) raw: RawRows<'c, Stream>,
+}
+
+impl Rows<'_> {
+    rows_api!(; blocking);
+}
+
+impl Drop for Rows<'_> {
+    fn drop(&mut self) {
+        if !self.raw.done {
+            let _ = blocking!(self.raw.finish());
+        }
+    }
+}
+
+/// A transaction, or a savepoint inside one. It dereferences to the
+/// [`Conn`], so every statement method runs inside it.
+///
+/// `BEGIN` is not sent when the transaction starts: it travels in front of
+/// the first statement, in the same write and the same Sync, so a
+/// transaction costs one round trip fewer, and one that runs nothing sends
+/// nothing. A `BEGIN` the server refuses takes that statement down with it;
+/// from then until the transaction is settled every statement fails with
+/// [`Error::TxNotBegun`].
+///
+/// Dropping a transaction that was neither committed nor rolled back rolls
+/// it back at once, so a pooled connection never goes back idle in a
+/// transaction holding locks.
+pub struct Transaction<'c> {
+    conn: &'c mut Conn,
+    depth: u32,
+    done: bool,
+}
+
+impl Transaction<'_> {
+    tx_api!(; blocking);
+}
+
+impl Deref for Transaction<'_> {
+    type Target = Conn;
+    fn deref(&self) -> &Conn {
+        self.conn
+    }
+}
+
+impl DerefMut for Transaction<'_> {
+    fn deref_mut(&mut self) -> &mut Conn {
+        self.conn
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if !self.done && blocking!(self.conn.core.rollback(self.depth)).is_err() {
+            // Whatever state the session is in is unknown now: never reuse it.
+            self.conn.core.broken = true;
+        }
+    }
+}
+
+/// Statements queued to be sent together, built by [`Conn::batch`].
+///
+/// They go out in one write under one Sync, so the server runs them as one
+/// implicit transaction: all of them or, at the first error, none. Inside a
+/// [`Transaction`] they are part of it. A statement the connection has not
+/// seen is described when it is added.
+pub struct Batch<'c> {
+    conn: Option<&'c mut Conn>,
+    err: Option<Error>,
+}
+
+impl<'c> Batch<'c> {
+    batch_api!(; blocking);
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.as_deref_mut() {
+            c.core.batch_cancel();
+        }
+    }
+}
+
+/// The results of a batch, read one statement at a time in the order they
+/// were queued. Dropping it reads the rest.
+pub struct BatchResults<'c> {
+    raw: RawBatch<'c, Stream>,
+}
+
+impl BatchResults<'_> {
+    batch_results_api!(; blocking);
+}
+
+impl Drop for BatchResults<'_> {
+    fn drop(&mut self) {
+        if !self.raw.done && !self.raw.conn.broken {
+            if let Err(e) = blocking!(self.raw.finish()) {
+                if e.is_fatal() {
+                    self.raw.conn.broken = true;
+                }
+            }
+        }
+    }
+}
+
+/// A `COPY ... FROM STDIN` in progress, from [`Conn::copy_in`].
+///
+/// The COPY statement goes out with the first chunk of data rather than on
+/// its own, so a copy costs one round trip: the server ignores CopyData that
+/// follows a COPY it refused. [`CopyIn::finish`] ends it and returns the
+/// rows copied. Dropping it unfinished aborts the COPY with CopyFail.
+pub struct CopyIn<'c> {
+    raw: RawCopyIn<'c, Stream>,
+}
+
+impl CopyIn<'_> {
+    copy_api!(; blocking);
+}
+
+impl Drop for CopyIn<'_> {
+    fn drop(&mut self) {
+        if !self.raw.done {
+            blocking!(self.raw.abort());
+        }
+    }
+}
+
+// Keep the imports the macros use visible to the compiler as used.
+#[allow(unused_imports)]
+use {DbError as _, FromSql as _, Notification as _, Statement as _};

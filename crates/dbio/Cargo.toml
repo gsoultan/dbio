@@ -1,0 +1,22 @@
+[package]
+name = "dbio"
+description = "Fast, allocation-free database drivers for Rust, written from the wire protocols up."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["postgres"]
+postgres = ["dep:dbio-postgres"]
+mysql = ["dep:dbio-mysql"]
+# TLS for the enabled drivers (rustls).
+tls = ["dbio-postgres?/tls", "dbio-mysql?/tls"]
+# The async API on the kinetio runtime for the enabled drivers (Linux).
+kinetio = ["dbio-postgres?/kinetio", "dbio-mysql?/kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+dbio-postgres = { workspace = true, optional = true }
+dbio-mysql = { workspace = true, optional = true }

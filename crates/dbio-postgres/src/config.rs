@@ -1,0 +1,405 @@
+//! Connection settings and their parsing.
+
+use crate::error::{Error, Result};
+use dbio_core::url::percent_decode;
+use std::time::Duration;
+
+/// Whether and how TLS is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SslMode {
+    /// Never.
+    Disable,
+    /// TLS when the build has it and the server offers it, plain otherwise.
+    #[default]
+    Prefer,
+    /// TLS or fail, without checking the server's certificate, unless a
+    /// root certificate is given, which makes it `VerifyCa` as in libpq.
+    Require,
+    /// TLS, with a certificate that chains to a trusted root.
+    VerifyCa,
+    /// TLS, with a certificate that chains to a trusted root and names the host.
+    VerifyFull,
+}
+
+/// Where a server listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Host {
+    /// A host name or address, with its port.
+    Tcp(String, u16),
+    /// A Unix socket directory and the port that names its socket file.
+    Unix(std::path::PathBuf, u16),
+}
+
+/// Everything a connection needs. Build one with [`Config::new`] and the
+/// setters, or parse a URL (`postgres://user:pass@host:5432/db?...`) or a
+/// libpq key=value string with `str::parse`.
+///
+/// `Debug` never prints the password.
+#[derive(Clone)]
+pub struct Config {
+    pub(crate) hosts: Vec<Host>,
+    pub(crate) user: String,
+    pub(crate) password: Option<String>,
+    pub(crate) dbname: Option<String>,
+    pub(crate) application_name: Option<String>,
+    pub(crate) options: Option<String>,
+    pub(crate) ssl_mode: SslMode,
+    pub(crate) ssl_root_cert: Option<std::path::PathBuf>,
+    pub(crate) ssl_cert: Option<std::path::PathBuf>,
+    pub(crate) ssl_key: Option<std::path::PathBuf>,
+    pub(crate) connect_timeout: Option<Duration>,
+    pub(crate) statement_cache_capacity: usize,
+    pub(crate) io_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("hosts", &self.hosts)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("dbname", &self.dbname)
+            .field("application_name", &self.application_name)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The statement cache's default size, as in caduceus and pgx.
+pub const DEFAULT_STATEMENT_CACHE: usize = 64;
+
+impl Config {
+    /// Defaults: `localhost:5432`, the user from `PGUSER` or `USER`, the
+    /// password from `PGPASSWORD`, the database from `PGDATABASE`.
+    pub fn new() -> Self {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let port = env("PGPORT").and_then(|p| p.parse().ok()).unwrap_or(5432);
+        let host = env("PGHOST").unwrap_or_else(|| "localhost".into());
+        Self {
+            hosts: vec![host_of(&host, port)],
+            user: env("PGUSER").or_else(|| env("USER")).unwrap_or_else(|| "postgres".into()),
+            password: env("PGPASSWORD"),
+            dbname: env("PGDATABASE"),
+            application_name: env("PGAPPNAME"),
+            options: env("PGOPTIONS"),
+            ssl_mode: match env("PGSSLMODE").as_deref() {
+                Some("disable" | "allow") => SslMode::Disable,
+                Some("require") => SslMode::Require,
+                Some("verify-ca") => SslMode::VerifyCa,
+                Some("verify-full") => SslMode::VerifyFull,
+                _ => SslMode::Prefer,
+            },
+            ssl_root_cert: env("PGSSLROOTCERT").map(Into::into),
+            ssl_cert: env("PGSSLCERT").map(Into::into),
+            ssl_key: env("PGSSLKEY").map(Into::into),
+            connect_timeout: env("PGCONNECT_TIMEOUT")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&s| s > 0)
+                .map(Duration::from_secs),
+            statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
+            io_timeout: None,
+        }
+    }
+
+    /// Replaces the hosts with one.
+    pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
+        self.hosts = vec![host_of(host, port)];
+        self
+    }
+    /// The user name.
+    pub fn user(&mut self, user: &str) -> &mut Self {
+        self.user = user.into();
+        self
+    }
+    /// The password.
+    pub fn password(&mut self, password: &str) -> &mut Self {
+        self.password = Some(password.into());
+        self
+    }
+    /// The database.
+    pub fn dbname(&mut self, dbname: &str) -> &mut Self {
+        self.dbname = Some(dbname.into());
+        self
+    }
+    /// `application_name`, shown in `pg_stat_activity`.
+    pub fn application_name(&mut self, name: &str) -> &mut Self {
+        self.application_name = Some(name.into());
+        self
+    }
+    /// The TLS mode.
+    pub fn ssl_mode(&mut self, mode: SslMode) -> &mut Self {
+        self.ssl_mode = mode;
+        self
+    }
+    /// A PEM file of root certificates to verify the server against, in
+    /// place of the Mozilla roots.
+    pub fn ssl_root_cert(&mut self, path: impl Into<std::path::PathBuf>) -> &mut Self {
+        self.ssl_root_cert = Some(path.into());
+        self
+    }
+    /// A client certificate chain and its key, both PEM.
+    pub fn ssl_client_cert(
+        &mut self,
+        cert: impl Into<std::path::PathBuf>,
+        key: impl Into<std::path::PathBuf>,
+    ) -> &mut Self {
+        self.ssl_cert = Some(cert.into());
+        self.ssl_key = Some(key.into());
+        self
+    }
+    /// How long each host's connect and login may take.
+    pub fn connect_timeout(&mut self, d: Duration) -> &mut Self {
+        self.connect_timeout = Some(d);
+        self
+    }
+    /// How long one read or write on the socket may block; `None` waits
+    /// for ever. A timeout closes the connection.
+    pub fn io_timeout(&mut self, d: Option<Duration>) -> &mut Self {
+        self.io_timeout = d;
+        self
+    }
+    /// How many server-side prepared statements the cache keeps. 0 keeps
+    /// none, for a pooler in transaction mode: each statement is then parsed
+    /// unnamed, though still in one round trip once its shape is known.
+    pub fn statement_cache_capacity(&mut self, n: usize) -> &mut Self {
+        self.statement_cache_capacity = n;
+        self
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "host" => {
+                let port = self.hosts.first().map_or(5432, port_of);
+                self.hosts = value.split(',').map(|h| host_of(h, port)).collect();
+            }
+            "port" => {
+                let ports: Vec<u16> = value
+                    .split(',')
+                    .map(|p| p.parse().map_err(|_| Error::Config("port is not a number")))
+                    .collect::<Result<_>>()?;
+                if ports.len() != 1 && ports.len() != self.hosts.len() {
+                    return Err(Error::Config("the number of ports does not match the hosts"));
+                }
+                for (i, h) in self.hosts.iter_mut().enumerate() {
+                    set_port(h, ports[if ports.len() == 1 { 0 } else { i }]);
+                }
+            }
+            "user" => self.user = value.into(),
+            "password" => self.password = Some(value.into()),
+            "dbname" => self.dbname = Some(value.into()),
+            "application_name" => self.application_name = Some(value.into()),
+            "fallback_application_name" => {
+                if self.application_name.is_none() {
+                    self.application_name = Some(value.into())
+                }
+            }
+            "options" => self.options = Some(value.into()),
+            "sslmode" => {
+                self.ssl_mode = match value {
+                    "disable" | "allow" => SslMode::Disable,
+                    "prefer" => SslMode::Prefer,
+                    "require" => SslMode::Require,
+                    "verify-ca" => SslMode::VerifyCa,
+                    "verify-full" => SslMode::VerifyFull,
+                    _ => return Err(Error::Config("unknown sslmode")),
+                }
+            }
+            "sslrootcert" => self.ssl_root_cert = Some(value.into()),
+            "sslcert" => self.ssl_cert = Some(value.into()),
+            "sslkey" => self.ssl_key = Some(value.into()),
+            "connect_timeout" => {
+                let s: u64 = value.parse().map_err(|_| Error::Config("connect_timeout is not a number"))?;
+                self.connect_timeout = (s > 0).then(|| Duration::from_secs(s));
+            }
+            "statement_cache_capacity" => {
+                self.statement_cache_capacity =
+                    value.parse().map_err(|_| Error::Config("statement_cache_capacity is not a number"))?
+            }
+            // Accepted so that strings written for libpq parse, and ignored.
+            "client_encoding"
+            | "target_session_attrs"
+            | "keepalives"
+            | "keepalives_idle"
+            | "sslcompression"
+            | "gssencmode" => {}
+            _ => return Err(Error::Config("unknown connection setting")),
+        }
+        Ok(())
+    }
+
+    fn parse_url(s: &str) -> Result<Self> {
+        let rest = s
+            .strip_prefix("postgres://")
+            .or_else(|| s.strip_prefix("postgresql://"))
+            .ok_or_else(|| Error::Config("not a postgres:// URL"))?;
+        let mut cfg = Config::new();
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        fn dec(v: &str) -> Result<std::borrow::Cow<'_, str>> {
+            percent_decode(v, false).map_err(|_| Error::Config("bad percent-encoding"))
+        }
+        let hosts = match authority.rsplit_once('@') {
+            Some((userinfo, hosts)) => {
+                let (user, pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+                if !user.is_empty() {
+                    cfg.user = dec(user)?.into_owned();
+                }
+                if userinfo.contains(':') {
+                    cfg.password = Some(dec(pass)?.into_owned());
+                }
+                hosts
+            }
+            None => authority,
+        };
+        if !hosts.is_empty() {
+            cfg.hosts = hosts
+                .split(',')
+                .map(|hp| {
+                    let (h, p) = split_host_port(hp)?;
+                    let h = dec(h)?;
+                    Ok(host_of(if h.is_empty() { "localhost" } else { &h }, p.unwrap_or(5432)))
+                })
+                .collect::<Result<_>>()?;
+        }
+        if !path.is_empty() {
+            cfg.dbname = Some(dec(path)?.into_owned());
+        }
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = percent_decode(k, true).map_err(|_| Error::Config("bad percent-encoding"))?;
+            let v = percent_decode(v, true).map_err(|_| Error::Config("bad percent-encoding"))?;
+            cfg.set(&k, &v)?;
+        }
+        Ok(cfg)
+    }
+
+    fn parse_kv(s: &str) -> Result<Self> {
+        let mut cfg = Config::new();
+        let mut chars = s.chars().peekable();
+        loop {
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            if chars.peek().is_none() {
+                break;
+            }
+            let mut key = String::new();
+            while let Some(c) = chars.next_if(|&c| c != '=' && !c.is_whitespace()) {
+                key.push(c);
+            }
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            if chars.next() != Some('=') {
+                return Err(Error::Config("expected key=value"));
+            }
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            let mut value = String::new();
+            if chars.next_if_eq(&'\'').is_some() {
+                loop {
+                    match chars.next() {
+                        Some('\\') => value.push(chars.next().ok_or_else(|| Error::Config("unterminated quote"))?),
+                        Some('\'') => break,
+                        Some(c) => value.push(c),
+                        None => return Err(Error::Config("unterminated quote")),
+                    }
+                }
+            } else {
+                while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                    if c == '\\' {
+                        value.push(chars.next().ok_or_else(|| Error::Config("dangling backslash"))?);
+                    } else {
+                        value.push(c);
+                    }
+                }
+            }
+            cfg.set(&key, &value)?;
+        }
+        Ok(cfg)
+    }
+}
+
+impl std::str::FromStr for Config {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        if s.starts_with("postgres://") || s.starts_with("postgresql://") {
+            Self::parse_url(s)
+        } else {
+            Self::parse_kv(s)
+        }
+    }
+}
+
+fn host_of(h: &str, port: u16) -> Host {
+    if h.starts_with('/') {
+        Host::Unix(h.into(), port)
+    } else {
+        Host::Tcp(h.trim_start_matches('[').trim_end_matches(']').into(), port)
+    }
+}
+
+fn port_of(h: &Host) -> u16 {
+    match h {
+        Host::Tcp(_, p) | Host::Unix(_, p) => *p,
+    }
+}
+
+fn set_port(h: &mut Host, port: u16) {
+    match h {
+        Host::Tcp(_, p) | Host::Unix(_, p) => *p = port,
+    }
+}
+
+fn split_host_port(s: &str) -> Result<(&str, Option<u16>)> {
+    let parse = |p: &str| p.parse::<u16>().map(Some).map_err(|_| Error::Config("port is not a number"));
+    if let Some(rest) = s.strip_prefix('[') {
+        let (h, after) = rest.split_once(']').ok_or_else(|| Error::Config("unclosed [ in host"))?;
+        return match after.strip_prefix(':') {
+            Some(p) => Ok((h, parse(p)?)),
+            None if after.is_empty() => Ok((h, None)),
+            None => Err(Error::Config("junk after ] in host")),
+        };
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) => Ok((h, parse(p)?)),
+        None => Ok((s, None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url() {
+        let c: Config =
+            "postgres://al%40ice:p%3Ass@db1:5433,[::1]/app?sslmode=disable&application_name=a+b".parse().unwrap();
+        assert_eq!(c.user, "al@ice");
+        assert_eq!(c.password.as_deref(), Some("p:ss"));
+        assert_eq!(c.hosts, vec![Host::Tcp("db1".into(), 5433), Host::Tcp("::1".into(), 5432)]);
+        assert_eq!(c.dbname.as_deref(), Some("app"));
+        assert_eq!(c.ssl_mode, SslMode::Disable);
+        assert_eq!(c.application_name.as_deref(), Some("a b"));
+        assert!(!format!("{c:?}").contains("p:ss"));
+    }
+
+    #[test]
+    fn key_value() {
+        let c: Config = "host=/tmp port=5444 user=u password='it\\'s secret' dbname = d".parse().unwrap();
+        assert_eq!(c.hosts, vec![Host::Unix("/tmp".into(), 5444)]);
+        assert_eq!(c.password.as_deref(), Some("it's secret"));
+        assert_eq!(c.dbname.as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn refusals_never_quote_the_string() {
+        let e = "postgres://u:hunter2@h/d?bogus=1".parse::<Config>().unwrap_err();
+        assert!(!e.to_string().contains("hunter2"));
+        assert!("postgres://u:p@h:notaport/d".parse::<Config>().is_err());
+        assert!("postgres://u:%zz@h/d".parse::<Config>().is_err());
+    }
+}

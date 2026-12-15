@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/dbio-core", "crates/dbio-postgres", "crates/dbio-mysql", "crates/dbio", "bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/gsoultan/dbio"
+
+[workspace.dependencies]
+dbio-core = { path = "crates/dbio-core", version = "0.1.0" }
+dbio-postgres = { path = "crates/dbio-postgres", version = "0.1.0" }
+dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.0" }
+# The async runtime the async API runs on: Linux, io_uring, thread per core.
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "b4ec75d90af13b1054eda422a04c1be6c40d8651", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1

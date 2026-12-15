@@ -1,0 +1,28 @@
+[package]
+name = "dbio-postgres"
+description = "A PostgreSQL driver written from the protocol up: zero allocations per statement once warm, binary formats, a statement cache, pipelined batches, binary COPY and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["postgres", "postgresql", "database", "driver", "sql"]
+categories = ["database"]
+
+[features]
+default = []
+# TLS through rustls, with the Mozilla root store for sslmode=verify-full.
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, io_uring).
+kinetio = ["dbio-core/kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+# Only cryptography crates beyond dbio itself: SCRAM and MD5 logins.
+sha2 = "0.11"
+hmac = "0.13"
+md-5 = "0.11"
+
+[dev-dependencies]
+# The kinetio runtime with its #[kinetio::test], for the async tests.
+kinetio = { workspace = true, default-features = true }

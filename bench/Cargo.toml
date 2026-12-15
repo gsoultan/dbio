@@ -1,0 +1,10 @@
+[package]
+name = "dbio-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dbio-postgres = { workspace = true, features = ["kinetio"] }
+dbio-mysql = { workspace = true, features = ["kinetio"] }
+kinetio = { workspace = true, default-features = true }

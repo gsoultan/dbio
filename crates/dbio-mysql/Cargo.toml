@@ -1,0 +1,33 @@
+[package]
+name = "dbio-mysql"
+description = "A MySQL and MariaDB driver written from the protocol up: zero allocations per statement once warm, binary rows, a statement cache, pipelined transactions and batches, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["mysql", "mariadb", "database", "driver", "sql"]
+categories = ["database"]
+
+[features]
+default = ["rsa"]
+# TLS through rustls, with the Mozilla root store for ssl-mode=verify_identity.
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, io_uring).
+kinetio = ["dbio-core/kinetio"]
+# caching_sha2_password's full login without TLS, which encrypts the
+# password under the server's RSA key.
+rsa = ["dep:rsa", "dep:sha1_10", "dep:rand_core"]
+
+[dependencies]
+dbio-core.workspace = true
+# Only cryptography crates beyond dbio itself: the login scrambles and RSA.
+sha1 = "0.11"
+sha2 = "0.11"
+rsa = { version = "0.9", optional = true }
+sha1_10 = { package = "sha1", version = "0.10", optional = true }
+rand_core = { version = "0.6", optional = true, default-features = false }
+
+[dev-dependencies]
+# The kinetio runtime, for the async tests.
+kinetio = { workspace = true, default-features = true }
