@@ -142,13 +142,13 @@ fn steady_state_allocates_nothing() {
 
     c.execute(format!("DROP TABLE {table}").as_str(), &()).unwrap();
 
-    #[cfg(all(feature = "kinetio", target_os = "linux"))]
+    #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);
 }
 
 /// The same paths on the kinetio API, which share the protocol code, and
 /// kinetio's own I/O, which allocates nothing per operation either.
-#[cfg(all(feature = "kinetio", target_os = "linux"))]
+#[cfg(feature = "kinetio")]
 fn kinetio_steady_state(cfg: &dbio_mysql::Config) {
     use dbio_mysql::kinetio::Conn;
     kinetio::block_on(async {

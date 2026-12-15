@@ -1,9 +1,10 @@
-//! The async API on the kinetio runtime (feature `kinetio`, Linux).
+//! The async API on the kinetio runtime (feature `kinetio`: Linux, macOS
+//! and Windows).
 //!
 //! The same connection as the blocking [`crate::Conn`], with the same
 //! methods, awaited: both run one protocol implementation, so a statement
 //! costs the same one write, one round trip and no allocation. Sockets go
-//! through kinetio's io_uring driver; nothing is copied between the socket
+//! through kinetio's driver (io_uring on Linux); nothing is copied between the socket
 //! and the connection's buffers.
 //!
 //! ```no_run

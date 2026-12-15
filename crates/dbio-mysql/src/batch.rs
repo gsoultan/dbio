@@ -147,7 +147,7 @@ impl<S: Connect> RawBatch<'_, S> {
 
     /// What dropping unread results does without waiting: the replies left
     /// are read before the connection's next command.
-    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(feature = "kinetio"), allow(dead_code))]
     pub(crate) fn abandon(&mut self) {
         while self.next < self.n {
             let (_, seq) = self.conn.batch_slots[self.next];
