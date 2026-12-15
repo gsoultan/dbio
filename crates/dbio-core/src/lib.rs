@@ -7,9 +7,12 @@
 //! without allocating ([`pool`]), and percent-decoding for connection URLs
 //! ([`url`]).
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
 pub mod buf;
 pub mod hash;
 pub mod pool;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod url;

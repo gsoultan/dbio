@@ -145,6 +145,10 @@ dependencies = [
 [[package]]
 name = "dbio-core"
 version = "0.1.0"
+dependencies = [
+ "rustls",
+ "webpki-roots",
+]
 
 [[package]]
 name = "dbio-postgres"
@@ -156,11 +160,8 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "md-5",
- "rustls",
- "rustls-pki-types",
  "sha2",
  "uuid",
- "webpki-roots",
 ]
 
 [[package]]

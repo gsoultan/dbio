@@ -12,7 +12,7 @@ categories = ["database"]
 [features]
 default = []
 # TLS through rustls, with the Mozilla root store for sslmode=verify-full.
-tls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pki-types"]
+tls = ["dbio-core/tls"]
 chrono = ["dep:chrono"]
 uuid = ["dep:uuid"]
 
@@ -25,8 +25,5 @@ base64 = "0.23"
 getrandom = "0.4"
 chrono = { version = "0.4", optional = true, default-features = false, features = ["std"] }
 uuid = { version = "1", optional = true, default-features = false, features = ["std"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
-rustls-pki-types = { version = "1.12", optional = true, features = ["std"] }
-webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
