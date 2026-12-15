@@ -73,8 +73,9 @@ connection, since where its exchange stood is unknown.
 
 Only cryptography and TLS come from outside: `sha2`, `hmac`, `md-5`, `sha1`
 and `rsa` for the login methods, `rustls` and `webpki-roots` behind the `tls`
-feature. Everything else is written here: base64, randomness (from
-`/dev/urandom`), dates and times, UUIDs, the pool. The async runtime is
+feature, and on Windows `getrandom` for the operating system's random source.
+Everything else is written here: base64, randomness (from `/dev/urandom` on
+Unix), dates and times, UUIDs, the pool. The async runtime is
 kinetio, which has no dependencies of its own.
 
 ## PostgreSQL
