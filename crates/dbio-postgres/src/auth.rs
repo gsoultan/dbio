@@ -1,8 +1,7 @@
 //! SCRAM-SHA-256 and MD5 password authentication.
 
 use crate::error::{Error, Result};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
+use dbio_core::{base64, random};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
@@ -26,9 +25,10 @@ impl Scram {
     /// The client-first message, and the state to finish the exchange.
     pub(crate) fn start() -> Result<(Self, String)> {
         let mut nonce = [0u8; 18];
-        getrandom::fill(&mut nonce).map_err(|_| Error::Auth("no randomness for the SCRAM nonce"))?;
+        random::fill_random(&mut nonce).map_err(|_| Error::Auth("no randomness for the SCRAM nonce"))?;
         // The user name is left empty: PostgreSQL takes it from the startup message.
-        let bare = format!("n=,r={}", B64.encode(nonce));
+        let mut bare = String::from("n=,r=");
+        base64::encode(&nonce, &mut bare);
         let first = format!("n,,{bare}");
         Ok((Self { client_first_bare: bare, auth_message: String::new(), server_signature: [0; 32] }, first))
     }
@@ -52,9 +52,8 @@ impl Scram {
         if !nonce.starts_with(&self.client_first_bare[5..]) || nonce.len() == self.client_first_bare.len() - 5 {
             return Err(Error::Auth("SCRAM: the server's nonce does not extend the client's"));
         }
-        let salt = B64
-            .decode(salt.ok_or_else(|| Error::Auth("SCRAM: no salt"))?)
-            .map_err(|_| Error::Auth("SCRAM: bad salt"))?;
+        let salt = base64::decode(salt.ok_or_else(|| Error::Auth("SCRAM: no salt"))?.as_bytes())
+            .ok_or_else(|| Error::Auth("SCRAM: bad salt"))?;
         let iterations: u32 = iterations
             .and_then(|i| i.parse().ok())
             .filter(|&i| (1..=MAX_ITERATIONS).contains(&i))
@@ -72,7 +71,9 @@ impl Scram {
         }
         let server_key = hmac(&salted, b"Server Key");
         self.server_signature = hmac(&server_key, self.auth_message.as_bytes());
-        Ok(format!("{without_proof},p={}", B64.encode(proof)))
+        let mut out = format!("{without_proof},p=");
+        base64::encode(&proof, &mut out);
+        Ok(out)
     }
 
     /// Checks the server's signature, which proves the server knew the
@@ -86,7 +87,7 @@ impl Scram {
             .split(',')
             .find_map(|a| a.strip_prefix("v="))
             .ok_or_else(|| Error::Auth("SCRAM: no server signature"))?;
-        let v = B64.decode(v).map_err(|_| Error::Auth("SCRAM: bad server signature"))?;
+        let v = base64::decode(v.as_bytes()).ok_or_else(|| Error::Auth("SCRAM: bad server signature"))?;
         if v.len() != 32 || !constant_time_eq(&v, &self.server_signature) {
             return Err(Error::Auth("SCRAM: the server's signature does not verify"));
         }

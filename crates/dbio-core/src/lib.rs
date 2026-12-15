@@ -5,14 +5,18 @@
 //! warm ([`buf`]), a fast non-cryptographic hasher for statement caches keyed
 //! by SQL text ([`hash`]), a connection pool that hands out connections
 //! without allocating ([`pool`]), and percent-decoding for connection URLs
-//! ([`url`]).
+//! ([`url`]), and the base64 and operating-system randomness the logins
+//! need ([`base64`], [`random`]). dbio uses no third-party crate except for
+//! cryptography and TLS.
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
+pub mod base64;
 pub mod buf;
 pub mod hash;
 pub mod pool;
+pub mod random;
 pub mod stream;
 #[cfg(feature = "tls")]
 pub mod tls;

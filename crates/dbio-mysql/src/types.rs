@@ -11,8 +11,8 @@
 //! | `DECIMAL` | [`Decimal`] (exact text), `f64`, `String` |
 //! | `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `SET`, `JSON` | `&str`, `String` |
 //! | `BINARY`, `VARBINARY`, `BLOB`, `BIT` | `&[u8]`, `Vec<u8>` |
-//! | `DATETIME`, `TIMESTAMP` | [`DateTime`], `SystemTime` (as UTC), chrono types with feature `chrono` |
-//! | `DATE` | [`Date`], `chrono::NaiveDate` |
+//! | `DATETIME`, `TIMESTAMP` | [`DateTime`], `SystemTime` (as UTC) |
+//! | `DATE` | [`Date`] |
 //! | `TIME` | [`Time`], `Duration` (non-negative) |
 //! | NULL | `Option<T>` |
 
@@ -758,89 +758,6 @@ impl ToSql for Duration {
             micros: self.subsec_micros(),
         }
         .to_sql(out)
-    }
-}
-
-#[cfg(feature = "chrono")]
-mod chrono_impls {
-    use super::*;
-    use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-
-    fn naive(col: &Column, dt: DateTime) -> Result<NaiveDateTime> {
-        NaiveDate::from_ymd_opt(dt.date.year as i32, dt.date.month as u32, dt.date.day as u32)
-            .and_then(|d| d.and_hms_micro_opt(dt.hour as u32, dt.minute as u32, dt.second as u32, dt.micros))
-            .ok_or_else(|| bad::<NaiveDateTime>(col, "not a valid date, such as a zero date"))
-    }
-
-    fn of(v: &NaiveDateTime) -> DateTime {
-        DateTime {
-            date: Date { year: v.year() as u16, month: v.month() as u8, day: v.day() as u8 },
-            hour: v.hour() as u8,
-            minute: v.minute() as u8,
-            second: v.second() as u8,
-            micros: v.nanosecond() / 1000,
-        }
-    }
-
-    impl FromSql<'_> for NaiveDateTime {
-        fn from_sql(col: &Column, format: Format, raw: &[u8]) -> Result<Self> {
-            naive(col, DateTime::from_sql(col, format, raw)?)
-        }
-    }
-    impl ToSql for NaiveDateTime {
-        fn to_sql(&self, out: &mut Vec<u8>) -> Result<Option<ParamType>> {
-            if !(0..=9999).contains(&self.year()) {
-                return Err(Error::conversion(ct::DATETIME, "NaiveDateTime", "year out of range"));
-            }
-            of(self).to_sql(out)
-        }
-    }
-    impl FromSql<'_> for chrono::DateTime<chrono::Utc> {
-        fn from_sql(col: &Column, format: Format, raw: &[u8]) -> Result<Self> {
-            Ok(NaiveDateTime::from_sql(col, format, raw)?.and_utc())
-        }
-    }
-    impl ToSql for chrono::DateTime<chrono::Utc> {
-        fn to_sql(&self, out: &mut Vec<u8>) -> Result<Option<ParamType>> {
-            self.naive_utc().to_sql(out)
-        }
-    }
-    impl FromSql<'_> for NaiveDate {
-        fn from_sql(col: &Column, format: Format, raw: &[u8]) -> Result<Self> {
-            let d = Date::from_sql(col, format, raw)?;
-            NaiveDate::from_ymd_opt(d.year as i32, d.month as u32, d.day as u32)
-                .ok_or_else(|| bad::<NaiveDate>(col, "not a valid date, such as a zero date"))
-        }
-    }
-    impl ToSql for NaiveDate {
-        fn to_sql(&self, out: &mut Vec<u8>) -> Result<Option<ParamType>> {
-            if !(0..=9999).contains(&self.year()) {
-                return Err(Error::conversion(ct::DATE, "NaiveDate", "year out of range"));
-            }
-            Date { year: self.year() as u16, month: self.month() as u8, day: self.day() as u8 }.to_sql(out)
-        }
-    }
-    impl FromSql<'_> for NaiveTime {
-        fn from_sql(col: &Column, format: Format, raw: &[u8]) -> Result<Self> {
-            let t = Time::from_sql(col, format, raw)?;
-            if t.negative || t.hours > 23 {
-                return Err(bad::<NaiveTime>(col, "outside a day"));
-            }
-            NaiveTime::from_hms_micro_opt(t.hours, t.minutes as u32, t.seconds as u32, t.micros)
-                .ok_or_else(|| bad::<NaiveTime>(col, "not a time of day"))
-        }
-    }
-    impl ToSql for NaiveTime {
-        fn to_sql(&self, out: &mut Vec<u8>) -> Result<Option<ParamType>> {
-            Time {
-                negative: false,
-                hours: self.hour(),
-                minutes: self.minute() as u8,
-                seconds: self.second() as u8,
-                micros: self.nanosecond() / 1000,
-            }
-            .to_sql(out)
-        }
     }
 }
 

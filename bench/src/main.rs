@@ -34,13 +34,16 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
+/// CPU time of every thread of this process, in nanoseconds, from the
+/// kernel's scheduler statistics (no libc needed).
 fn cpu_ns() -> i64 {
-    // SAFETY: getrusage writes into the struct it is given.
-    unsafe {
-        let mut u: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut u);
-        (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1_000_000_000 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) * 1000
+    let mut total = 0;
+    for task in std::fs::read_dir("/proc/self/task").expect("/proc/self/task").flatten() {
+        if let Ok(s) = std::fs::read_to_string(task.path().join("schedstat")) {
+            total += s.split_whitespace().next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        }
     }
+    total
 }
 
 fn secs() -> u64 {

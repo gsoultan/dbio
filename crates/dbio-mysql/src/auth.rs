@@ -56,9 +56,37 @@ pub(crate) fn encrypt_password(nonce: &[u8], password: &str, pem: &[u8]) -> Resu
     for (i, b) in plain.iter_mut().enumerate() {
         *b ^= nonce[i % nonce.len()];
     }
-    key.encrypt(&mut rand_core::OsRng, rsa::Oaep::new::<sha1_10::Sha1>(), &plain)
+    key.encrypt(&mut OsRandom, rsa::Oaep::new::<sha1_10::Sha1>(), &plain)
         .map_err(|_| Error::Auth("encrypting the password under the server's key failed"))
 }
+
+/// The operating system's random source as the RNG the `rsa` crate takes,
+/// so that no crate beyond the cryptography itself is needed.
+#[cfg(feature = "rsa")]
+struct OsRandom;
+
+#[cfg(feature = "rsa")]
+impl rand_core::RngCore for OsRandom {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0; 4];
+        self.fill_bytes(&mut b);
+        u32::from_ne_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0; 8];
+        self.fill_bytes(&mut b);
+        u64::from_ne_bytes(b)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        dbio_core::random::fill_random(dest).expect("the operating system's random source failed");
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_core::Error> {
+        dbio_core::random::fill_random(dest).map_err(rand_core::Error::new)
+    }
+}
+
+#[cfg(feature = "rsa")]
+impl rand_core::CryptoRng for OsRandom {}
 
 #[cfg(not(feature = "rsa"))]
 pub(crate) fn encrypt_password(_: &[u8], _: &str, _: &[u8]) -> Result<Vec<u8>> {

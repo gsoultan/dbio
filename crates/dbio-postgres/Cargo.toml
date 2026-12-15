@@ -13,17 +13,12 @@ categories = ["database"]
 default = []
 # TLS through rustls, with the Mozilla root store for sslmode=verify-full.
 tls = ["dbio-core/tls"]
-chrono = ["dep:chrono"]
-uuid = ["dep:uuid"]
 
 [dependencies]
 dbio-core.workspace = true
+# Only cryptography crates beyond dbio itself: SCRAM and MD5 logins.
 sha2 = "0.11"
 hmac = "0.13"
 md-5 = "0.11"
-base64 = "0.23"
-getrandom = "0.4"
-chrono = { version = "0.4", optional = true, default-features = false, features = ["std"] }
-uuid = { version = "1", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]

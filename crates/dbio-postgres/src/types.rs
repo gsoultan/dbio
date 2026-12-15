@@ -12,9 +12,9 @@
 //! | `numeric` | `f64` (correctly rounded), [`Numeric`] (exact text), `String` |
 //! | `text`, `varchar`, `bpchar`, `name`, `json`, `jsonb`, `xml`, any text column | `&str`, `String` |
 //! | `bytea` | `&[u8]`, `Vec<u8>` |
-//! | `uuid` | `[u8; 16]`, `uuid::Uuid` with feature `uuid` |
-//! | `timestamp`, `timestamptz` | [`Timestamp`], `SystemTime`, chrono types with feature `chrono` |
-//! | `date` | [`Date`], `chrono::NaiveDate` |
+//! | `uuid` | [`Uuid`], `[u8; 16]` |
+//! | `timestamp`, `timestamptz` | [`Timestamp`], `SystemTime` |
+//! | `date` | [`Date`] |
 //! | arrays of the above, one dimension | `Vec<T>` |
 //! | NULL | `Option<T>` |
 
@@ -728,22 +728,63 @@ impl FromSql<'_> for [u8; 16] {
     }
 }
 
-#[cfg(feature = "uuid")]
-impl ToSql for uuid::Uuid {
+/// A UUID. Reads from binary or text, writes the 16 bytes, and prints in
+/// the usual hyphenated lower-case form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Uuid(pub [u8; 16]);
+
+impl Uuid {
+    /// The UUID's bytes.
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Uuid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, b) in self.0.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                f.write_str("-")?;
+            }
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for Uuid {
+    type Err = ();
+    /// Parses 32 hex digits, with or without hyphens and braces.
+    fn from_str(s: &str) -> std::result::Result<Self, ()> {
+        let s = s.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(s);
+        let mut out = [0u8; 16];
+        let mut n = 0;
+        for c in s.bytes().filter(|&c| c != b'-') {
+            let v = (c as char).to_digit(16).ok_or(())? as u8;
+            if n >= 32 {
+                return Err(());
+            }
+            out[n / 2] |= if n % 2 == 0 { v << 4 } else { v };
+            n += 1;
+        }
+        if n == 32 { Ok(Uuid(out)) } else { Err(()) }
+    }
+}
+
+impl ToSql for Uuid {
     fn type_oid(&self) -> Oid {
         oid::UUID
     }
     fn to_sql(&self, ty: Oid, out: &mut Vec<u8>) -> Result<IsNull> {
-        self.as_bytes().to_sql(ty, out)
+        self.0.to_sql(ty, out)
     }
 }
 
-#[cfg(feature = "uuid")]
-impl FromSql<'_> for uuid::Uuid {
+impl FromSql<'_> for Uuid {
     fn from_sql(ty: Oid, format: Format, raw: &[u8]) -> Result<Self> {
         match format {
-            Format::Text => text::<uuid::Uuid>(ty, raw)?.parse().map_err(|_| wrong::<uuid::Uuid>(ty)),
-            Format::Binary => <[u8; 16]>::from_sql(ty, format, raw).map(uuid::Uuid::from_bytes),
+            Format::Text => text::<Uuid>(ty, raw)?.parse().map_err(|()| wrong::<Uuid>(ty)),
+            Format::Binary => <[u8; 16]>::from_sql(ty, format, raw).map(Uuid),
         }
     }
 }
@@ -862,65 +903,6 @@ impl FromSql<'_> for Date {
         match format {
             Format::Binary if ty == oid::DATE => Ok(Date(i32::from_be_bytes(fixed::<4, Date>(ty, raw)?))),
             _ => Err(wrong::<Date>(ty)),
-        }
-    }
-}
-
-#[cfg(feature = "chrono")]
-mod chrono_impls {
-    use super::*;
-    use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-
-    fn pg_epoch() -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2000, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()
-    }
-
-    impl ToSql for NaiveDateTime {
-        fn type_oid(&self) -> Oid {
-            oid::TIMESTAMP
-        }
-        fn to_sql(&self, ty: Oid, out: &mut Vec<u8>) -> Result<IsNull> {
-            let us = (*self - pg_epoch()).num_microseconds().ok_or_else(|| bad::<NaiveDateTime>(ty, "out of range"))?;
-            Timestamp(us).to_sql(ty, out)
-        }
-    }
-    impl FromSql<'_> for NaiveDateTime {
-        fn from_sql(ty: Oid, format: Format, raw: &[u8]) -> Result<Self> {
-            let ts = Timestamp::from_sql(ty, format, raw)?;
-            pg_epoch()
-                .checked_add_signed(chrono::Duration::microseconds(ts.0))
-                .ok_or_else(|| bad::<NaiveDateTime>(ty, "out of range"))
-        }
-    }
-    impl ToSql for DateTime<Utc> {
-        fn type_oid(&self) -> Oid {
-            oid::TIMESTAMPTZ
-        }
-        fn to_sql(&self, ty: Oid, out: &mut Vec<u8>) -> Result<IsNull> {
-            self.naive_utc().to_sql(ty, out)
-        }
-    }
-    impl FromSql<'_> for DateTime<Utc> {
-        fn from_sql(ty: Oid, format: Format, raw: &[u8]) -> Result<Self> {
-            NaiveDateTime::from_sql(ty, format, raw).map(|n| n.and_utc())
-        }
-    }
-    impl ToSql for NaiveDate {
-        fn type_oid(&self) -> Oid {
-            oid::DATE
-        }
-        fn to_sql(&self, ty: Oid, out: &mut Vec<u8>) -> Result<IsNull> {
-            let days = (*self - pg_epoch().date()).num_days();
-            Date(i32::try_from(days).map_err(|_| bad::<NaiveDate>(ty, "out of range"))?).to_sql(ty, out)
-        }
-    }
-    impl FromSql<'_> for NaiveDate {
-        fn from_sql(ty: Oid, format: Format, raw: &[u8]) -> Result<Self> {
-            let d = Date::from_sql(ty, format, raw)?;
-            pg_epoch()
-                .date()
-                .checked_add_signed(chrono::Duration::days(d.0 as i64))
-                .ok_or_else(|| bad::<NaiveDate>(ty, "out of range"))
         }
     }
 }

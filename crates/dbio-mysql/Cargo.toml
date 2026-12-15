@@ -16,13 +16,12 @@ tls = ["dbio-core/tls"]
 # caching_sha2_password's full login without TLS, which encrypts the
 # password under the server's RSA key.
 rsa = ["dep:rsa", "dep:sha1_10", "dep:rand_core"]
-chrono = ["dep:chrono"]
 
 [dependencies]
 dbio-core.workspace = true
+# Only cryptography crates beyond dbio itself: the login scrambles and RSA.
 sha1 = "0.11"
 sha2 = "0.11"
 rsa = { version = "0.9", optional = true }
 sha1_10 = { package = "sha1", version = "0.10", optional = true }
-rand_core = { version = "0.6", optional = true, features = ["getrandom"] }
-chrono = { version = "0.4", optional = true, default-features = false, features = ["std"] }
+rand_core = { version = "0.6", optional = true, default-features = false }
