@@ -119,4 +119,61 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "copy_in_rows");
 
     c.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+
+    #[cfg(all(feature = "kinetio", target_os = "linux"))]
+    kinetio_steady_state(&cfg);
+}
+
+/// The same paths on the kinetio API, which share the protocol code, and
+/// kinetio's own I/O, which allocates nothing per operation either.
+#[cfg(all(feature = "kinetio", target_os = "linux"))]
+fn kinetio_steady_state(cfg: &dbio_postgres::Config) {
+    use dbio_postgres::kinetio::Conn;
+    kinetio::block_on(async {
+        let mut c = Conn::connect_config(cfg).await.unwrap();
+        macro_rules! count {
+            ($what:literal, |$i:ident| $body:expr) => {{
+                for $i in 0..10i64 {
+                    $body;
+                }
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+                for $i in 0..100i64 {
+                    $body;
+                }
+                ON.store(false, Ordering::SeqCst);
+                assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, $what);
+            }};
+        }
+        count!("kinetio query_scalar", |i| {
+            let v: i64 = c.query_scalar("SELECT $1::int8 + 1", &(i,)).await.unwrap();
+            assert_eq!(v, i + 1);
+        });
+        count!("kinetio rows", |_i| {
+            let mut rows = c.query("SELECT g, 'customer-' || g FROM generate_series(1, 100) AS g", &()).await.unwrap();
+            let mut k = 0;
+            while let Some(r) = rows.next().await.unwrap() {
+                let _: i32 = r.get(0).unwrap();
+                let _: &str = r.get(1).unwrap();
+                k += 1;
+            }
+            assert_eq!(k, 100);
+        });
+        count!("kinetio transaction", |i| {
+            let mut tx = c.transaction().await.unwrap();
+            tx.execute("SELECT $1::int8", &(i,)).await.unwrap();
+            tx.commit().await.unwrap();
+        });
+        count!("kinetio batch", |_i| {
+            let mut b = c.batch();
+            for i in 0..10i64 {
+                b.add("SELECT $1::int8 * 2", &(i,)).await;
+            }
+            let mut r = b.send().await.unwrap();
+            for i in 0..10i64 {
+                assert_eq!(r.query_scalar::<i64>().await.unwrap(), i * 2);
+            }
+            r.finish().await.unwrap();
+        });
+    });
 }

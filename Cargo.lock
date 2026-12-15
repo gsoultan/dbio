@@ -166,6 +166,7 @@ dependencies = [
 name = "dbio-core"
 version = "0.1.0"
 dependencies = [
+ "kinetio",
  "rustls",
  "webpki-roots",
 ]
@@ -188,6 +189,7 @@ version = "0.1.0"
 dependencies = [
  "dbio-core",
  "hmac",
+ "kinetio",
  "md-5",
  "sha2",
 ]
@@ -297,6 +299,19 @@ dependencies = [
  "getrandom 0.4.4",
  "libc",
 ]
+
+[[package]]
+name = "kinetio"
+version = "0.1.0"
+source = "git+https://github.com/gsoultan/kinetio?rev=b4ec75d90af13b1054eda422a04c1be6c40d8651#b4ec75d90af13b1054eda422a04c1be6c40d8651"
+dependencies = [
+ "kinetio-macros",
+]
+
+[[package]]
+name = "kinetio-macros"
+version = "0.1.0"
+source = "git+https://github.com/gsoultan/kinetio?rev=b4ec75d90af13b1054eda422a04c1be6c40d8651#b4ec75d90af13b1054eda422a04c1be6c40d8651"
 
 [[package]]
 name = "lazy_static"

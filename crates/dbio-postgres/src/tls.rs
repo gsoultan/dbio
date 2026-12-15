@@ -2,12 +2,10 @@
 
 use crate::config::{Config, SslMode};
 use crate::error::{Error, Result};
+use dbio_core::connect::Connect;
 use dbio_core::tls::{TlsError, TlsMode, TlsOptions};
-use std::net::TcpStream;
 
-pub(crate) use dbio_core::tls::TlsStream;
-
-pub(crate) fn connect(config: &Config, host: &str, sock: TcpStream) -> Result<TlsStream> {
+pub(crate) async fn connect<S: Connect>(config: &Config, host: &str, sock: S) -> Result<S> {
     let mode = match config.ssl_mode {
         SslMode::VerifyFull => TlsMode::VerifyFull,
         SslMode::VerifyCa => TlsMode::VerifyCa,
@@ -21,7 +19,7 @@ pub(crate) fn connect(config: &Config, host: &str, sock: TcpStream) -> Result<Tl
         client_cert: config.ssl_cert.clone(),
         client_key: config.ssl_key.clone(),
     };
-    dbio_core::tls::connect(&options, host, sock).map_err(|e| match e {
+    sock.start_tls(&options, host).await.map_err(|e| match e {
         TlsError::Config(m) => Error::Config(m),
         TlsError::Handshake(_) => {
             Error::Auth("TLS handshake failed: the server's certificate or the handshake was refused")

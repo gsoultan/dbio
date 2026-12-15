@@ -1,7 +1,7 @@
 //! The connection pool.
 
+use crate::blocking::Conn;
 use crate::config::Config;
-use crate::conn::Conn;
 use crate::error::Error;
 use dbio_core::pool::{self, Manage, PoolConfig};
 use std::time::Duration;
@@ -38,7 +38,7 @@ impl Manage for Manager {
     fn is_broken(&self, conn: &mut Conn) -> bool {
         // Anything but an idle session, with no transaction pending and
         // nothing unread, could leak into the next borrower.
-        conn.is_closed() || conn.tx_depth != 0 || conn.pending_begin.is_some() || conn.status != b'I'
+        !conn.core.is_idle()
     }
 }
 

@@ -1,7 +1,7 @@
 //! The socket and its two buffers.
 
 use crate::error::{Error, Result};
-use std::io::{Read, Write};
+use dbio_core::transport::{self, Transport};
 
 pub(crate) use dbio_core::stream::Stream;
 
@@ -20,17 +20,21 @@ const MAX_LOGIN_MESSAGE: usize = 1 << 20;
 
 /// The socket, the bytes waiting to be written and the bytes read but not
 /// yet consumed.
-pub(crate) struct Io {
-    pub(crate) stream: Stream,
+pub(crate) struct Io<S> {
+    pub(crate) stream: S,
     rbuf: Vec<u8>,
     rpos: usize,
     rend: usize,
     pub(crate) wbuf: Vec<u8>,
     max_message: usize,
+    /// Set while a read or write waits. Still set at the next call, it
+    /// means the future that waited was dropped part-way through an
+    /// exchange, and where the connection stands is unknown.
+    pub(crate) interrupted: bool,
 }
 
-impl Io {
-    pub(crate) fn new(stream: Stream) -> Self {
+impl<S: Transport> Io<S> {
+    pub(crate) fn new(stream: S) -> Self {
         Self {
             stream,
             rbuf: vec![0; READ_BUF],
@@ -38,6 +42,7 @@ impl Io {
             rend: 0,
             wbuf: Vec::with_capacity(8 * 1024),
             max_message: MAX_LOGIN_MESSAGE,
+            interrupted: false,
         }
     }
 
@@ -47,8 +52,10 @@ impl Io {
 
     /// Writes out everything buffered.
     #[inline]
-    pub(crate) fn flush(&mut self) -> Result<()> {
-        let r = self.stream.write_all(&self.wbuf).and_then(|()| self.stream.flush());
+    pub(crate) async fn flush(&mut self) -> Result<()> {
+        self.interrupted = true;
+        let r = transport::write_all(&mut self.stream, &self.wbuf).await;
+        self.interrupted = false;
         self.wbuf.clear();
         if self.wbuf.capacity() > READ_BUF_KEEP {
             self.wbuf.shrink_to(8 * 1024);
@@ -64,7 +71,7 @@ impl Io {
     /// The next message: its tag and where its body sits in [`Io::buf`]. The
     /// body stays there until the next call.
     #[inline]
-    pub(crate) fn read_msg(&mut self) -> Result<(u8, usize, usize)> {
+    pub(crate) async fn read_msg(&mut self) -> Result<(u8, usize, usize)> {
         loop {
             let avail = self.rend - self.rpos;
             if avail >= 5 {
@@ -80,9 +87,9 @@ impl Io {
                     self.rpos += total;
                     return Ok((tag, start, self.rpos));
                 }
-                self.fill(total)?;
+                self.fill(total).await?;
             } else {
-                self.fill(5)?;
+                self.fill(5).await?;
             }
         }
     }
@@ -93,8 +100,7 @@ impl Io {
     }
 
     /// Reads until at least `need` bytes are buffered from `rpos`.
-    #[cold]
-    fn fill(&mut self, need: usize) -> Result<()> {
+    async fn fill(&mut self, need: usize) -> Result<()> {
         if self.rpos == self.rend {
             self.rpos = 0;
             self.rend = 0;
@@ -112,14 +118,15 @@ impl Io {
                 self.rbuf.resize(need.next_power_of_two().max(READ_BUF), 0);
             }
         }
+        self.interrupted = true;
         while self.rend - self.rpos < need {
-            match self.stream.read(&mut self.rbuf[self.rend..]) {
+            match transport::read(&mut self.stream, &mut self.rbuf[self.rend..]).await {
                 Ok(0) => return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into())),
                 Ok(n) => self.rend += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(Error::Io(e)),
             }
         }
+        self.interrupted = false;
         Ok(())
     }
 }

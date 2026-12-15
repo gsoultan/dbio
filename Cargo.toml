@@ -13,6 +13,8 @@ repository = "https://github.com/gsoultan/dbio"
 dbio-core = { path = "crates/dbio-core", version = "0.1.0" }
 dbio-postgres = { path = "crates/dbio-postgres", version = "0.1.0" }
 dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.0" }
+# The async runtime the async API runs on: Linux, io_uring, thread per core.
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "b4ec75d90af13b1054eda422a04c1be6c40d8651", default-features = false }
 
 [profile.release]
 lto = "fat"

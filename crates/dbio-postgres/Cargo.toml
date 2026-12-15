@@ -13,6 +13,8 @@ categories = ["database"]
 default = []
 # TLS through rustls, with the Mozilla root store for sslmode=verify-full.
 tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, io_uring).
+kinetio = ["dbio-core/kinetio"]
 
 [dependencies]
 dbio-core.workspace = true
@@ -22,3 +24,5 @@ hmac = "0.13"
 md-5 = "0.11"
 
 [dev-dependencies]
+# The kinetio runtime with its #[kinetio::test], for the async tests.
+kinetio = { workspace = true, default-features = true }

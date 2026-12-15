@@ -39,14 +39,19 @@
 // it calls `Error`'s drop glue: measurable per row. `ok_or_else` builds nothing.
 #![allow(clippy::unnecessary_lazy_evaluations)]
 
+#[macro_use]
+mod api;
 mod auth;
 mod batch;
+mod blocking;
 mod cache;
 mod config;
 mod conn;
 mod copy;
 mod error;
 mod io;
+#[cfg(all(feature = "kinetio", target_os = "linux"))]
+pub mod kinetio;
 mod pool;
 mod proto;
 mod row;
@@ -55,14 +60,14 @@ mod tls;
 mod tx;
 pub mod types;
 
-pub use batch::{Batch, BatchResults};
+pub use blocking::{Batch, BatchResults, Conn, CopyIn, Rows, Transaction};
 pub use cache::Statement;
 pub use config::{Config, Host, SslMode};
-pub use conn::{CancelToken, Conn, Notification, Rows, ToStatement};
-pub use copy::{CopyIn, quote_identifier};
+pub use conn::{CancelToken, Notification, StatementRef, ToStatement};
+pub use copy::quote_identifier;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
-pub use tx::{IsolationLevel, Transaction, TxOptions};
-pub use types::{FromSql, ToSql};
+pub use tx::{IsolationLevel, TxOptions};
+pub use types::{FromSql, ToSql, Uuid};

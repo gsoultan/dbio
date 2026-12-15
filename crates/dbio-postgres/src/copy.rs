@@ -1,25 +1,21 @@
 //! COPY in and out.
 
-use crate::conn::Conn;
+use crate::conn::Core;
 use crate::error::{DbError, Error, Result};
 use crate::proto;
 use crate::row::Params;
 use crate::types::{Format, Oid, binary_result};
 use dbio_core::buf::BufMut;
+use dbio_core::connect::Connect;
 
 /// The size of one CopyData message. Rows are written into the connection's
 /// write buffer and sent each time it passes this.
 const CHUNK: usize = 64 * 1024;
 const BINARY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
 
-/// A `COPY ... FROM STDIN` in progress, from [`Conn::copy_in`].
-///
-/// The COPY statement goes out with the first chunk of data rather than on
-/// its own, so a copy costs one round trip: the server ignores CopyData that
-/// follows a COPY it refused. [`CopyIn::finish`] ends it and returns the
-/// rows copied. Dropping it unfinished aborts the COPY with CopyFail.
-pub struct CopyIn<'c> {
-    conn: &'c mut Conn,
+/// A `COPY ... FROM STDIN` in progress over any transport.
+pub(crate) struct RawCopyIn<'c, S> {
+    pub(crate) conn: &'c mut Core<S>,
     /// Where the open CopyData message starts in the write buffer.
     msg: usize,
     begin: bool,
@@ -27,18 +23,15 @@ pub struct CopyIn<'c> {
     /// Whether `write_row` takes the column types learnt by `copy_in_rows`
     /// rather than each value's own.
     typed: bool,
-    done: bool,
+    pub(crate) done: bool,
 }
 
-impl Conn {
-    /// Starts a `COPY ... FROM STDIN` in any format, whose data is then
-    /// written with [`CopyIn::write_raw`], or with [`CopyIn::write_row`]
-    /// for `FORMAT binary`.
-    pub fn copy_in(&mut self, copy_sql: &str) -> Result<CopyIn<'_>> {
+impl<S: Connect> Core<S> {
+    pub(crate) fn copy_in(&mut self, copy_sql: &str) -> Result<RawCopyIn<'_, S>> {
         self.copy_in_parts(&[copy_sql])
     }
 
-    fn copy_in_parts(&mut self, sql: &[&str]) -> Result<CopyIn<'_>> {
+    fn copy_in_parts(&mut self, sql: &[&str]) -> Result<RawCopyIn<'_, S>> {
         self.check()?;
         let begin = match self.pending_begin.take() {
             Some(o) => {
@@ -51,16 +44,10 @@ impl Conn {
             }
         };
         let msg = open_data(&mut self.io.wbuf);
-        Ok(CopyIn { conn: self, msg, begin, binary_started: false, typed: false, done: false })
+        Ok(RawCopyIn { conn: self, msg, begin, binary_started: false, typed: false, done: false })
     }
 
-    /// Copies rows into `table`'s `columns` with binary COPY, and returns
-    /// how many were copied. Each row is a tuple, or anything else that is
-    /// [`Params`]; values are converted to the columns' types as parameters
-    /// are, so an `i64` fills an `int4` column if it fits.
-    ///
-    /// The column types are learnt once, from the statement cache.
-    pub fn copy_in_rows<I>(&mut self, table: &[&str], columns: &[&str], rows: I) -> Result<u64>
+    pub(crate) async fn copy_in_rows<I>(&mut self, table: &[&str], columns: &[&str], rows: I) -> Result<u64>
     where
         I: IntoIterator,
         I::Item: Params,
@@ -82,17 +69,17 @@ impl Conn {
         quote_qualified(&mut sql, table);
         let table_end = sql.len();
         sql.push_str(" LIMIT 0");
-        let r = self.copy_in_rows_with(&sql, cols_end, table_start, table_end, rows);
+        let r = self.copy_in_rows_with(&sql, cols_end, table_start, table_end, rows).await;
         self.sql_scratch = sql;
         r
     }
 
-    fn copy_in_rows_with<I>(&mut self, sql: &str, cols_end: usize, ts: usize, te: usize, rows: I) -> Result<u64>
+    async fn copy_in_rows_with<I>(&mut self, sql: &str, cols_end: usize, ts: usize, te: usize, rows: I) -> Result<u64>
     where
         I: IntoIterator,
         I::Item: Params,
     {
-        let slot = self.slot_for(sql)?;
+        let slot = self.slot_for(sql).await?;
         let conn = &mut *self;
         conn.copy_types.clear();
         // Types this crate has no binary form for take the value's text, which
@@ -108,25 +95,26 @@ impl Conn {
             self.copy_in_parts(&["COPY ", &sql[ts..te], " (", &sql[7..cols_end], ") FROM STDIN (FORMAT binary)"])?;
         w.typed = true;
         for row in rows {
-            w.write_row(&row)?;
+            if let Err(e) = w.write_row(&row).await {
+                w.abort().await;
+                return Err(e);
+            }
         }
-        w.finish()
+        w.finish().await
     }
 
-    /// Runs a `COPY ... TO STDOUT` and writes the data, in whatever format
-    /// the statement asks for, to `out`. Returns the rows copied.
-    pub fn copy_out(&mut self, copy_sql: &str, out: &mut impl std::io::Write) -> Result<u64> {
+    pub(crate) async fn copy_out(&mut self, copy_sql: &str, out: &mut impl std::io::Write) -> Result<u64> {
         self.check()?;
         if self.pending_begin.is_some() {
             // The copy runs inside the transaction: send its BEGIN first.
-            self.batch_execute("")?;
+            self.batch_execute("").await?;
         }
         proto::query(&mut self.io.wbuf, &[copy_sql]);
-        self.flush()?;
+        self.flush().await?;
         let mut n = 0;
         let mut err: Option<Error> = None;
         loop {
-            let (tag, s, e) = self.recv()?;
+            let (tag, s, e) = self.recv().await?;
             match tag {
                 b'H' | b'c' => {}
                 b'd' => {
@@ -142,7 +130,7 @@ impl Conn {
                     self.status = self.body(s, e).first().copied().unwrap_or(b'I');
                     return err.map_or(Ok(n), Err);
                 }
-                _ => return Err(self.unexpected(tag, s, e)),
+                _ => return Err(self.unexpected(tag, s, e).await),
             }
         }
     }
@@ -160,33 +148,29 @@ fn open_data(w: &mut Vec<u8>) -> usize {
     at
 }
 
-impl CopyIn<'_> {
+impl<S: Connect> RawCopyIn<'_, S> {
     /// Ends the open CopyData message, sending the buffer if it is full.
     #[inline]
-    fn maybe_send(&mut self) -> Result<()> {
+    async fn maybe_send(&mut self) -> Result<()> {
         if self.conn.io.wbuf.len() - self.msg < CHUNK {
             return Ok(());
         }
         let w = &mut self.conn.io.wbuf;
         w.patch_len(self.msg + 1);
-        self.conn.flush()?;
+        self.conn.flush().await?;
         self.msg = open_data(&mut self.conn.io.wbuf);
         Ok(())
     }
 
-    /// Writes data in the COPY's own format, as it should reach the server.
-    pub fn write_raw(&mut self, data: &[u8]) -> Result<()> {
+    pub(crate) async fn write_raw(&mut self, data: &[u8]) -> Result<()> {
         for chunk in data.chunks(CHUNK) {
             self.conn.io.wbuf.extend_from_slice(chunk);
-            self.maybe_send()?;
+            self.maybe_send().await?;
         }
         Ok(())
     }
 
-    /// Writes one row of a `FORMAT binary` COPY. Values take their own
-    /// types unless the copy was started by [`Conn::copy_in_rows`], which
-    /// knows the columns'.
-    pub fn write_row<P: Params + ?Sized>(&mut self, row: &P) -> Result<()> {
+    pub(crate) async fn write_row<P: Params + ?Sized>(&mut self, row: &P) -> Result<()> {
         let w = &mut self.conn.io.wbuf;
         if !self.binary_started {
             w.extend_from_slice(BINARY_HEADER);
@@ -210,11 +194,10 @@ impl CopyIn<'_> {
             self.conn.io.wbuf.truncate(mark);
             return Err(e);
         }
-        self.maybe_send()
+        self.maybe_send().await
     }
 
-    /// Ends the COPY and returns the rows copied.
-    pub fn finish(mut self) -> Result<u64> {
+    pub(crate) async fn finish(&mut self) -> Result<u64> {
         self.done = true;
         let w = &mut self.conn.io.wbuf;
         if self.binary_started {
@@ -226,17 +209,17 @@ impl CopyIn<'_> {
             w.patch_len(self.msg + 1);
         }
         w.extend_from_slice(proto::COPY_DONE);
-        self.conn.flush()?;
-        self.read_reply()
+        self.conn.flush().await?;
+        self.read_reply().await
     }
 
-    fn read_reply(&mut self) -> Result<u64> {
+    async fn read_reply(&mut self) -> Result<u64> {
         let conn = &mut *self.conn;
         let mut n = 0;
         let mut err = None;
         let mut seen_begin = !self.begin;
         loop {
-            let (tag, s, e) = conn.recv()?;
+            let (tag, s, e) = conn.recv().await?;
             match tag {
                 b'G' => seen_begin = true,
                 b'C' => {
@@ -255,8 +238,50 @@ impl CopyIn<'_> {
                     conn.status = conn.body(s, e).first().copied().unwrap_or(b'I');
                     return err.map_or(Ok(n), Err);
                 }
-                _ => return Err(conn.unexpected(tag, s, e)),
+                _ => return Err(conn.unexpected(tag, s, e).await),
             }
+        }
+    }
+
+    /// Writes CopyFail in place of what is unsent; returns whether anything
+    /// needs saying to the server.
+    fn write_fail(&mut self) -> bool {
+        if self.done || self.conn.is_closed() {
+            return false;
+        }
+        self.done = true;
+        let w = &mut self.conn.io.wbuf;
+        w.truncate(self.msg);
+        w.put_u8(b'f');
+        let at = w.reserve_len();
+        w.put_cstr(b"COPY abandoned by the client");
+        w.patch_len(at);
+        if self.conn.tx_depth == 0 {
+            self.conn.begin_failed = false;
+        }
+        true
+    }
+
+    /// Aborts the COPY with CopyFail and reads the server's refusal.
+    pub(crate) async fn abort(&mut self) {
+        if !self.write_fail() {
+            return;
+        }
+        if self.conn.flush().await.is_err() || self.read_reply().await.is_ok() {
+            // A COPY that succeeded although it was abandoned cannot happen;
+            // one whose reply did not arrive leaves the session unknown.
+            self.conn.broken = true;
+        }
+        if self.conn.tx_depth == 0 {
+            self.conn.begin_failed = false;
+        }
+    }
+
+    /// What dropping an unfinished COPY does without waiting: CopyFail is
+    /// queued to go out ahead of the next statement, and the reply skipped.
+    pub(crate) fn abandon(&mut self) {
+        if self.write_fail() {
+            self.conn.owed += 1;
         }
     }
 }
@@ -272,28 +297,6 @@ fn encode_row<P: Params + ?Sized>(row: &P, types: &[Oid], w: &mut Vec<u8>, forma
         }
     }
     Ok(())
-}
-
-impl Drop for CopyIn<'_> {
-    fn drop(&mut self) {
-        if self.done || self.conn.broken {
-            return;
-        }
-        let w = &mut self.conn.io.wbuf;
-        w.truncate(self.msg);
-        w.put_u8(b'f');
-        let at = w.reserve_len();
-        w.put_cstr(b"COPY abandoned by the client");
-        w.patch_len(at);
-        if self.conn.flush().is_err() || self.read_reply().is_ok() {
-            // A COPY that succeeded although it was abandoned cannot happen;
-            // one whose reply did not arrive leaves the session unknown.
-            self.conn.broken = true;
-        }
-        if self.conn.tx_depth == 0 {
-            self.conn.begin_failed = false;
-        }
-    }
 }
 
 /// Appends `s` as a quoted identifier.

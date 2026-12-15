@@ -1,0 +1,221 @@
+//! The kinetio API against a running server. Skipped unless DATABASE_URL is
+//! set, as in `live.rs`.
+#![cfg(all(feature = "kinetio", target_os = "linux"))]
+
+use dbio_postgres::kinetio::{Conn, pool};
+use dbio_postgres::{Error, PoolConfig};
+use std::time::Duration;
+
+fn url() -> Option<String> {
+    std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty())
+}
+
+/// Runs `f` on a single-core kinetio runtime, if a server is configured.
+fn run<F: std::future::Future<Output = ()>>(f: impl FnOnce(String) -> F) {
+    let Some(u) = url() else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    kinetio::block_on(f(u));
+}
+
+async fn table(c: &mut Conn, ddl: &str) -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let name = format!("dbio_k_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    c.batch_execute(&format!("DROP TABLE IF EXISTS {name}; CREATE TABLE {name} ({ddl})")).await.unwrap();
+    name
+}
+
+#[test]
+fn queries_and_rows() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let v: i64 = c.query_scalar("SELECT $1::int8 + 1", &(41i64,)).await.unwrap();
+        assert_eq!(v, 42);
+        let (a, b): (i32, String) = c.query_one("SELECT 7, 'x' || $1::text", &("y",)).await.unwrap();
+        assert_eq!((a, b.as_str()), (7, "xy"));
+        assert!(matches!(c.query_one::<(i32,), _, _>("SELECT 1 WHERE false", &()).await, Err(Error::NoRows)));
+
+        let mut rows = c.query("SELECT g, 'n' || g FROM generate_series(1, 1000) g", &()).await.unwrap();
+        let mut sum = 0i64;
+        while let Some(r) = rows.next().await.unwrap() {
+            let g: i32 = r.get(0).unwrap();
+            let s: &str = r.get(1).unwrap();
+            assert_eq!(s, format!("n{g}"));
+            sum += g as i64;
+        }
+        assert_eq!(sum, 500_500);
+        assert_eq!(rows.finish().await.unwrap(), 1000);
+
+        // Rows dropped part-way are skipped on the way to the next reply.
+        {
+            let mut rows = c.query("SELECT g FROM generate_series(1, 100000) g", &()).await.unwrap();
+            assert!(rows.next().await.unwrap().is_some());
+        }
+        assert_eq!(c.query_scalar::<i32, _, _>("SELECT 5", &()).await.unwrap(), 5);
+
+        let all: Vec<(i32,)> = c.query_all("SELECT g FROM generate_series(1, 5) g", &()).await.unwrap();
+        assert_eq!(all.len(), 5);
+        let n = c.for_each("SELECT g FROM generate_series(1, 7) g", &(), |_| Ok(())).await.unwrap();
+        assert_eq!(n, 7);
+
+        // A server error leaves the connection usable.
+        assert!(matches!(c.execute("SELECT 1/0", &()).await, Err(Error::Db(_))));
+        let st = c.prepare("SELECT $1::int4 * 2").await.unwrap();
+        assert_eq!(c.query_scalar::<i32, _, _>(&st, &(21,)).await.unwrap(), 42);
+        c.deallocate(st).await.unwrap();
+        c.ping().await.unwrap();
+        c.close().await.unwrap();
+    });
+}
+
+#[test]
+fn transactions_and_drops() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let t = table(&mut c, "id int primary key").await;
+        let ins = format!("INSERT INTO {t} VALUES ($1)");
+        let count = format!("SELECT count(*) FROM {t}");
+
+        let mut tx = c.transaction().await.unwrap();
+        tx.execute(&ins, &(1,)).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = c.transaction().await.unwrap();
+        tx.execute(&ins, &(2,)).await.unwrap();
+        {
+            let mut sp = tx.savepoint().await.unwrap();
+            sp.execute(&ins, &(3,)).await.unwrap();
+            // Dropped: rolled back to the savepoint.
+        }
+        tx.execute(&ins, &(4,)).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(c.query_scalar::<i64, _, _>(&count, &()).await.unwrap(), 1);
+
+        {
+            let mut tx = c.transaction().await.unwrap();
+            tx.execute(&ins, &(5,)).await.unwrap();
+            // Dropped mid-transaction: the rollback goes out at once.
+        }
+        assert_eq!(c.transaction_status(), b'I');
+        assert_eq!(c.query_scalar::<i64, _, _>(&count, &()).await.unwrap(), 1);
+        assert_eq!(c.transaction_status(), b'I');
+
+        // A transaction that runs nothing sends nothing.
+        c.transaction().await.unwrap().commit().await.unwrap();
+
+        // Batches.
+        let mut b = c.batch();
+        b.add(&ins, &(10,)).await.add(&ins, &(11,)).await.add(&count, &()).await;
+        let mut r = b.send().await.unwrap();
+        assert_eq!(r.execute().await.unwrap(), 1);
+        assert_eq!(r.execute().await.unwrap(), 1);
+        assert_eq!(r.query_scalar::<i64>().await.unwrap(), 3);
+        r.finish().await.unwrap();
+        {
+            let mut b = c.batch();
+            b.add(&count, &()).await.add(&count, &()).await;
+            let _unread = b.send().await.unwrap();
+        }
+        assert_eq!(c.query_scalar::<i64, _, _>(&count, &()).await.unwrap(), 3);
+
+        // COPY in and out.
+        let n = c.copy_in_rows(&[t.as_str()], &["id"], (100..200).map(|i: i32| (i,))).await.unwrap();
+        assert_eq!(n, 100);
+        let mut out = Vec::new();
+        let n = c
+            .copy_out(&format!("COPY (SELECT id FROM {t} WHERE id >= 100 ORDER BY id) TO STDOUT"), &mut out)
+            .await
+            .unwrap();
+        assert_eq!((n, out.len()), (100, out.len()));
+        {
+            let mut w = c.copy_in(&format!("COPY {t} (id) FROM STDIN")).unwrap();
+            w.write_raw(b"1000\n").await.unwrap();
+            // Dropped unfinished: CopyFail.
+        }
+        assert_eq!(c.query_scalar::<i64, _, _>(&count, &()).await.unwrap(), 103);
+        c.batch_execute(&format!("DROP TABLE {t}")).await.unwrap();
+    });
+}
+
+#[test]
+fn cancelled_futures_close_the_connection() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let r = kinetio::time::timeout(Duration::from_millis(50), c.execute("SELECT pg_sleep(5)", &())).await;
+        assert!(r.is_err());
+        assert!(c.is_closed());
+        assert!(matches!(c.execute("SELECT 1", &()).await, Err(Error::Closed)));
+
+        // The cancel token works from kinetio too.
+        let mut c = Conn::connect(&u).await.unwrap();
+        let token = c.cancel_token();
+        let h = kinetio::spawn(async move {
+            kinetio::time::sleep(Duration::from_millis(100)).await;
+            token.cancel_async().await.unwrap();
+        });
+        let r = c.execute("SELECT pg_sleep(10)", &()).await;
+        assert!(matches!(&r, Err(Error::Db(e)) if e.code == "57014"), "{r:?}");
+        h.await.unwrap();
+        assert_eq!(c.query_scalar::<i32, _, _>("SELECT 1", &()).await.unwrap(), 1);
+    });
+}
+
+#[test]
+fn pool_on_one_core() {
+    run(|u| async move {
+        let p = pool(&u, PoolConfig { max_size: 2, ..Default::default() }).unwrap();
+        let mut tasks = Vec::new();
+        for i in 0..20i64 {
+            let p = p.clone();
+            tasks.push(kinetio::spawn(async move {
+                let mut c = p.get().await.unwrap();
+                let v: i64 = c.query_scalar("SELECT $1::int8", &(i,)).await.unwrap();
+                assert_eq!(v, i);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(p.state().0, 2);
+        // A transaction dropped open on a pooled connection is rolled back
+        // before the connection is lent again.
+        {
+            let mut c = p.get().await.unwrap();
+            let mut tx = c.transaction().await.unwrap();
+            tx.execute("SELECT 1", &()).await.unwrap();
+        }
+        let mut c = p.get().await.unwrap();
+        assert_eq!(c.transaction_status(), b'I');
+        c.ping().await.unwrap();
+    });
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn tls() {
+    let Ok(ca) = std::env::var("DBIO_TEST_ROOT_CERT") else { return };
+    run(|u| async move {
+        let mut cfg: dbio_postgres::Config = u.parse().unwrap();
+        let port = u
+            .split('@')
+            .nth(1)
+            .and_then(|a| a.split('/').next())
+            .and_then(|h| h.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse().ok())
+            .unwrap_or(5432);
+        cfg.host("localhost", port).ssl_mode(dbio_postgres::SslMode::VerifyFull).ssl_root_cert(&ca);
+        let mut c = Conn::connect_config(&cfg).await.unwrap();
+        let ssl: bool = c.query_scalar("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", &()).await.unwrap();
+        assert!(ssl);
+        let big = "z".repeat(1 << 20);
+        let back: String = c.query_scalar("SELECT $1::text", &(big.as_str(),)).await.unwrap();
+        assert_eq!(back.len(), 1 << 20);
+        let mut rows = c.query("SELECT repeat('a', 1000) FROM generate_series(1, 2000)", &()).await.unwrap();
+        let mut n = 0;
+        while rows.next().await.unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 2000);
+    });
+}

@@ -14,10 +14,16 @@
 
 pub mod base64;
 pub mod buf;
+pub mod connect;
 pub mod hash;
+#[cfg(all(feature = "kinetio", target_os = "linux"))]
+pub mod kinetio;
+#[cfg(all(feature = "kinetio", target_os = "linux"))]
+pub mod local_pool;
 pub mod pool;
 pub mod random;
 pub mod stream;
 #[cfg(feature = "tls")]
 pub mod tls;
+pub mod transport;
 pub mod url;

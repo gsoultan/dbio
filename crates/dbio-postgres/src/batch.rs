@@ -1,91 +1,60 @@
 //! Batches: many statements in one write and one round trip.
 
-use crate::conn::Conn;
+use crate::conn::Core;
 use crate::error::{DbError, Error, Result};
 use crate::proto;
 use crate::row::{FromRow, Params, Row, split_data_row};
 use crate::types::FromSql;
+use dbio_core::connect::Connect;
 
-/// Statements queued to be sent together, built by [`Conn::batch`].
-///
-/// They go out in one write under one Sync, so the server runs them as one
-/// implicit transaction: all of them or, at the first error, none. Inside a
-/// [`Transaction`](crate::Transaction) they are part of it. Statements the
-/// connection has not seen are described first, all of them in one more
-/// round trip.
-pub struct Batch<'c> {
-    conn: Option<&'c mut Conn>,
-    err: Option<Error>,
-}
-
-impl Conn {
-    /// Starts a batch.
-    pub fn batch(&mut self) -> Batch<'_> {
+impl<S: Connect> Core<S> {
+    pub(crate) fn batch_start(&mut self) {
         self.batch_buf.clear();
         self.batch_slots.clear();
         // Statements the batch uses must survive the descriptions of the
         // ones after them.
         self.cache.guard = self.cache.clock() + 1;
-        Batch { conn: Some(self), err: None }
-    }
-}
-
-impl<'c> Batch<'c> {
-    /// Queues a statement. An error here, such as a parameter that does not
-    /// convert, is reported by [`Batch::send`], and nothing is sent.
-    pub fn add<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> &mut Self {
-        if self.err.is_some() {
-            return self;
-        }
-        let r = (|| {
-            let conn = self.conn.as_deref_mut().expect("present until sent");
-            let slot = match conn.cache.lookup(sql) {
-                Some(s) => s,
-                None => conn.describe(sql, false)?,
-            };
-            Conn::write_bind(&mut conn.batch_buf, &mut conn.formats, conn.cache.info(slot), params)?;
-            conn.batch_buf.extend_from_slice(proto::EXECUTE);
-            conn.batch_slots.push(slot);
-            Ok(())
-        })();
-        if let Err(e) = r {
-            self.err = Some(e);
-        }
-        self
     }
 
-    /// How many statements are queued.
-    pub fn len(&self) -> usize {
-        self.conn.as_ref().map_or(0, |c| c.batch_slots.len())
-    }
-
-    /// Whether nothing is queued.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Sends the batch and returns its results, to be read in order.
-    pub fn send(mut self) -> Result<BatchResults<'c>> {
-        let conn = self.conn.take().expect("present until sent");
-        conn.cache.guard = u64::MAX;
-        if let Some(e) = self.err.take() {
-            conn.batch_buf.clear();
-            conn.batch_slots.clear();
+    /// Queues a statement into the batch buffer, describing it first if new.
+    pub(crate) async fn batch_add<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<()> {
+        let slot = match self.cache.lookup(sql) {
+            Some(s) => s,
+            None => self.describe(sql, false).await?,
+        };
+        let mark = self.batch_buf.len();
+        if let Err(e) = Self::write_bind(&mut self.batch_buf, &mut self.formats, self.cache.info(slot), params) {
+            self.batch_buf.truncate(mark);
             return Err(e);
         }
-        conn.check()?;
-        let begin = conn.write_begin();
-        conn.io.wbuf.extend_from_slice(&conn.batch_buf);
-        conn.io.wbuf.extend_from_slice(proto::SYNC);
-        conn.batch_buf.clear();
+        self.batch_buf.extend_from_slice(proto::EXECUTE);
+        self.batch_slots.push(slot);
+        Ok(())
+    }
+
+    /// Ends a batch that will not be sent.
+    pub(crate) fn batch_cancel(&mut self) {
+        self.cache.guard = u64::MAX;
+        self.batch_buf.clear();
+        self.batch_slots.clear();
+    }
+
+    /// Sends the queued batch. The results are then read with [`RawBatch`].
+    pub(crate) async fn batch_send(&mut self) -> Result<RawBatch<'_, S>> {
+        self.cache.guard = u64::MAX;
+        self.check()?;
+        let begin = self.write_begin();
+        self.io.wbuf.extend_from_slice(&self.batch_buf);
+        self.io.wbuf.extend_from_slice(proto::SYNC);
+        self.batch_buf.clear();
         // A batch of thousands of statements must not hold a buffer that size for ever.
-        if conn.batch_buf.capacity() > 1 << 20 {
-            conn.batch_buf.shrink_to(64 * 1024);
+        if self.batch_buf.capacity() > 1 << 20 {
+            self.batch_buf.shrink_to(64 * 1024);
         }
-        conn.flush()?;
-        let mut results = BatchResults { conn, next: 0, failed: None, done: false };
+        self.flush().await?;
+        let mut results = RawBatch { conn: self, next: 0, failed: None, done: false };
         if begin.is_some() {
-            if let Err(e) = results.conn.read_begin() {
+            if let Err(e) = results.conn.read_begin().await {
                 results.done = true;
                 return Err(e);
             }
@@ -94,31 +63,21 @@ impl<'c> Batch<'c> {
     }
 }
 
-impl Drop for Batch<'_> {
-    fn drop(&mut self) {
-        if let Some(c) = self.conn.as_deref_mut() {
-            c.cache.guard = u64::MAX;
-        }
-    }
-}
-
-/// The results of a batch, read one statement at a time in the order they
-/// were queued. Dropping it reads the rest.
-pub struct BatchResults<'c> {
-    conn: &'c mut Conn,
+/// The results of a batch over any transport, read in order.
+pub(crate) struct RawBatch<'c, S> {
+    pub(crate) conn: &'c mut Core<S>,
     next: usize,
     /// The error that aborted the batch: later statements did not run.
     failed: Option<Box<DbError>>,
-    done: bool,
+    pub(crate) done: bool,
 }
 
-impl BatchResults<'_> {
-    /// Statements whose results are still to be read.
-    pub fn remaining(&self) -> usize {
+impl<S: Connect> RawBatch<'_, S> {
+    pub(crate) fn remaining(&self) -> usize {
         self.conn.batch_slots.len() - self.next
     }
 
-    fn begin_next(&mut self) -> Result<u32> {
+    async fn begin_next(&mut self) -> Result<u32> {
         if self.next >= self.conn.batch_slots.len() {
             return Err(Error::Config("no more results in the batch"));
         }
@@ -128,38 +87,36 @@ impl BatchResults<'_> {
             return Err(Error::Db(e.clone()));
         }
         if !self.conn.cache.info(slot).named() {
-            let (tag, s, e) = self.conn.recv()?;
+            let (tag, s, e) = self.conn.recv().await?;
             match tag {
                 b'1' => {}
-                b'E' => return Err(self.abort(s, e)),
-                _ => return Err(self.conn.unexpected(tag, s, e)),
+                b'E' => return Err(self.abort(s, e).await),
+                _ => return Err(self.conn.unexpected(tag, s, e).await),
             }
         }
-        let (tag, s, e) = self.conn.recv()?;
+        let (tag, s, e) = self.conn.recv().await?;
         match tag {
             b'2' => Ok(slot),
-            b'E' => Err(self.abort(s, e)),
-            _ => Err(self.conn.unexpected(tag, s, e)),
+            b'E' => Err(self.abort(s, e).await),
+            _ => Err(self.conn.unexpected(tag, s, e).await),
         }
     }
 
-    fn abort(&mut self, s: usize, e: usize) -> Error {
+    async fn abort(&mut self, s: usize, e: usize) -> Error {
         let err = Box::new(DbError::parse(self.conn.body(s, e)));
         self.failed = Some(err.clone());
-        if let Err(io) = self.conn.drain() {
+        if let Err(io) = self.conn.drain().await {
             return io;
         }
         self.done = true;
         Error::Db(err)
     }
 
-    /// Reads the next statement's result through `f`, called with each row.
-    /// Returns the rows affected.
-    pub fn for_each(&mut self, mut f: impl FnMut(&Row<'_>) -> Result<()>) -> Result<u64> {
-        let slot = self.begin_next()?;
+    pub(crate) async fn for_each(&mut self, mut f: impl FnMut(&Row<'_>) -> Result<()>) -> Result<u64> {
+        let slot = self.begin_next().await?;
         let mut user_err = None;
         loop {
-            let (tag, s, e) = self.conn.recv()?;
+            let (tag, s, e) = self.conn.recv().await?;
             match tag {
                 b'D' => {
                     if user_err.is_some() {
@@ -184,19 +141,13 @@ impl BatchResults<'_> {
                     };
                 }
                 b'I' => return user_err.map_or(Ok(0), Err),
-                b'E' => return Err(self.abort(s, e)),
-                _ => return Err(self.conn.unexpected(tag, s, e)),
+                b'E' => return Err(self.abort(s, e).await),
+                _ => return Err(self.conn.unexpected(tag, s, e).await),
             }
         }
     }
 
-    /// Reads the next statement's result and returns the rows it affected.
-    pub fn execute(&mut self) -> Result<u64> {
-        self.for_each(|_| Ok(()))
-    }
-
-    /// Reads the next statement's result, which must be exactly one row.
-    pub fn query_one<T: FromRow>(&mut self) -> Result<T> {
+    pub(crate) async fn query_one<T: FromRow>(&mut self) -> Result<T> {
         let mut out = None;
         let mut count = 0;
         self.for_each(|row| {
@@ -205,7 +156,8 @@ impl BatchResults<'_> {
                 out = Some(T::from_row(row));
             }
             Ok(())
-        })?;
+        })
+        .await?;
         match (count, out) {
             (1, Some(v)) => v,
             (0, _) => Err(Error::NoRows),
@@ -213,21 +165,17 @@ impl BatchResults<'_> {
         }
     }
 
-    /// Reads the next statement's result, one row of one column.
-    pub fn query_scalar<T: for<'a> FromSql<'a>>(&mut self) -> Result<T> {
-        self.query_one::<(T,)>().map(|(v,)| v)
+    pub(crate) async fn query_scalar<T: for<'a> FromSql<'a>>(&mut self) -> Result<T> {
+        self.query_one::<(T,)>().await.map(|(v,)| v)
     }
 
     /// Reads every remaining result, returning the first error.
-    pub fn finish(mut self) -> Result<()> {
-        self.finish_inner()
-    }
-
-    fn finish_inner(&mut self) -> Result<()> {
+    pub(crate) async fn finish(&mut self) -> Result<()> {
         let mut first = None;
         while self.next < self.conn.batch_slots.len() {
-            if let Err(e) = self.execute() {
+            if let Err(e) = self.for_each(|_| Ok(())).await {
                 if e.is_fatal() {
+                    self.done = true;
                     return Err(e);
                 }
                 first.get_or_insert(e);
@@ -235,7 +183,7 @@ impl BatchResults<'_> {
         }
         if !self.done {
             self.done = true;
-            let (s, _) = self.conn.expect(b'Z')?;
+            let (s, _) = self.conn.expect(b'Z').await?;
             self.conn.status = self.conn.body(s, s + 1)[0];
         }
         match first {
@@ -243,16 +191,13 @@ impl BatchResults<'_> {
             None => Ok(()),
         }
     }
-}
 
-impl Drop for BatchResults<'_> {
-    fn drop(&mut self) {
-        if !self.done && !self.conn.broken {
-            if let Err(e) = self.finish_inner() {
-                if e.is_fatal() {
-                    self.conn.broken = true;
-                }
-            }
+    /// What dropping unread results does without waiting: the rest of the
+    /// batch's replies are skipped on the way to the next reply.
+    pub(crate) fn abandon(&mut self) {
+        if !self.done {
+            self.done = true;
+            self.conn.owed += 1;
         }
     }
 }

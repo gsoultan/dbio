@@ -122,3 +122,22 @@ impl Write for Stream {
         }
     }
 }
+
+impl crate::transport::Transport for Stream {
+    const BLOCKING: bool = true;
+
+    #[inline]
+    fn poll_read(&mut self, _: &mut std::task::Context<'_>, buf: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(self.read(buf))
+    }
+
+    #[inline]
+    fn poll_write(&mut self, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(self.write(buf))
+    }
+
+    #[inline]
+    fn poll_flush(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(self.flush())
+    }
+}
