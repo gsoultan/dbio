@@ -1,5 +1,7 @@
 # Benchmarks
 
+## PostgreSQL
+
 The workloads of caduceus's `benchmarks/driver_test.go`, the same SQL on one
 connection with one caller, so a number is the driver's cost with no pool or
 queueing in it:
@@ -38,7 +40,7 @@ Rows100 reads the text column as `&str`, borrowed from the read buffer.
 Read as `String` instead (`Rows100Owned`), as Go must, it costs one
 allocation per row and about 2 µs more CPU per 100 rows.
 
-## Running it
+### Running it
 
     # dbio
     DATABASE_URL='postgres://user:pass@127.0.0.1:5432/db?sslmode=disable' \
@@ -53,3 +55,45 @@ allocation per row and about 2 µs more CPU per 100 rows.
     cd benchmarks/rust/postgres && DATABASE_URL=... cargo run --release
 
 `BENCH_SECS` sets how long each dbio workload runs (2 seconds by default).
+
+## MySQL and MariaDB
+
+The workloads of caduceus's `benchmarks/mysql_test.go`, on its fixture: a
+table of `(id INT PRIMARY KEY, name VARCHAR(64), created DATETIME(6), amount
+DOUBLE)`, 1000 rows (10 for Rows10).
+
+| workload | what |
+| :--- | :--- |
+| QueryRow | one row by primary key, every column decoded, `name` into a `String` as Go's `Scan` does |
+| Rows10 | `WHERE id > ?` over 10 rows: prepared, binary rows |
+| Rows1000Binary | `WHERE id > ?` over 1000 rows: prepared, binary rows |
+| Rows1000Text | the same 1000 rows with no parameter: a text query |
+| Exec | `UPDATE … SET amount = ? WHERE id = ?` |
+| Transaction | `BEGIN`, a read, a write, `COMMIT` |
+
+MariaDB 10.11.14 on the same 4-core Linux machine, over 127.0.0.1 without
+TLS. caduceus v0.3's native `mysql.Conn` on Go 1.27.5, dbio-mysql from this
+repository, in turn, three rounds; each cell is the median. The row
+workloads read `name` as `&str`, borrowed from the read buffer.
+
+| workload | caduceus wall | dbio wall | caduceus CPU | dbio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 64.8 µs | **55.2 µs** | 35.8 µs | **16.8 µs** (−53%) | 2 / **1** |
+| Rows10 | 76.5 µs | **62.6 µs** | 39.5 µs | **17.0 µs** (−57%) | 11 / **0** |
+| Rows1000Binary | 607.7 µs | **436.2 µs** | 236.3 µs | **94.2 µs** (−60%) | 1001 / **0** |
+| Rows1000Text | 864.0 µs | **693.8 µs** | 272.4 µs | **124.1 µs** (−54%) | 1015 / **0** |
+| Exec | 145.2 µs | **119.3 µs** | 55.8 µs | **17.5 µs** (−69%) | 1 / **0** |
+| Transaction | 317.0 µs | **287.4 µs** | 145.2 µs | **59.2 µs** (−59%) | 4 / **0** |
+
+A transaction is three round trips for both drivers (`BEGIN` with the read,
+the write, `COMMIT`); its wall time is mostly the server's.
+
+### Running it
+
+    # dbio
+    MYSQL_URL='mysql://user:pass@127.0.0.1:3306/db?ssl-mode=disabled' \
+        cargo run --release -p dbio-bench MySQL
+
+    # caduceus, from its repository
+    cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
+        -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .

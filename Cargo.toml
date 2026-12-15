@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dbio-core", "crates/dbio-postgres", "crates/dbio", "bench"]
+members = ["crates/dbio-core", "crates/dbio-postgres", "crates/dbio-mysql", "crates/dbio", "bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ repository = "https://github.com/gsoultan/dbio"
 [workspace.dependencies]
 dbio-core = { path = "crates/dbio-core", version = "0.1.0" }
 dbio-postgres = { path = "crates/dbio-postgres", version = "0.1.0" }
+dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.0" }
 
 [profile.release]
 lto = "fat"

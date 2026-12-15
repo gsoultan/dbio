@@ -1,9 +1,12 @@
-//! dbio-postgres on the workloads of caduceus/benchmarks/driver_test.go: one
-//! connection, one caller, the same SQL. Reports wall ns/op, client CPU
-//! ns/op (user + system, from getrusage) and heap allocations per op, as
-//! caduceus's Rust counterparts do.
+//! The dbio drivers on the workloads of caduceus/benchmarks (driver_test.go
+//! for PostgreSQL, mysql_test.go for MySQL): one connection, one caller, the
+//! same SQL. Reports wall ns/op, client CPU ns/op (user + system, from
+//! getrusage) and heap allocations per op, as caduceus's benchmarks do.
 //!
 //!     DATABASE_URL=postgres://user:pass@127.0.0.1:5432/db cargo run --release -p dbio-bench [filter]
+//!     MYSQL_URL=mysql://user:pass@127.0.0.1:3306/db cargo run --release -p dbio-bench [filter]
+//!
+//! Each driver runs when its variable is set.
 use dbio_postgres::Conn;
 use dbio_postgres::types::Timestamp;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -44,7 +47,7 @@ fn secs() -> u64 {
     std::env::var("BENCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(2)
 }
 
-fn bench(name: &str, mut f: impl FnMut(i64)) {
+pub(crate) fn bench(name: &str, mut f: impl FnMut(i64)) {
     for i in 0..200 {
         f(i);
     }
@@ -72,11 +75,21 @@ fn bench(name: &str, mut f: impl FnMut(i64)) {
 
 const ROWS_SQL: &str = "SELECT g, 'customer-' || g, now(), g * 1.5 FROM generate_series(1, $1::int4) AS g";
 
+mod mysql;
+
 fn main() {
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-    let mut c = Conn::connect(&url).unwrap();
     let only = std::env::args().nth(1).unwrap_or_default();
     let want = |n: &str| only.is_empty() || n.contains(only.as_str());
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        postgres(&url, &want);
+    }
+    if let Ok(url) = std::env::var("MYSQL_URL") {
+        mysql::run(&url, &want);
+    }
+}
+
+fn postgres(url: &str, want: &dyn Fn(&str) -> bool) {
+    let mut c = Conn::connect(url).unwrap();
 
     if want("QueryRow") {
         bench("QueryRow/dbio", |i| {

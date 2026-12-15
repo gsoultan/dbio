@@ -9,12 +9,12 @@ benchmarks.
 | crate | what |
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
-| [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, a connection pool |
+| [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, a connection pool, the socket and its TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
-More drivers follow caduceus's: MySQL and MariaDB next, then SQL Server,
-ClickHouse, Redis, MongoDB, Cassandra, Oracle and the rest. See
-[ROADMAP.md](ROADMAP.md).
+More drivers follow caduceus's: SQL Server, ClickHouse, Redis, MongoDB,
+Cassandra, Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
 
 ```rust
 use dbio_postgres::Conn;
@@ -72,13 +72,39 @@ statement, not its parameters, not its rows (`&str` and `&[u8]` borrow the
 read buffer), not a transaction, a batch or a COPY. `tests/alloc.rs` holds
 the driver to that with a counting allocator.
 
+## MySQL and MariaDB
+
+| | |
+| :--- | :--- |
+| **Connect** | `mysql://` URLs or Go-style DSNs (`user:pass@tcp(host:3306)/db?...`), TCP or Unix socket, connect and I/O timeouts. `caching_sha2_password` (fast and full login; without TLS, by the server's RSA key only when you give it or allow asking for it), `mysql_native_password`, `sha256_password`, `mysql_clear_password` (only when allowed, and only over TLS or a Unix socket), auth switch. TLS with the `tls` feature: `ssl-mode` `disabled`, `preferred`, `required`, `verify_ca`, `verify_identity`, `ssl-ca`, client certificates |
+| **Statements** | the same API as PostgreSQL: `execute`, `query` (streamed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, tuples or `&[&dyn ToSql]`. A statement with parameters is prepared once, cached by its SQL (LRU, 64 by default) and run with `COM_STMT_EXECUTE`, binary rows; one without goes as a text query. A statement the server lost is prepared again and retried once. `prepare` / `close_statement` for statements kept apart from the cache. Payloads over 16 MiB are split and joined both ways |
+| **Transactions** | `transaction`, `transaction_with` (isolation, read-only, consistent snapshot), savepoints, `transaction_fn`. `BEGIN` goes out in the same write as the first statement. A dropped transaction is rolled back at once |
+| **Batch** | any number of statements in one write and one round trip; each runs on its own, so wrap them in a transaction to commit them together |
+| **Types** | integers signed and unsigned (checked narrowing), floats, `DECIMAL` (exact text or `f64`), strings, `JSON`, `ENUM`, `SET`, binary strings and BLOBs, `DATETIME`/`TIMESTAMP`/`DATE`/`TIME` (as MySQL holds them, zero dates included, or `SystemTime`/`Duration`, or `chrono`), `BIT`, `Option` for NULL; both the text and the binary protocol |
+| **More** | `last_insert_id`, `affected_rows`, `warnings`, multiple result sets (`CALL`), `ping`, `reset` (`COM_RESET_CONNECTION`), `CancelToken` (`KILL QUERY`), `check_conn`, a pool |
+
+### Performance
+
+On the workloads of caduceus's `benchmarks/mysql_test.go`, one connection,
+one caller, MariaDB 10.11 on the same 4-core machine. Medians of three
+interleaved runs; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | caduceus CPU | dbio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 64.8 µs | **55.2 µs** | 35.8 µs | **16.8 µs** | 2 / **1** (the caller's `String`) |
+| Rows10 | 76.5 µs | **62.6 µs** | 39.5 µs | **17.0 µs** | 11 / **0** |
+| Rows1000Binary | 607.7 µs | **436.2 µs** | 236.3 µs | **94.2 µs** | 1001 / **0** |
+| Rows1000Text | 864.0 µs | **693.8 µs** | 272.4 µs | **124.1 µs** | 1015 / **0** |
+| Exec | 145.2 µs | **119.3 µs** | 55.8 µs | **17.5 µs** | 1 / **0** |
+| Transaction | 317.0 µs | **287.4 µs** | 145.2 µs | **59.2 µs** | 4 / **0** |
+
 ## Safety
 
 No `unsafe` code (`#![forbid(unsafe_code)]`). Every length the server sends
 is checked before it is used, and no count it sends sizes an allocation the
 bytes could not fill: a broken or hostile server gets an error, not a panic
-or an out-of-memory. Messages are capped at 1 MiB before login and 1 GiB
-after.
+or an out-of-memory. Messages are capped before login (1 MiB for
+PostgreSQL, 64 KiB for MySQL) and at 1 GiB after.
 
 ## Licence
 

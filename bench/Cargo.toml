@@ -6,4 +6,5 @@ publish = false
 
 [dependencies]
 dbio-postgres.workspace = true
+dbio-mysql.workspace = true
 libc = "0.2"

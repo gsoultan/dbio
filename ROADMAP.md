@@ -7,8 +7,8 @@ leading Rust driver for that database.
 | | driver | status |
 | :--- | :--- | :--- |
 | 1 | PostgreSQL: core protocol, statement cache, transactions, batch, COPY, LISTEN/NOTIFY, cancel, pool, TLS | done |
-| 2 | MySQL and MariaDB: text and binary protocols, caching_sha2 and native auth, pool | next |
-| 3 | PostgreSQL: async (tokio) front end over the same protocol core | |
+| 2 | MySQL and MariaDB: text and binary protocols, caching_sha2 and native auth, statement cache, transactions, batch, pool, TLS | done |
+| 3 | PostgreSQL and MySQL: async (tokio) front ends over the same protocol cores | next |
 | 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | |
 | 5 | MySQL binlog and CDC | |
 | 6 | SQL Server (TDS) | |
@@ -23,3 +23,9 @@ OAuth, `target_session_attrs`, range, multirange, geometric, network and
 pgvector types, multi-dimensional arrays, large objects, an allocation-free
 TLS path on rustls's unbuffered API, and a `database/sql`-style generic
 interface.
+
+Still to come for MySQL: `LOAD DATA LOCAL INFILE` for bulk loads, MariaDB's
+result-metadata cache and MySQL's optional result metadata (both save the
+column definitions each execution resends), `ed25519` and other MariaDB
+plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
+compression, and `GEOMETRY` and `VECTOR` types.

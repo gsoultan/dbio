@@ -10,7 +10,9 @@ repository.workspace = true
 [features]
 default = ["postgres"]
 postgres = ["dep:dbio-postgres"]
+mysql = ["dep:dbio-mysql"]
 
 [dependencies]
 dbio-core.workspace = true
 dbio-postgres = { workspace = true, optional = true }
+dbio-mysql = { workspace = true, optional = true }

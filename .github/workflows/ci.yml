@@ -23,8 +23,30 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U dbio" --health-interval 2s --health-timeout 5s --health-retries 20
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_USER: dbio
+          MARIADB_PASSWORD: dbio
+          MARIADB_DATABASE: dbio_test
+          MARIADB_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 2s --health-timeout 5s --health-retries 30
+      mysql:
+        # caching_sha2_password, MySQL's default, which MariaDB does not have.
+        image: mysql:8.4
+        env:
+          MYSQL_USER: dbio
+          MYSQL_PASSWORD: dbio
+          MYSQL_DATABASE: dbio_test
+          MYSQL_ROOT_PASSWORD: root
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
+      MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -35,3 +57,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       - run: cargo test --workspace
+      # MySQL 8.4: caching_sha2_password's full login over TLS, then without
+      # TLS by the server's RSA key.
+      - run: cargo test -p dbio-mysql --all-features
+        env:
+          MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3307/dbio_test
+      - run: cargo test -p dbio-mysql
+        env:
+          MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3307/dbio_test?allow-public-key-retrieval=true
