@@ -279,7 +279,7 @@ impl<S: Connect> RawCopyIn<'_, S> {
 
     /// What dropping an unfinished COPY does without waiting: CopyFail is
     /// queued to go out ahead of the next statement, and the reply skipped.
-    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(feature = "kinetio"), allow(dead_code))]
     pub(crate) fn abandon(&mut self) {
         if self.write_fail() {
             self.conn.owed += 1;

@@ -305,7 +305,7 @@ dependencies = [
 [[package]]
 name = "kinetio"
 version = "0.1.0"
-source = "git+https://github.com/gsoultan/kinetio?rev=b4ec75d90af13b1054eda422a04c1be6c40d8651#b4ec75d90af13b1054eda422a04c1be6c40d8651"
+source = "git+https://github.com/gsoultan/kinetio?rev=144a71e27e7e47266b7ae035170391e26ec39211#144a71e27e7e47266b7ae035170391e26ec39211"
 dependencies = [
  "kinetio-macros",
 ]
@@ -313,7 +313,7 @@ dependencies = [
 [[package]]
 name = "kinetio-macros"
 version = "0.1.0"
-source = "git+https://github.com/gsoultan/kinetio?rev=b4ec75d90af13b1054eda422a04c1be6c40d8651#b4ec75d90af13b1054eda422a04c1be6c40d8651"
+source = "git+https://github.com/gsoultan/kinetio?rev=144a71e27e7e47266b7ae035170391e26ec39211#144a71e27e7e47266b7ae035170391e26ec39211"
 
 [[package]]
 name = "lazy_static"
