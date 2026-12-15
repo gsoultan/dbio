@@ -52,6 +52,10 @@ fn steady_state_allocates_nothing() {
     // Over TLS, rustls allocates for its records; the driver's own path is
     // what is counted here.
     let mut cfg: dbio_mysql::Config = url.parse().unwrap();
+    // caching_sha2_password (MySQL 8) logs in without TLS by its fast path
+    // only once the server has cached the account's hash: a first login as
+    // the URL says, over TLS or by the RSA key, fills that cache.
+    Conn::connect_config(&cfg).unwrap().close().unwrap();
     cfg.ssl_mode(dbio_mysql::SslMode::Disabled);
     let mut c = Conn::connect_config(&cfg).unwrap();
     let table = format!("dbio_alloc_{}", std::process::id());
