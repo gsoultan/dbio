@@ -2,10 +2,8 @@
 
 use crate::error::{Error, Result};
 use std::io::{Read, Write};
-use std::net::TcpStream;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
-use std::time::Duration;
+
+pub(crate) use dbio_core::stream::Stream;
 
 /// The read buffer's size. A DataRow of a typical OLTP row is well under a
 /// kilobyte, so one read takes in hundreds of rows.
@@ -19,119 +17,6 @@ const READ_BUF_KEEP: usize = 1024 * 1024;
 /// what it would want.
 const MAX_MESSAGE: usize = 1 << 30;
 const MAX_LOGIN_MESSAGE: usize = 1 << 20;
-
-pub(crate) enum Stream {
-    Tcp(TcpStream),
-    #[cfg(unix)]
-    Unix(UnixStream),
-    #[cfg(feature = "tls")]
-    Tls(Box<crate::tls::TlsStream>),
-}
-
-impl Stream {
-    pub(crate) fn set_timeouts(&self, d: Option<Duration>) -> std::io::Result<()> {
-        match self {
-            Stream::Tcp(s) => {
-                s.set_read_timeout(d)?;
-                s.set_write_timeout(d)
-            }
-            #[cfg(unix)]
-            Stream::Unix(s) => {
-                s.set_read_timeout(d)?;
-                s.set_write_timeout(d)
-            }
-            #[cfg(feature = "tls")]
-            Stream::Tls(s) => {
-                s.sock.set_read_timeout(d)?;
-                s.sock.set_write_timeout(d)
-            }
-        }
-    }
-
-    /// Whether the peer has closed the socket or sent something unasked,
-    /// found without blocking. Used before lending an idle connection.
-    pub(crate) fn idle_ok(&self) -> bool {
-        let mut b = [0u8; 1];
-        let peek = |nb: &dyn Fn(bool) -> std::io::Result<()>, r: std::io::Result<usize>| {
-            let _ = nb(false);
-            matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
-        };
-        match self {
-            Stream::Tcp(s) => {
-                if s.set_nonblocking(true).is_err() {
-                    return false;
-                }
-                peek(&|v| s.set_nonblocking(v), s.peek(&mut b))
-            }
-            #[cfg(unix)]
-            Stream::Unix(s) => {
-                if s.set_nonblocking(true).is_err() {
-                    return false;
-                }
-                // UnixStream has no peek on stable; a non-blocking read of
-                // nothing tells the same, and anything read means the
-                // connection was sent something it did not ask for.
-                peek(&|v| s.set_nonblocking(v), (&*s).read(&mut b))
-            }
-            #[cfg(feature = "tls")]
-            Stream::Tls(s) => {
-                let s = &s.sock;
-                if s.set_nonblocking(true).is_err() {
-                    return false;
-                }
-                peek(&|v| s.set_nonblocking(v), s.peek(&mut b))
-            }
-        }
-    }
-
-    pub(crate) fn shutdown(&mut self) {
-        let _ = match self {
-            Stream::Tcp(s) => s.shutdown(std::net::Shutdown::Both),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.shutdown(std::net::Shutdown::Both),
-            #[cfg(feature = "tls")]
-            Stream::Tls(s) => {
-                s.conn.send_close_notify();
-                let _ = s.conn.complete_io(&mut s.sock);
-                s.sock.shutdown(std::net::Shutdown::Both)
-            }
-        };
-    }
-}
-
-impl Read for Stream {
-    #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.read(buf),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.read(buf),
-            #[cfg(feature = "tls")]
-            Stream::Tls(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for Stream {
-    #[inline]
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.write(buf),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.write(buf),
-            #[cfg(feature = "tls")]
-            Stream::Tls(s) => s.write(buf),
-        }
-    }
-    #[inline]
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            #[cfg(feature = "tls")]
-            Stream::Tls(s) => s.flush(),
-            _ => Ok(()),
-        }
-    }
-}
 
 /// The socket, the bytes waiting to be written and the bytes read but not
 /// yet consumed.

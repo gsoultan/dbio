@@ -5,13 +5,13 @@
 //! is given, which makes `Require` check the chain), `VerifyCa` checks the
 //! chain, `VerifyFull` the chain and the host name.
 
-use std::path::PathBuf;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme, StreamOwned};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A TLS connection over TCP.

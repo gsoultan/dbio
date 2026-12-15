@@ -47,17 +47,18 @@ impl Scram {
                 _ => {}
             }
         }
-        let nonce = nonce.ok_or(Error::Auth("SCRAM: no nonce"))?;
+        let nonce = nonce.ok_or_else(|| Error::Auth("SCRAM: no nonce"))?;
         // A nonce that does not extend ours answers somebody else's exchange.
         if !nonce.starts_with(&self.client_first_bare[5..]) || nonce.len() == self.client_first_bare.len() - 5 {
             return Err(Error::Auth("SCRAM: the server's nonce does not extend the client's"));
         }
-        let salt =
-            B64.decode(salt.ok_or(Error::Auth("SCRAM: no salt"))?).map_err(|_| Error::Auth("SCRAM: bad salt"))?;
+        let salt = B64
+            .decode(salt.ok_or_else(|| Error::Auth("SCRAM: no salt"))?)
+            .map_err(|_| Error::Auth("SCRAM: bad salt"))?;
         let iterations: u32 = iterations
             .and_then(|i| i.parse().ok())
             .filter(|&i| (1..=MAX_ITERATIONS).contains(&i))
-            .ok_or(Error::Auth("SCRAM: iteration count missing or out of range"))?;
+            .ok_or_else(|| Error::Auth("SCRAM: iteration count missing or out of range"))?;
 
         let salted = pbkdf2_sha256(password, &salt, iterations);
         let client_key = hmac(&salted, b"Client Key");
@@ -81,7 +82,10 @@ impl Scram {
         if text.starts_with("e=") {
             return Err(Error::Auth("SCRAM: the server reported an error"));
         }
-        let v = text.split(',').find_map(|a| a.strip_prefix("v=")).ok_or(Error::Auth("SCRAM: no server signature"))?;
+        let v = text
+            .split(',')
+            .find_map(|a| a.strip_prefix("v="))
+            .ok_or_else(|| Error::Auth("SCRAM: no server signature"))?;
         let v = B64.decode(v).map_err(|_| Error::Auth("SCRAM: bad server signature"))?;
         if v.len() != 32 || !constant_time_eq(&v, &self.server_signature) {
             return Err(Error::Auth("SCRAM: the server's signature does not verify"));

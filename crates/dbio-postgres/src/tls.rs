@@ -23,7 +23,9 @@ pub(crate) fn connect(config: &Config, host: &str, sock: TcpStream) -> Result<Tl
     };
     dbio_core::tls::connect(&options, host, sock).map_err(|e| match e {
         TlsError::Config(m) => Error::Config(m),
-        TlsError::Handshake(_) => Error::Auth("TLS handshake failed: the server's certificate or the handshake was refused"),
+        TlsError::Handshake(_) => {
+            Error::Auth("TLS handshake failed: the server's certificate or the handshake was refused")
+        }
         TlsError::Io(e) => Error::Io(e),
     })
 }

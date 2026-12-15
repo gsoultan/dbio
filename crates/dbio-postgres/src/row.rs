@@ -100,7 +100,7 @@ impl<'r> Row<'r> {
     /// The value of a column, by position or by name, converted to `T`.
     #[inline]
     pub fn get<'a, T: FromSql<'a>, I: ColumnIndex>(&'a self, idx: I) -> Result<T> {
-        let i = idx.index(self.columns).ok_or(Error::ColumnNotFound)?;
+        let i = idx.index(self.columns).ok_or_else(|| Error::ColumnNotFound)?;
         let col = &self.columns[i];
         let span = self.spans[i];
         if span.len < 0 {

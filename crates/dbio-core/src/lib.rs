@@ -13,6 +13,7 @@
 pub mod buf;
 pub mod hash;
 pub mod pool;
+pub mod stream;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod url;

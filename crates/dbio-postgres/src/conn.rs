@@ -247,7 +247,7 @@ impl Conn {
         proto::startup(&mut self.io.wbuf, &params);
         self.flush()?;
         let password =
-            || config.password.as_deref().ok_or(Error::Auth("the server asks for a password and none is set"));
+            || config.password.as_deref().ok_or_else(|| Error::Auth("the server asks for a password and none is set"));
         let mut scram: Option<Scram> = None;
         loop {
             if deadline.is_some_and(|d| Instant::now() > d) {
@@ -258,14 +258,14 @@ impl Conn {
             match tag {
                 b'R' => {
                     let mut r = Reader::new(body);
-                    match r.i32().ok_or(Error::Protocol("short authentication request"))? {
+                    match r.i32().ok_or_else(|| Error::Protocol("short authentication request"))? {
                         0 => {}
                         3 => {
                             proto::password(&mut self.io.wbuf, password()?.as_bytes(), true);
                             self.flush()?;
                         }
                         5 => {
-                            let salt = r.array::<4>().ok_or(Error::Protocol("short MD5 salt"))?;
+                            let salt = r.array::<4>().ok_or_else(|| Error::Protocol("short MD5 salt"))?;
                             let p = md5_password(config.user.as_bytes(), password()?.as_bytes(), salt);
                             proto::password(&mut self.io.wbuf, p.as_bytes(), true);
                             self.flush()?;
@@ -288,7 +288,9 @@ impl Conn {
                             self.flush()?;
                         }
                         11 => {
-                            let s = scram.as_mut().ok_or(Error::Protocol("SASL continue without a SASL exchange"))?;
+                            let s = scram
+                                .as_mut()
+                                .ok_or_else(|| Error::Protocol("SASL continue without a SASL exchange"))?;
                             let reply = s.finish(password()?.as_bytes(), r.rest())?;
                             proto::password(&mut self.io.wbuf, reply.as_bytes(), false);
                             self.flush()?;
@@ -296,7 +298,7 @@ impl Conn {
                         12 => {
                             scram
                                 .take()
-                                .ok_or(Error::Protocol("SASL final without a SASL exchange"))?
+                                .ok_or_else(|| Error::Protocol("SASL final without a SASL exchange"))?
                                 .verify(r.rest())?;
                         }
                         2 | 7 | 8 | 9 => return Err(Error::Auth("Kerberos and SSPI are not supported yet")),
@@ -305,7 +307,7 @@ impl Conn {
                 }
                 b'K' => {
                     let mut r = Reader::new(body);
-                    self.process_id = r.i32().ok_or(Error::Protocol("short BackendKeyData"))?;
+                    self.process_id = r.i32().ok_or_else(|| Error::Protocol("short BackendKeyData"))?;
                     self.secret = r.rest().to_vec();
                 }
                 b'S' => self.parameter_status(s, e),
@@ -471,7 +473,7 @@ impl Conn {
         let (s, e) = self.expect(b't')?;
         let params = {
             let mut r = Reader::new(self.body(s, e));
-            let n = r.i16().ok_or(Error::Protocol("short ParameterDescription"))?;
+            let n = r.i16().ok_or_else(|| Error::Protocol("short ParameterDescription"))?;
             (0..n.max(0)).map(|_| r.u32()).collect::<Option<Box<[u32]>>>()
         };
         let params = params.ok_or_else(|| {
@@ -632,7 +634,7 @@ impl Conn {
         stmt: &S,
         params: &P,
     ) -> Result<T> {
-        self.query_opt(stmt, params)?.ok_or(Error::NoRows)
+        self.query_opt(stmt, params)?.ok_or_else(|| Error::NoRows)
     }
 
     /// Runs a query that returns at most one row, and converts it.
@@ -963,7 +965,7 @@ impl ToStatement for String {
 impl ToStatement for Statement {
     #[inline]
     fn run<P: Params + ?Sized>(&self, conn: &mut Conn, params: &P) -> Result<u32> {
-        let slot = conn.cache.resolve(*self).ok_or(Error::Config("the statement was deallocated"))?;
+        let slot = conn.cache.resolve(*self).ok_or_else(|| Error::Config("the statement was deallocated"))?;
         conn.start(slot, params).map(|()| slot)
     }
 }

@@ -35,6 +35,9 @@
 //! `unsafe` code.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+// `ok_or(Error::X)` builds the error on the path that succeeds too, and dropping
+// it calls `Error`'s drop glue: measurable per row. `ok_or_else` builds nothing.
+#![allow(clippy::unnecessary_lazy_evaluations)]
 
 mod auth;
 mod batch;

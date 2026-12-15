@@ -239,7 +239,7 @@ impl Config {
         let rest = s
             .strip_prefix("postgres://")
             .or_else(|| s.strip_prefix("postgresql://"))
-            .ok_or(Error::Config("not a postgres:// URL"))?;
+            .ok_or_else(|| Error::Config("not a postgres:// URL"))?;
         let mut cfg = Config::new();
         let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -302,7 +302,7 @@ impl Config {
             if chars.next_if_eq(&'\'').is_some() {
                 loop {
                     match chars.next() {
-                        Some('\\') => value.push(chars.next().ok_or(Error::Config("unterminated quote"))?),
+                        Some('\\') => value.push(chars.next().ok_or_else(|| Error::Config("unterminated quote"))?),
                         Some('\'') => break,
                         Some(c) => value.push(c),
                         None => return Err(Error::Config("unterminated quote")),
@@ -311,7 +311,7 @@ impl Config {
             } else {
                 while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
                     if c == '\\' {
-                        value.push(chars.next().ok_or(Error::Config("dangling backslash"))?);
+                        value.push(chars.next().ok_or_else(|| Error::Config("dangling backslash"))?);
                     } else {
                         value.push(c);
                     }
@@ -357,7 +357,7 @@ fn set_port(h: &mut Host, port: u16) {
 fn split_host_port(s: &str) -> Result<(&str, Option<u16>)> {
     let parse = |p: &str| p.parse::<u16>().map(Some).map_err(|_| Error::Config("port is not a number"));
     if let Some(rest) = s.strip_prefix('[') {
-        let (h, after) = rest.split_once(']').ok_or(Error::Config("unclosed [ in host"))?;
+        let (h, after) = rest.split_once(']').ok_or_else(|| Error::Config("unclosed [ in host"))?;
         return match after.strip_prefix(':') {
             Some(p) => Ok((h, parse(p)?)),
             None if after.is_empty() => Ok((h, None)),
