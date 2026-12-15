@@ -27,6 +27,11 @@ async fn table(c: &mut Conn, ddl: &str) -> String {
     name
 }
 
+/// More rows than a socket buffer holds, within MySQL's recursion limit of
+/// 1000: the sequence crossed with itself.
+const BIG: &str = "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) \
+                   SELECT a.n, CONCAT('n', a.n) FROM s a, s b LIMIT ?";
+
 const SEQ: &str =
     "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < ?) SELECT n, CONCAT('n', n) FROM s";
 
@@ -54,7 +59,7 @@ fn queries_and_rows() {
         // Rows dropped part-way are read before the next command, both text
         // and binary.
         {
-            let mut rows = c.query(SEQ, &(50_000i64,)).await.unwrap();
+            let mut rows = c.query(BIG, &(50_000i64,)).await.unwrap();
             assert!(rows.next().await.unwrap().is_some());
         }
         {
@@ -199,7 +204,7 @@ fn pool_on_one_core() {
         // So are rows dropped unread.
         {
             let mut c = p.get().await.unwrap();
-            let mut rows = c.query(SEQ, &(10_000i64,)).await.unwrap();
+            let mut rows = c.query(BIG, &(10_000i64,)).await.unwrap();
             rows.next().await.unwrap();
         }
         for _ in 0..2 {
