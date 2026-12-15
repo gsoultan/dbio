@@ -10,7 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
-| [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, a connection pool, the socket and its TLS |
+| [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
 More drivers follow caduceus's: SQL Server, ClickHouse, Redis, MongoDB,
@@ -33,6 +33,49 @@ tx.execute("UPDATE accounts SET balance = balance - $1 WHERE id = $2", &(100i64,
 tx.commit()?;
 ```
 
+## Blocking or async, one protocol implementation
+
+Each driver's protocol is written once, as async code generic over its
+transport. Two front ends run it, with the same methods:
+
+- **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`): std sockets,
+  each call runs to completion on the calling thread.
+- **Async on [kinetio](https://github.com/gsoultan/kinetio)** (feature
+  `kinetio`, Linux): `dbio_postgres::kinetio::Conn`,
+  `dbio_mysql::kinetio::Conn`, and a per-core pool. kinetio is a
+  thread-per-core runtime on io_uring (epoll where io_uring is not allowed);
+  sockets are read straight into the connection's buffers, with no copy and
+  no allocation per statement.
+
+```rust
+use dbio_postgres::kinetio::Conn;
+
+kinetio::block_on(async {
+    let mut conn = Conn::connect("postgres://app:secret@db/app").await?;
+    let n: i64 = conn.query_scalar("SELECT count(*) FROM users WHERE team = $1", &("core",)).await?;
+    let mut rows = conn.query("SELECT id, name FROM users", &()).await?;
+    while let Some(row) = rows.next().await? {
+        let name: &str = row.get(1)?;
+    }
+    Ok::<_, dbio_postgres::Error>(())
+})?;
+```
+
+A connection belongs to the kinetio core that opened it; give each core its
+own pool (`dbio_postgres::kinetio::pool`). `Drop` cannot wait, so on the
+async side unread rows and batch results are read before the next command,
+and a transaction dropped unsettled sends its rollback at once. A future
+dropped while it waits on the socket, as a timeout does, closes the
+connection, since where its exchange stood is unknown.
+
+## Dependencies
+
+Only cryptography and TLS come from outside: `sha2`, `hmac`, `md-5`, `sha1`
+and `rsa` for the login methods, `rustls` and `webpki-roots` behind the `tls`
+feature. Everything else is written here: base64, randomness (from
+`/dev/urandom`), dates and times, UUIDs, the pool. The async runtime is
+kinetio, which has no dependencies of its own.
+
 ## PostgreSQL
 
 | | |
@@ -43,7 +86,7 @@ tx.commit()?;
 | **Transactions** | `transaction`, `transaction_with` (isolation, read-only, deferrable), savepoints for nested ones, `transaction_fn`. `BEGIN` is sent with the first statement in the same Sync, so it costs no round trip and a refused `BEGIN` takes the statement down with it. A dropped transaction is rolled back at once, never left idle holding locks |
 | **Batch** | any number of statements in one write and one round trip, one implicit transaction: all or none |
 | **COPY** | `copy_in_rows` (binary, values converted to the columns' types), `copy_in` with `write_row` or `write_raw` in any format, `copy_out` to any `Write`. The COPY statement travels with the first chunk of data |
-| **Types** | bool, int2/4/8, oid, float4/8, numeric (as an exactly rounded `f64`, or exact text), text types, json/jsonb, bytea, uuid, timestamp/timestamptz/date (as PostgreSQL holds them, or `SystemTime`, or `chrono` with the feature), one-dimensional arrays, `Option` for NULL; any other type as its text |
+| **Types** | bool, int2/4/8, oid, float4/8, numeric (as an exactly rounded `f64`, or exact text), text types, json/jsonb, bytea, uuid (as `Uuid` or `[u8; 16]`), timestamp/timestamptz/date (as PostgreSQL holds them, or `SystemTime`), one-dimensional arrays, `Option` for NULL; any other type as its text |
 | **More** | `LISTEN`/`NOTIFY` with `wait_for_notification`, notices, `CancelToken`, `check_conn` (no round trip), a pool (`Pool`) whose borrow and return never allocate |
 | **Errors** | `DbError` with the SQLSTATE and every field the server sends; a connection string that does not parse is never quoted, since it may hold a password |
 
@@ -51,21 +94,19 @@ tx.commit()?;
 
 On the workloads of caduceus's `benchmarks/driver_test.go`, one connection,
 one caller, PostgreSQL 16 on the same 4-core machine. Client CPU is the
-process's own user and system time per operation, from `getrusage`: the
-driver's cost, without the server's. Medians of three runs; details in
-[BENCHMARKS.md](BENCHMARKS.md).
+process's own user and system time per operation: the driver's cost,
+without the server's. Medians of three rounds, blocking and on kinetio;
+details in [BENCHMARKS.md](BENCHMARKS.md).
 
-| workload | caduceus wall | dbio wall | caduceus CPU | dbio CPU | allocs: caduceus / dbio |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| QueryRow | 41.9 µs | **40.2 µs** | 28.8 µs | **15.8 µs** | 1 / **0** |
-| Rows100 | 118.0 µs | **109.9 µs** | 54.1 µs | **25.5 µs** | 105 / **0** |
-| Transaction | 113.1 µs | **90.8 µs** | 70.8 µs | **30.3 µs** | 1 / **0** |
-| TransactionBatch10 | 163.9 µs | **113.0 µs** | 94.3 µs | **31.5 µs** | 2 / **0** |
-| Batch10 | 68.1 µs | **59.4 µs** | 39.8 µs | **16.8 µs** | 2 / **0** |
-| Copy1000 | 1.40 ms | **1.30 ms** | 154.9 µs | **60.2 µs** | 2 / **0** |
-| Insert1000InTransaction | 3.08 ms | **2.13 ms** | 418.9 µs | **136.7 µs** | 2 / **0** |
-
-
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 45.3 µs | **36.0 µs** | 40.0 µs | 28.7 µs | **14.2 µs** (−51%) | 16.2 µs | 1 / **0** |
+| Rows100 | 114.9 µs | **99.5 µs** | 101.2 µs | 51.9 µs | **23.6 µs** (−55%) | 25.1 µs | 105 / **0** |
+| Transaction | 99.7 µs | **85.3 µs** | 86.6 µs | 56.5 µs | **28.7 µs** (−49%) | 29.8 µs | 1 / **0** |
+| TransactionBatch10 | 127.0 µs | **118.9 µs** | | 64.6 µs | **33.1 µs** (−49%) | | 2 / **0** |
+| Batch10 | 62.4 µs | 54.5 µs | **54.0 µs** | 35.1 µs | 16.3 µs | **16.2 µs** (−54%) | 2 / **0** |
+| Copy1000 | 1.38 ms | **1.32 ms** | | 158.5 µs | **62.0 µs** (−61%) | | 2 / **0** |
+| Insert1000InTransaction | 2.21 ms | **2.10 ms** | | 381.1 µs | **140.9 µs** (−63%) | | 2 / **0** |
 
 Once warm, every one of these operations allocates nothing: not the
 statement, not its parameters, not its rows (`&str` and `&[u8]` borrow the
@@ -80,23 +121,23 @@ the driver to that with a counting allocator.
 | **Statements** | the same API as PostgreSQL: `execute`, `query` (streamed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, tuples or `&[&dyn ToSql]`. A statement with parameters is prepared once, cached by its SQL (LRU, 64 by default) and run with `COM_STMT_EXECUTE`, binary rows; one without goes as a text query. A statement the server lost is prepared again and retried once. `prepare` / `close_statement` for statements kept apart from the cache. Payloads over 16 MiB are split and joined both ways |
 | **Transactions** | `transaction`, `transaction_with` (isolation, read-only, consistent snapshot), savepoints, `transaction_fn`. `BEGIN` goes out in the same write as the first statement. A dropped transaction is rolled back at once |
 | **Batch** | any number of statements in one write and one round trip; each runs on its own, so wrap them in a transaction to commit them together |
-| **Types** | integers signed and unsigned (checked narrowing), floats, `DECIMAL` (exact text or `f64`), strings, `JSON`, `ENUM`, `SET`, binary strings and BLOBs, `DATETIME`/`TIMESTAMP`/`DATE`/`TIME` (as MySQL holds them, zero dates included, or `SystemTime`/`Duration`, or `chrono`), `BIT`, `Option` for NULL; both the text and the binary protocol |
+| **Types** | integers signed and unsigned (checked narrowing), floats, `DECIMAL` (exact text or `f64`), strings, `JSON`, `ENUM`, `SET`, binary strings and BLOBs, `DATETIME`/`TIMESTAMP`/`DATE`/`TIME` (as MySQL holds them, zero dates included, or `SystemTime`/`Duration`), `BIT`, `Option` for NULL; both the text and the binary protocol |
 | **More** | `last_insert_id`, `affected_rows`, `warnings`, multiple result sets (`CALL`), `ping`, `reset` (`COM_RESET_CONNECTION`), `CancelToken` (`KILL QUERY`), `check_conn`, a pool |
 
 ### Performance
 
 On the workloads of caduceus's `benchmarks/mysql_test.go`, one connection,
 one caller, MariaDB 10.11 on the same 4-core machine. Medians of three
-interleaved runs; details in [BENCHMARKS.md](BENCHMARKS.md).
+rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 
-| workload | caduceus wall | dbio wall | caduceus CPU | dbio CPU | allocs: caduceus / dbio |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| QueryRow | 64.8 µs | **55.2 µs** | 35.8 µs | **16.8 µs** | 2 / **1** (the caller's `String`) |
-| Rows10 | 76.5 µs | **62.6 µs** | 39.5 µs | **17.0 µs** | 11 / **0** |
-| Rows1000Binary | 607.7 µs | **436.2 µs** | 236.3 µs | **94.2 µs** | 1001 / **0** |
-| Rows1000Text | 864.0 µs | **693.8 µs** | 272.4 µs | **124.1 µs** | 1015 / **0** |
-| Exec | 145.2 µs | **119.3 µs** | 55.8 µs | **17.5 µs** | 1 / **0** |
-| Transaction | 317.0 µs | **287.4 µs** | 145.2 µs | **59.2 µs** | 4 / **0** |
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 53.8 µs | 49.3 µs | **46.1 µs** | 28.7 µs | 15.0 µs | **14.4 µs** (−50%) | 2 / **1** (the caller's `String`) |
+| Rows10 | 63.9 µs | **54.4 µs** | 57.7 µs | 33.4 µs | **14.7 µs** (−56%) | 16.5 µs | 11 / **0** |
+| Rows1000Binary | 365.0 µs | 335.8 µs | **302.6 µs** | 143.3 µs | **76.6 µs** (−47%) | 79.8 µs | 1001 / **0** |
+| Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
+| Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
+| Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
 
 ## Safety
 

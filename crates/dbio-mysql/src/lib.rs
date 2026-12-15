@@ -15,6 +15,13 @@
 //! # Ok::<(), dbio_mysql::Error>(())
 //! ```
 //!
+//! # Blocking and async
+//!
+//! [`Conn`] blocks the calling thread. With the `kinetio` feature (Linux),
+//! `kinetio::Conn` has the same methods as `async fn`s on
+//! the [kinetio](https://github.com/gsoultan/kinetio) runtime. Both run one
+//! protocol implementation, so they cost the same.
+//!
 //! # Performance
 //!
 //! A statement with parameters is prepared once and cached by its SQL text;

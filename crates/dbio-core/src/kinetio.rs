@@ -15,11 +15,15 @@ use crate::transport::Transport;
 use ::kinetio::io::PollStream;
 use ::kinetio::net::{TcpStream, UnixStream};
 use ::kinetio::time::Sleep;
-use std::future::{Future, poll_fn};
+use std::future::Future;
+#[cfg(feature = "tls")]
+use std::future::poll_fn;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+#[cfg(feature = "tls")]
+use std::task::ready;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 enum Inner {

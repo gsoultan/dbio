@@ -17,24 +17,25 @@ queueing in it:
 | Insert1000InTransaction | 1000 `INSERT`s pipelined in one transaction |
 
 PostgreSQL 16.15 on the same 4-core Linux machine as the client, over
-127.0.0.1, `sslmode=disable`. caduceus v0.3 on Go 1.27.5, tokio-postgres
-0.7 on tokio's current-thread runtime (caduceus's `benchmarks/rust/postgres`),
-dbio-postgres from this repository. The three ran in turn, three rounds;
-each cell is the median.
+127.0.0.1, `sslmode=disable`. caduceus v0.3 on Go 1.27.5; dbio-postgres
+from this repository, on its blocking API and on its kinetio API (one
+kinetio core, `KINETIO_SPIN_US=0`, see below). They ran in turn, three
+rounds; each cell is the median.
 
 **Wall** is time per operation, the server's share of each round trip
-included, which no driver can change. **CPU** is the client process's own user
-plus system time per operation (`getrusage`): the driver's cost alone.
+included, which no driver can change. **CPU** is the client process's own
+user plus system time per operation (every thread's, from
+`/proc/self/task/*/schedstat`): the driver's cost alone.
 
-| workload | caduceus wall | dbio wall | caduceus CPU | dbio CPU | tokio-postgres CPU | allocs: caduceus / dbio / tokio-postgres |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| QueryRow | 41.9 µs | **40.2 µs** | 28.8 µs | **15.8 µs** (−45%) | 18.4 µs | 1 / **0** / 10 |
-| Rows100 | 118.0 µs | **109.9 µs** | 54.1 µs | **25.5 µs** (−53%) | 45.0 µs | 105 / **0** / 318 |
-| Transaction | 113.1 µs | **90.8 µs** | 70.8 µs | **30.3 µs** (−57%) | 56.6 µs | 1 / **0** / 23 |
-| TransactionBatch10 | 163.9 µs | **113.0 µs** | 94.3 µs | **31.5 µs** (−67%) | 103.9 µs | 2 / **0** / 147 |
-| Batch10 | 68.1 µs | **59.4 µs** | 39.8 µs | **16.8 µs** (−58%) | 73.5 µs | 2 / **0** / 135 |
-| Copy1000 | 1.40 ms | **1.30 ms** | 154.9 µs | **60.2 µs** (−61%) | 127.8 µs | 2 / **0** / 76 |
-| Insert1000InTransaction | 3.08 ms | **2.13 ms** | 418.9 µs | **136.7 µs** (−67%) | — | 2 / **0** / — |
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 45.3 µs | **36.0 µs** | 40.0 µs | 28.7 µs | **14.2 µs** (−51%) | 16.2 µs | 1 / **0** |
+| Rows100 | 114.9 µs | **99.5 µs** | 101.2 µs | 51.9 µs | **23.6 µs** (−55%) | 25.1 µs | 105 / **0** |
+| Transaction | 99.7 µs | **85.3 µs** | 86.6 µs | 56.5 µs | **28.7 µs** (−49%) | 29.8 µs | 1 / **0** |
+| TransactionBatch10 | 127.0 µs | **118.9 µs** | | 64.6 µs | **33.1 µs** (−49%) | | 2 / **0** |
+| Batch10 | 62.4 µs | 54.5 µs | **54.0 µs** | 35.1 µs | 16.3 µs | **16.2 µs** (−54%) | 2 / **0** |
+| Copy1000 | 1.38 ms | **1.32 ms** | | 158.5 µs | **62.0 µs** (−61%) | | 2 / **0** |
+| Insert1000InTransaction | 2.21 ms | **2.10 ms** | | 381.1 µs | **140.9 µs** (−63%) | | 2 / **0** |
 
 Rows100 reads the text column as `&str`, borrowed from the read buffer.
 Read as `String` instead (`Rows100Owned`), as Go must, it costs one
@@ -51,10 +52,19 @@ allocation per row and about 2 µs more CPU per 100 rows.
         -bench 'QueryRow$/^caduceus$|Rows100/^caduceus$|Transaction/^caduceus$|Batch10/^caduceus$|Copy1000/^caduceus$|Insert1000InTransaction/^caduceus$' \
         -benchtime 2s .
 
-    # tokio-postgres, from caduceus's repository
-    cd benchmarks/rust/postgres && DATABASE_URL=... cargo run --release
-
 `BENCH_SECS` sets how long each dbio workload runs (2 seconds by default).
+The kinetio rows (`…/dbio-kinetio`) run on one kinetio core.
+
+## kinetio's spin
+
+By default an idle kinetio core polls for up to 50 µs before it sleeps in
+the kernel, so a reply that comes back quickly is picked up without a
+wake-up. On one connection with one caller that trades CPU for latency:
+QueryRow on PostgreSQL drops to 24.6 µs wall but spends 24.4 µs of CPU, and
+MySQL's to 42.3 µs wall for 41.3 µs of CPU. The tables use
+`KINETIO_SPIN_US=0` (`Builder::spin(Duration::ZERO)`), which sleeps at once
+and shows the driver's own cost; under many concurrent connections per core
+the spin pays for itself, since the core is rarely idle.
 
 ## MySQL and MariaDB
 
@@ -72,18 +82,23 @@ DOUBLE)`, 1000 rows (10 for Rows10).
 | Transaction | `BEGIN`, a read, a write, `COMMIT` |
 
 MariaDB 10.11.14 on the same 4-core Linux machine, over 127.0.0.1 without
-TLS. caduceus v0.3's native `mysql.Conn` on Go 1.27.5, dbio-mysql from this
-repository, in turn, three rounds; each cell is the median. The row
-workloads read `name` as `&str`, borrowed from the read buffer.
+TLS. caduceus v0.3's native `mysql.Conn` on Go 1.27.5; dbio-mysql from this
+repository, blocking and on kinetio. In turn, three rounds; each cell is the
+median. The row workloads read `name` as `&str`, borrowed from the read
+buffer.
 
-| workload | caduceus wall | dbio wall | caduceus CPU | dbio CPU | allocs: caduceus / dbio |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| QueryRow | 64.8 µs | **55.2 µs** | 35.8 µs | **16.8 µs** (−53%) | 2 / **1** |
-| Rows10 | 76.5 µs | **62.6 µs** | 39.5 µs | **17.0 µs** (−57%) | 11 / **0** |
-| Rows1000Binary | 607.7 µs | **436.2 µs** | 236.3 µs | **94.2 µs** (−60%) | 1001 / **0** |
-| Rows1000Text | 864.0 µs | **693.8 µs** | 272.4 µs | **124.1 µs** (−54%) | 1015 / **0** |
-| Exec | 145.2 µs | **119.3 µs** | 55.8 µs | **17.5 µs** (−69%) | 1 / **0** |
-| Transaction | 317.0 µs | **287.4 µs** | 145.2 µs | **59.2 µs** (−59%) | 4 / **0** |
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 53.8 µs | 49.3 µs | **46.1 µs** | 28.7 µs | 15.0 µs | **14.4 µs** (−50%) | 2 / **1** (the caller's `String`) |
+| Rows10 | 63.9 µs | **54.4 µs** | 57.7 µs | 33.4 µs | **14.7 µs** (−56%) | 16.5 µs | 11 / **0** |
+| Rows1000Binary | 365.0 µs | 335.8 µs | **302.6 µs** | 143.3 µs | **76.6 µs** (−47%) | 79.8 µs | 1001 / **0** |
+| Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
+| Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
+| Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+Here the server's share dominates the wall time of Exec and Transaction, and
+it varied by ±15% from round to round (blocking Transaction ran between
+197 and 267 µs); the client's CPU did not.
 
 A transaction is three round trips for both drivers (`BEGIN` with the read,
 the write, `COMMIT`); its wall time is mostly the server's.

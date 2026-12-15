@@ -107,6 +107,7 @@ impl<S: Connect> Core<S> {
     /// What dropping an unsettled transaction does without waiting: the
     /// rollback is queued, to go out ahead of the connection's next
     /// statement, and its reply skipped.
+    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
     pub(crate) fn rollback_later(&mut self, depth: u32) {
         if let Ok(Some(sql)) = self.rollback_sql(depth) {
             let begin = self.pending_begin.take();

@@ -118,6 +118,7 @@ async fn open<S: Connect>(host: &Host, timeout: Option<Duration>) -> Result<S> {
 
 /// Asks for TLS where the mode wants it. TLS is never used on a Unix
 /// socket, as in libpq.
+#[cfg_attr(not(feature = "tls"), allow(unused_mut, unused_variables))]
 async fn negotiate_tls<S: Connect>(config: &Config, host: &Host, mut stream: S) -> Result<S> {
     let must = matches!(config.ssl_mode, SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull);
     if !stream.is_tcp() || config.ssl_mode == SslMode::Disable {
@@ -922,6 +923,7 @@ impl<S: Connect> Core<S> {
     /// values need: a rollback queued by a dropped transaction must reach
     /// the server now, not with the connection's next statement. A send
     /// that would wait leaves the connection closed.
+    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
     pub(crate) fn flush_now(&mut self) {
         if !self.io.wbuf.is_empty() && dbio_core::transport::poll_once(self.flush()).is_none() {
             self.broken = true;
@@ -1078,6 +1080,7 @@ impl<'c, S: Connect> RawRows<'c, S> {
 
     /// What dropping unread rows does without waiting: the rest of the
     /// result is skipped on the way to the connection's next reply.
+    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
     pub(crate) fn abandon(&mut self) {
         if !self.done {
             self.done = true;

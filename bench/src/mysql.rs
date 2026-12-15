@@ -6,7 +6,7 @@ use dbio_mysql::{Conn, DateTime};
 const COLUMNS: &str = "SELECT id, name, created, amount FROM dbio_bench_customers";
 
 /// The fixture of mysql_test.go: n rows of an id, a name, a time and an amount.
-fn fixture(c: &mut Conn, n: usize) {
+pub(crate) fn fixture(c: &mut Conn, n: usize) {
     c.execute("DROP TABLE IF EXISTS dbio_bench_customers", &()).unwrap();
     c.execute(
         "CREATE TABLE dbio_bench_customers (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL, \

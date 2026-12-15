@@ -61,7 +61,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
-      - run: cargo test --workspace
+      # Each driver on its own, so no other crate's features reach it.
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql --all-targets -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql
+      # The kinetio API on epoll too, for kernels that refuse io_uring.
+      - run: cargo test -p dbio-postgres -p dbio-mysql --all-features --test kinetio
+        env:
+          KINETIO_DRIVER: epoll
       # MySQL 8.4: caching_sha2_password's full login over TLS, then without
       # TLS by the server's RSA key.
       - run: cargo test -p dbio-mysql --all-features

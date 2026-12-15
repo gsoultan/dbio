@@ -1,12 +1,13 @@
 //! The dbio drivers on the workloads of caduceus/benchmarks (driver_test.go
 //! for PostgreSQL, mysql_test.go for MySQL): one connection, one caller, the
 //! same SQL. Reports wall ns/op, client CPU ns/op (user + system, from
-//! getrusage) and heap allocations per op, as caduceus's benchmarks do.
+//! /proc/self/task/*/schedstat) and heap allocations per op, as caduceus's benchmarks do.
 //!
 //!     DATABASE_URL=postgres://user:pass@127.0.0.1:5432/db cargo run --release -p dbio-bench [filter]
 //!     MYSQL_URL=mysql://user:pass@127.0.0.1:3306/db cargo run --release -p dbio-bench [filter]
 //!
-//! Each driver runs when its variable is set.
+//! Each driver runs when its variable is set, on its blocking API and then on
+//! its kinetio API (one core; KINETIO_SPIN_US sets kinetio's idle spin).
 use dbio_postgres::Conn;
 use dbio_postgres::types::Timestamp;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -46,7 +47,7 @@ fn cpu_ns() -> i64 {
     total
 }
 
-fn secs() -> u64 {
+pub(crate) fn secs() -> u64 {
     std::env::var("BENCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(2)
 }
 
@@ -55,13 +56,54 @@ pub(crate) fn bench(name: &str, mut f: impl FnMut(i64)) {
         f(i);
     }
     let mut n: i64 = 0;
-    let (a0, b0, c0, t0) = (ALLOCS.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed), cpu_ns(), Instant::now());
-    while t0.elapsed() < Duration::from_secs(secs()) {
+    let start = Start::now();
+    while start.t.elapsed() < Duration::from_secs(secs()) {
         for _ in 0..50 {
             f(n);
             n += 1;
         }
     }
+    start.report(name, n);
+}
+
+/// [`bench`] for a body that awaits: `bench_async!("Name", |i| { ... })`.
+macro_rules! bench_async {
+    ($name:expr, |$i:ident| $body:block) => {{
+        for $i in 0..200i64 {
+            $body
+        }
+        let mut n: i64 = 0;
+        let start = $crate::Start::now();
+        while start.t.elapsed() < std::time::Duration::from_secs($crate::secs()) {
+            for _ in 0..50 {
+                let $i = n;
+                $body
+                n += 1;
+            }
+        }
+        start.report($name, n);
+    }};
+}
+
+pub(crate) struct Start {
+    a: u64,
+    b: u64,
+    c: i64,
+    pub(crate) t: Instant,
+}
+
+impl Start {
+    pub(crate) fn now() -> Self {
+        Self { a: ALLOCS.load(Ordering::Relaxed), b: BYTES.load(Ordering::Relaxed), c: cpu_ns(), t: Instant::now() }
+    }
+
+    pub(crate) fn report(self, name: &str, n: i64) {
+        let (a0, b0, c0, t0) = (self.a, self.b, self.c, self.t);
+        report(name, n, a0, b0, c0, t0);
+    }
+}
+
+fn report(name: &str, n: i64, a0: u64, b0: u64, c0: i64, t0: Instant) {
     let el = t0.elapsed().as_nanos() as f64;
     let (a1, b1, c1) = (ALLOCS.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed), cpu_ns());
     let nf = n as f64;
@@ -78,6 +120,7 @@ pub(crate) fn bench(name: &str, mut f: impl FnMut(i64)) {
 
 const ROWS_SQL: &str = "SELECT g, 'customer-' || g, now(), g * 1.5 FROM generate_series(1, $1::int4) AS g";
 
+mod kinetio_bench;
 mod mysql;
 
 fn main() {
@@ -85,11 +128,15 @@ fn main() {
     let want = |n: &str| only.is_empty() || n.contains(only.as_str());
     if let Ok(url) = std::env::var("DATABASE_URL") {
         postgres(&url, &want);
+        kinetio_bench::postgres(&url, &want);
     }
     if let Ok(url) = std::env::var("MYSQL_URL") {
         mysql::run(&url, &want);
+        kinetio_bench::mysql(&url, &want);
     }
 }
+
+pub(crate) const PG_ROWS_SQL: &str = ROWS_SQL;
 
 fn postgres(url: &str, want: &dyn Fn(&str) -> bool) {
     let mut c = Conn::connect(url).unwrap();

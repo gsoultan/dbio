@@ -15,6 +15,13 @@
 //! # Ok::<(), dbio_postgres::Error>(())
 //! ```
 //!
+//! # Blocking and async
+//!
+//! [`Conn`] blocks the calling thread. With the `kinetio` feature (Linux),
+//! `kinetio::Conn` has the same methods as `async fn`s on
+//! the [kinetio](https://github.com/gsoultan/kinetio) runtime. Both run one
+//! protocol implementation, so they cost the same.
+//!
 //! # Performance
 //!
 //! A statement the connection has run before costs one write, one round

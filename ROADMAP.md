@@ -8,8 +8,8 @@ leading Rust driver for that database.
 | :--- | :--- | :--- |
 | 1 | PostgreSQL: core protocol, statement cache, transactions, batch, COPY, LISTEN/NOTIFY, cancel, pool, TLS | done |
 | 2 | MySQL and MariaDB: text and binary protocols, caching_sha2 and native auth, statement cache, transactions, batch, pool, TLS | done |
-| 3 | PostgreSQL and MySQL: async (tokio) front ends over the same protocol cores | next |
-| 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | |
+| 3 | PostgreSQL and MySQL: async front ends on kinetio over the same protocol code, per-core pools; no third-party crates but cryptography and TLS | done |
+| 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | next |
 | 5 | MySQL binlog and CDC | |
 | 6 | SQL Server (TDS) | |
 | 7 | Redis (RESP3, client-side caching) | |
