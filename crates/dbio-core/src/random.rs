@@ -8,7 +8,18 @@ pub fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
 }
 
 /// Fills `buf` from the operating system's cryptographic random source.
-#[cfg(not(unix))]
+///
+/// Windows has no random device file, and the call it does have needs
+/// `unsafe`, which this crate forbids; `getrandom` makes that one call
+/// (`ProcessPrng`/`BCryptGenRandom`) and is already in the tree through
+/// `rsa`.
+#[cfg(windows)]
+pub fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+    getrandom::getrandom(buf).map_err(Into::into)
+}
+
+/// Fills `buf` from the operating system's cryptographic random source.
+#[cfg(not(any(unix, windows)))]
 pub fn fill_random(_: &mut [u8]) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

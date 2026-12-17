@@ -17,7 +17,7 @@
 //!
 //! # Blocking and async
 //!
-//! [`Conn`] blocks the calling thread. With the `kinetio` feature (Linux),
+//! [`Conn`] blocks the calling thread. With the `kinetio` feature,
 //! `kinetio::Conn` has the same methods as `async fn`s on
 //! the [kinetio](https://github.com/gsoultan/kinetio) runtime. Both run one
 //! protocol implementation, so they cost the same.
@@ -57,7 +57,7 @@ mod conn;
 mod copy;
 mod error;
 mod io;
-#[cfg(all(feature = "kinetio", target_os = "linux"))]
+#[cfg(feature = "kinetio")]
 pub mod kinetio;
 mod pool;
 mod proto;

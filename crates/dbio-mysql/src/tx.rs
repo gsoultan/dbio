@@ -111,7 +111,7 @@ impl<S: Connect> Core<S> {
 
     /// What dropping an unsettled transaction does without waiting: the
     /// rollback is queued, and its replies read before the next command.
-    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(feature = "kinetio"), allow(dead_code))]
     pub(crate) fn rollback_later(&mut self, depth: u32) {
         self.tx_depth = depth - 1;
         if self.is_closed() {

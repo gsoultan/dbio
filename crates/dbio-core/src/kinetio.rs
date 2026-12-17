@@ -1,9 +1,11 @@
-//! Sockets on the kinetio runtime (feature `kinetio`, Linux).
+//! Sockets on the kinetio runtime (feature `kinetio`): Linux, macOS and
+//! Windows.
 //!
 //! [`KStream`] reads and writes through kinetio's
 //! [`PollStream`](::kinetio::io::PollStream): a `recv` or `send` straight
-//! into or out of the driver's own buffers, and an io_uring readiness wait
-//! only when the socket has nothing. Nothing is copied and nothing is
+//! into or out of the driver's own buffers, and a readiness wait (io_uring,
+//! epoll, kqueue or Windows' completion port) only when the socket has
+//! nothing. Nothing is copied and nothing is
 //! allocated per operation. TLS runs rustls's state machine over the same
 //! socket.
 //!
@@ -13,7 +15,9 @@
 use crate::connect::Connect;
 use crate::transport::Transport;
 use ::kinetio::io::PollStream;
-use ::kinetio::net::{TcpStream, UnixStream};
+use ::kinetio::net::TcpStream;
+#[cfg(unix)]
+use ::kinetio::net::UnixStream;
 use ::kinetio::time::Sleep;
 use std::future::Future;
 #[cfg(feature = "tls")]
@@ -28,6 +32,7 @@ use std::time::{Duration, Instant};
 
 enum Inner {
     Tcp(PollStream<TcpStream>),
+    #[cfg(unix)]
     Unix(PollStream<UnixStream>),
     #[cfg(feature = "tls")]
     Tls(Box<tls::TlsIo>),
@@ -46,6 +51,7 @@ impl std::fmt::Debug for KStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match &self.inner {
             Inner::Tcp(_) => "tcp",
+            #[cfg(unix)]
             Inner::Unix(_) => "unix",
             #[cfg(feature = "tls")]
             Inner::Tls(_) => "tls",
@@ -104,6 +110,7 @@ impl Transport for KStream {
     fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         self.timed(cx, |s, cx| match s {
             Inner::Tcp(s) => s.poll_read(cx, buf),
+            #[cfg(unix)]
             Inner::Unix(s) => s.poll_read(cx, buf),
             #[cfg(feature = "tls")]
             Inner::Tls(s) => s.poll_read(cx, buf),
@@ -114,6 +121,7 @@ impl Transport for KStream {
     fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         self.timed(cx, |s, cx| match s {
             Inner::Tcp(s) => s.poll_write(cx, buf),
+            #[cfg(unix)]
             Inner::Unix(s) => s.poll_write(cx, buf),
             #[cfg(feature = "tls")]
             Inner::Tls(s) => s.poll_write(cx, buf),
@@ -159,7 +167,15 @@ impl Connect for KStream {
     }
 
     async fn connect_unix(path: &Path) -> io::Result<Self> {
-        Ok(Self::new(Inner::Unix(PollStream::new(UnixStream::connect(path).await?))))
+        #[cfg(unix)]
+        {
+            Ok(Self::new(Inner::Unix(PollStream::new(UnixStream::connect(path).await?))))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     #[cfg(feature = "tls")]
@@ -203,6 +219,7 @@ impl Connect for KStream {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let r = match &mut self.inner {
             Inner::Tcp(s) => s.poll_read(&mut cx, &mut b),
+            #[cfg(unix)]
             Inner::Unix(s) => s.poll_read(&mut cx, &mut b),
             #[cfg(feature = "tls")]
             Inner::Tls(s) => s.sock.poll_read(&mut cx, &mut b),
@@ -213,6 +230,7 @@ impl Connect for KStream {
     fn shutdown(&mut self) {
         let _ = match &mut self.inner {
             Inner::Tcp(s) => s.get_ref().shutdown(std::net::Shutdown::Both),
+            #[cfg(unix)]
             Inner::Unix(s) => s.get_ref().shutdown(std::net::Shutdown::Both),
             #[cfg(feature = "tls")]
             Inner::Tls(s) => {

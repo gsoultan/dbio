@@ -16,9 +16,9 @@ pub mod base64;
 pub mod buf;
 pub mod connect;
 pub mod hash;
-#[cfg(all(feature = "kinetio", target_os = "linux"))]
+#[cfg(feature = "kinetio")]
 pub mod kinetio;
-#[cfg(all(feature = "kinetio", target_os = "linux"))]
+#[cfg(feature = "kinetio")]
 pub mod local_pool;
 pub mod pool;
 pub mod random;

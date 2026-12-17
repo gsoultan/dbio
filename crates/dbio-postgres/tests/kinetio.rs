@@ -1,6 +1,6 @@
 //! The kinetio API against a running server. Skipped unless DATABASE_URL is
 //! set, as in `live.rs`.
-#![cfg(all(feature = "kinetio", target_os = "linux"))]
+#![cfg(feature = "kinetio")]
 
 use dbio_postgres::kinetio::{Conn, pool};
 use dbio_postgres::{Error, PoolConfig};

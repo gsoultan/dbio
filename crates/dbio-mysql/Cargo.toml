@@ -13,7 +13,7 @@ categories = ["database"]
 default = ["rsa"]
 # TLS through rustls, with the Mozilla root store for ssl-mode=verify_identity.
 tls = ["dbio-core/tls"]
-# The async API on the kinetio runtime (Linux, io_uring).
+# The async API on the kinetio runtime (Linux, macOS, Windows).
 kinetio = ["dbio-core/kinetio"]
 # caching_sha2_password's full login without TLS, which encrypts the
 # password under the server's RSA key.
