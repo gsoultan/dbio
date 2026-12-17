@@ -102,7 +102,11 @@ fn mutate(rng: &mut Rng, mut v: Vec<u8>) -> Vec<u8> {
 /// Reads what the client sent, without waiting long for more.
 fn drain(s: &mut TcpStream) -> bool {
     let mut buf = [0u8; 4096];
-    s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    // macOS refuses the option, with EINVAL, on a socket the client has
+    // already closed: nothing more to read then.
+    if s.set_read_timeout(Some(Duration::from_millis(50))).is_err() {
+        return false;
+    }
     matches!(s.read(&mut buf), Ok(n) if n > 0)
 }
 
