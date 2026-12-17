@@ -76,6 +76,9 @@ impl Default for Config {
 /// The statement cache's default size, as in caduceus and pgx.
 pub const DEFAULT_STATEMENT_CACHE: usize = 64;
 
+/// The bound on connect and login when none is set.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Config {
     /// Defaults: `localhost:5432`, the user from `PGUSER` or `USER`, the
     /// password from `PGPASSWORD`, the database from `PGDATABASE`.
@@ -103,7 +106,8 @@ impl Config {
             connect_timeout: env("PGCONNECT_TIMEOUT")
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|&s| s > 0)
-                .map(Duration::from_secs),
+                .map(Duration::from_secs)
+                .or(Some(DEFAULT_CONNECT_TIMEOUT)),
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
             io_timeout: None,
         }
@@ -155,7 +159,9 @@ impl Config {
         self.ssl_key = Some(key.into());
         self
     }
-    /// How long each host's connect and login may take.
+    /// How long each host's connect and login may take: 10 seconds unless
+    /// set here or by `PGCONNECT_TIMEOUT`, so a host that never answers
+    /// cannot hang the caller.
     pub fn connect_timeout(&mut self, d: Duration) -> &mut Self {
         self.connect_timeout = Some(d);
         self

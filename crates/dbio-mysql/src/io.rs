@@ -201,12 +201,17 @@ impl<S: Transport> Io<S> {
             self.rbuf.copy_within(self.rpos..self.rend, 0);
             self.rend -= self.rpos;
             self.rpos = 0;
-            if self.rbuf.len() < need {
-                self.rbuf.resize(need.next_power_of_two().max(READ_BUF), 0);
-            }
         }
         self.interrupted = true;
         while self.rend - self.rpos < need {
+            if self.rend == self.rbuf.len() {
+                // Grow with what arrives, doubling, never straight to what a
+                // length field claims: a hostile length costs nothing until
+                // its bytes come.
+                let want = self.rpos + need;
+                let len = self.rbuf.len().saturating_mul(2).max(READ_BUF).min(want);
+                self.rbuf.resize(len, 0);
+            }
             match transport::read(&mut self.stream, self.rbuf.get_mut(self.rend..).unwrap_or_default()).await {
                 Ok(0) => return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into())),
                 Ok(n) => self.rend += n,
