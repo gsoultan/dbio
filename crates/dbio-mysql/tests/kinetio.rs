@@ -1,6 +1,6 @@
 //! The kinetio API against a running server. Skipped unless MYSQL_URL is
 //! set, as in `live.rs`.
-#![cfg(all(feature = "kinetio", target_os = "linux"))]
+#![cfg(feature = "kinetio")]
 
 use dbio_mysql::kinetio::{Conn, pool};
 use dbio_mysql::{Error, PoolConfig};

@@ -41,9 +41,10 @@ transport. Two front ends run it, with the same methods:
 - **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`): std sockets,
   each call runs to completion on the calling thread.
 - **Async on [kinetio](https://github.com/gsoultan/kinetio)** (feature
-  `kinetio`, Linux): `dbio_postgres::kinetio::Conn`,
+  `kinetio`; Linux, macOS and Windows): `dbio_postgres::kinetio::Conn`,
   `dbio_mysql::kinetio::Conn`, and a per-core pool. kinetio is a
-  thread-per-core runtime on io_uring (epoll where io_uring is not allowed);
+  thread-per-core runtime on io_uring (epoll where io_uring is not allowed),
+  kqueue on macOS and I/O completion ports on Windows;
   sockets are read straight into the connection's buffers, with no copy and
   no allocation per statement.
 
@@ -72,8 +73,9 @@ connection, since where its exchange stood is unknown.
 
 Only cryptography and TLS come from outside: `sha2`, `hmac`, `md-5`, `sha1`
 and `rsa` for the login methods, `rustls` and `webpki-roots` behind the `tls`
-feature. Everything else is written here: base64, randomness (from
-`/dev/urandom`), dates and times, UUIDs, the pool. The async runtime is
+feature, and on Windows `getrandom` for the operating system's random source.
+Everything else is written here: base64, randomness (from `/dev/urandom` on
+Unix), dates and times, UUIDs, the pool. The async runtime is
 kinetio, which has no dependencies of its own.
 
 ## PostgreSQL

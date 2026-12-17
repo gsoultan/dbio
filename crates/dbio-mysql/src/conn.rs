@@ -78,7 +78,7 @@ impl CancelToken {
 /// Replies that work dropped unfinished still has coming, to be read and
 /// discarded before the connection's next command.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(feature = "kinetio"), allow(dead_code))]
 pub(crate) enum Owed {
     /// The rest of a result set whose rows were being read, then any
     /// results after it; the next packet carries `seq`.
@@ -1110,7 +1110,7 @@ impl<S: Connect> Core<S> {
     /// Sends what is queued if the socket takes it at once, as dropped
     /// values need: a rollback queued by a dropped transaction must reach
     /// the server now. A send that would wait leaves the connection closed.
-    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(feature = "kinetio"), allow(dead_code))]
     pub(crate) fn flush_now(&mut self) {
         if self.io.wbuf.is_empty() {
             return;
@@ -1264,7 +1264,7 @@ impl<'c, S: Connect> RawRows<'c, S> {
 
     /// What dropping unread rows does without waiting: the rest of the
     /// result is read before the connection's next command.
-    #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(feature = "kinetio"), allow(dead_code))]
     pub(crate) fn abandon(&mut self) {
         if !self.done {
             self.done = true;

@@ -14,7 +14,7 @@ macro_rules! blocking {
 }
 
 /// Awaits a core future.
-#[cfg(all(feature = "kinetio", target_os = "linux"))]
+#[cfg(feature = "kinetio")]
 macro_rules! awaiting {
     ($e:expr) => {
         $e.await

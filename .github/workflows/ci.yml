@@ -76,3 +76,47 @@ jobs:
       - run: cargo test -p dbio-mysql
         env:
           MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3307/dbio_test?allow-public-key-retrieval=true
+
+  # The blocking and kinetio APIs on macOS (kqueue) and Windows (I/O
+  # completion ports), against a local PostgreSQL. The MySQL tests skip
+  # here: no MYSQL_URL.
+  other-os:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Start PostgreSQL (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install postgresql@17
+          PG="$(brew --prefix postgresql@17)/bin"
+          brew services start postgresql@17
+          for i in $(seq 1 60); do "$PG/pg_isready" -h 127.0.0.1 && break; sleep 1; done
+          "$PG/psql" -h 127.0.0.1 -d postgres -c "CREATE ROLE dbio LOGIN PASSWORD 'dbio'" -c "CREATE DATABASE dbio_test OWNER dbio"
+          # Homebrew's cluster trusts every TCP login; require SCRAM like the
+          # Linux job, so the wrong-password test is meaningful.
+          DATA="$(brew --prefix)/var/postgresql@17"
+          sed -i '' -E '/^host/ s/trust$/scram-sha-256/' "$DATA/pg_hba.conf"
+          "$PG/pg_ctl" -D "$DATA" reload
+      - name: Start PostgreSQL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The runner image has PostgreSQL installed but stopped; the
+          # superuser's password is "root".
+          $svc = Get-Service -Name "postgresql*" | Select-Object -First 1
+          Set-Service -InputObject $svc -StartupType Manual
+          Start-Service -InputObject $svc
+          $env:PGPASSWORD = "root"
+          & "$env:PGBIN\psql" -U postgres -h 127.0.0.1 -c "CREATE ROLE dbio LOGIN PASSWORD 'dbio'" -c "CREATE DATABASE dbio_test OWNER dbio"
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-features

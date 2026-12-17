@@ -5,7 +5,7 @@
 //! [`Stream`](crate::stream::Stream), whose polls never return `Pending`,
 //! with [`block_on`]: one poll, no executor, no waker, and nothing
 //! allocated. The kinetio API (feature `kinetio`) runs the same code over
-//! [`KStream`](crate::kinetio::KStream), whose polls wait on io_uring.
+//! [`KStream`](crate::kinetio::KStream), whose polls wait on kinetio's driver.
 
 use std::future::{Future, poll_fn};
 use std::io;

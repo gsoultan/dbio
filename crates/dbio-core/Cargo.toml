@@ -11,13 +11,15 @@ repository.workspace = true
 default = []
 # rustls client setup shared by the drivers.
 tls = ["dep:rustls", "dep:webpki-roots"]
-# Sockets on the kinetio runtime (Linux, io_uring) for the async API.
+# Sockets on the kinetio runtime for the async API.
 kinetio = ["dep:kinetio"]
 
 [dependencies]
 rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 webpki-roots = { version = "1", optional = true }
-
-# kinetio is Linux-only; on other targets the feature builds nothing.
-[target.'cfg(target_os = "linux")'.dependencies]
 kinetio = { workspace = true, optional = true }
+
+# The operating system's random source on Windows (a cryptography crate; it
+# makes the one FFI call `#![forbid(unsafe_code)]` rules out here).
+[target.'cfg(windows)'.dependencies]
+getrandom = { version = "0.2", features = ["std"] }
