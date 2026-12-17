@@ -17,7 +17,7 @@ pub(crate) fn scramble_native(nonce: &[u8], password: &str, out: &mut Vec<u8>) {
     let stage1 = Sha1::digest(password.as_bytes());
     let stage2 = Sha1::digest(stage1);
     let mut h = Sha1::new();
-    h.update(&nonce[..nonce.len().min(20)]);
+    h.update(nonce20(nonce));
     h.update(stage2);
     let r = h.finalize();
     out.extend(r.iter().zip(stage1.iter()).map(|(a, b)| a ^ b));
@@ -33,7 +33,7 @@ pub(crate) fn scramble_sha256(nonce: &[u8], password: &str, out: &mut Vec<u8>) {
     let stage2 = Sha256::digest(stage1);
     let mut h = Sha256::new();
     h.update(stage2);
-    h.update(&nonce[..nonce.len().min(20)]);
+    h.update(nonce20(nonce));
     let r = h.finalize();
     out.extend(r.iter().zip(stage1.iter()).map(|(a, b)| a ^ b));
 }
@@ -48,22 +48,42 @@ pub(crate) fn encrypt_password(nonce: &[u8], password: &str, pem: &[u8]) -> Resu
     let key = rsa::RsaPublicKey::from_public_key_pem(pem)
         .or_else(|_| rsa::RsaPublicKey::from_pkcs1_pem(pem))
         .map_err(|_| Error::Auth("the server's public key is not an RSA key in PEM"))?;
-    let nonce = &nonce[..nonce.len().min(20)];
+    let nonce = nonce20(nonce);
     if nonce.is_empty() {
         return Err(Error::Auth("the server sent an empty nonce"));
     }
     let mut plain: Vec<u8> = password.bytes().chain(std::iter::once(0)).collect();
-    for (i, b) in plain.iter_mut().enumerate() {
-        *b ^= nonce[i % nonce.len()];
+    for (b, n) in plain.iter_mut().zip(nonce.iter().cycle()) {
+        *b ^= n;
     }
-    key.encrypt(&mut OsRandom, rsa::Oaep::new::<sha1_10::Sha1>(), &plain)
+    let mut rng = OsRandom::new().map_err(|_| Error::Auth("the operating system's random source failed"))?;
+    key.encrypt(&mut rng, rsa::Oaep::new::<sha1_10::Sha1>(), &plain)
         .map_err(|_| Error::Auth("encrypting the password under the server's key failed"))
 }
 
-/// The operating system's random source as the RNG the `rsa` crate takes,
-/// so that no crate beyond the cryptography itself is needed.
+/// The first 20 bytes of a nonce, which is all the scrambles use.
+fn nonce20(nonce: &[u8]) -> &[u8] {
+    nonce.get(..20).unwrap_or(nonce)
+}
+
+/// The RNG the `rsa` crate takes, with no crate beyond the cryptography:
+/// a 256-bit seed from the operating system, expanded by SHA-256 in counter
+/// mode (a hash DRBG). Seeding is where it can fail, and it fails as an
+/// error; drawing bytes then never fails.
 #[cfg(feature = "rsa")]
-struct OsRandom;
+struct OsRandom {
+    seed: [u8; 32],
+    counter: u64,
+}
+
+#[cfg(feature = "rsa")]
+impl OsRandom {
+    fn new() -> std::io::Result<Self> {
+        let mut seed = [0; 32];
+        dbio_core::random::fill_random(&mut seed)?;
+        Ok(Self { seed, counter: 0 })
+    }
+}
 
 #[cfg(feature = "rsa")]
 impl rand_core::RngCore for OsRandom {
@@ -78,10 +98,20 @@ impl rand_core::RngCore for OsRandom {
         u64::from_ne_bytes(b)
     }
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        dbio_core::random::fill_random(dest).expect("the operating system's random source failed");
+        for chunk in dest.chunks_mut(32) {
+            let mut h = Sha256::new();
+            h.update(self.seed);
+            h.update(self.counter.to_le_bytes());
+            self.counter += 1;
+            let block = h.finalize();
+            for (d, b) in chunk.iter_mut().zip(block.iter()) {
+                *d = *b;
+            }
+        }
     }
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_core::Error> {
-        dbio_core::random::fill_random(dest).map_err(rand_core::Error::new)
+        self.fill_bytes(dest);
+        Ok(())
     }
 }
 

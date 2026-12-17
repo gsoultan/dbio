@@ -77,7 +77,9 @@ impl<S: Transport> Io<S> {
         if len >= MAX_PART {
             return self.split(at, seq);
         }
-        self.wbuf[at..at + 4].copy_from_slice(&[len as u8, (len >> 8) as u8, (len >> 16) as u8, seq]);
+        if let Some(h) = self.wbuf.get_mut(at..at + 4) {
+            h.copy_from_slice(&[len as u8, (len >> 8) as u8, (len >> 16) as u8, seq]);
+        }
         self.seq = seq.wrapping_add(1);
     }
 
@@ -113,9 +115,11 @@ impl<S: Transport> Io<S> {
         r.map_err(Error::Io)
     }
 
+    /// The bytes `s..e` of the read buffer, as [`Io::read_packet`] gave
+    /// them; empty if the range is not there.
     #[inline]
-    pub(crate) fn buf(&self) -> &[u8] {
-        &self.rbuf
+    pub(crate) fn body(&self, s: usize, e: usize) -> &[u8] {
+        self.rbuf.get(s..e).unwrap_or_default()
     }
 
     /// The next packet's payload, as where it sits in [`Io::buf`]. It stays
@@ -124,10 +128,9 @@ impl<S: Transport> Io<S> {
     pub(crate) async fn read_packet(&mut self) -> Result<(usize, usize)> {
         loop {
             let avail = self.rend - self.rpos;
-            if avail >= 4 {
-                let h = &self.rbuf[self.rpos..self.rpos + 4];
-                let len = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
-                if h[3] != self.seq {
+            if let Some(&[a, b, c, seq]) = self.rbuf.get(self.rpos..self.rpos + 4).filter(|_| avail >= 4) {
+                let len = a as usize | (b as usize) << 8 | (c as usize) << 16;
+                if seq != self.seq {
                     return Err(Error::Protocol("packet out of sequence"));
                 }
                 if len == MAX_PART {
@@ -157,9 +160,11 @@ impl<S: Transport> Io<S> {
         loop {
             self.fill(header + 4).await?;
             let h = self.rpos + header;
-            let b = &self.rbuf[h..h + 4];
-            let len = b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16;
-            if b[3] != self.seq {
+            let Some(&[a, b, c, seq]) = self.rbuf.get(h..h + 4) else {
+                return Err(Error::Protocol("packet header missing"));
+            };
+            let len = a as usize | (b as usize) << 8 | (c as usize) << 16;
+            if seq != self.seq {
                 return Err(Error::Protocol("packet out of sequence"));
             }
             self.seq = self.seq.wrapping_add(1);
@@ -196,13 +201,18 @@ impl<S: Transport> Io<S> {
             self.rbuf.copy_within(self.rpos..self.rend, 0);
             self.rend -= self.rpos;
             self.rpos = 0;
-            if self.rbuf.len() < need {
-                self.rbuf.resize(need.next_power_of_two().max(READ_BUF), 0);
-            }
         }
         self.interrupted = true;
         while self.rend - self.rpos < need {
-            match transport::read(&mut self.stream, &mut self.rbuf[self.rend..]).await {
+            if self.rend == self.rbuf.len() {
+                // Grow with what arrives, doubling, never straight to what a
+                // length field claims: a hostile length costs nothing until
+                // its bytes come.
+                let want = self.rpos + need;
+                let len = self.rbuf.len().saturating_mul(2).max(READ_BUF).min(want);
+                self.rbuf.resize(len, 0);
+            }
+            match transport::read(&mut self.stream, self.rbuf.get_mut(self.rend..).unwrap_or_default()).await {
                 Ok(0) => return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into())),
                 Ok(n) => self.rend += n,
                 Err(e) => return Err(Error::Io(e)),

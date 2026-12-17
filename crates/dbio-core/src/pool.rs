@@ -264,6 +264,9 @@ pub struct Pooled<'p, M: Manage> {
 impl<M: Manage> Pooled<'_, M> {
     /// Closes the connection instead of returning it to the pool.
     pub fn detach(mut self) -> M::Conn {
+        // The connection is taken only by `detach` and `Drop`, which consume or
+        // end the guard, so it is always present here.
+        #[allow(clippy::expect_used)]
         let slot = self.slot.take().expect("a pooled connection is present until dropped");
         self.inner.lock().open -= 1;
         self.inner.freed.notify_one();
@@ -275,6 +278,9 @@ impl<M: Manage> Deref for Pooled<'_, M> {
     type Target = M::Conn;
     #[inline(always)]
     fn deref(&self) -> &M::Conn {
+        // The connection is taken only by `detach` and `Drop`, which consume or
+        // end the guard, so it is always present here.
+        #[allow(clippy::expect_used)]
         &self.slot.as_ref().expect("a pooled connection is present until dropped").conn
     }
 }
@@ -282,6 +288,9 @@ impl<M: Manage> Deref for Pooled<'_, M> {
 impl<M: Manage> DerefMut for Pooled<'_, M> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut M::Conn {
+        // The connection is taken only by `detach` and `Drop`, which consume or
+        // end the guard, so it is always present here.
+        #[allow(clippy::expect_used)]
         &mut self.slot.as_mut().expect("a pooled connection is present until dropped").conn
     }
 }
@@ -304,6 +313,9 @@ impl<M: Manage> Deref for PooledOwned<M> {
     type Target = M::Conn;
     #[inline(always)]
     fn deref(&self) -> &M::Conn {
+        // The connection is taken only by `detach` and `Drop`, which consume or
+        // end the guard, so it is always present here.
+        #[allow(clippy::expect_used)]
         &self.slot.as_ref().expect("a pooled connection is present until dropped").conn
     }
 }
@@ -311,6 +323,9 @@ impl<M: Manage> Deref for PooledOwned<M> {
 impl<M: Manage> DerefMut for PooledOwned<M> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut M::Conn {
+        // The connection is taken only by `detach` and `Drop`, which consume or
+        // end the guard, so it is always present here.
+        #[allow(clippy::expect_used)]
         &mut self.slot.as_mut().expect("a pooled connection is present until dropped").conn
     }
 }

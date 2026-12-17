@@ -186,24 +186,24 @@ fn int_of<T>(col: &Column, format: Format, raw: &[u8]) -> Result<i128> {
         return parse_int(raw).ok_or_else(|| wrong::<T>(col));
     }
     let unsigned = col.flags & UNSIGNED_FLAG != 0;
-    Ok(match (col.ty, raw.len()) {
-        (ct::TINY, 1) => {
+    Ok(match (col.ty, raw) {
+        (ct::TINY, &[b]) => {
             if unsigned {
-                raw[0] as i128
+                b as i128
             } else {
-                raw[0] as i8 as i128
+                b as i8 as i128
             }
         }
-        (ct::SHORT | ct::YEAR, 2) => {
-            let v = [raw[0], raw[1]];
+        (ct::SHORT | ct::YEAR, &[a, b]) => {
+            let v = [a, b];
             if unsigned { u16::from_le_bytes(v) as i128 } else { i16::from_le_bytes(v) as i128 }
         }
-        (ct::INT24 | ct::LONG, 4) => {
-            let v = [raw[0], raw[1], raw[2], raw[3]];
+        (ct::INT24 | ct::LONG, &[a, b, c, d]) => {
+            let v = [a, b, c, d];
             if unsigned { u32::from_le_bytes(v) as i128 } else { i32::from_le_bytes(v) as i128 }
         }
-        (ct::LONGLONG, 8) => {
-            let v: [u8; 8] = raw.try_into().map_err(|_| bad::<T>(col, "wrong length"))?;
+        (ct::LONGLONG, &[a, b, c, d, e, f, g, h]) => {
+            let v = [a, b, c, d, e, f, g, h];
             if unsigned { u64::from_le_bytes(v) as i128 } else { i64::from_le_bytes(v) as i128 }
         }
         _ => return Err(wrong::<T>(col)),
@@ -268,7 +268,7 @@ impl ToSql for bool {
 impl FromSql<'_> for bool {
     #[inline]
     fn from_sql(col: &Column, format: Format, raw: &[u8]) -> Result<Self> {
-        if col.ty == ct::BIT && format == Format::Binary || col.ty == ct::BIT && raw.len() == 1 && raw[0] < 2 {
+        if col.ty == ct::BIT && format == Format::Binary || col.ty == ct::BIT && matches!(raw, &[0 | 1]) {
             return Ok(raw.iter().any(|&b| b != 0));
         }
         Ok(int_of::<bool>(col, format, raw)? != 0)
@@ -478,45 +478,47 @@ fn fraction(b: &[u8]) -> Option<u32> {
 impl DateTime {
     fn parse_binary(raw: &[u8]) -> Option<Self> {
         let mut dt = DateTime::default();
-        match raw.len() {
-            0 => return Some(dt),
-            4 | 7 | 11 => {}
+        let (date, time, micros) = match *raw {
+            [] => return Some(dt),
+            [y0, y1, mo, d] => ([y0, y1, mo, d], None, None),
+            [y0, y1, mo, d, h, mi, s] => ([y0, y1, mo, d], Some([h, mi, s]), None),
+            [y0, y1, mo, d, h, mi, s, u0, u1, u2, u3] => ([y0, y1, mo, d], Some([h, mi, s]), Some([u0, u1, u2, u3])),
             _ => return None,
+        };
+        let [y0, y1, month, day] = date;
+        dt.date = Date { year: u16::from_le_bytes([y0, y1]), month, day };
+        if let Some([h, mi, s]) = time {
+            (dt.hour, dt.minute, dt.second) = (h, mi, s);
         }
-        dt.date = Date { year: u16::from_le_bytes([raw[0], raw[1]]), month: raw[2], day: raw[3] };
-        if raw.len() >= 7 {
-            (dt.hour, dt.minute, dt.second) = (raw[4], raw[5], raw[6]);
-        }
-        if raw.len() == 11 {
-            dt.micros = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]);
+        if let Some(u) = micros {
+            dt.micros = u32::from_le_bytes(u);
         }
         Some(dt)
     }
 
     /// `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS` or `YYYY-MM-DD HH:MM:SS.ffffff`.
     fn parse_text(raw: &[u8]) -> Option<Self> {
-        if raw.len() < 10 || raw[4] != b'-' || raw[7] != b'-' {
+        let (&[y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1], t) = raw.split_first_chunk::<10>()? else {
             return None;
-        }
+        };
         let mut dt = DateTime {
             date: Date {
-                year: digits(&raw[0..4])? as u16,
-                month: digits(&raw[5..7])? as u8,
-                day: digits(&raw[8..10])? as u8,
+                year: digits(&[y0, y1, y2, y3])? as u16,
+                month: digits(&[m0, m1])? as u8,
+                day: digits(&[d0, d1])? as u8,
             },
             ..Default::default()
         };
-        if raw.len() == 10 {
+        if t.is_empty() {
             return Some(dt);
         }
-        let t = &raw[10..];
-        if t.len() < 9 || (t[0] != b' ' && t[0] != b'T') || t[3] != b':' || t[6] != b':' {
+        let (&[b' ' | b'T', h0, h1, b':', i0, i1, b':', s0, s1], rest) = t.split_first_chunk::<9>()? else {
             return None;
-        }
-        dt.hour = digits(&t[1..3])? as u8;
-        dt.minute = digits(&t[4..6])? as u8;
-        dt.second = digits(&t[7..9])? as u8;
-        match &t[9..] {
+        };
+        dt.hour = digits(&[h0, h1])? as u8;
+        dt.minute = digits(&[i0, i1])? as u8;
+        dt.second = digits(&[s0, s1])? as u8;
+        match rest {
             [] => {}
             [b'.', f @ ..] => dt.micros = fraction(f)?,
             _ => return None,
@@ -653,20 +655,17 @@ impl ToSql for SystemTime {
 
 impl Time {
     fn parse_binary(raw: &[u8]) -> Option<Self> {
-        match raw.len() {
-            0 => Some(Time::default()),
-            8 | 12 => {
-                let days = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]);
-                Some(Time {
-                    negative: raw[0] != 0,
-                    hours: days.checked_mul(24)?.checked_add(raw[5] as u32)?,
-                    minutes: raw[6],
-                    seconds: raw[7],
-                    micros: if raw.len() == 12 { u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) } else { 0 },
-                })
+        let (head, micros) = match *raw {
+            [] => return Some(Time::default()),
+            [n, d0, d1, d2, d3, h, m, s] => ([n, d0, d1, d2, d3, h, m, s], 0),
+            [n, d0, d1, d2, d3, h, m, s, u0, u1, u2, u3] => {
+                ([n, d0, d1, d2, d3, h, m, s], u32::from_le_bytes([u0, u1, u2, u3]))
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        let [n, d0, d1, d2, d3, h, minutes, seconds] = head;
+        let days = u32::from_le_bytes([d0, d1, d2, d3]);
+        Some(Time { negative: n != 0, hours: days.checked_mul(24)?.checked_add(h as u32)?, minutes, seconds, micros })
     }
 
     /// `[-]H…H:MM:SS[.ffffff]`.
@@ -676,20 +675,20 @@ impl Time {
             _ => (false, raw),
         };
         let c1 = r.iter().position(|&b| b == b':')?;
-        let rest = &r[c1 + 1..];
-        if rest.len() < 5 || rest[2] != b':' {
+        let (hours, rest) = r.split_at(c1);
+        let (&[_, m0, m1, b':', s0, s1], tail) = rest.split_first_chunk::<6>()? else {
             return None;
-        }
-        let micros = match &rest[5..] {
+        };
+        let micros = match tail {
             [] => 0,
             [b'.', f @ ..] => fraction(f)?,
             _ => return None,
         };
         Some(Time {
             negative,
-            hours: digits(&r[..c1])?,
-            minutes: digits(&rest[0..2])? as u8,
-            seconds: digits(&rest[3..5])? as u8,
+            hours: digits(hours)?,
+            minutes: digits(&[m0, m1])? as u8,
+            seconds: digits(&[s0, s1])? as u8,
             micros,
         })
     }

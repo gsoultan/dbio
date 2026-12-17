@@ -41,6 +41,19 @@
 //! the server's signature and bounds its iteration count. The crate has no
 //! `unsafe` code.
 #![forbid(unsafe_code)]
+// No panics in library code: what can fail returns an error.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing
+    )
+)]
 #![warn(missing_docs)]
 // `ok_or(Error::X)` builds the error on the path that succeeds too, and dropping
 // it calls `Error`'s drop glue: measurable per row. `ok_or_else` builds nothing.

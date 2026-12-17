@@ -73,6 +73,14 @@ pub(crate) struct Core<S> {
     pub(crate) sql_scratch: String,
     pub(crate) batch_buf: Vec<u8>,
     pub(crate) batch_slots: Vec<u32>,
+    /// Where each queued statement's messages end in `batch_buf`.
+    pub(crate) batch_ends: Vec<usize>,
+    /// How much of `batch_buf` a batch that is being read has sent.
+    pub(crate) batch_sent: usize,
+    /// How many of its statements are sent.
+    pub(crate) batch_sent_n: usize,
+    /// Whether each statement of the batch has its own Sync: a pipeline.
+    pub(crate) batch_sync_each: bool,
     /// The last ReadyForQuery status: `I`dle, in a `T`ransaction, or in a
     /// failed transaction (`E`).
     pub(crate) status: u8,
@@ -126,7 +134,7 @@ async fn negotiate_tls<S: Connect>(config: &Config, host: &Host, mut stream: S) 
     }
     #[cfg(feature = "tls")]
     {
-        let Host::Tcp(name, _) = host else { unreachable!("a TCP stream has a TCP host") };
+        let Host::Tcp(name, _) = host else { return Ok(stream) };
         dbio_core::transport::write_all(&mut stream, &[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]).await?;
         // Exactly one byte: anything the server sent after it, before the
         // handshake, would otherwise be taken as if it came over TLS.
@@ -188,6 +196,10 @@ impl<S: Connect> Core<S> {
             sql_scratch: String::new(),
             batch_buf: Vec::new(),
             batch_slots: Vec::new(),
+            batch_ends: Vec::new(),
+            batch_sent: 0,
+            batch_sent_n: 0,
+            batch_sync_each: false,
             status: b'I',
             broken: false,
             tx_depth: 0,
@@ -236,7 +248,7 @@ impl<S: Connect> Core<S> {
                 return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
             }
             let (tag, s, e) = self.io.read_msg().await?;
-            let body = &self.io.buf()[s..e];
+            let body = self.io.body(s, e);
             match tag {
                 b'R' => {
                     let mut r = Reader::new(body);
@@ -340,7 +352,7 @@ impl<S: Connect> Core<S> {
                 _ if self.owed > 0 => {
                     if tag == b'Z' {
                         self.owed -= 1;
-                        self.status = self.io.buf()[s..].first().copied().unwrap_or(b'I');
+                        self.status = self.io.byte(s).unwrap_or(b'I');
                     }
                 }
                 _ => return Ok((tag, s, e)),
@@ -350,19 +362,19 @@ impl<S: Connect> Core<S> {
 
     #[inline]
     pub(crate) fn body(&self, s: usize, e: usize) -> &[u8] {
-        &self.io.buf()[s..e]
+        self.io.body(s, e)
     }
 
     #[cold]
     fn notice(&mut self, s: usize, e: usize) {
         if let Some(h) = self.notice_handler.as_mut() {
-            h(&DbError::parse(&self.io.buf()[s..e]));
+            h(&DbError::parse(self.io.body(s, e)));
         }
     }
 
     #[cold]
     fn notification(&mut self, s: usize, e: usize) {
-        let mut r = Reader::new(&self.io.buf()[s..e]);
+        let mut r = Reader::new(self.io.body(s, e));
         let (Some(pid), Some(ch), Some(p)) = (r.i32(), r.cstr(), r.cstr()) else { return };
         self.notifications.push_back(Notification {
             process_id: pid,
@@ -373,7 +385,7 @@ impl<S: Connect> Core<S> {
 
     #[cold]
     fn parameter_status(&mut self, s: usize, e: usize) {
-        let mut r = Reader::new(&self.io.buf()[s..e]);
+        let mut r = Reader::new(self.io.body(s, e));
         let (Some(k), Some(v)) = (r.cstr(), r.cstr()) else { return };
         let (k, v) = (String::from_utf8_lossy(k), String::from_utf8_lossy(v));
         match self.parameters.iter_mut().find(|(n, _)| **n == *k) {
@@ -397,7 +409,7 @@ impl<S: Connect> Core<S> {
         loop {
             let (tag, s, _) = self.recv().await?;
             if tag == b'Z' {
-                self.status = self.io.buf()[s..].first().copied().unwrap_or(b'I');
+                self.status = self.io.byte(s).unwrap_or(b'I');
                 return Ok(());
             }
         }
@@ -487,7 +499,7 @@ impl<S: Connect> Core<S> {
             _ => return Err(self.unexpected(tag, s, e).await),
         };
         let (s, _) = self.expect(b'Z').await?;
-        self.status = self.io.buf()[s];
+        self.status = self.io.byte(s).unwrap_or(b'I');
         let result_formats = StmtInfo::compact_formats(&columns);
         Ok(self.cache.insert(StmtInfo { name, sql: sql.into(), params, columns, result_formats }, pin))
     }
@@ -551,8 +563,11 @@ impl<S: Connect> Core<S> {
         w.put_i16(n as i16);
         formats.clear();
         params.encode(&info.params, w, formats)?;
-        for (i, f) in formats.iter().enumerate() {
-            w[fmt_at + 2 * i..fmt_at + 2 * i + 2].copy_from_slice(&(*f as i16).to_be_bytes());
+        // `fmt_at` was sized for one format per parameter above.
+        if let Some(slots) = w.get_mut(fmt_at..fmt_at + 2 * n) {
+            for (slot, f) in slots.chunks_exact_mut(2).zip(formats.iter()) {
+                slot.copy_from_slice(&(*f as i16).to_be_bytes());
+            }
         }
         w.put_i16(info.result_formats.len() as i16);
         for &f in info.result_formats.iter() {
@@ -567,7 +582,7 @@ impl<S: Connect> Core<S> {
     pub(crate) async fn start<P: Params + ?Sized>(&mut self, slot: u32, params: &P) -> Result<()> {
         self.check()?;
         let begin = self.write_begin();
-        let info = self.cache.info(slot);
+        let info = self.cache.info(slot)?;
         let named = info.named();
         let mark = self.io.wbuf.len();
         if let Err(e) = Self::write_bind(&mut self.io.wbuf, &mut self.formats, info, params) {
@@ -733,7 +748,7 @@ impl<S: Connect> Core<S> {
     }
 
     pub(crate) fn describe_statement(&self, stmt: Statement) -> Option<(&[u32], &[Column])> {
-        let info = self.cache.info(self.cache.resolve(stmt)?);
+        let info = self.cache.info(self.cache.resolve(stmt)?).ok()?;
         Some((&info.params, &info.columns))
     }
 
@@ -846,7 +861,7 @@ impl<S: Connect> Core<S> {
                 b'S' => self.parameter_status(s, e),
                 b'Z' => {
                     self.owed -= 1;
-                    self.status = self.io.buf()[s..].first().copied().unwrap_or(b'I');
+                    self.status = self.io.byte(s).unwrap_or(b'I');
                 }
                 _ => {}
             }
@@ -1033,8 +1048,8 @@ impl<'c, S: Connect> RawRows<'c, S> {
             match tag {
                 b'D' => {
                     let conn = &mut *self.conn;
-                    let info = conn.cache.info(self.slot);
-                    let body = &conn.io.buf()[s..e];
+                    let info = conn.cache.info(self.slot)?;
+                    let body = conn.io.body(s, e);
                     if let Err(err) = split_data_row(body, info.columns.len(), &mut conn.spans) {
                         conn.broken = true;
                         self.done = true;
@@ -1066,7 +1081,7 @@ impl<'c, S: Connect> RawRows<'c, S> {
     }
 
     pub(crate) fn columns(&self) -> &[Column] {
-        &self.conn.cache.info(self.slot).columns
+        self.conn.cache.info(self.slot).map_or(&[], |i| &i.columns)
     }
 
     pub(crate) async fn finish(&mut self) -> Result<u64> {

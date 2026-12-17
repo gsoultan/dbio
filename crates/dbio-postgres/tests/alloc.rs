@@ -101,6 +101,33 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "batch");
 
+    let n = allocs(|_| {
+        let mut b = c.pipeline();
+        for i in 0..10i64 {
+            b.add("SELECT $1::int8 * 2", &(i,));
+        }
+        let mut r = b.send().unwrap();
+        for i in 0..10i64 {
+            assert_eq!(r.query_scalar::<i64>().unwrap(), i * 2);
+        }
+        r.finish().unwrap();
+    });
+    assert_eq!(n, 0, "pipeline");
+
+    // Larger than two windows: sent a window at a time.
+    let n = allocs(|_| {
+        let mut b = c.batch();
+        for i in 0..5000i64 {
+            b.add("SELECT $1::int8 * 2", &(i,));
+        }
+        let mut r = b.send().unwrap();
+        for i in 0..5000i64 {
+            assert_eq!(r.query_scalar::<i64>().unwrap(), i * 2);
+        }
+        r.finish().unwrap();
+    });
+    assert_eq!(n, 0, "windowed batch");
+
     let notes: Vec<String> = (0..1000).map(|i| format!("row {i}")).collect();
     let copy = format!("COPY {table} (id, note) FROM STDIN (FORMAT binary)");
     let n = allocs(|_| {
@@ -166,6 +193,17 @@ fn kinetio_steady_state(cfg: &dbio_postgres::Config) {
         });
         count!("kinetio batch", |_i| {
             let mut b = c.batch();
+            for i in 0..10i64 {
+                b.add("SELECT $1::int8 * 2", &(i,)).await;
+            }
+            let mut r = b.send().await.unwrap();
+            for i in 0..10i64 {
+                assert_eq!(r.query_scalar::<i64>().await.unwrap(), i * 2);
+            }
+            r.finish().await.unwrap();
+        });
+        count!("kinetio pipeline", |_i| {
+            let mut b = c.pipeline();
             for i in 0..10i64 {
                 b.add("SELECT $1::int8 * 2", &(i,)).await;
             }

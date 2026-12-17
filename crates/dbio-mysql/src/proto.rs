@@ -54,7 +54,9 @@ pub(crate) fn lenenc(b: &[u8], at: &mut usize) -> Result<Option<u64>> {
     let s = b.get(*at..*at + n).ok_or_else(bad)?;
     *at += n;
     let mut v = [0u8; 8];
-    v[..n].copy_from_slice(s);
+    for (d, b) in v.iter_mut().zip(s) {
+        *d = *b;
+    }
     Ok(Some(u64::from_le_bytes(v)))
 }
 
@@ -116,19 +118,24 @@ pub(crate) fn parse_ok(p: &[u8]) -> Result<OkPacket> {
     let mut at = 1;
     let affected_rows = lenenc_int(p, &mut at)?;
     let last_insert_id = lenenc_int(p, &mut at)?;
-    let s = p.get(at..at + 4).ok_or_else(|| Error::Protocol("truncated OK packet"))?;
+    let Some(&[s0, s1, w0, w1]) = p.get(at..at + 4) else {
+        return Err(Error::Protocol("truncated OK packet"));
+    };
     Ok(OkPacket {
         affected_rows,
         last_insert_id,
-        status: u16::from_le_bytes([s[0], s[1]]),
-        warnings: u16::from_le_bytes([s[2], s[3]]),
+        status: u16::from_le_bytes([s0, s1]),
+        warnings: u16::from_le_bytes([w0, w1]),
     })
 }
 
 /// The status of an old-style EOF packet: header, warnings, status.
 #[inline]
 pub(crate) fn parse_eof_status(p: &[u8]) -> u16 {
-    p.get(3..5).map_or(0, |s| u16::from_le_bytes([s[0], s[1]]))
+    match p.get(3..5) {
+        Some(&[a, b]) => u16::from_le_bytes([a, b]),
+        _ => 0,
+    }
 }
 
 /// Whether a packet in a result set ends it: 0xfe, and shorter than a row

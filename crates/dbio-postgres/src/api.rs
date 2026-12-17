@@ -211,9 +211,18 @@ macro_rules! conn_api {
             Ok(Transaction { conn: self, depth, done: false })
         }
 
-        /// Starts a batch.
+        /// Starts a batch: statements sent together and run as one
+        /// implicit transaction, so that a failure stops the ones after it.
         pub fn batch(&mut self) -> Batch<'_> {
-            self.core.batch_start();
+            self.core.batch_start(false);
+            Batch { conn: Some(self), err: None }
+        }
+
+        /// Starts a pipeline: a batch whose statements each run on their
+        /// own, so that a failure affects only that statement. Inside a
+        /// transaction they all belong to it, as any statement does.
+        pub fn pipeline(&mut self) -> Batch<'_> {
+            self.core.batch_start(true);
             Batch { conn: Some(self), err: None }
         }
 

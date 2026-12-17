@@ -8,6 +8,7 @@ use dbio_core::buf::BufMut;
 pub(crate) const EXECUTE_SYNC: &[u8] = b"E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04";
 pub(crate) const EXECUTE: &[u8] = b"E\0\0\0\x09\0\0\0\0\0";
 pub(crate) const SYNC: &[u8] = b"S\0\0\0\x04";
+pub(crate) const FLUSH: &[u8] = b"H\0\0\0\x04";
 pub(crate) const TERMINATE: &[u8] = b"X\0\0\0\x04";
 pub(crate) const COPY_DONE: &[u8] = b"c\0\0\0\x04";
 /// Bind of the unnamed statement to the unnamed portal with no parameters

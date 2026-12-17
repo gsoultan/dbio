@@ -423,6 +423,130 @@ fn batches() {
 }
 
 #[test]
+fn batches_larger_than_the_socket_buffers() {
+    // Written all at once, a batch whose replies fill the socket blocks both
+    // sides: the server waits for us to read, we wait for it to read.
+    let mut c = conn!();
+    let n = 100_000i32;
+    let t0 = std::time::Instant::now();
+    let mut b = c.batch();
+    for i in 0..n {
+        b.add("SELECT repeat('x', 1000), $1::int4", &(i,));
+    }
+    let mut r = b.send().unwrap();
+    for i in 0..n {
+        let (s, v): (String, i32) = r.query_one().unwrap();
+        assert_eq!((s.len(), v), (1000, i));
+    }
+    r.finish().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(20), "took {:?}", t0.elapsed());
+
+    // A failure part way: the rest is sent so the server can end the batch.
+    let mut b = c.batch();
+    for i in 0..n {
+        b.add("SELECT repeat('x', 1000), 1 / ($1::int4 - 500)", &(i,));
+    }
+    let mut r = b.send().unwrap();
+    for _ in 0..500 {
+        r.execute().unwrap();
+    }
+    assert_eq!(r.execute().unwrap_err().code(), Some("22012"));
+    assert_eq!(r.execute().unwrap_err().code(), Some("22012"));
+    drop(r);
+    assert_eq!(c.query_scalar::<i32, _, _>("SELECT 7", &()).unwrap(), 7);
+
+    // Dropped unread: the drop reads the rest.
+    let mut b = c.batch();
+    for i in 0..n {
+        b.add("SELECT repeat('x', 1000), $1::int4", &(i,));
+    }
+    let mut r = b.send().unwrap();
+    r.execute().unwrap();
+    drop(r);
+    assert_eq!(c.query_scalar::<i32, _, _>("SELECT 8", &()).unwrap(), 8);
+
+    // One large statement after many small ones.
+    let big = "y".repeat(300_000);
+    let mut b = c.batch();
+    for i in 0..1000 {
+        b.add("SELECT $1::int4", &(i,));
+    }
+    b.add("SELECT length($1::text)", &(big.as_str(),));
+    let mut r = b.send().unwrap();
+    for i in 0..1000 {
+        assert_eq!(r.query_scalar::<i32>().unwrap(), i);
+    }
+    assert_eq!(r.query_scalar::<i32>().unwrap(), 300_000);
+    r.finish().unwrap();
+}
+
+#[test]
+fn pipelines() {
+    let mut c = conn!();
+    let t = table(&mut c, "id int8 primary key");
+    let ins = format!("INSERT INTO {t} VALUES ($1)");
+    let count = format!("SELECT count(*) FROM {t}");
+
+    // Each statement on its own: a failure takes down only itself.
+    let mut p = c.pipeline();
+    p.add(ins.as_str(), &(1i64,)).add(ins.as_str(), &(1i64,)).add(ins.as_str(), &(2i64,)).add(count.as_str(), &());
+    let mut r = p.send().unwrap();
+    assert_eq!(r.execute().unwrap(), 1);
+    assert_eq!(r.execute().unwrap_err().code(), Some("23505"));
+    assert_eq!(r.execute().unwrap(), 1);
+    assert_eq!(r.query_scalar::<i64>().unwrap(), 2);
+    r.finish().unwrap();
+    assert_eq!(c.transaction_status(), b'I');
+
+    // Unread results are read by the drop; finish reports the first error.
+    let mut p = c.pipeline();
+    p.add(ins.as_str(), &(2i64,)).add(ins.as_str(), &(3i64,)).add(count.as_str(), &());
+    let r = p.send().unwrap();
+    assert_eq!(r.finish().unwrap_err().code(), Some("23505"));
+    let mut p = c.pipeline();
+    p.add(ins.as_str(), &(4i64,)).add(count.as_str(), &());
+    drop(p.send().unwrap());
+    assert_eq!(c.query_scalar::<i64, _, _>(count.as_str(), &()).unwrap(), 4);
+
+    // Inside a transaction, with a deferred BEGIN: all of it rolls back.
+    let mut tx = c.transaction().unwrap();
+    let mut p = tx.pipeline();
+    for i in 10..20i64 {
+        p.add(ins.as_str(), &(i,));
+    }
+    p.send().unwrap().finish().unwrap();
+    tx.rollback().unwrap();
+    assert_eq!(c.query_scalar::<i64, _, _>(count.as_str(), &()).unwrap(), 4);
+
+    // A failure in a transaction fails the statements after it there.
+    let mut tx = c.transaction().unwrap();
+    let mut p = tx.pipeline();
+    p.add(ins.as_str(), &(1i64,)).add(ins.as_str(), &(30i64,));
+    let mut r = p.send().unwrap();
+    assert_eq!(r.execute().unwrap_err().code(), Some("23505"));
+    assert_eq!(r.execute().unwrap_err().code(), Some("25P02"));
+    drop(r);
+    assert!(tx.commit().is_err());
+    assert_eq!(c.query_scalar::<i64, _, _>(count.as_str(), &()).unwrap(), 4);
+
+    // Larger than the socket buffers, with failures along the way.
+    let n = 50_000i32;
+    let mut p = c.pipeline();
+    for i in 0..n {
+        p.add("SELECT repeat('x', 1000), 1 / ($1::int4 % 1000)", &(i,));
+    }
+    let mut r = p.send().unwrap();
+    for i in 0..n {
+        match r.query_one::<(String, i32)>() {
+            Ok((s, v)) => assert_eq!((s.len(), v, i % 1000 != 0), (1000, 1 / (i % 1000), true)),
+            Err(e) => assert_eq!((e.code(), i % 1000), (Some("22012"), 0)),
+        }
+    }
+    r.finish().unwrap();
+    assert_eq!(c.query_scalar::<i32, _, _>("SELECT 9", &()).unwrap(), 9);
+}
+
+#[test]
 fn batch_larger_than_the_cache() {
     let Some(u) = url() else { return };
     let mut cfg: Config = u.parse().unwrap();

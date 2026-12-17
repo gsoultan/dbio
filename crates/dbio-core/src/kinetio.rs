@@ -192,7 +192,7 @@ impl Connect for KStream {
         poll_fn(|cx| {
             s.timed(cx, |i, cx| match i {
                 Inner::Tls(t) => t.poll_handshake(cx),
-                _ => unreachable!(),
+                _ => Poll::Ready(Err(io::Error::other("TLS handshake on a plain socket"))),
             })
         })
         .await

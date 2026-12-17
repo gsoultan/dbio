@@ -207,6 +207,36 @@ fn postgres(url: &str, want: &dyn Fn(&str) -> bool) {
             r.finish().unwrap();
         });
     }
+    // A hundred queries per round trip: the throughput a pipeline buys.
+    if want("Pipeline100") {
+        bench("Pipeline100/dbio-batch", |_| {
+            let mut b = c.batch();
+            for i in 0..100i64 {
+                b.add("SELECT $1::int8 + 1", &(i,));
+            }
+            let mut r = b.send().unwrap();
+            for _ in 0..100 {
+                let _v: i64 = r.query_scalar().unwrap();
+            }
+            r.finish().unwrap();
+        });
+        bench("Pipeline100/dbio-pipeline", |_| {
+            let mut b = c.pipeline();
+            for i in 0..100i64 {
+                b.add("SELECT $1::int8 + 1", &(i,));
+            }
+            let mut r = b.send().unwrap();
+            for _ in 0..100 {
+                let _v: i64 = r.query_scalar().unwrap();
+            }
+            r.finish().unwrap();
+        });
+        bench("Pipeline100/dbio-serial", |_| {
+            for i in 0..100i64 {
+                let _v: i64 = c.query_scalar("SELECT $1::int8 + 1", &(i,)).unwrap();
+            }
+        });
+    }
     let rows: Vec<(i64, String)> = (0..1000).map(|i| (i, format!("row {i}"))).collect();
     if want("Copy1000") {
         bench("Copy1000/dbio", |_| {

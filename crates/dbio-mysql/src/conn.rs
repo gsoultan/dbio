@@ -118,6 +118,10 @@ pub(crate) struct Core<S> {
     config: Arc<Config>,
     pub(crate) batch_buf: Vec<u8>,
     pub(crate) batch_slots: Vec<(Source, u8)>,
+    /// Where each queued statement's packets end in `batch_buf`.
+    pub(crate) batch_ends: Vec<usize>,
+    /// How much of `batch_buf` a batch that is being read has sent.
+    pub(crate) batch_sent: usize,
     pub(crate) scratch: String,
     pub(crate) owed: VecDeque<Owed>,
 }
@@ -171,36 +175,43 @@ struct Handshake {
     plugin: String,
 }
 
+/// `b` without its trailing NULs.
+fn trim_nuls(b: &[u8]) -> &[u8] {
+    b.get(..b.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1)).unwrap_or_default()
+}
+
 fn parse_handshake(p: &[u8]) -> Result<Handshake> {
     let bad = || Error::Protocol("malformed handshake");
     if p.first() != Some(&10) {
         return Err(Error::Protocol("unsupported protocol version"));
     }
-    let end = p[1..].iter().position(|&b| b == 0).ok_or_else(bad)?;
-    let version = String::from_utf8_lossy(&p[1..1 + end]).into_owned();
-    let rest = p.get(2 + end..).ok_or_else(bad)?;
-    if rest.len() < 4 + 8 + 1 + 2 {
+    let after = p.get(1..).unwrap_or_default();
+    let end = after.iter().position(|&b| b == 0).ok_or_else(bad)?;
+    let (version, after) = after.split_at(end);
+    let version = String::from_utf8_lossy(version).into_owned();
+    // id (4), nonce part 1 (8), filler (1), capabilities low (2).
+    let Some((&[i0, i1, i2, i3, n0, n1, n2, n3, n4, n5, n6, n7, _, c0, c1], rest)) =
+        after.get(1..).and_then(|r| r.split_first_chunk::<15>())
+    else {
         return Err(bad());
-    }
-    let connection_id = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-    let mut nonce = rest[4..12].to_vec();
-    let mut caps = u16::from_le_bytes([rest[13], rest[14]]) as u32;
-    let rest = &rest[15..];
+    };
+    let connection_id = u32::from_le_bytes([i0, i1, i2, i3]);
+    let mut nonce = vec![n0, n1, n2, n3, n4, n5, n6, n7];
+    let mut caps = u16::from_le_bytes([c0, c1]) as u32;
     let mut plugin = String::new();
-    if rest.len() >= 16 {
-        caps |= (u16::from_le_bytes([rest[3], rest[4]]) as u32) << 16;
-        let nonce_len = rest[5] as usize;
-        let mut rest = &rest[16..];
+    // charset (1), status (2), capabilities high (2), nonce length (1), reserved (10).
+    if let Some((&[_, _, _, h0, h1, nonce_len, ..], rest)) = rest.split_first_chunk::<16>() {
+        caps |= (u16::from_le_bytes([h0, h1]) as u32) << 16;
+        let mut rest = rest;
         if caps & CLIENT_SECURE_CONNECTION != 0 {
-            let n = 13usize.max(nonce_len.saturating_sub(8)).min(rest.len());
-            let part = &rest[..n];
-            let part = &part[..part.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)];
-            nonce.extend_from_slice(part);
-            rest = &rest[n..];
+            let n = 13usize.max((nonce_len as usize).saturating_sub(8)).min(rest.len());
+            let (part, tail) = rest.split_at(n);
+            nonce.extend_from_slice(trim_nuls(part));
+            rest = tail;
         }
         if caps & CLIENT_PLUGIN_AUTH != 0 {
             let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-            plugin = String::from_utf8_lossy(&rest[..end]).into_owned();
+            plugin = String::from_utf8_lossy(rest.get(..end).unwrap_or_default()).into_owned();
         }
     }
     Ok(Handshake { version, connection_id, nonce, caps, plugin })
@@ -233,6 +244,8 @@ impl<S: Connect> Core<S> {
             config: Arc::new(config.clone()),
             batch_buf: Vec::new(),
             batch_slots: Vec::new(),
+            batch_ends: Vec::new(),
+            batch_sent: 0,
             scratch: String::new(),
             owed: VecDeque::new(),
         };
@@ -272,7 +285,7 @@ impl<S: Connect> Core<S> {
     async fn greet(&mut self, config: &Config) -> Result<Login> {
         self.io.seq = 0;
         let (s, e) = self.io.read_packet().await?;
-        let p = &self.io.buf()[s..e];
+        let p = self.io.body(s, e);
         if p.first() == Some(&ERR) {
             return Err(Error::Db(Box::new(DbError::parse(p))));
         }
@@ -430,7 +443,7 @@ impl<S: Connect> Core<S> {
     ) -> Result<()> {
         loop {
             let (s, e) = self.io.read_packet().await?;
-            let p = self.io.buf()[s..e].to_vec();
+            let p = self.io.body(s, e).to_vec();
             let reply = match p.first() {
                 Some(&OK) => {
                     self.status = parse_ok(&p)?.status;
@@ -439,16 +452,16 @@ impl<S: Connect> Core<S> {
                 Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(&p)))),
                 Some(&EOF) => {
                     // AuthSwitchRequest: another plugin, with a fresh nonce.
-                    let rest = &p[1..];
+                    let rest = p.get(1..).unwrap_or_default();
                     let end =
                         rest.iter().position(|&b| b == 0).ok_or_else(|| Error::Protocol("malformed auth switch"))?;
-                    plugin = String::from_utf8_lossy(&rest[..end]).into_owned();
-                    let n = &rest[end + 1..];
-                    nonce = n[..n.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)].to_vec();
+                    let (name, n) = rest.split_at(end);
+                    plugin = String::from_utf8_lossy(name).into_owned();
+                    nonce = trim_nuls(n.get(1..).unwrap_or_default()).to_vec();
                     self.auth_answer(config, &plugin, &nonce, secure, &mut key_asked)?
                 }
                 Some(&AUTH_MORE) => {
-                    let data = &p[1..];
+                    let data = p.get(1..).unwrap_or_default();
                     match (plugin.as_str(), data) {
                         (auth::CACHING_SHA2, [3]) => continue, // fast path accepted; OK follows
                         (auth::CACHING_SHA2, [4]) => {
@@ -542,7 +555,7 @@ impl<S: Connect> Core<S> {
     async fn skip_rows(&mut self) -> Result<()> {
         loop {
             let (s, e) = self.recv().await?;
-            let p = &self.io.buf()[s..e];
+            let p = self.io.body(s, e);
             if is_end(p) {
                 let status = self.end_status(s, e)?;
                 self.status = status;
@@ -610,7 +623,7 @@ impl<S: Connect> Core<S> {
         for _ in 0..begins {
             self.io.seq = 1;
             let (s, e) = self.recv().await?;
-            let p = &self.io.buf()[s..e];
+            let p = self.io.body(s, e);
             match p.first() {
                 Some(&OK) => self.status = parse_ok(p)?.status,
                 Some(&ERR) => {
@@ -640,7 +653,7 @@ impl<S: Connect> Core<S> {
     #[inline]
     pub(crate) async fn read_head(&mut self, src: Source) -> Result<Head> {
         let (s, e) = self.recv().await?;
-        let p = &self.io.buf()[s..e];
+        let p = self.io.body(s, e);
         match p.first() {
             Some(&OK) => {
                 let ok = parse_ok(p).map_err(|e| self.fatal(e))?;
@@ -669,21 +682,28 @@ impl<S: Connect> Core<S> {
     async fn read_columns(&mut self, n: usize, src: Source) -> Result<()> {
         for i in 0..n {
             let (s, e) = self.recv().await?;
-            let p = &self.io.buf()[s..e];
+            let p = self.io.body(s, e);
             let cols = match src {
                 Source::Text => &mut self.text_cols,
-                Source::Stmt(slot) => &mut self.cache.info_mut(slot).columns,
+                Source::Stmt(slot) => match self.cache.info_mut(slot) {
+                    Ok(info) => &mut info.columns,
+                    Err(e) => return Err(self.fatal(e)),
+                },
             };
             if cols.len() <= i {
                 cols.push(Column::default());
             }
-            if let Err(e) = cols[i].parse(p) {
+            let r = match cols.get_mut(i) {
+                Some(c) => c.parse(p),
+                None => Err(Error::Protocol("column list out of step")),
+            };
+            if let Err(e) = r {
                 return Err(self.fatal(e));
             }
         }
         match src {
             Source::Text => self.text_n = n,
-            Source::Stmt(slot) => self.cache.info_mut(slot).columns.truncate(n),
+            Source::Stmt(slot) => self.cache.info_mut(slot)?.columns.truncate(n),
         }
         self.skip_eof().await
     }
@@ -694,7 +714,7 @@ impl<S: Connect> Core<S> {
     async fn skip_eof(&mut self) -> Result<()> {
         if self.caps & CLIENT_DEPRECATE_EOF == 0 {
             let (s, e) = self.recv().await?;
-            if !is_end(&self.io.buf()[s..e]) {
+            if !is_end(self.io.body(s, e)) {
                 return Err(self.fatal(Error::Protocol("expected EOF after column definitions")));
             }
         }
@@ -706,7 +726,7 @@ impl<S: Connect> Core<S> {
     pub(crate) async fn drain_results(&mut self) -> Result<()> {
         loop {
             let (s, e) = self.recv().await?;
-            let p = &self.io.buf()[s..e];
+            let p = self.io.body(s, e);
             let more = match p.first() {
                 Some(&OK) => parse_ok(p).map_err(|e| self.fatal(e))?.status,
                 Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
@@ -719,7 +739,7 @@ impl<S: Connect> Core<S> {
                     self.skip_eof().await?;
                     loop {
                         let (s, e) = self.recv().await?;
-                        let p = &self.io.buf()[s..e];
+                        let p = self.io.body(s, e);
                         if is_end(p) {
                             break self.end_status(s, e)?;
                         }
@@ -739,7 +759,7 @@ impl<S: Connect> Core<S> {
     /// The status in the packet that ends a result set.
     #[inline]
     fn end_status(&mut self, s: usize, e: usize) -> Result<u16> {
-        let p = &self.io.buf()[s..e];
+        let p = self.io.body(s, e);
         if self.caps & CLIENT_DEPRECATE_EOF != 0 {
             match parse_ok(p) {
                 Ok(ok) => {
@@ -798,15 +818,18 @@ impl<S: Connect> Core<S> {
         self.io.finish(at, 0);
         self.send(begins).await?;
         let (s, e) = self.recv().await?;
-        let p = &self.io.buf()[s..e];
+        let p = self.io.body(s, e);
         match p.first() {
             Some(&OK) if p.len() >= 9 => {}
             Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
             _ => return Err(self.fatal(Error::Protocol("malformed reply to a prepare"))),
         }
-        let id = u32::from_le_bytes([p[1], p[2], p[3], p[4]]);
-        let ncols = u16::from_le_bytes([p[5], p[6]]) as usize;
-        let params = u16::from_le_bytes([p[7], p[8]]) as usize;
+        let Some(&[_, i0, i1, i2, i3, c0, c1, p0, p1]) = p.get(..9) else {
+            return Err(self.fatal(Error::Protocol("malformed reply to a prepare")));
+        };
+        let id = u32::from_le_bytes([i0, i1, i2, i3]);
+        let ncols = u16::from_le_bytes([c0, c1]) as usize;
+        let params = u16::from_le_bytes([p0, p1]) as usize;
         if params > 0 {
             for _ in 0..params {
                 self.recv().await?;
@@ -816,7 +839,7 @@ impl<S: Connect> Core<S> {
         let mut columns = vec![Column::default(); ncols];
         for c in &mut columns {
             let (s, e) = self.recv().await?;
-            if let Err(e) = c.parse(&self.io.buf()[s..e]) {
+            if let Err(e) = c.parse(self.io.body(s, e)) {
                 return Err(self.fatal(e));
             }
         }
@@ -829,7 +852,7 @@ impl<S: Connect> Core<S> {
     /// Writes a COM_STMT_EXECUTE for the statement in `slot`.
     #[inline]
     pub(crate) fn write_execute<P: Params + ?Sized>(&mut self, slot: u32, params: &P) -> Result<u8> {
-        let info = self.cache.info(slot);
+        let info = self.cache.info(slot)?;
         let (id, n) = (info.id, info.params);
         if params.count() != n {
             return Err(Error::ParamCount { expected: n, got: params.count() });
@@ -987,7 +1010,7 @@ impl<S: Connect> Core<S> {
 
     pub(crate) fn describe_statement(&self, stmt: Statement) -> Option<(usize, &[Column])> {
         let slot = self.cache.resolve(stmt)?;
-        let info = self.cache.info(slot);
+        let info = self.cache.info(slot).ok()?;
         Some((info.params, &info.columns))
     }
 
@@ -1184,7 +1207,7 @@ impl<'c, S: Connect> RawRows<'c, S> {
             }
         };
         let conn = &mut *self.conn;
-        if is_end(&conn.io.buf()[s..e]) {
+        if is_end(conn.io.body(s, e)) {
             self.done = true;
             let status = conn.end_status(s, e)?;
             conn.status = status;
@@ -1193,18 +1216,18 @@ impl<'c, S: Connect> RawRows<'c, S> {
             }
             return Ok(None);
         }
-        let body = &conn.io.buf()[s..e];
+        let body = conn.io.body(s, e);
         if body.first() == Some(&ERR) {
             self.done = true;
             return Err(Error::Db(Box::new(DbError::parse(body))));
         }
         let (columns, format, r) = match self.src {
             Source::Text => {
-                let cols = &conn.text_cols[..conn.text_n];
+                let cols = conn.text_cols.get(..conn.text_n).unwrap_or_default();
                 (cols, Format::Text, split_text_row(body, cols.len(), &mut conn.spans))
             }
             Source::Stmt(slot) => {
-                let cols = &conn.cache.info(slot).columns[..];
+                let cols = &conn.cache.info(slot)?.columns[..];
                 (cols, Format::Binary, split_binary_row(body, cols, &mut conn.spans))
             }
         };
@@ -1220,8 +1243,8 @@ impl<'c, S: Connect> RawRows<'c, S> {
 
     pub(crate) fn columns(&self) -> &[Column] {
         match self.src {
-            Source::Text => &self.conn.text_cols[..self.conn.text_n],
-            Source::Stmt(slot) => &self.conn.cache.info(slot).columns,
+            Source::Text => self.conn.text_cols.get(..self.conn.text_n).unwrap_or_default(),
+            Source::Stmt(slot) => self.conn.cache.info(slot).map_or(&[], |i| &i.columns),
         }
     }
 

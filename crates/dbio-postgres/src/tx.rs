@@ -92,7 +92,7 @@ impl<S: Connect> Core<S> {
             _ => return Err(self.unexpected(tag, s, e).await),
         };
         let (s, _) = self.expect(b'Z').await?;
-        self.status = self.body(s, s + 1)[0];
+        self.status = self.io.byte(s).unwrap_or(b'I');
         if rolled_back { Err(Error::TxRolledBack) } else { Ok(()) }
     }
 

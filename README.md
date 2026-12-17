@@ -86,7 +86,8 @@ kinetio, which has no dependencies of its own.
 | **Statements** | `execute`, `query` (rows streamed from the socket, one at a time), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`; parameters as tuples (no dynamic dispatch) or `&[&dyn ToSql]`; always bound on the server. `batch_execute` for scripts |
 | **Statement cache** | an LRU of server-side prepared statements keyed by SQL, 64 by default; a statement seen before is one round trip. A stale one (after `DISCARD ALL`, or a table change under `SELECT *`) is re-prepared and retried once when that cannot run anything twice. Capacity 0 keeps nothing on the server, for a pooler in transaction mode, and is still one round trip. `prepare` / `deallocate` for statements kept apart from the cache |
 | **Transactions** | `transaction`, `transaction_with` (isolation, read-only, deferrable), savepoints for nested ones, `transaction_fn`. `BEGIN` is sent with the first statement in the same Sync, so it costs no round trip and a refused `BEGIN` takes the statement down with it. A dropped transaction is rolled back at once, never left idle holding locks |
-| **Batch** | any number of statements in one write and one round trip, one implicit transaction: all or none |
+| **Batch** | any number of statements in one write and one round trip, one implicit transaction: all or none. A batch of any size goes out in 32 KiB windows as its replies are read, so it never deadlocks on full socket buffers |
+| **Pipeline** | `pipeline()`: a batch whose statements each run on their own, as caduceus's `SendPipeline`: a failure affects only its own statement. Inside a transaction they all belong to it |
 | **COPY** | `copy_in_rows` (binary, values converted to the columns' types), `copy_in` with `write_row` or `write_raw` in any format, `copy_out` to any `Write`. The COPY statement travels with the first chunk of data |
 | **Types** | bool, int2/4/8, oid, float4/8, numeric (as an exactly rounded `f64`, or exact text), text types, json/jsonb, bytea, uuid (as `Uuid` or `[u8; 16]`), timestamp/timestamptz/date (as PostgreSQL holds them, or `SystemTime`), one-dimensional arrays, `Option` for NULL; any other type as its text |
 | **More** | `LISTEN`/`NOTIFY` with `wait_for_notification`, notices, `CancelToken`, `check_conn` (no round trip), a pool (`Pool`) whose borrow and return never allocate |
@@ -110,9 +111,27 @@ details in [BENCHMARKS.md](BENCHMARKS.md).
 | Copy1000 | 1.38 ms | **1.32 ms** | | 158.5 µs | **62.0 µs** (−61%) | | 2 / **0** |
 | Insert1000InTransaction | 2.21 ms | **2.10 ms** | | 381.1 µs | **140.9 µs** (−63%) | | 2 / **0** |
 
+Throughput comes from sending many statements per round trip, since the
+round trip, not the driver, is most of a single query's time. A hundred
+`SELECT $1::int8 + 1` (`Pipeline100` in [BENCHMARKS.md](BENCHMARKS.md)):
+
+| 100 queries | wall | client CPU | per query |
+| :--- | ---: | ---: | ---: |
+| caduceus, `QueryRow` one after another | 5.07 ms | 3.23 ms | 50.7 µs |
+| pgx, `SendBatch` | 356.0 µs | 269.7 µs | 3.6 µs |
+| caduceus, `SendBatch` | 195.5 µs | 73.4 µs | 2.0 µs |
+| **dbio, `batch`** | **179.8 µs** | **26.2 µs** | **1.8 µs** |
+| caduceus, `SendPipeline` | 1.39 ms | 944.7 µs | 13.9 µs |
+| **dbio, `pipeline`** | 1.52 ms | **425.2 µs** | 15.2 µs |
+
+A batch of a hundred costs 28 times less wall time per query than a hundred
+queries one at a time with caduceus, and 120 times less client CPU. A
+pipeline pays a ReadyForQuery, and a server flush, for every statement: that
+is its price for keeping failures apart.
+
 Once warm, every one of these operations allocates nothing: not the
 statement, not its parameters, not its rows (`&str` and `&[u8]` borrow the
-read buffer), not a transaction, a batch or a COPY. `tests/alloc.rs` holds
+read buffer), not a transaction, a batch, a pipeline or a COPY. `tests/alloc.rs` holds
 the driver to that with a counting allocator.
 
 ## MySQL and MariaDB
@@ -122,7 +141,7 @@ the driver to that with a counting allocator.
 | **Connect** | `mysql://` URLs or Go-style DSNs (`user:pass@tcp(host:3306)/db?...`), TCP or Unix socket, connect and I/O timeouts. `caching_sha2_password` (fast and full login; without TLS, by the server's RSA key only when you give it or allow asking for it), `mysql_native_password`, `sha256_password`, `mysql_clear_password` (only when allowed, and only over TLS or a Unix socket), auth switch. TLS with the `tls` feature: `ssl-mode` `disabled`, `preferred`, `required`, `verify_ca`, `verify_identity`, `ssl-ca`, client certificates |
 | **Statements** | the same API as PostgreSQL: `execute`, `query` (streamed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, tuples or `&[&dyn ToSql]`. A statement with parameters is prepared once, cached by its SQL (LRU, 64 by default) and run with `COM_STMT_EXECUTE`, binary rows; one without goes as a text query. A statement the server lost is prepared again and retried once. `prepare` / `close_statement` for statements kept apart from the cache. Payloads over 16 MiB are split and joined both ways |
 | **Transactions** | `transaction`, `transaction_with` (isolation, read-only, consistent snapshot), savepoints, `transaction_fn`. `BEGIN` goes out in the same write as the first statement. A dropped transaction is rolled back at once |
-| **Batch** | any number of statements in one write and one round trip; each runs on its own, so wrap them in a transaction to commit them together |
+| **Batch** | any number of statements in one write and one round trip; each runs on its own, so wrap them in a transaction to commit them together (`pipeline()` is the same, by PostgreSQL's name). A batch of any size goes out in 32 KiB windows as its replies are read, so it never deadlocks on full socket buffers |
 | **Types** | integers signed and unsigned (checked narrowing), floats, `DECIMAL` (exact text or `f64`), strings, `JSON`, `ENUM`, `SET`, binary strings and BLOBs, `DATETIME`/`TIMESTAMP`/`DATE`/`TIME` (as MySQL holds them, zero dates included, or `SystemTime`/`Duration`), `BIT`, `Option` for NULL; both the text and the binary protocol |
 | **More** | `last_insert_id`, `affected_rows`, `warnings`, multiple result sets (`CALL`), `ping`, `reset` (`COM_RESET_CONNECTION`), `CancelToken` (`KILL QUERY`), `check_conn`, a pool |
 
@@ -147,7 +166,16 @@ No `unsafe` code (`#![forbid(unsafe_code)]`). Every length the server sends
 is checked before it is used, and no count it sends sizes an allocation the
 bytes could not fill: a broken or hostile server gets an error, not a panic
 or an out-of-memory. Messages are capped before login (1 MiB for
-PostgreSQL, 64 KiB for MySQL) and at 1 GiB after.
+PostgreSQL, 64 KiB for MySQL) and at 1 GiB after, and the read buffer grows
+as bytes arrive, not to the length a message claims.
+
+Library code denies `unwrap`, `expect`, `panic!`, `unreachable!` and
+unchecked indexing (`clippy::indexing_slicing`). Each driver's
+`tests/fuzz.rs` runs it against a fake server that sends corrupted logins
+and replies: bit flips, truncation, forged lengths, junk, silence. Every
+case must end in an error, never a panic, within a bound. Connecting times
+out after 10 seconds by default, and every other wait can be bounded with
+an I/O timeout.
 
 ## Licence
 

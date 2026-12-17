@@ -51,19 +51,23 @@ impl Column {
             lenenc_str(p, &mut at)?; // catalog, schema, table, org_table
         }
         let (s, e) = lenenc_str(p, &mut at)?;
-        let name = &p[s..e];
+        let name = p.get(s..e).unwrap_or_default();
         if self.name.as_bytes() != name {
             self.name.clear();
             self.name.push_str(&String::from_utf8_lossy(name));
         }
         lenenc_str(p, &mut at)?; // org_name
         let fixed = lenenc_int(p, &mut at)? as usize;
-        let f = p.get(at..at + fixed.max(10)).ok_or_else(|| Error::Protocol("truncated column definition"))?;
-        self.charset = u16::from_le_bytes([f[0], f[1]]);
-        self.length = u32::from_le_bytes([f[2], f[3], f[4], f[5]]);
-        self.ty = f[6];
-        self.flags = u16::from_le_bytes([f[7], f[8]]);
-        self.decimals = f[9];
+        let Some(&[c0, c1, l0, l1, l2, l3, ty, f0, f1, decimals]) =
+            p.get(at..at + fixed.max(10)).and_then(|f| f.get(..10))
+        else {
+            return Err(Error::Protocol("truncated column definition"));
+        };
+        self.charset = u16::from_le_bytes([c0, c1]);
+        self.length = u32::from_le_bytes([l0, l1, l2, l3]);
+        self.ty = ty;
+        self.flags = u16::from_le_bytes([f0, f1]);
+        self.decimals = decimals;
         Ok(())
     }
 }
@@ -111,7 +115,7 @@ pub(crate) fn split_binary_row(body: &[u8], columns: &[Column], spans: &mut Vec<
     let mut at = 1 + bitmap.len();
     for (i, col) in columns.iter().enumerate() {
         let bit = i + 2;
-        if bitmap[bit / 8] & (1 << (bit % 8)) != 0 {
+        if bitmap.get(bit / 8).is_some_and(|b| b & (1 << (bit % 8)) != 0) {
             spans.push(NULL);
             continue;
         }
@@ -181,13 +185,15 @@ impl<'r> Row<'r> {
     #[inline]
     pub fn get<'a, T: FromSql<'a>, I: ColumnIndex>(&'a self, idx: I) -> Result<T> {
         let i = idx.index(self.columns).ok_or_else(|| Error::ColumnNotFound)?;
-        let col = &self.columns[i];
-        let span = self.spans[i];
+        let (Some(col), Some(&span)) = (self.columns.get(i), self.spans.get(i)) else {
+            return Err(Error::ColumnNotFound);
+        };
         if span.len < 0 {
             T::from_null(col)
         } else {
             let s = span.start as usize;
-            T::from_sql(col, self.format, &self.body[s..s + span.len as usize])
+            let raw = self.body.get(s..s + span.len as usize).ok_or(Error::Protocol("column outside its row"))?;
+            T::from_sql(col, self.format, raw)
         }
     }
 
@@ -195,7 +201,8 @@ impl<'r> Row<'r> {
     #[inline]
     pub fn raw(&self, idx: usize) -> Option<&'r [u8]> {
         let span = *self.spans.get(idx)?;
-        (span.len >= 0).then(|| &self.body[span.start as usize..span.start as usize + span.len as usize])
+        let s = span.start as usize;
+        if span.len < 0 { None } else { self.body.get(s..s + span.len as usize) }
     }
 }
 
@@ -266,18 +273,23 @@ impl Slots {
 #[inline(always)]
 pub(crate) fn bind<T: ToSql + ?Sized>(v: &T, i: usize, out: &mut Vec<u8>, s: Slots) -> Result<()> {
     let t = s.types + 2 * i;
-    match v.to_sql(out)? {
-        Some(ty) => {
-            out[t] = ty.code;
-            out[t + 1] = if ty.unsigned { 0x80 } else { 0 };
-        }
+    // The caller sized the NULL bitmap and the type slots for every parameter.
+    let (code, flag) = match v.to_sql(out)? {
+        Some(ty) => (ty.code, if ty.unsigned { 0x80 } else { 0 }),
         None => {
-            out[s.nulls + i / 8] |= 1 << (i % 8);
-            out[t] = ct::NULL;
-            out[t + 1] = 0;
+            if let Some(b) = out.get_mut(s.nulls + i / 8) {
+                *b |= 1 << (i % 8);
+            }
+            (ct::NULL, 0)
         }
+    };
+    match out.get_mut(t..t + 2) {
+        Some(slot) => {
+            slot.copy_from_slice(&[code, flag]);
+            Ok(())
+        }
+        None => Err(Error::Protocol("parameter slots out of step")),
     }
-    Ok(())
 }
 
 /// The parameters of a statement: a tuple of values, `()` for none, or a

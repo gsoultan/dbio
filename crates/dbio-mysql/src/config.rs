@@ -95,7 +95,8 @@ impl Config {
             ssl_ca: None,
             ssl_cert: None,
             ssl_key: None,
-            connect_timeout: None,
+            // A host that never answers cannot hang the caller.
+            connect_timeout: Some(Duration::from_secs(10)),
             io_timeout: None,
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
             allow_cleartext_passwords: false,
@@ -153,7 +154,8 @@ impl Config {
         self.ssl_key = Some(key.into());
         self
     }
-    /// How long the connect and login may take.
+    /// How long the connect and login may take: 10 seconds unless set, so
+    /// a host that never answers cannot hang the caller.
     pub fn connect_timeout(&mut self, d: Duration) -> &mut Self {
         self.connect_timeout = Some(d);
         self
@@ -305,7 +307,8 @@ impl Config {
     fn parse_dsn(s: &str) -> Result<Self> {
         let mut cfg = Config::new();
         let slash = s.rfind('/').ok_or_else(|| Error::Config("a DSN needs a /dbname part, even an empty one"))?;
-        let (head, tail) = (&s[..slash], &s[slash + 1..]);
+        let (head, tail) = s.split_at(slash);
+        let tail = tail.strip_prefix('/').unwrap_or(tail);
         let (db, query) = tail.split_once('?').unwrap_or((tail, ""));
         if !db.is_empty() {
             cfg.database = Some(db.into());

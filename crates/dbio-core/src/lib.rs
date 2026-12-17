@@ -9,6 +9,19 @@
 //! need ([`base64`], [`random`]). dbio uses no third-party crate except for
 //! cryptography and TLS.
 #![forbid(unsafe_code)]
+// No panics in library code: what can fail returns an error.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing
+    )
+)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 

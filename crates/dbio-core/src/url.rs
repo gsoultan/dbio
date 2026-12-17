@@ -13,12 +13,12 @@ pub fn percent_decode(s: &str, plus_is_space: bool) -> Result<Cow<'_, str>, ()> 
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
-    while i < b.len() {
-        match b[i] {
+    while let Some(&c) = b.get(i) {
+        match c {
             b'%' => {
-                let h = b.get(i + 1..i + 3).ok_or(())?;
-                let hi = (h[0] as char).to_digit(16).ok_or(())?;
-                let lo = (h[1] as char).to_digit(16).ok_or(())?;
+                let (&h, &l) = (b.get(i + 1).ok_or(())?, b.get(i + 2).ok_or(())?);
+                let hi = (h as char).to_digit(16).ok_or(())?;
+                let lo = (l as char).to_digit(16).ok_or(())?;
                 out.push((hi * 16 + lo) as u8);
                 i += 3;
             }

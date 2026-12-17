@@ -5,12 +5,15 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 /// Appends the encoding of `data` to `out`.
 pub fn encode(data: &[u8], out: &mut String) {
     out.reserve(data.len().div_ceil(3) * 4);
+    // Six bits always index within the 64-byte alphabet.
+    let sym = |v: u32| ALPHABET.get(v as usize & 63).map_or('=', |&c| c as char);
     for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+        let byte = |i: usize| c.get(i).map_or(0, |&b| b as u32);
+        let n = byte(0) << 16 | byte(1) << 8 | byte(2);
+        out.push(sym(n >> 18));
+        out.push(sym(n >> 12));
+        out.push(if c.len() > 1 { sym(n >> 6) } else { '=' });
+        out.push(if c.len() > 2 { sym(n) } else { '=' });
     }
 }
 
@@ -38,12 +41,12 @@ pub fn decode(s: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let mut n = 0u32;
-        for &c in &q[..4 - pad] {
+        for &c in q.iter().take(4 - pad) {
             n = n << 6 | value(c)?;
         }
         n <<= 6 * pad as u32;
         let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-        out.extend_from_slice(&bytes[..3 - pad]);
+        out.extend(bytes.iter().take(3 - pad));
     }
     Some(out)
 }

@@ -48,7 +48,7 @@ pub async fn write_all<T: Transport + ?Sized>(t: &mut T, mut buf: &[u8]) -> io::
     while !buf.is_empty() {
         match poll_fn(|cx| t.poll_write(cx, buf)).await {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => buf = &buf[n..],
+            Ok(n) => buf = buf.get(n..).unwrap_or_default(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -56,19 +56,42 @@ pub async fn write_all<T: Transport + ?Sized>(t: &mut T, mut buf: &[u8]) -> io::
     poll_fn(|cx| t.poll_flush(cx)).await
 }
 
-/// Runs a future that never waits, as protocol code over a blocking
-/// transport is: one poll on the stack.
-///
-/// # Panics
-/// If the future returns `Pending`, which only a non-blocking transport
-/// does; that is a bug in the caller.
+/// Runs a future to completion on this thread. Protocol code over a
+/// blocking transport never waits, so this is one poll on the stack; should
+/// a future wait after all, the thread parks until it is woken, so nothing
+/// panics or spins.
 #[inline]
 pub fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = pin!(f);
-    match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(v) => v,
-        Poll::Pending => panic!("a future over a blocking transport returned Pending"),
+    if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        return v;
     }
+    THREAD_WAKER.with(|w| {
+        let mut cx = Context::from_waker(w);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::park();
+        }
+    })
+}
+
+/// Unparks the thread that made it.
+struct ThreadWake(std::thread::Thread);
+
+impl std::task::Wake for ThreadWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+thread_local! {
+    // Made once per thread, on the first wait, so waiting allocates nothing after.
+    static THREAD_WAKER: Waker = Waker::from(std::sync::Arc::new(ThreadWake(std::thread::current())));
 }
 
 /// Polls a future once, for what must not wait, such as `Drop`: its output

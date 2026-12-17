@@ -15,6 +15,7 @@ queueing in it:
 | Batch10 | ten `SELECT $1::int8 * 2` sent together |
 | Copy1000 | 1000 `(int8, text)` rows by binary COPY |
 | Insert1000InTransaction | 1000 `INSERT`s pipelined in one transaction |
+| Pipeline100 | a hundred `SELECT $1::int8 + 1`: one at a time, as one batch, and as one pipeline (a Sync for each) |
 
 PostgreSQL 16.15 on the same 4-core Linux machine as the client, over
 127.0.0.1, `sslmode=disable`. caduceus v0.3 on Go 1.27.5; dbio-postgres
@@ -36,6 +37,24 @@ user plus system time per operation (every thread's, from
 | Batch10 | 62.4 µs | 54.5 µs | **54.0 µs** | 35.1 µs | 16.3 µs | **16.2 µs** (−54%) | 2 / **0** |
 | Copy1000 | 1.38 ms | **1.32 ms** | | 158.5 µs | **62.0 µs** (−61%) | | 2 / **0** |
 | Insert1000InTransaction | 2.21 ms | **2.10 ms** | | 381.1 µs | **140.9 µs** (−63%) | | 2 / **0** |
+
+### Throughput: Pipeline100
+
+A hundred queries per operation. caduceus's side is not in its repository's
+benchmarks; it is the same loop as its Batch10 with a hundred queries, and
+with `SendPipeline`, and a hundred `QueryRow` calls.
+
+| 100 queries | wall | client CPU | allocs |
+| :--- | ---: | ---: | :--- |
+| caduceus, `QueryRow` × 100 | 5.07 ms | 3.23 ms | 100 |
+| dbio, `query_scalar` × 100 | 4.09 ms | 1.63 ms | 0 |
+| pgx, `SendBatch` | 356.0 µs | 269.7 µs | 1523 |
+| caduceus, `SendBatch` | 195.5 µs | 73.4 µs | 2 |
+| **dbio, `batch`** | **179.8 µs** | **26.2 µs** | **0** |
+| dbio-kinetio, `batch` | 185.5 µs | 29.4 µs | 0 |
+| caduceus, `SendPipeline` | 1.39 ms | 944.7 µs | 2 |
+| **dbio, `pipeline`** | 1.52 ms | **425.2 µs** | **0** |
+| dbio-kinetio, `pipeline` | 1.52 ms | 503.5 µs | 0 |
 
 Rows100 reads the text column as `&str`, borrowed from the read buffer.
 Read as `String` instead (`Rows100Owned`), as Go must, it costs one

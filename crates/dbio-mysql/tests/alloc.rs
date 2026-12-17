@@ -140,6 +140,20 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "batch");
 
+    // Larger than two windows: sent a window at a time.
+    let n = allocs(|_| {
+        let mut b = c.batch();
+        for i in 0..5000i64 {
+            b.add("SELECT ? * 2", &(i,));
+        }
+        let mut r = b.send().unwrap();
+        for i in 0..5000i64 {
+            assert_eq!(r.query_scalar::<i64>().unwrap(), i * 2);
+        }
+        r.finish().unwrap();
+    });
+    assert_eq!(n, 0, "windowed batch");
+
     c.execute(format!("DROP TABLE {table}").as_str(), &()).unwrap();
 
     #[cfg(feature = "kinetio")]

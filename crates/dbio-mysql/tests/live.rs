@@ -303,6 +303,51 @@ fn batches() {
 }
 
 #[test]
+fn batches_larger_than_the_socket_buffers() {
+    // Written all at once, a batch whose replies fill the socket blocks both
+    // sides: the server waits for us to read, we wait for it to read.
+    let mut c = conn!();
+    let n = 100_000i64;
+    let sql = "SELECT REPEAT('x', 1000), CAST(? AS SIGNED)";
+    let t0 = std::time::Instant::now();
+    let mut b = c.batch();
+    for i in 0..n {
+        b.add(sql, &(i,));
+    }
+    let mut r = b.send().unwrap();
+    for i in 0..n {
+        let (s, v): (String, i64) = r.query_one().unwrap();
+        assert_eq!((s.len(), v), (1000, i));
+    }
+    r.finish().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(30), "took {:?}", t0.elapsed());
+
+    // Dropped unread: the drop reads the rest.
+    let mut b = c.batch();
+    for i in 0..n {
+        b.add(sql, &(i,));
+    }
+    let mut r = b.send().unwrap();
+    r.execute().unwrap();
+    drop(r);
+    assert_eq!(c.query_scalar::<i64, _, _>("SELECT 8", &()).unwrap(), 8);
+
+    // One large statement after many small ones.
+    let big = "y".repeat(300_000);
+    let mut b = c.batch();
+    for i in 0..1000i64 {
+        b.add("SELECT CAST(? AS SIGNED)", &(i,));
+    }
+    b.add("SELECT LENGTH(?)", &(big.as_str(),));
+    let mut r = b.send().unwrap();
+    for i in 0..1000i64 {
+        assert_eq!(r.query_scalar::<i64>().unwrap(), i);
+    }
+    assert_eq!(r.query_scalar::<i64>().unwrap(), 300_000);
+    r.finish().unwrap();
+}
+
+#[test]
 fn statements_and_the_cache() {
     let u = match url() {
         Some(u) => u,

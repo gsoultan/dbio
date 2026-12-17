@@ -147,7 +147,30 @@ fn transactions_and_drops() {
             let _unread = b.send().await.unwrap();
         }
         assert_eq!(c.query_scalar::<i64, _, _>(count.as_str(), &()).await.unwrap(), 3);
+
+        // A batch larger than the socket buffers goes out a window at a time.
+        let sql = "SELECT REPEAT('x', 1000), CAST(? AS SIGNED)";
+        let mut b = c.batch();
+        for i in 0..50_000i64 {
+            b.add(sql, &(i,)).await;
+        }
+        let mut r = b.send().await.unwrap();
+        for i in 0..50_000i64 {
+            let (s, v): (String, i64) = r.query_one().await.unwrap();
+            assert_eq!((s.len(), v), (1000, i));
+        }
+        r.finish().await.unwrap();
         c.execute(format!("DROP TABLE {t}").as_str(), &()).await.unwrap();
+        {
+            // Dropped with part of it unsent: nothing can finish it without
+            // waiting, so the connection closes.
+            let mut b = c.batch();
+            for i in 0..50_000i64 {
+                b.add(sql, &(i,)).await;
+            }
+            let _unread = b.send().await.unwrap();
+        }
+        assert!(matches!(c.query_scalar::<i64, _, _>("SELECT 1", &()).await, Err(dbio_mysql::Error::Closed)));
     });
 }
 
