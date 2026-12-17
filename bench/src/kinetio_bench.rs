@@ -63,6 +63,30 @@ pub(crate) fn postgres(url: &str, want: &dyn Fn(&str) -> bool) {
                 r.finish().await.unwrap();
             });
         }
+        if want("Pipeline100") {
+            bench_async!("Pipeline100/dbio-kinetio-batch", |_i| {
+                let mut b = c.batch();
+                for i in 0..100i64 {
+                    b.add("SELECT $1::int8 + 1", &(i,)).await;
+                }
+                let mut r = b.send().await.unwrap();
+                for _ in 0..100 {
+                    let _v: i64 = r.query_scalar().await.unwrap();
+                }
+                r.finish().await.unwrap();
+            });
+            bench_async!("Pipeline100/dbio-kinetio-pipeline", |_i| {
+                let mut b = c.pipeline();
+                for i in 0..100i64 {
+                    b.add("SELECT $1::int8 + 1", &(i,)).await;
+                }
+                let mut r = b.send().await.unwrap();
+                for _ in 0..100 {
+                    let _v: i64 = r.query_scalar().await.unwrap();
+                }
+                r.finish().await.unwrap();
+            });
+        }
         c.batch_execute(&format!("DROP TABLE {table}")).await.unwrap();
     });
 }

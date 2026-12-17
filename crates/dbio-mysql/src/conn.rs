@@ -118,6 +118,10 @@ pub(crate) struct Core<S> {
     config: Arc<Config>,
     pub(crate) batch_buf: Vec<u8>,
     pub(crate) batch_slots: Vec<(Source, u8)>,
+    /// Where each queued statement's packets end in `batch_buf`.
+    pub(crate) batch_ends: Vec<usize>,
+    /// How much of `batch_buf` a batch that is being read has sent.
+    pub(crate) batch_sent: usize,
     pub(crate) scratch: String,
     pub(crate) owed: VecDeque<Owed>,
 }
@@ -240,6 +244,8 @@ impl<S: Connect> Core<S> {
             config: Arc::new(config.clone()),
             batch_buf: Vec::new(),
             batch_slots: Vec::new(),
+            batch_ends: Vec::new(),
+            batch_sent: 0,
             scratch: String::new(),
             owed: VecDeque::new(),
         };

@@ -218,10 +218,17 @@ macro_rules! conn_api {
             Ok(Transaction { conn: self, depth, done: false })
         }
 
-        /// Starts a batch.
+        /// Starts a batch: statements sent together, each of which runs on
+        /// its own, so that a failure affects only that statement.
         pub fn batch(&mut self) -> Batch<'_> {
             self.core.batch_start();
             Batch { conn: Some(self), begins: 0, err: None }
+        }
+
+        /// The same as [`batch`](Self::batch), named as PostgreSQL's
+        /// driver names a batch whose statements run on their own.
+        pub fn pipeline(&mut self) -> Batch<'_> {
+            self.batch()
         }
     };
 }

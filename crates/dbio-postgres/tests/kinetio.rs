@@ -119,6 +119,40 @@ fn transactions_and_drops() {
         }
         assert_eq!(c.query_scalar::<i64, _, _>(&count, &()).await.unwrap(), 3);
 
+        // A pipeline: each statement on its own, results dropped part read.
+        {
+            let mut p = c.pipeline();
+            p.add(&ins, &(10,)).await.add(&ins, &(12,)).await.add(&count, &()).await.add(&count, &()).await;
+            let mut r = p.send().await.unwrap();
+            assert_eq!(r.execute().await.unwrap_err().code(), Some("23505"));
+            assert_eq!(r.execute().await.unwrap(), 1);
+        }
+        assert_eq!(c.query_scalar::<i64, _, _>(&count, &()).await.unwrap(), 4);
+        assert_eq!(c.transaction_status(), b'I');
+
+        // A batch larger than the socket buffers goes out a window at a time.
+        let mut b = c.batch();
+        for i in 0..50_000i32 {
+            b.add("SELECT repeat('x', 1000), $1::int4", &(i,)).await;
+        }
+        let mut r = b.send().await.unwrap();
+        for i in 0..50_000i32 {
+            let (s, v): (String, i32) = r.query_one().await.unwrap();
+            assert_eq!((s.len(), v), (1000, i));
+        }
+        r.finish().await.unwrap();
+        {
+            // Dropped with part of it unsent: nothing can finish it without
+            // waiting, so the connection closes.
+            let mut b = c.batch();
+            for i in 0..50_000i32 {
+                b.add("SELECT $1::int4", &(i,)).await;
+            }
+            let _unread = b.send().await.unwrap();
+        }
+        assert!(matches!(c.query_scalar::<i64, _, _>(&count, &()).await, Err(dbio_postgres::Error::Closed)));
+        let mut c = Conn::connect(&u).await.unwrap();
+
         // COPY in and out.
         let n = c.copy_in_rows(&[t.as_str()], &["id"], (100..200).map(|i: i32| (i,))).await.unwrap();
         assert_eq!(n, 100);
@@ -133,7 +167,7 @@ fn transactions_and_drops() {
             w.write_raw(b"1000\n").await.unwrap();
             // Dropped unfinished: CopyFail.
         }
-        assert_eq!(c.query_scalar::<i64, _, _>(&count, &()).await.unwrap(), 103);
+        assert_eq!(c.query_scalar::<i64, _, _>(&count, &()).await.unwrap(), 104);
         c.batch_execute(&format!("DROP TABLE {t}")).await.unwrap();
     });
 }

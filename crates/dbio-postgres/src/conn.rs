@@ -73,6 +73,14 @@ pub(crate) struct Core<S> {
     pub(crate) sql_scratch: String,
     pub(crate) batch_buf: Vec<u8>,
     pub(crate) batch_slots: Vec<u32>,
+    /// Where each queued statement's messages end in `batch_buf`.
+    pub(crate) batch_ends: Vec<usize>,
+    /// How much of `batch_buf` a batch that is being read has sent.
+    pub(crate) batch_sent: usize,
+    /// How many of its statements are sent.
+    pub(crate) batch_sent_n: usize,
+    /// Whether each statement of the batch has its own Sync: a pipeline.
+    pub(crate) batch_sync_each: bool,
     /// The last ReadyForQuery status: `I`dle, in a `T`ransaction, or in a
     /// failed transaction (`E`).
     pub(crate) status: u8,
@@ -188,6 +196,10 @@ impl<S: Connect> Core<S> {
             sql_scratch: String::new(),
             batch_buf: Vec::new(),
             batch_slots: Vec::new(),
+            batch_ends: Vec::new(),
+            batch_sent: 0,
+            batch_sent_n: 0,
+            batch_sync_each: false,
             status: b'I',
             broken: false,
             tx_depth: 0,
