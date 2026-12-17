@@ -23,7 +23,7 @@ impl<S: Connect> Core<S> {
             None => self.describe(sql, false).await?,
         };
         let mark = self.batch_buf.len();
-        if let Err(e) = Self::write_bind(&mut self.batch_buf, &mut self.formats, self.cache.info(slot), params) {
+        if let Err(e) = Self::write_bind(&mut self.batch_buf, &mut self.formats, self.cache.info(slot)?, params) {
             self.batch_buf.truncate(mark);
             return Err(e);
         }
@@ -81,12 +81,14 @@ impl<S: Connect> RawBatch<'_, S> {
         if self.next >= self.conn.batch_slots.len() {
             return Err(Error::Config("no more results in the batch"));
         }
-        let slot = self.conn.batch_slots[self.next];
+        let Some(&slot) = self.conn.batch_slots.get(self.next) else {
+            return Err(Error::Config("no more results in the batch"));
+        };
         self.next += 1;
         if let Some(e) = &self.failed {
             return Err(Error::Db(e.clone()));
         }
-        if !self.conn.cache.info(slot).named() {
+        if !self.conn.cache.info(slot)?.named() {
             let (tag, s, e) = self.conn.recv().await?;
             match tag {
                 b'1' => {}
@@ -123,8 +125,8 @@ impl<S: Connect> RawBatch<'_, S> {
                         continue;
                     }
                     let conn = &mut *self.conn;
-                    let info = conn.cache.info(slot);
-                    let body = &conn.io.buf()[s..e];
+                    let info = conn.cache.info(slot)?;
+                    let body = conn.io.body(s, e);
                     if let Err(err) = split_data_row(body, info.columns.len(), &mut conn.spans) {
                         conn.broken = true;
                         return Err(err);
@@ -184,7 +186,7 @@ impl<S: Connect> RawBatch<'_, S> {
         if !self.done {
             self.done = true;
             let (s, _) = self.conn.expect(b'Z').await?;
-            self.conn.status = self.conn.body(s, s + 1)[0];
+            self.conn.status = self.conn.io.byte(s).unwrap_or(b'I');
         }
         match first {
             Some(e) => Err(e),

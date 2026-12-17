@@ -140,10 +140,13 @@ pub struct DbError {
 impl DbError {
     /// Parses an ERR packet's payload, the 0xff header included.
     pub(crate) fn parse(p: &[u8]) -> DbError {
-        let code = p.get(1..3).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let code = match p.get(1..3) {
+            Some(&[a, b]) => u16::from_le_bytes([a, b]),
+            _ => 0,
+        };
         let rest = p.get(3..).unwrap_or_default();
         let (state, msg) = match rest.split_first() {
-            Some((b'#', r)) if r.len() >= 5 => (&r[..5], &r[5..]),
+            Some((b'#', r)) if r.len() >= 5 => r.split_at(5),
             _ => (&b"HY000"[..], rest),
         };
         DbError {

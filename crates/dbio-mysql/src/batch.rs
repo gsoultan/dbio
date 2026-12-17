@@ -70,7 +70,9 @@ impl<S: Connect> RawBatch<'_, S> {
         if self.next >= self.n {
             return Err(Error::Protocol("no results left in the batch"));
         }
-        let (src, seq) = self.conn.batch_slots[self.next];
+        let Some(&(src, seq)) = self.conn.batch_slots.get(self.next) else {
+            return Err(Error::Protocol("no results left in the batch"));
+        };
         self.next += 1;
         if self.conn.is_closed() {
             return Err(Error::Closed);
@@ -150,7 +152,7 @@ impl<S: Connect> RawBatch<'_, S> {
     #[cfg_attr(not(all(feature = "kinetio", target_os = "linux")), allow(dead_code))]
     pub(crate) fn abandon(&mut self) {
         while self.next < self.n {
-            let (_, seq) = self.conn.batch_slots[self.next];
+            let Some(&(_, seq)) = self.conn.batch_slots.get(self.next) else { break };
             self.next += 1;
             self.conn.owed.push_back(Owed::Reply { seq });
         }

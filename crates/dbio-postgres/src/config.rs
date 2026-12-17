@@ -189,7 +189,9 @@ impl Config {
                     return Err(Error::Config("the number of ports does not match the hosts"));
                 }
                 for (i, h) in self.hosts.iter_mut().enumerate() {
-                    set_port(h, ports[if ports.len() == 1 { 0 } else { i }]);
+                    if let Some(&p) = ports.get(if ports.len() == 1 { 0 } else { i }) {
+                        set_port(h, p);
+                    }
                 }
             }
             "user" => self.user = value.into(),

@@ -314,9 +314,10 @@ fn write_int_text(out: &mut Vec<u8>, v: i64) {
     let mut i = buf.len();
     let neg = v < 0;
     let mut u = v.unsigned_abs();
-    loop {
+    // Twenty digits hold any u64, so `i` never runs below zero.
+    while let Some(d) = i.checked_sub(1).and_then(|j| buf.get_mut(j)) {
+        *d = b'0' + (u % 10) as u8;
         i -= 1;
-        buf[i] = b'0' + (u % 10) as u8;
         u /= 10;
         if u == 0 {
             break;
@@ -325,7 +326,7 @@ fn write_int_text(out: &mut Vec<u8>, v: i64) {
     if neg {
         out.push(b'-');
     }
-    out.extend_from_slice(&buf[i..]);
+    out.extend_from_slice(buf.get(i..).unwrap_or_default());
 }
 
 // ---- floats -------------------------------------------------------------
@@ -464,10 +465,13 @@ fn numeric_text(raw: &[u8], out: &mut impl Extend<u8>) -> Option<()> {
         if i < 0 || i >= ndigits as i32 {
             0
         } else {
-            u16::from_be_bytes([digits[i as usize * 2], digits[i as usize * 2 + 1]])
+            match digits.get(i as usize * 2..i as usize * 2 + 2) {
+                Some(&[a, b]) => u16::from_be_bytes([a, b]),
+                _ => 0,
+            }
         }
     };
-    if digits.chunks_exact(2).any(|d| u16::from_be_bytes([d[0], d[1]]) > 9999) {
+    if digits.chunks_exact(2).any(|d| matches!(*d, [a, b] if u16::from_be_bytes([a, b]) > 9999)) {
         return None;
     }
     if sign == NUMERIC_NEG {
@@ -495,7 +499,7 @@ fn numeric_text(raw: &[u8], out: &mut impl Extend<u8>) -> Option<()> {
                 } else {
                     3
                 };
-                out.extend(s[skip..].iter().copied());
+                out.extend(s.iter().skip(skip).copied());
             } else {
                 out.extend(s);
             }
@@ -514,7 +518,7 @@ fn numeric_text(raw: &[u8], out: &mut impl Extend<u8>) -> Option<()> {
                 b'0' + (d % 10) as u8,
             ];
             let take = left.min(4) as usize;
-            out.extend(s[..take].iter().copied());
+            out.extend(s.iter().take(take).copied());
             left -= take as i32;
             i += 1;
         }
@@ -532,11 +536,12 @@ struct StackBuf<const N: usize> {
 impl<const N: usize> Extend<u8> for StackBuf<N> {
     fn extend<I: IntoIterator<Item = u8>>(&mut self, iter: I) {
         for b in iter {
-            if self.len < N {
-                self.buf[self.len] = b;
-                self.len += 1;
-            } else {
-                self.overflow = true;
+            match self.buf.get_mut(self.len) {
+                Some(slot) => {
+                    *slot = b;
+                    self.len += 1;
+                }
+                None => self.overflow = true,
             }
         }
     }
@@ -548,7 +553,7 @@ fn numeric_to_f64(raw: &[u8]) -> Option<f64> {
     let mut s = StackBuf::<128> { buf: [0; 128], len: 0, overflow: false };
     numeric_text(raw, &mut s)?;
     if !s.overflow {
-        return parse_float_text(std::str::from_utf8(&s.buf[..s.len]).ok()?);
+        return parse_float_text(std::str::from_utf8(s.buf.get(..s.len)?).ok()?);
     }
     let mut v = Vec::new();
     numeric_text(raw, &mut v)?;
@@ -572,7 +577,7 @@ impl FromSql<'_> for Numeric {
             (Format::Binary, oid::NUMERIC) => {
                 let mut v = Vec::with_capacity(raw.len() * 2 + 4);
                 numeric_text(raw, &mut v).ok_or_else(|| bad::<Numeric>(ty, "malformed numeric"))?;
-                Ok(Numeric(String::from_utf8(v).expect("numeric text is ASCII")))
+                Ok(Numeric(String::from_utf8(v).map_err(|_| bad::<Numeric>(ty, "malformed numeric"))?))
             }
             (Format::Binary, oid::INT2 | oid::INT4 | oid::INT8) => {
                 Ok(Numeric(i64::from_sql(ty, format, raw)?.to_string()))
@@ -764,7 +769,9 @@ impl std::str::FromStr for Uuid {
             if n >= 32 {
                 return Err(());
             }
-            out[n / 2] |= if n % 2 == 0 { v << 4 } else { v };
+            if let Some(o) = out.get_mut(n / 2) {
+                *o |= if n % 2 == 0 { v << 4 } else { v };
+            }
             n += 1;
         }
         if n == 32 { Ok(Uuid(out)) } else { Err(()) }
@@ -979,11 +986,11 @@ impl<T: ToSql + ArrayElem> ToSql for [T] {
             match v.to_sql(elem, out)? {
                 IsNull::Yes => {
                     nulls = true;
-                    out[at..at + 4].copy_from_slice(&(-1i32).to_be_bytes());
+                    out.set_i32_at(at, -1i32);
                 }
                 IsNull::No(Format::Binary) => {
                     let len = (out.len() - at - 4) as i32;
-                    out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+                    out.set_i32_at(at, len);
                 }
                 IsNull::No(Format::Text) => {
                     return Err(bad::<&[T]>(ty, "element has no binary form for the array's type"));
@@ -991,7 +998,7 @@ impl<T: ToSql + ArrayElem> ToSql for [T] {
             }
         }
         if nulls {
-            out[flags_at..flags_at + 4].copy_from_slice(&1i32.to_be_bytes());
+            out.set_i32_at(flags_at, 1i32);
         }
         Ok(IsNull::No(Format::Binary))
     }

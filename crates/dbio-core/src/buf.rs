@@ -28,6 +28,9 @@ pub trait BufMut {
     /// to the end, those four bytes included, as the PostgreSQL protocol
     /// counts a message.
     fn patch_len(&mut self, at: usize);
+    /// Overwrites the four bytes at `at` with `n`, big-endian; does nothing
+    /// if they are not all there.
+    fn set_i32_at(&mut self, at: usize, n: i32);
 }
 
 impl BufMut for Vec<u8> {
@@ -71,9 +74,18 @@ impl BufMut for Vec<u8> {
         at
     }
     #[inline(always)]
+    fn set_i32_at(&mut self, at: usize, n: i32) {
+        if let Some(slot) = self.get_mut(at..at + 4) {
+            slot.copy_from_slice(&n.to_be_bytes());
+        }
+    }
+    #[inline(always)]
     fn patch_len(&mut self, at: usize) {
         let n = (self.len() - at) as i32;
-        self[at..at + 4].copy_from_slice(&n.to_be_bytes());
+        // `at` came from `reserve_len`, so the four bytes are there.
+        if let Some(slot) = self.get_mut(at..at + 4) {
+            slot.copy_from_slice(&n.to_be_bytes());
+        }
     }
 }
 
@@ -149,8 +161,8 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn cstr(&mut self) -> Option<&'a [u8]> {
         let end = self.buf.iter().position(|&b| b == 0)?;
-        let s = &self.buf[..end];
-        self.buf = &self.buf[end + 1..];
+        let (s, rest) = self.buf.split_at(end);
+        self.buf = rest.get(1..).unwrap_or_default();
         Some(s)
     }
 }

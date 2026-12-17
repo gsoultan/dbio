@@ -49,7 +49,8 @@ impl Scram {
         }
         let nonce = nonce.ok_or_else(|| Error::Auth("SCRAM: no nonce"))?;
         // A nonce that does not extend ours answers somebody else's exchange.
-        if !nonce.starts_with(&self.client_first_bare[5..]) || nonce.len() == self.client_first_bare.len() - 5 {
+        let ours = self.client_first_bare.get(5..).unwrap_or_default();
+        if ours.is_empty() || !nonce.starts_with(ours) || nonce.len() == ours.len() {
             return Err(Error::Auth("SCRAM: the server's nonce does not extend the client's"));
         }
         let salt = base64::decode(salt.ok_or_else(|| Error::Auth("SCRAM: no salt"))?.as_bytes())
@@ -59,18 +60,18 @@ impl Scram {
             .filter(|&i| (1..=MAX_ITERATIONS).contains(&i))
             .ok_or_else(|| Error::Auth("SCRAM: iteration count missing or out of range"))?;
 
-        let salted = pbkdf2_sha256(password, &salt, iterations);
-        let client_key = hmac(&salted, b"Client Key");
+        let salted = pbkdf2_sha256(password, &salt, iterations)?;
+        let client_key = hmac(&salted, b"Client Key")?;
         let stored_key: [u8; 32] = Sha256::digest(client_key).into();
         let without_proof = format!("c=biws,r={nonce}");
         self.auth_message = format!("{},{server_first},{without_proof}", self.client_first_bare);
-        let signature = hmac(&stored_key, self.auth_message.as_bytes());
+        let signature = hmac(&stored_key, self.auth_message.as_bytes())?;
         let mut proof = client_key;
         for (p, s) in proof.iter_mut().zip(signature) {
             *p ^= s;
         }
-        let server_key = hmac(&salted, b"Server Key");
-        self.server_signature = hmac(&server_key, self.auth_message.as_bytes());
+        let server_key = hmac(&salted, b"Server Key")?;
+        self.server_signature = hmac(&server_key, self.auth_message.as_bytes())?;
         let mut out = format!("{without_proof},p=");
         base64::encode(&proof, &mut out);
         Ok(out)
@@ -95,14 +96,19 @@ impl Scram {
     }
 }
 
-fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut m = <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
-    m.update(msg);
-    m.finalize().into_bytes().into()
+/// HMAC takes a key of any length, so this never fails in practice.
+fn hmac_key(key: &[u8]) -> Result<HmacSha256> {
+    <HmacSha256 as KeyInit>::new_from_slice(key).map_err(|_| Error::Auth("SCRAM: HMAC refused the key"))
 }
 
-fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let prf = <HmacSha256 as KeyInit>::new_from_slice(password).expect("HMAC takes any key length");
+fn hmac(key: &[u8], msg: &[u8]) -> Result<[u8; 32]> {
+    let mut m = hmac_key(key)?;
+    m.update(msg);
+    Ok(m.finalize().into_bytes().into())
+}
+
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Result<[u8; 32]> {
+    let prf = hmac_key(password)?;
     let mut m = prf.clone();
     m.update(salt);
     m.update(&1u32.to_be_bytes());
@@ -116,7 +122,7 @@ fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
             *o ^= x;
         }
     }
-    out
+    Ok(out)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -150,7 +156,7 @@ mod tests {
     #[test]
     fn pbkdf2_rfc7914_vector() {
         // RFC 7914 section 11, PBKDF2-HMAC-SHA256, c = 1, first 32 bytes.
-        let got = pbkdf2_sha256(b"passwd", b"salt", 1);
+        let got = pbkdf2_sha256(b"passwd", b"salt", 1).unwrap();
         let want = [
             0x55, 0xac, 0x04, 0x6e, 0x56, 0xe3, 0x08, 0x9f, 0xec, 0x16, 0x91, 0xc2, 0x25, 0x44, 0xb6, 0x05, 0xf9, 0x41,
             0x85, 0x21, 0x6d, 0xde, 0x04, 0x65, 0xe6, 0x8b, 0x9d, 0x57, 0xc2, 0x0d, 0xac, 0xbc,

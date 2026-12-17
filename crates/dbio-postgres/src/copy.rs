@@ -86,13 +86,18 @@ impl<S: Connect> Core<S> {
         // is the binary form of enums and of text-like extension types.
         conn.copy_types.extend(
             conn.cache
-                .info(slot)
+                .info(slot)?
                 .columns
                 .iter()
                 .map(|c| if binary_result(c.type_oid) || text_like_binary(c.type_oid) { c.type_oid } else { 0 }),
         );
-        let mut w =
-            self.copy_in_parts(&["COPY ", &sql[ts..te], " (", &sql[7..cols_end], ") FROM STDIN (FORMAT binary)"])?;
+        let mut w = self.copy_in_parts(&[
+            "COPY ",
+            piece(sql, ts, te)?,
+            " (",
+            piece(sql, 7, cols_end)?,
+            ") FROM STDIN (FORMAT binary)",
+        ])?;
         w.typed = true;
         for row in rows {
             if let Err(e) = w.write_row(&row).await {
@@ -328,4 +333,9 @@ pub fn quote_identifier(parts: &[&str]) -> String {
     let mut s = String::new();
     quote_qualified(&mut s, parts);
     s
+}
+
+/// `sql[s..e]`, the pieces of the statement this module built itself.
+fn piece(sql: &str, s: usize, e: usize) -> Result<&str> {
+    sql.get(s..e).ok_or(Error::Protocol("COPY statement pieces out of step"))
 }

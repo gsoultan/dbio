@@ -87,13 +87,16 @@ impl Cache {
     pub(crate) fn lookup(&mut self, sql: &str) -> Option<u32> {
         let &slot = self.map.get(sql)?;
         self.clock += 1;
-        self.slots[slot as usize].last_used = self.clock;
+        self.slots.get_mut(slot as usize)?.last_used = self.clock;
         Some(slot)
     }
 
     #[inline]
-    pub(crate) fn info(&self, slot: u32) -> &StmtInfo {
-        self.slots[slot as usize].info.as_ref().expect("a referenced slot holds a statement")
+    pub(crate) fn info(&self, slot: u32) -> crate::Result<&StmtInfo> {
+        self.slots
+            .get(slot as usize)
+            .and_then(|s| s.info.as_ref())
+            .ok_or(crate::Error::Protocol("statement missing from the cache"))
     }
 
     pub(crate) fn resolve(&self, s: Statement) -> Option<u32> {
@@ -102,7 +105,7 @@ impl Cache {
     }
 
     pub(crate) fn handle(&self, slot: u32) -> Statement {
-        Statement { slot, generation: self.slots[slot as usize].generation }
+        Statement { slot, generation: self.slots.get(slot as usize).map_or(0, |s| s.generation) }
     }
 
     /// A fresh server-side name, or an empty one when statements are not kept
@@ -142,7 +145,7 @@ impl Cache {
 
     /// Removes a statement, returning its server-side name.
     pub(crate) fn remove(&mut self, slot: u32) -> Option<Box<str>> {
-        let s = &mut self.slots[slot as usize];
+        let s = self.slots.get_mut(slot as usize)?;
         let info = s.info.take()?;
         s.generation += 1;
         if !s.pinned {
@@ -162,9 +165,8 @@ impl Cache {
     pub(crate) fn insert(&mut self, info: StmtInfo, pinned: bool) -> u32 {
         self.clock += 1;
         let sql = info.sql.clone();
-        let slot = match self.free.pop() {
-            Some(i) => {
-                let s = &mut self.slots[i as usize];
+        let slot = match self.free.pop().and_then(|i| Some((i, self.slots.get_mut(i as usize)?))) {
+            Some((i, s)) => {
                 s.info = Some(info);
                 s.last_used = self.clock;
                 s.pinned = pinned;
@@ -185,7 +187,7 @@ impl Cache {
     pub(crate) fn clear(&mut self) -> Vec<Box<str>> {
         let mut names = Vec::new();
         for i in 0..self.slots.len() {
-            if self.slots[i].info.is_some() {
+            if self.slots.get(i).is_some_and(|s| s.info.is_some()) {
                 if let Some(n) = self.remove(i as u32) {
                     names.push(n);
                 }

@@ -101,13 +101,15 @@ impl<'r> Row<'r> {
     #[inline]
     pub fn get<'a, T: FromSql<'a>, I: ColumnIndex>(&'a self, idx: I) -> Result<T> {
         let i = idx.index(self.columns).ok_or_else(|| Error::ColumnNotFound)?;
-        let col = &self.columns[i];
-        let span = self.spans[i];
+        let (Some(col), Some(&span)) = (self.columns.get(i), self.spans.get(i)) else {
+            return Err(Error::ColumnNotFound);
+        };
         if span.len < 0 {
             T::from_null(col.type_oid)
         } else {
             let s = span.start as usize;
-            T::from_sql(col.type_oid, col.format, &self.body[s..s + span.len as usize])
+            let raw = self.body.get(s..s + span.len as usize).ok_or(Error::Protocol("column outside its row"))?;
+            T::from_sql(col.type_oid, col.format, raw)
         }
     }
 
@@ -115,7 +117,8 @@ impl<'r> Row<'r> {
     #[inline]
     pub fn raw(&self, idx: usize) -> Option<&'r [u8]> {
         let span = *self.spans.get(idx)?;
-        (span.len >= 0).then(|| &self.body[span.start as usize..span.start as usize + span.len as usize])
+        let s = span.start as usize;
+        if span.len < 0 { None } else { self.body.get(s..s + span.len as usize) }
     }
 }
 
@@ -174,14 +177,14 @@ pub(crate) fn encode_value<T: ToSql + ?Sized>(v: &T, ty: Oid, out: &mut Vec<u8>)
     match v.to_sql(ty, out)? {
         IsNull::Yes => {
             out.truncate(at + 4);
-            out[at..at + 4].copy_from_slice(&(-1i32).to_be_bytes());
+            out.set_i32_at(at, -1i32);
             Ok(Format::Binary)
         }
         IsNull::No(f) => {
             let len = out.len() - at - 4;
             let len = i32::try_from(len)
                 .map_err(|_| Error::conversion(ty, std::any::type_name::<T>(), "value larger than 2 GiB"))?;
-            out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+            out.set_i32_at(at, len);
             Ok(f)
         }
     }
@@ -223,7 +226,11 @@ macro_rules! params_tuple {
             }
             #[inline(always)]
             fn encode(&self, types: &[Oid], out: &mut Vec<u8>, formats: &mut Vec<Format>) -> Result<()> {
-                $(formats.push(encode_value(&self.$i, types[$i], out)?);)+
+                $(formats.push(encode_value(
+                    &self.$i,
+                    types.get($i).copied().ok_or(Error::ParamCount { expected: types.len(), got: $n })?,
+                    out,
+                )?);)+
                 Ok(())
             }
             fn type_oids(&self, out: &mut Vec<Oid>) {

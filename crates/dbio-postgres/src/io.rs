@@ -74,10 +74,8 @@ impl<S: Transport> Io<S> {
     pub(crate) async fn read_msg(&mut self) -> Result<(u8, usize, usize)> {
         loop {
             let avail = self.rend - self.rpos;
-            if avail >= 5 {
-                let h = &self.rbuf[self.rpos..self.rpos + 5];
-                let tag = h[0];
-                let len = i32::from_be_bytes([h[1], h[2], h[3], h[4]]);
+            if let Some(&[tag, a, b, c, d]) = self.rbuf.get(self.rpos..self.rpos + 5).filter(|_| avail >= 5) {
+                let len = i32::from_be_bytes([a, b, c, d]);
                 if len < 4 || len as usize > self.max_message {
                     return Err(Error::Protocol("message length out of range"));
                 }
@@ -94,9 +92,17 @@ impl<S: Transport> Io<S> {
         }
     }
 
+    /// The bytes `s..e` of the read buffer, as [`Io::read_msg`] gave them;
+    /// empty if the range is not there, so a stale range reads as nothing.
     #[inline]
-    pub(crate) fn buf(&self) -> &[u8] {
-        &self.rbuf
+    pub(crate) fn body(&self, s: usize, e: usize) -> &[u8] {
+        self.rbuf.get(s..e).unwrap_or_default()
+    }
+
+    /// The byte at `s`, or `None` past the end.
+    #[inline]
+    pub(crate) fn byte(&self, s: usize) -> Option<u8> {
+        self.rbuf.get(s).copied()
     }
 
     /// Reads until at least `need` bytes are buffered from `rpos`.
@@ -120,7 +126,7 @@ impl<S: Transport> Io<S> {
         }
         self.interrupted = true;
         while self.rend - self.rpos < need {
-            match transport::read(&mut self.stream, &mut self.rbuf[self.rend..]).await {
+            match transport::read(&mut self.stream, self.rbuf.get_mut(self.rend..).unwrap_or_default()).await {
                 Ok(0) => return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into())),
                 Ok(n) => self.rend += n,
                 Err(e) => return Err(Error::Io(e)),

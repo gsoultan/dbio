@@ -187,6 +187,9 @@ impl<M: LocalManage> LocalPooled<M> {
     /// Takes the connection out of the pool for good, freeing its slot.
     pub fn detach(mut self) -> M::Conn {
         self.pool.release_slot();
+        // The connection is taken only by `detach` and `Drop`, which consume or
+        // end the guard, so it is always present here.
+        #[allow(clippy::expect_used)]
         self.conn.take().expect("present until dropped")
     }
 }
@@ -194,12 +197,18 @@ impl<M: LocalManage> LocalPooled<M> {
 impl<M: LocalManage> Deref for LocalPooled<M> {
     type Target = M::Conn;
     fn deref(&self) -> &M::Conn {
+        // The connection is taken only by `detach` and `Drop`, which consume or
+        // end the guard, so it is always present here.
+        #[allow(clippy::expect_used)]
         self.conn.as_ref().expect("present until dropped")
     }
 }
 
 impl<M: LocalManage> DerefMut for LocalPooled<M> {
     fn deref_mut(&mut self) -> &mut M::Conn {
+        // The connection is taken only by `detach` and `Drop`, which consume or
+        // end the guard, so it is always present here.
+        #[allow(clippy::expect_used)]
         self.conn.as_mut().expect("present until dropped")
     }
 }
