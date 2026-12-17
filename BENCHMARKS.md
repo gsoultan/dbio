@@ -131,3 +131,57 @@ the write, `COMMIT`); its wall time is mostly the server's.
     # caduceus, from its repository
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
+
+## SQL Server
+
+The workloads of caduceus's `benchmarks/mssql_test.go`, on its fixture: a
+table of `(id int PRIMARY KEY, name nvarchar(64), created datetime2(6),
+amount float)`, 1000 rows (10 for Rows10).
+
+| workload | what |
+| :--- | :--- |
+| QueryRow | one row by primary key, every column decoded, `name` into a `String` as Go's `Scan` does |
+| Rows10 | `WHERE id > @p1` over 10 rows: prepared, `sp_execute` |
+| Rows1000RPC | `WHERE id > @p1` over 1000 rows: prepared, `sp_execute` |
+| Rows1000Batch | the same 1000 rows with no parameter: a SQL batch |
+| Exec | `UPDATE … SET amount = @p1 WHERE id = @p2` |
+| Transaction | `BEGIN TRANSACTION`, a read, a write, `COMMIT` |
+
+SQL Server 2022 (16.0.4335.5, the `mcr.microsoft.com/mssql/server:2022-latest`
+image) on the same 4-core Linux machine, over 127.0.0.1 with the login
+encrypted and the rest in the clear (`encrypt=false` for both). caduceus
+v0.3's native `mssql.Conn` on Go 1.27.5; dbio-mssql from this repository,
+blocking and on kinetio (`KINETIO_SPIN_US=0`). The two ran alternately, three
+rounds of three seconds a workload; each cell is the median. The row
+workloads read `name` as `&str`: TDS sends it as UTF-16, and dbio converts it
+into a buffer the connection reuses.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 162.9 µs | **147.0 µs** | 152.0 µs | 38.6 µs | **16.3 µs** (−58%) | 17.6 µs | 2 / **1** (the caller's `String`) |
+| Rows10 | 148.5 µs | 149.0 µs | 149.2 µs | 35.4 µs | **17.2 µs** (−51%) | 18.4 µs | 11 / **0** |
+| Rows1000Batch | 517.4 µs | **395.7 µs** | 408.4 µs | 155.5 µs | **117.1 µs** (−25%) | 117.8 µs | 1001 / **0** |
+| Rows1000RPC | 714.4 µs | **387.0 µs** | 398.5 µs | 183.9 µs | **117.2 µs** (−36%) | 119.6 µs | 1001 / **0** |
+| Exec | 380.1 µs | 382.4 µs | **330.9 µs** | 41.7 µs | 18.0 µs | **17.5 µs** (−58%) | 2 / **0** |
+| Transaction | 1035.2 µs | 859.3 µs | **785.2 µs** | 170.2 µs | 66.7 µs | **65.2 µs** (−62%) | 6 / **0** |
+
+SQL Server's own time is most of every round trip here, and it moved by
+±15% from round to round for both drivers; the client's CPU did not. For
+reference, microsoft/go-mssqldb in the same runs took 270 µs wall and 108 µs
+CPU for Rows10, 1.04 ms and 1.08 ms for Rows1000RPC (prepared), and 1.10 ms
+and 345 µs for Transaction, with 161 to 7837 allocations an operation.
+
+A transaction is four round trips for both drivers: SQL Server takes one
+request at a time and an RPC cannot carry `BEGIN TRANSACTION`, so it goes
+alone before a first statement that has parameters, then the read, the
+write and `COMMIT`.
+
+### Running it
+
+    # dbio
+    MSSQL_URL='sqlserver://sa:pass@127.0.0.1:1433?database=db&TrustServerCertificate=true' \
+        cargo run --release -p dbio-bench MSSQL
+
+    # caduceus, from its repository
+    cd benchmarks && MSSQL_DSN='sqlserver://sa:pass@127.0.0.1:1433?database=db&encrypt=false&TrustServerCertificate=true' \
+        go test -run x -bench 'MSSQL(QueryRow|Rows|Exec|Transaction)/caduceus$' -benchtime 3s .

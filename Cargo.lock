@@ -150,6 +150,7 @@ name = "dbio"
 version = "0.1.0"
 dependencies = [
  "dbio-core",
+ "dbio-mssql",
  "dbio-mysql",
  "dbio-postgres",
 ]
@@ -158,6 +159,7 @@ dependencies = [
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
+ "dbio-mssql",
  "dbio-mysql",
  "dbio-postgres",
  "kinetio",
@@ -171,6 +173,15 @@ dependencies = [
  "kinetio",
  "rustls",
  "webpki-roots",
+]
+
+[[package]]
+name = "dbio-mssql"
+version = "0.1.0"
+dependencies = [
+ "dbio-core",
+ "kinetio",
+ "rustls",
 ]
 
 [[package]]
