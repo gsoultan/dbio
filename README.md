@@ -10,11 +10,12 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-redis`](crates/dbio-redis) | Redis and Valkey |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
-More drivers follow caduceus's: SQL Server, ClickHouse, Redis, MongoDB,
-Cassandra, Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
+More drivers follow caduceus's: SQL Server, Oracle, ClickHouse, MongoDB,
+Cassandra and the rest. See [ROADMAP.md](ROADMAP.md).
 
 ```rust
 use dbio_postgres::Conn;
@@ -38,11 +39,11 @@ tx.commit()?;
 Each driver's protocol is written once, as async code generic over its
 transport. Two front ends run it, with the same methods:
 
-- **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`): std sockets,
+- **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`, `dbio_redis::Conn`): std sockets,
   each call runs to completion on the calling thread.
 - **Async on [kinetio](https://github.com/gsoultan/kinetio)** (feature
   `kinetio`; Linux, macOS and Windows): `dbio_postgres::kinetio::Conn`,
-  `dbio_mysql::kinetio::Conn`, and a per-core pool. kinetio is a
+  `dbio_mysql::kinetio::Conn`, `dbio_redis::kinetio::Conn`, and a per-core pool. kinetio is a
   thread-per-core runtime on io_uring (epoll where io_uring is not allowed),
   kqueue on macOS and I/O completion ports on Windows;
   sockets are read straight into the connection's buffers, with no copy and
@@ -160,6 +161,36 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
 
+## Redis and Valkey
+
+| | |
+| :--- | :--- |
+| **Connect** | `redis://`, `rediss://` (TLS with the `tls` feature: verified, `tls=verify_ca` or `tls=insecure`, a CA file, client certificates) and `unix://` URLs; ACL user and password, database, client name, connect and I/O timeouts. RESP3 through `HELLO 3`, with the login and `SELECT` in one write; RESP2 on request or with a server older than Redis 6 |
+| **Commands** | `cmd` runs any command: arguments as tuples, slices or `Vec`s of strings, bytes and numbers, with no dynamic dispatch (`("MGET", &keys[..])` expands the keys in place); the reply converted to what you ask for, `&str`, `&[u8]` and `Reply` borrowed from the read buffer, `String`, `Vec<T>`, `HashMap`, tuples, numbers and `Option` owned. `get`, `set`, `set_ex`, `del`, `exists`, `incr`, `expire`, `publish`, `ping` for the common ones. A value of 64 KiB or more is sent from where it lies, not copied |
+| **Replies** | every RESP3 type (maps, sets, doubles, booleans, big numbers, verbatim strings, attributes, pushes) and RESP2's, read in place: `Reply` walks arrays and maps, `pairs()` reads RESP3 maps and RESP2's flat arrays alike |
+| **Pipelines** | `pipeline()`: any number of commands in one write and one round trip, replies read in order, an error reply failing only its own command. `transaction()`: the same between `MULTI` and `EXEC`, all or none (`TxAborted` on a refused command or a changed `WATCH`ed key) |
+| **Pub/sub** | `subscriber()`: `SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE` and their opposites, messages read in place, `recv_timeout` that leaves the connection as it was; dropped, it unsubscribes (RESP3) |
+| **More** | `check_conn` (no round trip), a pool (`Pool`, and one per core on kinetio) that settles replies or a subscriber dropped half-way before lending a connection again |
+
+### Performance
+
+On the workloads of caduceus's `benchmarks/redis_test.go`, one connection,
+one caller, RESP3, Redis 8.12 on the same 4-core machine. Medians of three
+rounds, run alternately with caduceus; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Get | 74.9 µs | **68.0 µs** | 71.4 µs | 31.4 µs | **14.2 µs** (−55%) | 15.5 µs | 1 / **0** |
+| Set | 82.2 µs | **68.1 µs** | 74.1 µs | 34.8 µs | **14.2 µs** (−59%) | 16.1 µs | 0 / **0** |
+| Get16K | 78.3 µs | **66.2 µs** | 76.5 µs | 38.8 µs | **14.3 µs** (−63%) | 17.0 µs | 1 / **0** |
+| Get256K | 211.1 µs | **172.1 µs** | 186.1 µs | 204.6 µs | **45.2 µs** (−78%) | 61.4 µs | 1 / **0** |
+| Get1M | 684.7 µs | **533.9 µs** | 537.9 µs | 721.4 µs | **171.6 µs** (−76%) | 218.3 µs | 1 / **0** |
+| Set256K | 177.9 µs | **130.4 µs** | 132.3 µs | 76.8 µs | **45.3 µs** (−41%) | 55.7 µs | 0 / **0** |
+| Set1M | 566.4 µs | **520.7 µs** | 563.8 µs | 212.6 µs | **137.4 µs** (−35%) | 181.8 µs | 0 / **0** |
+| Pipeline100 | 145.6 µs | **125.3 µs** | 135.6 µs | 53.7 µs | **22.4 µs** (−58%) | 25.7 µs | 1 / **0** |
+| MGet100 | 119.5 µs | **88.8 µs** | 97.1 µs | 59.5 µs | **18.2 µs** (−69%) | 20.6 µs | 2 / **0** |
+| HGetAll50 | 90.0 µs | 77.2 µs | **75.5 µs** | 45.7 µs | **17.4 µs** (−62%) | 17.7 µs | 5 / **0** |
+
 ## Safety
 
 No `unsafe` code (`#![forbid(unsafe_code)]`). Every length the server sends
@@ -173,7 +204,9 @@ Library code denies `unwrap`, `expect`, `panic!`, `unreachable!` and
 unchecked indexing (`clippy::indexing_slicing`). Each driver's
 `tests/fuzz.rs` runs it against a fake server that sends corrupted logins
 and replies: bit flips, truncation, forged lengths, junk, silence. Every
-case must end in an error, never a panic, within a bound. Connecting times
+case must end in an error, never a panic, within a bound. Redis replies are
+held to RESP's own limits: 512 MiB strings, 2^24 elements, 64 levels of
+nesting, 64 KiB lines, 1 GiB a reply by default. Connecting times
 out after 10 seconds by default, and every other wait can be bounded with
 an I/O timeout.
 

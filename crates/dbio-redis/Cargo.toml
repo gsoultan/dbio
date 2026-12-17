@@ -1,0 +1,24 @@
+[package]
+name = "dbio-redis"
+description = "A Redis and Valkey client written from the protocol up: RESP3 (RESP2 for old servers), replies read in place with no allocation, pipelines, MULTI/EXEC, pub/sub and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["redis", "valkey", "resp3", "database", "client"]
+categories = ["database"]
+
+[features]
+default = []
+# TLS (rediss://) through rustls.
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows).
+kinetio = ["dbio-core/kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+
+[dev-dependencies]
+# The kinetio runtime, for the async tests.
+kinetio = { workspace = true, default-features = true }

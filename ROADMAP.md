@@ -12,7 +12,7 @@ leading Rust driver for that database.
 | 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | next |
 | 5 | MySQL binlog and CDC | |
 | 6 | SQL Server (TDS) | |
-| 7 | Redis (RESP3, client-side caching) | |
+| 7 | Redis and Valkey: RESP3 and RESP2, replies read in place, pipelines, MULTI/EXEC, pub/sub, pool, TLS, blocking and kinetio | done |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
 | 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
@@ -29,3 +29,10 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for Redis: client-side caching (`CLIENT TRACKING` and its
+invalidation pushes), Cluster (slot routing, `MOVED` and `ASK`), Sentinel,
+auto-pipelining of commands from many tasks on one connection, streams and
+keyspace notifications as a CDC source, Redis Stack's search and vector
+commands as typed calls, and `CLIENT KILL`-style cancellation of a blocking
+command.
