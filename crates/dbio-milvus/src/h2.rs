@@ -433,6 +433,10 @@ impl<S: Connect> H2<S> {
                     if self.body.len() + (e - s) > max.saturating_add(5) {
                         return Err(Error::Protocol("a response larger than the limit"));
                     }
+                    // Answers vary in length from call to call: grown with
+                    // room to spare, the body does not grow again for one a
+                    // few bytes longer.
+                    room(&mut self.body, e - s);
                     self.body.extend_from_slice(self.buf.get(s..e).unwrap_or_default());
                     if flags & END_STREAM != 0 {
                         resp.ended = true;
