@@ -131,3 +131,168 @@ the write, `COMMIT`); its wall time is mostly the server's.
     # caduceus, from its repository
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
+
+## ArangoDB
+
+ArangoDB 3.12 (the `arangodb:3.12` image, one server, authentication on)
+on the same 4-core Linux machine, over 127.0.0.1. caduceus e297ee3 on
+Go 1.27.5; dbio-arangodb from this repository, one client, blocking and on
+kinetio (`KINETIO_SPIN_US=0`). Three rounds; each cell is the median. The
+collection `bench` of the database `dbio_bench` has 1000 documents
+`{id, name, amount}`. dbio hands out values as `&str`, numbers and booleans
+read where they lie in the response; caduceus decodes with `encoding/json`.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Read | 468 µs | 218 µs | **212 µs** | 227 µs | **22.0 µs** (−90%) | 23.7 µs | 84 / **0** |
+| Replace | 630 µs | 320 µs | **281 µs** | 262 µs | **25.0 µs** (−90%) | 26.2 µs | 98 / **0** |
+| Query1 | 930 µs | 686 µs | **671 µs** | 315 µs | **39.2 µs** (−88%) | 43.1 µs | 118 / **0** |
+| Query1000 | 19.9 ms | **6.78 ms** | 8.95 ms | 6.12 ms | **560 µs** (−91%) | 595 µs | 8155 / **0** |
+| Query1000Batch100 | 22.2 ms | **10.0 ms** | 11.0 ms | 9.59 ms | **892 µs** (−91%) | 915 µs | 9134 / **0** |
+
+Read reads one document by key (caduceus into a `json.RawMessage`); Replace
+replaces one; Query1 finds one document by a bind variable; Query1000 reads
+the whole collection in one batch, and Query1000Batch100 in batches of 100,
+ten round trips; each result's `id`, `name` and `amount` are read (caduceus's
+`Cursor.Scan` into a struct). The wall time is mostly the server's; the
+driver's cost is the CPU column. caduceus goes through `net/http`; dbio
+writes the request into a buffer it keeps and reads the response where it
+lies.
+
+### Running it
+
+    # dbio: loads the collection, in a database dbio_bench that must exist
+    ARANGO_URL='arangodb://root:secret@127.0.0.1:8529/dbio_bench' KINETIO_SPIN_US=0 \
+        cargo run --release -p dbio-bench Arango
+
+    # caduceus: save the file below as arangodb/zz_arangodb_bench_test.go in
+    # its repository, then
+    cd arangodb && ARANGO_URL='arangodb://root:secret@127.0.0.1:8529/dbio_bench' \
+        go test -run x -bench ZZArango -benchtime 2s .
+
+```go
+package arangodb
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"syscall"
+	"testing"
+)
+
+func zzCPU() int64 {
+	var u syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+	return u.Utime.Nano() + u.Stime.Nano()
+}
+
+func zzRun(b *testing.B, f func(i int)) {
+	b.ReportAllocs()
+	for i := 0; i < 20; i++ {
+		f(i)
+	}
+	b.ResetTimer()
+	c0 := zzCPU()
+	for i := 0; i < b.N; i++ {
+		f(i)
+	}
+	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
+}
+
+type zzDoc struct {
+	ID     int     `json:"id"`
+	Name   string  `json:"name"`
+	Amount float64 `json:"amount"`
+}
+
+func BenchmarkZZArango(b *testing.B) {
+	ctx := b.Context()
+	c, err := Connect(ctx, os.Getenv("ARANGO_URL"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	keys := make([]string, 1000)
+	docs := make([]json.RawMessage, 1000)
+	for i := range keys {
+		keys[i] = fmt.Sprint(i)
+		docs[i] = json.RawMessage(fmt.Sprintf(`{"id":%d,"name":"customer","amount":%g}`, i, float64(i)*1.5))
+	}
+	b.Run("Read", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			var d json.RawMessage
+			if _, err := c.ReadDocument(ctx, "bench", keys[i%1000], &d); err != nil || len(d) == 0 {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Replace", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			if _, err := c.ReplaceDocument(ctx, "bench", keys[i%1000], docs[i%1000], nil); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Query1", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			cur, err := c.Query(ctx, "FOR d IN bench FILTER d._key == @k RETURN d", map[string]any{"k": keys[i%1000]})
+			if err != nil {
+				b.Fatal(err)
+			}
+			var d zzDoc
+			n := 0
+			for cur.Next() {
+				if err := cur.Scan(&d); err != nil {
+					b.Fatal(err)
+				}
+				n += len(d.Name)
+			}
+			if cur.Err() != nil || n != 8 {
+				b.Fatal(cur.Err(), n)
+			}
+			_ = cur.Close()
+		})
+	})
+	b.Run("Query1000", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			cur, err := c.Query(ctx, "FOR d IN bench RETURN d", nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var d zzDoc
+			n := 0
+			for cur.Next() {
+				if err := cur.Scan(&d); err != nil {
+					b.Fatal(err)
+				}
+				n += len(d.Name)
+			}
+			if cur.Err() != nil || n != 8000 {
+				b.Fatal(cur.Err(), n)
+			}
+			_ = cur.Close()
+		})
+	})
+	b.Run("Query1000Batch100", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			cur, err := c.QueryWith(ctx, "FOR d IN bench RETURN d", nil, &QueryOptions{BatchSize: 100})
+			if err != nil {
+				b.Fatal(err)
+			}
+			var d zzDoc
+			n := 0
+			for cur.Next() {
+				if err := cur.Scan(&d); err != nil {
+					b.Fatal(err)
+				}
+				n += len(d.Name)
+			}
+			if cur.Err() != nil || n != 8000 {
+				b.Fatal(cur.Err(), n)
+			}
+			_ = cur.Close()
+		})
+	})
+}
+```

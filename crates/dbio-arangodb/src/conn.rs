@@ -1,0 +1,964 @@
+//! The client core: ArangoDB's HTTP API, written once over any transport.
+//!
+//! A client keeps one kept-alive connection. Each response is read whole
+//! into the connection's buffer and parsed where it lies; what the client
+//! returns borrows it until the next request. A query's results come in
+//! batches by a cursor: one whose results are dropped before their end owes
+//! the server a DELETE of its cursor, sent before the client's next request.
+
+use crate::config::{Config, Tls};
+use crate::error::{DbError, Error, Result, server_text};
+use crate::http::{Head, Io, path_escape, put_usize};
+use crate::json;
+use crate::result::{
+    Batch, CollectionInfo, CollectionOptions, Document, EdgeDefinition, Meta, MetaPos, QueryOptions, WriteOptions, raw,
+    string_list, version,
+};
+use crate::row::{BindVars, Binder, Cell, FromRow, Row, split};
+use crate::value::json_string;
+use dbio_core::connect::Connect;
+use std::time::Duration;
+
+/// How long closing a cursor may wait for the server.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest error body read.
+const MAX_ERROR: usize = 64 << 10;
+
+/// A client: its connection, and the results it lends.
+pub(crate) struct Core<S> {
+    config: Config,
+    io: Option<Io<S>>,
+    /// The read buffer of a connection let go, for the next.
+    spare: Vec<u8>,
+    /// The connection is to be closed before the next request: the server
+    /// said so.
+    reopen: bool,
+    closed: bool,
+    /// The `Authorization` and `Host` headers' values.
+    auth: String,
+    host: String,
+    /// `/_db/{database}`, escaped.
+    db_path: Vec<u8>,
+    /// The request: its method, its path and query, an `If-Match`, and the
+    /// request written whole.
+    method: &'static str,
+    target: Vec<u8>,
+    if_match: Vec<u8>,
+    req: Vec<u8>,
+    /// A JSON body being written.
+    body: Vec<u8>,
+    /// The body of the last response, and what was found in it.
+    page: (usize, usize),
+    scratch: Vec<u8>,
+    /// A query's cursor: its id, whether it has more, its count, its
+    /// statistics, the results of the batch in hand and the next to read,
+    /// and the values of the result read.
+    cursor: String,
+    /// The cursor is left open on the server: it is deleted before the
+    /// next request.
+    owes: bool,
+    batch: Batch,
+    rows: Vec<(u32, u32)>,
+    next_row: usize,
+    cells: Vec<Cell>,
+    keys: Vec<(u32, u32)>,
+    cell_scratch: Vec<u8>,
+}
+
+impl<S> std::fmt::Debug for Core<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conn")
+            .field("host", &self.host)
+            .field("database", &self.config.database)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Makes room in `v` for `extra` more bytes, to a power of two, so a
+/// request a byte longer than the last does not reallocate.
+fn reserve(v: &mut Vec<u8>, extra: usize) {
+    let need = v.len().saturating_add(extra);
+    if v.capacity() < need {
+        v.reserve(need.next_power_of_two() - v.len());
+    }
+}
+
+/// Whether a value can go in a header as it is.
+fn header_safe(s: &str) -> bool {
+    !s.bytes().any(|c| c == b'\r' || c == b'\n' || c == 0)
+}
+
+/// Refuses a name or key that is empty or holds a slash, which would
+/// change the request's path.
+fn check_name(s: &str) -> Result<()> {
+    if s.is_empty() || s.contains('/') {
+        return Err(Error::Usage("a collection, database or graph name, or a key, is empty or holds a /"));
+    }
+    Ok(())
+}
+
+/// Appends a path segment, escaped; `.` and `..` are escaped too.
+fn seg(out: &mut Vec<u8>, s: &str) {
+    if s == "." || s == ".." {
+        for _ in 0..s.len() {
+            out.extend_from_slice(b"%2E");
+        }
+    } else {
+        path_escape(out, s.as_bytes());
+    }
+}
+
+/// The server's error, from a status other than 2xx and its body.
+pub(crate) fn refused(status: u16, b: &[u8]) -> Error {
+    let mut e = DbError { status, ..DbError::default() };
+    let start = json::ws(b, 0);
+    let parsed = b.get(start) == Some(&b'{')
+        && json::object(b, start, |k, s, end| {
+            match k {
+                b"errorNum" => {
+                    e.num = b.get(s..end).and_then(json::int).and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
+                }
+                b"errorMessage" if b.get(s) == Some(&b'"') => json::set_str(b, s, end, &mut e.message)?,
+                _ => {}
+            }
+            Ok(())
+        })
+        .is_ok();
+    e.message = if parsed && (e.num != 0 || !e.message.is_empty()) {
+        server_text::<4000>(e.message.as_bytes())
+    } else {
+        server_text::<4000>(b)
+    };
+    Error::Db(Box::new(e))
+}
+
+impl<S: Connect> Core<S> {
+    /// A client for `config`: connects and asks the server its version,
+    /// which checks the login.
+    pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
+        let mut c = Core::new(config)?;
+        c.version().await?;
+        Ok(c)
+    }
+
+    fn new(config: &Config) -> Result<Self> {
+        let c = config;
+        if [&c.user, &c.password, &c.host].iter().any(|s| !header_safe(s)) {
+            return Err(Error::Config("a line break in a setting"));
+        }
+        let mut auth = String::new();
+        if !c.user.is_empty() || !c.password.is_empty() {
+            auth.push_str("Basic ");
+            dbio_core::base64::encode(format!("{}:{}", c.user, c.password).as_bytes(), &mut auth);
+        }
+        let host =
+            if c.host.contains(':') { format!("[{}]:{}", c.host, c.port) } else { format!("{}:{}", c.host, c.port) };
+        let mut core = Core {
+            config: config.clone(),
+            io: None,
+            spare: Vec::new(),
+            reopen: false,
+            closed: false,
+            auth,
+            host,
+            db_path: Vec::new(),
+            method: "GET",
+            target: Vec::with_capacity(256),
+            if_match: Vec::new(),
+            req: Vec::with_capacity(1024),
+            body: Vec::with_capacity(1024),
+            page: (0, 0),
+            scratch: Vec::new(),
+            cursor: String::new(),
+            owes: false,
+            batch: Batch::default(),
+            rows: Vec::new(),
+            next_row: 0,
+            cells: Vec::new(),
+            keys: Vec::new(),
+            cell_scratch: Vec::new(),
+        };
+        core.set_database(&config.database.clone());
+        Ok(core)
+    }
+
+    fn set_database(&mut self, name: &str) {
+        let name = if name.is_empty() { "_system" } else { name };
+        self.config.database = name.into();
+        self.db_path.clear();
+        self.db_path.extend_from_slice(b"/_db/");
+        seg(&mut self.db_path, name);
+    }
+
+    // ---- the connection ---------------------------------------------------------
+
+    async fn open(&mut self) -> Result<()> {
+        let c = &self.config;
+        let mut stream = S::connect_tcp(&c.host, c.port, c.connect_timeout).await?;
+        stream.set_timeout(c.connect_timeout)?;
+        if c.tls != Tls::Off {
+            stream = start_tls(c, &c.host, stream).await?;
+        }
+        stream.set_timeout(Some(c.read_timeout))?;
+        self.io = Some(Io::new(stream, std::mem::take(&mut self.spare)));
+        self.reopen = false;
+        Ok(())
+    }
+
+    /// Closes the connection; the next request opens another.
+    fn drop_io(&mut self) {
+        if let Some(io) = self.io.take() {
+            self.spare = io.close();
+        }
+    }
+
+    fn check(&mut self) -> Result<()> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if self.reopen || self.io.as_ref().is_some_and(|io| io.interrupted) {
+            // The server asked for it, or a response was left part-read.
+            self.drop_io();
+        }
+        Ok(())
+    }
+
+    // ---- requests ---------------------------------------------------------------
+
+    /// Starts a request under the database: its method, and its path from
+    /// the next calls.
+    fn begin(&mut self, method: &'static str) -> &mut Vec<u8> {
+        self.method = method;
+        self.if_match.clear();
+        self.target.clear();
+        self.target.extend_from_slice(&self.db_path);
+        &mut self.target
+    }
+
+    fn write_request(&mut self, body: Option<&[u8]>) {
+        let r = &mut self.req;
+        r.clear();
+        let len = body.map_or(0, <[u8]>::len);
+        reserve(r, len + self.auth.len() + self.target.len() + self.if_match.len() + 256);
+        r.extend_from_slice(self.method.as_bytes());
+        r.push(b' ');
+        r.extend_from_slice(&self.target);
+        r.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        r.extend_from_slice(self.host.as_bytes());
+        r.extend_from_slice(b"\r\nAccept: application/json\r\n");
+        if !self.auth.is_empty() {
+            r.extend_from_slice(b"Authorization: ");
+            r.extend_from_slice(self.auth.as_bytes());
+            r.extend_from_slice(b"\r\n");
+        }
+        if !self.if_match.is_empty() {
+            r.extend_from_slice(b"If-Match: \"");
+            r.extend_from_slice(&self.if_match);
+            r.extend_from_slice(b"\"\r\n");
+        }
+        match body {
+            Some(body) => {
+                r.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
+                put_usize(r, body.len());
+                r.extend_from_slice(b"\r\n\r\n");
+                r.extend_from_slice(body);
+            }
+            None if matches!(self.method, "POST" | "PUT" | "PATCH") => {
+                r.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+            }
+            None => r.extend_from_slice(b"\r\n"),
+        }
+    }
+
+    /// Sends the request begun, with `body`, and reads its response's head.
+    /// A kept-alive connection the server closed while idle is opened again
+    /// and the request sent once more.
+    async fn send(&mut self, body: Option<&[u8]>) -> Result<Head> {
+        let mut stale_retry = true;
+        self.write_request(body);
+        loop {
+            self.check()?;
+            let fresh = self.io.is_none();
+            if fresh {
+                self.open().await?;
+            }
+            let Core { io, req, method, .. } = self;
+            let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            io.reset();
+            let served = io.served;
+            let no_body = *method == "HEAD";
+            let r = async {
+                io.flush(req).await?;
+                io.read_head(no_body, |_, _| {}).await
+            }
+            .await;
+            match r {
+                Ok(h) => {
+                    self.reopen = h.close;
+                    return Ok(h);
+                }
+                Err(e) => {
+                    let stale = !fresh && served > 0 && io.got == 0 && matches!(e, Error::Io(_));
+                    self.drop_io();
+                    if stale && stale_retry {
+                        stale_retry = false;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    async fn rest(&mut self, max: usize) -> Result<(usize, usize)> {
+        let io = self.io.as_mut().ok_or(Error::Closed)?;
+        match io.rest(max).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.drop_io();
+                Err(e)
+            }
+        }
+    }
+
+    fn slice(&self, r: (usize, usize)) -> &[u8] {
+        self.io.as_ref().map(|io| io.slice(r)).unwrap_or_default()
+    }
+
+    /// Sends the request begun and reads its whole response; returns its
+    /// status, its body kept as the page results are read from.
+    async fn exchange(&mut self, body: Option<&[u8]>) -> Result<u16> {
+        let head = self.send(body).await?;
+        let max = if (200..300).contains(&head.status) { self.config.max_response } else { MAX_ERROR };
+        self.page = self.rest(max).await?;
+        Ok(head.status)
+    }
+
+    /// Sends the request begun, with `self.body` if `with_body`, and reads
+    /// its whole response, which must be a success.
+    async fn call(&mut self, with_body: bool) -> Result<&[u8]> {
+        let body = std::mem::take(&mut self.body);
+        let r = self.exchange(with_body.then_some(&body[..])).await;
+        self.body = body;
+        let status = r?;
+        let b = self.slice(self.page);
+        if (200..300).contains(&status) { Ok(b) } else { Err(refused(status, b)) }
+    }
+
+    /// Before a request: deletes a cursor left open.
+    pub(crate) async fn settle(&mut self) {
+        if !std::mem::replace(&mut self.owes, false) || self.closed || self.cursor.is_empty() {
+            return;
+        }
+        self.begin("DELETE");
+        self.target.extend_from_slice(b"/_api/cursor/");
+        path_escape(&mut self.target, self.cursor.as_bytes());
+        self.cursor.clear();
+        let read_timeout = self.config.read_timeout;
+        let short = read_timeout.min(CLOSE_TIMEOUT);
+        self.config.read_timeout = short;
+        let ok = match self.io.as_mut() {
+            Some(io) => io.stream.set_timeout(Some(short)).is_ok(),
+            None => true,
+        };
+        let r = if ok { self.call(false).await.map(drop) } else { Err(Error::Closed) };
+        self.config.read_timeout = read_timeout;
+        let restored = match self.io.as_mut() {
+            Some(io) => io.stream.set_timeout(Some(read_timeout)).is_ok(),
+            None => true,
+        };
+        if r.as_ref().is_err_and(Error::is_fatal) || !restored {
+            self.drop_io();
+        }
+    }
+
+    async fn ready(&mut self) -> Result<()> {
+        self.settle().await;
+        self.check()
+    }
+
+    // ---- the server -------------------------------------------------------------
+
+    pub(crate) async fn version(&mut self) -> Result<String> {
+        self.ready().await?;
+        self.begin("GET").extend_from_slice(b"/_api/version");
+        version(self.call(false).await?)
+    }
+
+    pub(crate) async fn ping(&mut self) -> Result<()> {
+        self.ready().await?;
+        self.begin("GET").extend_from_slice(b"/_api/version");
+        self.call(false).await.map(drop)
+    }
+
+    pub(crate) async fn request(&mut self, method: &str, path: &str, body: &str) -> Result<&str> {
+        let method = match method {
+            "GET" => "GET",
+            "HEAD" => "HEAD",
+            "POST" => "POST",
+            "PUT" => "PUT",
+            "PATCH" => "PATCH",
+            "DELETE" => "DELETE",
+            _ => return Err(Error::Usage("an unknown HTTP method")),
+        };
+        if !path.starts_with('/') || path.bytes().any(|c| c <= b' ' || c == 0x7f) {
+            return Err(Error::Usage("a path starts with / and has no spaces or control characters"));
+        }
+        self.ready().await?;
+        self.begin(method).extend_from_slice(path.as_bytes());
+        let status = self.exchange((!body.is_empty()).then_some(body.as_bytes())).await?;
+        let b = self.slice(self.page);
+        if !(200..300).contains(&status) {
+            return Err(refused(status, b));
+        }
+        std::str::from_utf8(b).map_err(|_| Error::Protocol("a response that is not UTF-8"))
+    }
+
+    pub(crate) fn database(&self) -> &str {
+        &self.config.database
+    }
+
+    pub(crate) async fn use_database(&mut self, name: &str) -> Result<()> {
+        check_name(name)?;
+        self.settle().await;
+        self.set_database(name);
+        Ok(())
+    }
+
+    // ---- queries ----------------------------------------------------------------
+
+    async fn query_start<B: BindVars + ?Sized>(&mut self, aql: &str, bind: &B, opts: &QueryOptions) -> Result<()> {
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        reserve(b, aql.len() + aql.len() / 8 + 128);
+        b.extend_from_slice(b"{\"query\":");
+        json_string(b, aql);
+        if bind.count() > 0 {
+            b.extend_from_slice(b",\"bindVars\":{");
+            bind.encode(&mut Binder { out: b, n: 0 })?;
+            b.push(b'}');
+        }
+        let batch = if opts.batch_size > 0 { opts.batch_size } else { self.config.batch_size };
+        if batch > 0 {
+            b.extend_from_slice(b",\"batchSize\":");
+            put_usize(b, batch as usize);
+        }
+        if opts.count {
+            b.extend_from_slice(b",\"count\":true");
+        }
+        if !opts.ttl.is_zero() {
+            b.extend_from_slice(b",\"ttl\":");
+            put_secs(b, opts.ttl);
+        }
+        if opts.memory_limit > 0 {
+            b.extend_from_slice(b",\"memoryLimit\":");
+            put_usize(b, usize::try_from(opts.memory_limit).unwrap_or(usize::MAX));
+        }
+        if opts.full_count || opts.stream || !opts.max_runtime.is_zero() {
+            b.extend_from_slice(b",\"options\":{");
+            let mut first = true;
+            let mut sep = |b: &mut Vec<u8>| {
+                if !std::mem::replace(&mut first, false) {
+                    b.push(b',');
+                }
+            };
+            if opts.full_count {
+                sep(b);
+                b.extend_from_slice(b"\"fullCount\":true");
+            }
+            if opts.stream {
+                sep(b);
+                b.extend_from_slice(b"\"stream\":true");
+            }
+            if !opts.max_runtime.is_zero() {
+                sep(b);
+                b.extend_from_slice(b"\"maxRuntime\":");
+                put_secs(b, opts.max_runtime);
+            }
+            b.push(b'}');
+        }
+        b.push(b'}');
+        self.begin("POST").extend_from_slice(b"/_api/cursor");
+        self.batch_page(true).await
+    }
+
+    /// Sends the request begun and reads its answer as a batch of results.
+    async fn batch_page(&mut self, with_body: bool) -> Result<()> {
+        self.call(with_body).await?;
+        let Core { io, page, rows, cursor, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        let count = self.batch.count;
+        let mut batch = Batch::parse(b, rows, cursor)?;
+        if batch.count.is_none() {
+            batch.count = count;
+        }
+        self.batch = batch;
+        self.next_row = 0;
+        self.owes = batch.more;
+        Ok(())
+    }
+
+    /// Reads the next result, or the end.
+    async fn row(&mut self) -> Result<Option<Row<'_>>> {
+        if self.next_row >= self.rows.len() {
+            if !self.batch.more || !self.owes {
+                return Ok(None);
+            }
+            self.owes = false;
+            self.check()?;
+            self.begin("POST");
+            self.target.extend_from_slice(b"/_api/cursor/");
+            path_escape(&mut self.target, self.cursor.as_bytes());
+            if let Err(e) = self.batch_page(false).await {
+                self.batch.more = false;
+                self.rows.clear();
+                return Err(e);
+            }
+            if self.rows.is_empty() {
+                // A batch with no results is the end, whatever it says.
+                self.settle().await;
+                self.batch.more = false;
+                return Ok(None);
+            }
+        }
+        let at = self.next_row;
+        self.next_row += 1;
+        let Core { io, page, rows, cells, keys, cell_scratch, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        let (s, e) = rows.get(at).copied().unwrap_or_default();
+        split(b, s as usize, e as usize, cells, keys, cell_scratch)?;
+        Ok(Some(Row { page: b, scratch: cell_scratch, cells, keys, whole: (s, e) }))
+    }
+
+    pub(crate) async fn query<B: BindVars + ?Sized>(
+        &mut self,
+        aql: &str,
+        bind: &B,
+        opts: &QueryOptions,
+    ) -> Result<RawCursor<'_, S>> {
+        self.batch.count = None;
+        self.query_start(aql, bind, opts).await?;
+        Ok(RawCursor { core: self, n: 0 })
+    }
+
+    pub(crate) async fn execute<B: BindVars + ?Sized>(&mut self, aql: &str, bind: &B) -> Result<()> {
+        self.query(aql, bind, &QueryOptions::default()).await?;
+        // A cursor left with results is deleted now.
+        self.settle().await;
+        Ok(())
+    }
+
+    pub(crate) async fn query_opt<R: FromRow, B: BindVars + ?Sized>(
+        &mut self,
+        aql: &str,
+        bind: &B,
+    ) -> Result<Option<R>> {
+        let mut cur = self.query(aql, bind, &QueryOptions::default()).await?;
+        let first = match cur.next().await? {
+            Some(r) => R::from_row(&r)?,
+            None => return Ok(None),
+        };
+        if cur.next().await?.is_some() {
+            return Err(Error::TooManyRows);
+        }
+        Ok(Some(first))
+    }
+
+    pub(crate) async fn query_all<R: FromRow, B: BindVars + ?Sized>(&mut self, aql: &str, bind: &B) -> Result<Vec<R>> {
+        let mut cur = self.query(aql, bind, &QueryOptions::default()).await?;
+        let mut out = Vec::new();
+        while let Some(r) = cur.next().await? {
+            out.push(R::from_row(&r)?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn for_each<B: BindVars + ?Sized, F>(&mut self, aql: &str, bind: &B, mut f: F) -> Result<u64>
+    where
+        F: FnMut(&Row<'_>) -> Result<()>,
+    {
+        let mut cur = self.query(aql, bind, &QueryOptions::default()).await?;
+        while let Some(r) = cur.next().await? {
+            f(&r)?;
+        }
+        Ok(cur.n)
+    }
+
+    // ---- documents --------------------------------------------------------------
+
+    /// Begins a request to `/_api/document/{collection}[/{key}]`.
+    fn begin_document(&mut self, method: &'static str, collection: &str, key: Option<&str>) -> Result<()> {
+        check_name(collection)?;
+        if let Some(k) = key {
+            check_name(k)?;
+        }
+        let t = self.begin(method);
+        t.extend_from_slice(b"/_api/document/");
+        seg(t, collection);
+        if let Some(k) = key {
+            t.push(b'/');
+            seg(t, k);
+        }
+        Ok(())
+    }
+
+    fn write_options(&mut self, opts: &WriteOptions<'_>) -> Result<()> {
+        let mut sep = b'?';
+        let t = &mut self.target;
+        if opts.wait_for_sync {
+            t.push(sep);
+            t.extend_from_slice(b"waitForSync=true");
+            sep = b'&';
+        }
+        if opts.return_new {
+            t.push(sep);
+            t.extend_from_slice(b"returnNew=true");
+            sep = b'&';
+        }
+        if !opts.if_match.is_empty() {
+            if !header_safe(opts.if_match) || opts.if_match.contains('"') {
+                return Err(Error::Usage("a revision with a quote or line break"));
+            }
+            self.if_match.extend_from_slice(opts.if_match.as_bytes());
+            t.push(sep);
+            t.extend_from_slice(b"ignoreRevs=false");
+        }
+        Ok(())
+    }
+
+    async fn write(&mut self, doc: Option<&str>) -> Result<Meta<'_>> {
+        if let Some(doc) = doc {
+            self.body.clear();
+            reserve(&mut self.body, doc.len());
+            self.body.extend_from_slice(doc.as_bytes());
+        }
+        self.call(doc.is_some()).await?;
+        let Core { io, page, scratch, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        let m = MetaPos::parse(b, scratch)?;
+        Ok(m.get(b, scratch))
+    }
+
+    pub(crate) async fn create_document(
+        &mut self,
+        collection: &str,
+        doc: &str,
+        opts: &WriteOptions<'_>,
+    ) -> Result<Meta<'_>> {
+        self.ready().await?;
+        self.begin_document("POST", collection, None)?;
+        self.write_options(opts)?;
+        self.write(Some(doc)).await
+    }
+
+    pub(crate) async fn replace_document(
+        &mut self,
+        collection: &str,
+        key: &str,
+        doc: &str,
+        opts: &WriteOptions<'_>,
+    ) -> Result<Meta<'_>> {
+        self.ready().await?;
+        self.begin_document("PUT", collection, Some(key))?;
+        self.write_options(opts)?;
+        self.write(Some(doc)).await
+    }
+
+    pub(crate) async fn update_document(
+        &mut self,
+        collection: &str,
+        key: &str,
+        patch: &str,
+        opts: &WriteOptions<'_>,
+    ) -> Result<Meta<'_>> {
+        self.ready().await?;
+        self.begin_document("PATCH", collection, Some(key))?;
+        self.write_options(opts)?;
+        self.write(Some(patch)).await
+    }
+
+    pub(crate) async fn remove_document(
+        &mut self,
+        collection: &str,
+        key: &str,
+        opts: &WriteOptions<'_>,
+    ) -> Result<Meta<'_>> {
+        self.ready().await?;
+        self.begin_document("DELETE", collection, Some(key))?;
+        self.write_options(opts)?;
+        self.write(None).await
+    }
+
+    pub(crate) async fn read_document(&mut self, collection: &str, key: &str) -> Result<Document<'_>> {
+        self.ready().await?;
+        self.begin_document("GET", collection, Some(key))?;
+        self.call(false).await?;
+        let Core { io, page, scratch, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        let m = MetaPos::parse(b, scratch)?;
+        let json = std::str::from_utf8(b).map_err(|_| Error::Protocol("a response that is not UTF-8"))?.trim();
+        Ok(Document { json, rev: m.get(b, scratch).rev })
+    }
+
+    // ---- collections, databases and graphs --------------------------------------
+
+    pub(crate) async fn create_collection(&mut self, name: &str, opts: &CollectionOptions) -> Result<()> {
+        check_name(name)?;
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        b.extend_from_slice(b"{\"name\":");
+        json_string(b, name);
+        b.extend_from_slice(if opts.edge { b",\"type\":3" } else { b",\"type\":2" });
+        if opts.wait_for_sync {
+            b.extend_from_slice(b",\"waitForSync\":true");
+        }
+        b.push(b'}');
+        self.begin("POST").extend_from_slice(b"/_api/collection");
+        self.call(true).await.map(drop)
+    }
+
+    pub(crate) async fn drop_collection(&mut self, name: &str) -> Result<()> {
+        check_name(name)?;
+        self.ready().await?;
+        let t = self.begin("DELETE");
+        t.extend_from_slice(b"/_api/collection/");
+        seg(t, name);
+        self.call(false).await.map(drop)
+    }
+
+    pub(crate) async fn truncate_collection(&mut self, name: &str) -> Result<()> {
+        check_name(name)?;
+        self.ready().await?;
+        let t = self.begin("PUT");
+        t.extend_from_slice(b"/_api/collection/");
+        seg(t, name);
+        t.extend_from_slice(b"/truncate");
+        self.call(false).await.map(drop)
+    }
+
+    pub(crate) async fn collections(&mut self) -> Result<Vec<CollectionInfo>> {
+        self.ready().await?;
+        self.begin("GET").extend_from_slice(b"/_api/collection?excludeSystem=true");
+        CollectionInfo::parse_list(self.call(false).await?)
+    }
+
+    /// Begins a request under `_system`.
+    fn begin_system(&mut self, method: &'static str) -> &mut Vec<u8> {
+        self.method = method;
+        self.if_match.clear();
+        self.target.clear();
+        self.target.extend_from_slice(b"/_db/_system");
+        &mut self.target
+    }
+
+    pub(crate) async fn create_database(&mut self, name: &str) -> Result<()> {
+        check_name(name)?;
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        b.extend_from_slice(b"{\"name\":");
+        json_string(b, name);
+        b.push(b'}');
+        self.begin_system("POST").extend_from_slice(b"/_api/database");
+        self.call(true).await.map(drop)
+    }
+
+    pub(crate) async fn drop_database(&mut self, name: &str) -> Result<()> {
+        check_name(name)?;
+        self.ready().await?;
+        let t = self.begin_system("DELETE");
+        t.extend_from_slice(b"/_api/database/");
+        seg(t, name);
+        self.call(false).await.map(drop)
+    }
+
+    pub(crate) async fn databases(&mut self) -> Result<Vec<String>> {
+        self.ready().await?;
+        self.begin_system("GET").extend_from_slice(b"/_api/database/user");
+        string_list(self.call(false).await?)
+    }
+
+    pub(crate) async fn create_graph(
+        &mut self,
+        name: &str,
+        edges: &[EdgeDefinition<'_>],
+        orphans: &[&str],
+    ) -> Result<()> {
+        check_name(name)?;
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        b.extend_from_slice(b"{\"name\":");
+        json_string(b, name);
+        b.extend_from_slice(b",\"edgeDefinitions\":[");
+        let list = |b: &mut Vec<u8>, l: &[&str]| {
+            b.push(b'[');
+            for (i, s) in l.iter().enumerate() {
+                if i > 0 {
+                    b.push(b',');
+                }
+                json_string(b, s);
+            }
+            b.push(b']');
+        };
+        for (i, e) in edges.iter().enumerate() {
+            if i > 0 {
+                b.push(b',');
+            }
+            b.extend_from_slice(b"{\"collection\":");
+            json_string(b, e.collection);
+            b.extend_from_slice(b",\"from\":");
+            list(b, e.from);
+            b.extend_from_slice(b",\"to\":");
+            list(b, e.to);
+            b.push(b'}');
+        }
+        b.push(b']');
+        if !orphans.is_empty() {
+            b.extend_from_slice(b",\"orphanCollections\":");
+            list(b, orphans);
+        }
+        b.push(b'}');
+        self.begin("POST").extend_from_slice(b"/_api/gharial");
+        self.call(true).await.map(drop)
+    }
+
+    pub(crate) async fn drop_graph(&mut self, name: &str, drop_collections: bool) -> Result<()> {
+        check_name(name)?;
+        self.ready().await?;
+        let t = self.begin("DELETE");
+        t.extend_from_slice(b"/_api/gharial/");
+        seg(t, name);
+        if drop_collections {
+            t.extend_from_slice(b"?dropCollections=true");
+        }
+        self.call(false).await.map(drop)
+    }
+
+    // ---- the client -------------------------------------------------------------
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Whether a cursor is left open.
+    #[cfg_attr(not(feature = "kinetio"), allow(dead_code))]
+    pub(crate) fn owes(&self) -> bool {
+        self.owes
+    }
+
+    pub(crate) fn check_conn(&mut self) -> bool {
+        let dead = self.io.as_mut().is_some_and(|io| io.interrupted || !io.stream.idle_ok());
+        if dead {
+            self.drop_io();
+        }
+        !self.closed
+    }
+
+    pub(crate) fn close_now(&mut self) {
+        self.closed = true;
+        self.drop_io();
+    }
+
+    pub(crate) async fn close(&mut self) {
+        self.settle().await;
+        self.close_now();
+    }
+
+    /// Closes at once. A cursor left open expires on the server.
+    pub(crate) fn drop_close(&mut self) {
+        self.close_now();
+    }
+}
+
+/// Appends a duration in seconds, as ArangoDB takes them.
+fn put_secs(b: &mut Vec<u8>, d: Duration) {
+    put_usize(b, d.as_secs() as usize);
+    let ms = d.subsec_millis();
+    if ms > 0 {
+        b.push(b'.');
+        let digits = [b'0' + (ms / 100) as u8, b'0' + (ms / 10 % 10) as u8, b'0' + (ms % 10) as u8];
+        b.extend_from_slice(&digits);
+    }
+}
+
+/// A query's results, read a batch at a time.
+pub(crate) struct RawCursor<'c, S> {
+    pub(crate) core: &'c mut Core<S>,
+    pub(crate) n: u64,
+}
+
+impl<S: Connect> RawCursor<'_, S> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Row<'_>>> {
+        let r = self.core.row().await?;
+        if r.is_some() {
+            self.n += 1;
+        }
+        Ok(r)
+    }
+
+    pub(crate) fn count(&self) -> Option<u64> {
+        self.core.batch.count
+    }
+
+    pub(crate) fn has_more(&self) -> bool {
+        self.core.next_row < self.core.rows.len() || self.core.batch.more
+    }
+
+    pub(crate) fn stats(&self) -> &str {
+        raw(self.core.slice(self.core.page), self.core.batch.extra)
+    }
+
+    pub(crate) async fn finish(&mut self) -> Result<u64> {
+        while self.next().await?.is_some() {}
+        Ok(self.n)
+    }
+
+    pub(crate) async fn close(&mut self) {
+        self.core.rows.clear();
+        self.core.batch.more = false;
+        self.core.settle().await;
+    }
+}
+
+#[cfg(feature = "tls")]
+async fn start_tls<S: Connect>(config: &Config, host: &str, sock: S) -> Result<S> {
+    use dbio_core::tls::{TlsError, TlsMode, TlsOptions};
+    let mode = match config.tls {
+        Tls::Verify => TlsMode::VerifyFull,
+        _ => TlsMode::Unverified,
+    };
+    let options = TlsOptions { mode, root_cert: config.tls_ca.clone(), client_cert: None, client_key: None };
+    sock.start_tls(&options, host).await.map_err(|e| match e {
+        TlsError::Config(m) => Error::Config(m),
+        TlsError::Handshake(_) => Error::Tls("the TLS handshake failed"),
+        TlsError::Io(e) => Error::Io(e),
+    })
+}
+
+#[cfg(not(feature = "tls"))]
+async fn start_tls<S: Connect>(_: &Config, _: &str, _: S) -> Result<S> {
+    Err(Error::Config("HTTPS needs this crate's tls feature"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors() {
+        let e = refused(404, br#"{"code":404,"error":true,"errorMessage":"document not found","errorNum":1202}"#);
+        let d = e.as_db().unwrap();
+        assert_eq!((d.status, d.num, d.message.as_str()), (404, 1202, "document not found"));
+        assert!(e.is_not_found());
+        assert_eq!(e.to_string(), "arangodb: HTTP 404: document not found (error 1202)");
+        assert_eq!(refused(502, b"Bad Gateway").to_string(), "arangodb: HTTP 502: Bad Gateway");
+        assert!(check_name("a/b").is_err() && check_name("").is_err() && check_name("ok").is_ok());
+        let mut b = Vec::new();
+        put_secs(&mut b, Duration::from_millis(2050));
+        assert_eq!(b, b"2.050");
+    }
+}

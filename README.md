@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-arangodb`](crates/dbio-arangodb) | ArangoDB |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,41 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## ArangoDB
+
+```rust
+use dbio_arangodb::{Conn, WriteOptions};
+
+let mut conn = Conn::connect("arangodb://root:secret@localhost:8529/shop")?;
+conn.create_document("books", r#"{"_key":"rust","title":"The Rust Book","year":2018}"#, &WriteOptions::default())?;
+let mut books = conn.query("FOR b IN books FILTER b.year > @y RETURN b", &(("y", 2000),))?;
+while let Some(book) = books.next()? {
+    let title: &str = book.get("title")?; // points into the response: no copy
+    println!("{title}");
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `arangodb://user:pass@host:8529/database` (`http://` too; `arangodbs://` or `https://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); HTTP basic; connect and read timeouts, a bound on responses. Its own HTTP/1.1, one kept-alive connection |
+| **AQL** | `query` with bind variables (`@name`, `@@collection`) as tuples or `&[(&str, &dyn ToJson)]`, results read a batch at a time by the cursor and in place, the cursor deleted if the results are dropped; `query_with` (batch size, count, full count, streaming, max runtime, memory limit, TTL), `execute`, `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. A result that is an object is read by attribute name or place; any other is one value |
+| **Documents** | `create_document`, `read_document`, `replace_document`, `update_document`, `remove_document`, with `If-Match` revisions, `waitForSync` and `returnNew`; the key, id and revision borrowed from the response |
+| **More** | collections (of documents or edges), databases, named graphs, `use_database`, `request` for any other API, `version`, `ping`, `check_conn`, a pool |
+
+### Performance
+
+One client, one caller, ArangoDB 3.12 (one server, in Docker) on the same
+4-core machine, against caduceus's `arangodb` package. Medians of three
+rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Read | 468 µs | 218 µs | **212 µs** | 227 µs | **22.0 µs** (−90%) | 23.7 µs | 84 / **0** |
+| Replace | 630 µs | 320 µs | **281 µs** | 262 µs | **25.0 µs** (−90%) | 26.2 µs | 98 / **0** |
+| Query1 | 930 µs | 686 µs | **671 µs** | 315 µs | **39.2 µs** (−88%) | 43.1 µs | 118 / **0** |
+| Query1000 | 19.9 ms | **6.78 ms** | 8.95 ms | 6.12 ms | **560 µs** (−91%) | 595 µs | 8155 / **0** |
+| Query1000Batch100 | 22.2 ms | **10.0 ms** | 11.0 ms | 9.59 ms | **892 µs** (−91%) | 915 µs | 9134 / **0** |
 
 ## Safety
 

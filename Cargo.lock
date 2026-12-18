@@ -149,15 +149,25 @@ dependencies = [
 name = "dbio"
 version = "0.1.0"
 dependencies = [
+ "dbio-arangodb",
  "dbio-core",
  "dbio-mysql",
  "dbio-postgres",
 ]
 
 [[package]]
+name = "dbio-arangodb"
+version = "0.1.0"
+dependencies = [
+ "dbio-core",
+ "kinetio",
+]
+
+[[package]]
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
+ "dbio-arangodb",
  "dbio-mysql",
  "dbio-postgres",
  "kinetio",

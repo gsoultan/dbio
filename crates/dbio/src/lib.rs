@@ -6,8 +6,11 @@
 //! | :--- | :--- | :--- |
 //! | `postgres` (default) | [`dbio-postgres`](postgres) | PostgreSQL, and servers that speak its protocol |
 //! | `mysql` | [`dbio-mysql`](mysql) | MySQL and MariaDB |
+//! | `arangodb` | [`dbio-arangodb`](arangodb) | ArangoDB |
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "arangodb")]
+pub use dbio_arangodb as arangodb;
 pub use dbio_core as core;
 #[cfg(feature = "mysql")]
 pub use dbio_mysql as mysql;
