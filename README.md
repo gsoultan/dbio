@@ -10,11 +10,12 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-mongo`](crates/dbio-mongo) | MongoDB |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
-More drivers follow caduceus's: SQL Server, ClickHouse, Redis, MongoDB,
-Cassandra, Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
+More drivers follow caduceus's: SQL Server, ClickHouse, Redis, Cassandra,
+Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
 
 ```rust
 use dbio_postgres::Conn;
@@ -159,6 +160,43 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## MongoDB
+
+```rust
+use dbio_mongo::{Conn, doc};
+
+let mut conn = Conn::connect("mongodb://app:secret@db:27017/shop?authSource=admin")?;
+let mut items = conn.collection("shop", "items");
+items.insert_one(&doc! { "_id": 1, "name": "widget", "tags": ["a", "b"] })?;
+let mut cur = items.find(&doc! { "tags": "a" })?;
+while let Some(d) = cur.next()? {
+    let name: &str = d.get("name")?; // points into the read buffer: no copy
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `mongodb://` URLs with one or more hosts (the connection goes to the writable primary, and checks `replicaSet`), connect and socket timeouts, `appName`, `directConnection`. SCRAM-SHA-256 (with SASLprep), SCRAM-SHA-1, PLAIN and X.509, `authSource`, `authMechanism`. TLS with the `tls` feature: `tls`/`ssl`, `tlsCAFile`, `tlsCertificateKeyFile`, `tlsInsecure`. MongoDB 4.2 and newer |
+| **Commands** | OP_MSG, one write and one read each. `find`, `find_one`, cursors with `getMore` (a dropped cursor's `killCursors` rides ahead of the next request in the same write), `insert_one`, `insert_many` (document sequences, split by the server's message and batch limits), `update_one`/`update_many`/`replace_one` with upsert, `delete_one`/`delete_many`, `find_one_and_*`, `count`, `distinct`, `aggregate`, `create_index`, `drop`, and `run_command` for anything else. Write and read concern from the URL |
+| **BSON** | read in place: a `Doc` is a view of the reply's bytes, and a string, a binary or a nested document is a slice of it. Every BSON type: doubles, strings, documents, arrays, binaries, `ObjectId`, booleans, dates, null, regexes, JavaScript, `int32`, timestamps, `int64`, `Decimal128`, min and max keys. Written straight into the request by the `doc!` and `arr!` macros (built on the stack) or a `Document` impl of your own; read with `FromDoc` |
+| **More** | `ping`, `server_info`, write errors with their index and code, `is_retryable`, `is_duplicate_key`, `check_conn`, a pool |
+
+### Performance
+
+On the workloads of caduceus's `mongo/bench_live_test.go`, one connection,
+one caller, MongoDB 8.3 on the same 4-core machine. Medians of three
+rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| FindOne | 165 µs | **116 µs** | 118 µs | 77.7 µs | **20.5 µs** (−74%) | 22.1 µs | 49 / **0** |
+| Find1000 | 2.55 ms | **1.03 ms** | 1.08 ms | 1.86 ms | **313 µs** (−83%) | 338 µs | 3079 / **0** |
+| InsertMany1000 | 8.98 ms | **8.60 ms** | 8.66 ms | 1.71 ms | 198 µs | **196 µs** (−89%) | 3099 / **0** |
+
+The row workloads read strings as `&str`, borrowed from the read buffer;
+copied out into `String`s as Go does, FindOne costs 4 allocations and the
+same time.
 
 ## Safety
 

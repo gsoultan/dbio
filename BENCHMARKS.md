@@ -131,3 +131,46 @@ the write, `COMMIT`); its wall time is mostly the server's.
     # caduceus, from its repository
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
+
+## MongoDB
+
+The workloads of caduceus's `mongo/bench_live_test.go`, on its fixture: the
+collection `bench.docs` of `{_id: int32, name: string, amount: double,
+tags: [string, string]}`.
+
+| workload | what |
+| :--- | :--- |
+| FindOne | `find_one` by `_id`, every field decoded |
+| Find1000 | `find` over 1000 documents, every field of each decoded; one `find` and the `getMore`s its batches need |
+| InsertMany1000 | `insert_many` of 1000 documents, then a `delete_many` to reset, as caduceus does |
+
+MongoDB 8.3.18 (a single `mongod`) on the same 4-core Linux machine, over
+127.0.0.1 without TLS, SCRAM-SHA-256. caduceus e297ee3's `mongo` package on
+Go 1.27.5; dbio-mongo from this repository, blocking and on kinetio
+(`KINETIO_SPIN_US=0`). In turn, three rounds; each cell is the median. The
+dbio workloads read `name` and the tags as `&str`, borrowed from the read
+buffer; caduceus decodes into its `benchDoc` struct.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| FindOne | 165 µs | **116 µs** | 118 µs | 77.7 µs | **20.5 µs** (−74%) | 22.1 µs | 49 / **0** |
+| Find1000 | 2.55 ms | **1.03 ms** | 1.08 ms | 1.86 ms | **313 µs** (−83%) | 338 µs | 3079 / **0** |
+| InsertMany1000 | 8.98 ms | **8.60 ms** | 8.66 ms | 1.71 ms | 198 µs | **196 µs** (−89%) | 3099 / **0** |
+
+FindOneOwned and Find1000Owned decode into `String`s and `Vec<String>`s as
+Go's struct does: 117 µs wall and 21 µs CPU with 4 allocations for one
+document, 4 per document for the thousand. The copies cost allocations, not
+time worth measuring.
+
+InsertMany1000's wall time is the server's: it writes a thousand documents
+and their index entries. The client's share is the 0.2 ms of CPU.
+
+### Running it
+
+    # dbio
+    MONGO_URL='mongodb://user:pass@127.0.0.1:27017/?authSource=admin' \
+        KINETIO_SPIN_US=0 cargo run --release -p dbio-bench Mongo
+
+    # caduceus, from its repository
+    cd mongo && MONGO_URL='mongodb://user:pass@127.0.0.1:27017/?authSource=admin' \
+        go test -run x -bench 'Live(FindOne|Find1000|InsertMany1000)' -benchmem -benchtime 2s .

@@ -1,0 +1,29 @@
+[package]
+name = "dbio-mongo"
+description = "A MongoDB driver written from the wire protocol up: OP_MSG, BSON read in place and written straight into the request, SCRAM logins, cursors, bulk inserts, zero allocations per command once warm, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["mongodb", "mongo", "bson", "database", "driver"]
+categories = ["database"]
+
+[features]
+default = []
+# TLS through rustls, with the Mozilla root store.
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows).
+kinetio = ["dbio-core/kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+# Only cryptography crates beyond dbio itself: the SCRAM logins.
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+md-5 = "0.11"
+
+[dev-dependencies]
+# The kinetio runtime, for the async tests.
+kinetio = { workspace = true, default-features = true }

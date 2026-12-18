@@ -14,7 +14,8 @@ leading Rust driver for that database.
 | 6 | SQL Server (TDS) | |
 | 7 | Redis (RESP3, client-side caching) | |
 | 8 | ClickHouse (native protocol) | |
-| 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
+| 9 | MongoDB: OP_MSG, zero-copy BSON, SCRAM and X.509 logins, cursors, bulk inserts, pool, TLS | done |
+| 9b | Cassandra/ScyllaDB, Oracle | |
 | 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
@@ -29,3 +30,9 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for MongoDB: server discovery and monitoring across a
+replica set (today a connection finds the primary once, at connect),
+`mongodb+srv` URLs, wire compression (zstd, snappy, zlib), sessions and
+transactions, retryable writes and reads, change streams, read preferences
+other than the primary, GridFS, and client-side field-level encryption.

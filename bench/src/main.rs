@@ -5,6 +5,7 @@
 //!
 //!     DATABASE_URL=postgres://user:pass@127.0.0.1:5432/db cargo run --release -p dbio-bench [filter]
 //!     MYSQL_URL=mysql://user:pass@127.0.0.1:3306/db cargo run --release -p dbio-bench [filter]
+//!     MONGO_URL=mongodb://user:pass@127.0.0.1:27017/?authSource=admin cargo run --release -p dbio-bench [filter]
 //!
 //! Each driver runs when its variable is set, on its blocking API and then on
 //! its kinetio API (one core; KINETIO_SPIN_US sets kinetio's idle spin).
@@ -121,6 +122,7 @@ fn report(name: &str, n: i64, a0: u64, b0: u64, c0: i64, t0: Instant) {
 const ROWS_SQL: &str = "SELECT g, 'customer-' || g, now(), g * 1.5 FROM generate_series(1, $1::int4) AS g";
 
 mod kinetio_bench;
+mod mongo;
 mod mysql;
 
 fn main() {
@@ -133,6 +135,9 @@ fn main() {
     if let Ok(url) = std::env::var("MYSQL_URL") {
         mysql::run(&url, &want);
         kinetio_bench::mysql(&url, &want);
+    }
+    if let Ok(url) = std::env::var("MONGO_URL") {
+        mongo::run(&url, &want);
     }
 }
 
