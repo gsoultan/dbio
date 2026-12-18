@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-neo4j`](crates/dbio-neo4j) | Neo4j and Memgraph (Bolt) |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,42 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Neo4j and Memgraph
+
+```rust
+use dbio_neo4j::{Conn, Node};
+
+let mut conn = Conn::connect("bolt://neo4j:secret@db:7687")?;
+conn.execute("CREATE (:Person {name: $name})", &(("name", "Ada"),))?;
+let mut rows = conn.query("MATCH (p:Person) RETURN p, p.name AS name", &())?;
+while let Some(r) = rows.next()? {
+    let p: Node = r.get(0)?;
+    let name: &str = r.get("name")?; // points into the read buffer: no copy
+}
+let n: i64 = conn.execute_write(|tx| tx.query_scalar("MATCH (p:Person) RETURN count(p)", &()))?;
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `bolt://`, `neo4j://` and their `+s` and `+ssc` TLS forms; Bolt 5.0 to 5.4 and 4.4; basic, bearer and no auth, with a realm; database, routing context, connect and I/O timeouts, fetch size, user agent. TLS with the `tls` feature |
+| **Queries** | `query` (records streamed batch by batch: RUN and the first PULL in one write, the next PULL when a batch is read), `execute` (the server discards the records; returns the summary and its counters), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, `query_with` and `execute_with` for an auto-commit query's database, bookmarks, mode, timeout, metadata and impersonated user. Parameters as tuples of `(name, value)`, a slice of `(&str, &dyn ToBolt)`, `Props` or a map |
+| **Transactions** | `begin` and `begin_with` (BEGIN goes out with the first query: no round trip of its own), `commit`, `rollback`, rollback on drop; `execute_write` and `execute_read` retry transient errors with backoff for up to `max_retry_time`; bookmarks |
+| **Types** | null, booleans, integers (checked into narrower ones), floats, strings, bytes, lists, maps; nodes, relationships and paths; date, time, local time, date-time (offset and zone, UTC per Bolt 5), local date-time, duration; 2D and 3D points. Strings, lists, maps and graph values are read in place |
+| **More** | `ping` (RESET), the server's errors with their code (`is_retryable`, `is_security`), `last_bookmark`, `server_agent`, `check_conn`, a pool |
+
+### Performance
+
+One connection, one caller, Neo4j 5.26 on the same 4-core machine, against
+caduceus's `neo4j` package. Medians of three rounds; details in
+[BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryOne | 576 µs | **495 µs** | 549 µs | 135 µs | **45.0 µs** (−67%) | 51.2 µs | 52 / **0** |
+| Rows1000 | 5.45 ms | 4.92 ms | **4.75 ms** | 2.22 ms | 498 µs | **497 µs** (−78%) | 18775 / **0** |
+| Write | 757 µs | 640 µs | **560 µs** | 145 µs | **51.1 µs** (−65%) | 52.4 µs | 26 / **0** |
+| Tx | 1.42 ms | **1.27 ms** | 1.27 ms | 359 µs | **136 µs** (−62%) | 150 µs | 57 / **0** |
 
 ## Safety
 
