@@ -14,7 +14,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            counted(l.size());
         }
         unsafe { System.alloc(l) }
     }
@@ -23,9 +23,19 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            counted(n);
         }
         unsafe { System.realloc(p, l, n) }
+    }
+}
+
+/// Counts an allocation and, for the first few, prints where it came from,
+/// so a failure in CI says what allocated. Counting is off while printing.
+fn counted(size: usize) {
+    if ALLOCS.fetch_add(1, Ordering::Relaxed) < 3 {
+        ON.store(false, Ordering::Relaxed);
+        eprintln!("allocation of {size} bytes:\n{}", std::backtrace::Backtrace::force_capture());
+        ON.store(true, Ordering::Relaxed);
     }
 }
 
