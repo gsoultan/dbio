@@ -171,6 +171,12 @@ impl ServerCertVerifier for Unverified {
 
 /// The rustls configuration for `options`.
 pub fn client_config(options: &TlsOptions) -> Result<Arc<ClientConfig>> {
+    client_config_alpn(options, &[])
+}
+
+/// The rustls configuration for `options`, offering the application
+/// protocols `alpn`.
+pub fn client_config_alpn(options: &TlsOptions, alpn: &[&[u8]]) -> Result<Arc<ClientConfig>> {
     let provider = provider();
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -185,7 +191,7 @@ pub fn client_config(options: &TlsOptions) -> Result<Arc<ClientConfig>> {
         }
         _ => builder.dangerous().with_custom_certificate_verifier(Arc::new(Unverified(provider))),
     };
-    let cfg = match (&options.client_cert, &options.client_key) {
+    let mut cfg = match (&options.client_cert, &options.client_key) {
         (Some(cert), Some(key)) => {
             let chain = CertificateDer::pem_file_iter(cert)
                 .map_err(|_| Config("cannot read sslcert"))?
@@ -196,14 +202,20 @@ pub fn client_config(options: &TlsOptions) -> Result<Arc<ClientConfig>> {
         }
         _ => builder.with_no_client_auth(),
     };
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(Arc::new(cfg))
 }
 
 /// Makes the TLS handshake on `sock` for `server_name`.
-pub fn connect(options: &TlsOptions, server_name: &str, mut sock: TcpStream) -> Result<TlsStream> {
+pub fn connect(options: &TlsOptions, server_name: &str, sock: TcpStream) -> Result<TlsStream> {
+    connect_alpn(options, server_name, sock, &[])
+}
+
+/// [`connect`], offering the application protocols `alpn`.
+pub fn connect_alpn(options: &TlsOptions, server_name: &str, mut sock: TcpStream, alpn: &[&[u8]]) -> Result<TlsStream> {
     let name = ServerName::try_from(server_name.to_owned()).map_err(|_| Config("invalid server name"))?;
-    let mut conn =
-        ClientConnection::new(client_config(options)?, name).map_err(|_| Config("cannot start the handshake"))?;
+    let mut conn = ClientConnection::new(client_config_alpn(options, alpn)?, name)
+        .map_err(|_| Config("cannot start the handshake"))?;
     while conn.is_handshaking() {
         conn.complete_io(&mut sock).map_err(|e| match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
             Some(r) => TlsError::Handshake(r.to_string()),

@@ -5,6 +5,7 @@
 //!
 //!     DATABASE_URL=postgres://user:pass@127.0.0.1:5432/db cargo run --release -p dbio-bench [filter]
 //!     MYSQL_URL=mysql://user:pass@127.0.0.1:3306/db cargo run --release -p dbio-bench [filter]
+//!     QDRANT_URL=qdrant://api-key@127.0.0.1:6334 cargo run --release -p dbio-bench [filter]
 //!
 //! Each driver runs when its variable is set, on its blocking API and then on
 //! its kinetio API (one core; KINETIO_SPIN_US sets kinetio's idle spin).
@@ -122,6 +123,7 @@ const ROWS_SQL: &str = "SELECT g, 'customer-' || g, now(), g * 1.5 FROM generate
 
 mod kinetio_bench;
 mod mysql;
+mod qdrant;
 
 fn main() {
     let only = std::env::args().nth(1).unwrap_or_default();
@@ -133,6 +135,9 @@ fn main() {
     if let Ok(url) = std::env::var("MYSQL_URL") {
         mysql::run(&url, &want);
         kinetio_bench::mysql(&url, &want);
+    }
+    if let Ok(url) = std::env::var("QDRANT_URL") {
+        qdrant::run(&url, &want);
     }
 }
 

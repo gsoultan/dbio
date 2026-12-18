@@ -184,10 +184,20 @@ impl Connect for KStream {
         options: &crate::tls::TlsOptions,
         server_name: &str,
     ) -> Result<Self, crate::tls::TlsError> {
+        self.start_tls_alpn(options, server_name, &[]).await
+    }
+
+    #[cfg(feature = "tls")]
+    async fn start_tls_alpn(
+        self,
+        options: &crate::tls::TlsOptions,
+        server_name: &str,
+        alpn: &[&[u8]],
+    ) -> Result<Self, crate::tls::TlsError> {
         let Self { inner: Inner::Tcp(sock), timeout, .. } = self else {
             return Err(crate::tls::TlsError::Config("TLS needs a TCP connection"));
         };
-        let mut s = Self::new(Inner::Tls(Box::new(tls::TlsIo::new(options, server_name, sock)?)));
+        let mut s = Self::new(Inner::Tls(Box::new(tls::TlsIo::new(options, server_name, sock, alpn)?)));
         s.timeout = timeout;
         poll_fn(|cx| {
             s.timed(cx, |i, cx| match i {
@@ -298,10 +308,11 @@ mod tls {
             options: &crate::tls::TlsOptions,
             server_name: &str,
             sock: PollStream<TcpStream>,
+            alpn: &[&[u8]],
         ) -> Result<Self, crate::tls::TlsError> {
             let name = ServerName::try_from(server_name.to_owned())
                 .map_err(|_| crate::tls::TlsError::Config("invalid server name"))?;
-            let conn = ClientConnection::new(crate::tls::client_config(options)?, name)
+            let conn = ClientConnection::new(crate::tls::client_config_alpn(options, alpn)?, name)
                 .map_err(|_| crate::tls::TlsError::Config("cannot start the handshake"))?;
             Ok(Self { conn, sock })
         }

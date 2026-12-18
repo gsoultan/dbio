@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-qdrant`](crates/dbio-qdrant) | Qdrant |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,51 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Qdrant
+
+```rust
+use dbio_qdrant::{CollectionConfig, Condition, Conn, Distance, Filter, Point, Search, Value, VectorParams};
+
+let mut conn = Conn::connect("qdrant://api-key@localhost:6334")?;
+conn.create_collection(&CollectionConfig {
+    name: "books",
+    vectors: Some(VectorParams { size: 3, distance: Distance::Cosine, ..Default::default() }),
+    ..Default::default()
+})?;
+let payload = [("title", Value::from("The Rust Book")), ("year", Value::from(2018))];
+conn.upsert("books", &[Point { id: 1.into(), vector: &[0.1, 0.2, 0.3], payload: &payload, ..Default::default() }], true)?;
+let recent = [Condition::int("year", 2018)];
+let filter = Filter { must: &recent, ..Default::default() };
+let search = Search { vector: &[0.1, 0.2, 0.3], filter: Some(&filter), limit: 5, with_payload: true, ..Default::default() };
+let mut hits = conn.search("books", &search)?;
+while let Some(hit) = hits.next()? {
+    let title: &str = hit.get("title")?; // points into the response: no copy
+    println!("{} {} {title}", hit.id, hit.score);
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `qdrant://api-key@host:6334`, the gRPC port (`qdrants://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect and read timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection |
+| **Points** | `upsert` from borrowed `Point`s (dense, named and sparse vectors, payloads of JSON's kinds) or a reusable `Batch`, `get`, `delete`, `delete_where`, `set_payload`, `scroll` in pages, `count` |
+| **Search** | `search` near a vector, named or not, with a `Filter` (`must`, `should`, `must_not`: matches, ranges, ids, empty and null fields, nested filters), limit, offset, score threshold, HNSW `ef` or exact. Each hit's id, score, payload and vectors read in place |
+| **More** | collections (unnamed, named and sparse vectors), payload indexes, `health`, `invoke` for any other call, `check_conn`, a pool |
+
+### Performance
+
+One client, one caller, Qdrant 1.13 (one node, in Docker) on the same
+4-core machine, against caduceus's `qdrant` package. Medians of three
+rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Get | 412 µs | **165 µs** | 179 µs | 226 µs | **19.6 µs** (−91%) | 23.5 µs | 92 / **0** |
+| Upsert | 846 µs | **525 µs** | 527 µs | 275 µs | **29.8 µs** (−89%) | 32.0 µs | 89 / **0** |
+| Search10 | 581 µs | **300 µs** | 328 µs | 271 µs | **29.5 µs** (−89%) | 34.7 µs | 167 / **0** |
+| Search100Filter | 1.16 ms | **879 µs** | 888 µs | 514 µs | **104 µs** (−80%) | 112 µs | 842 / **0** |
+| Count | 576 µs | **273 µs** | 274 µs | 250 µs | **22.4 µs** (−91%) | 23.8 µs | 85 / **0** |
+| Batch100 | 3.47 ms | 2.89 ms | **2.81 ms** | 488 µs | **64.3 µs** (−87%) | 74.3 µs | 199 / **0** |
 
 ## Safety
 

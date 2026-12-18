@@ -1,0 +1,166 @@
+//! The public API, written once for both front ends.
+//!
+//! The macros take the keyword the methods are declared with (nothing for
+//! the blocking API, `async` for kinetio's) and the macro that finishes a
+//! call into the shared core: [`blocking!`] runs it to completion at once,
+//! [`awaiting!`] awaits it. `Conn` is the type of the module the macros are
+//! expanded in.
+
+/// Runs a core future over a blocking socket.
+macro_rules! blocking {
+    ($e:expr) => {
+        dbio_core::transport::block_on($e)
+    };
+}
+
+/// Awaits a core future.
+#[cfg(feature = "kinetio")]
+macro_rules! awaiting {
+    ($e:expr) => {
+        $e.await
+    };
+}
+
+macro_rules! conn_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Connects with a URL, `qdrant://api-key@localhost:6334` (see
+        /// [`Config`]'s `from_str`), and asks the server for its version,
+        /// which checks the API key.
+        pub $($kw)? fn connect(params: &str) -> Result<Conn> {
+            let config: Config = params.parse()?;
+            Ok(Conn { core: $aw!(Core::connect_config(&config))? })
+        }
+
+        /// Connects with a [`Config`].
+        pub $($kw)? fn connect_config(config: &Config) -> Result<Conn> {
+            Ok(Conn { core: $aw!(Core::connect_config(config))? })
+        }
+
+        /// The server's version: `HealthCheck`.
+        pub $($kw)? fn health(&mut self) -> Result<&str> {
+            $aw!(self.core.health())
+        }
+
+        /// Makes any call: `method` such as `/qdrant.Points/Recommend`,
+        /// `request` the encoded request message. Returns the encoded
+        /// response message, borrowed until the next call.
+        pub $($kw)? fn invoke(&mut self, method: &str, request: &[u8]) -> Result<&[u8]> {
+            $aw!(self.core.invoke(method, request))
+        }
+
+        /// Creates a collection.
+        pub $($kw)? fn create_collection(&mut self, config: &CollectionConfig<'_>) -> Result<()> {
+            $aw!(self.core.create_collection(config))
+        }
+
+        /// Deletes a collection. A missing one is not an error.
+        pub $($kw)? fn delete_collection(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.delete_collection(name))
+        }
+
+        /// Whether a collection exists.
+        pub $($kw)? fn collection_exists(&mut self, name: &str) -> Result<bool> {
+            $aw!(self.core.collection_exists(name))
+        }
+
+        /// The collections' names.
+        pub $($kw)? fn collections(&mut self) -> Result<Names<'_>> {
+            $aw!(self.core.collections())
+        }
+
+        /// What Qdrant says of a collection; a missing one is
+        /// [`Error::is_not_found`](crate::Error::is_not_found).
+        pub $($kw)? fn collection(&mut self, name: &str) -> Result<CollectionInfo> {
+            $aw!(self.core.collection(name))
+        }
+
+        /// Indexes a payload field, which filtering on it needs for speed
+        /// and, for full-text matching, at all. Waits for the index.
+        pub $($kw)? fn create_field_index(&mut self, collection: &str, field: &str, kind: FieldType) -> Result<()> {
+            $aw!(self.core.create_field_index(collection, field, kind))
+        }
+
+        /// Writes points, replacing those with the same ids. With `wait`,
+        /// returns once they are written and searchable; without, once they
+        /// are accepted.
+        pub $($kw)? fn upsert(&mut self, collection: &str, points: &[Point<'_>], wait: bool) -> Result<Update> {
+            $aw!(self.core.upsert(collection, points, wait))
+        }
+
+        /// [`upsert`](Self::upsert)s the points of a [`Batch`], and empties
+        /// it.
+        pub $($kw)? fn upsert_batch(&mut self, collection: &str, batch: &mut Batch, wait: bool) -> Result<Update> {
+            $aw!(self.core.upsert_batch(collection, batch, wait))
+        }
+
+        /// Reads the points with `ids`, those that exist, with their
+        /// payloads and, if `with_vectors`, their vectors.
+        pub $($kw)? fn get(&mut self, collection: &str, ids: &[PointId<'_>], with_vectors: bool) -> Result<Points<'_>> {
+            $aw!(self.core.get(collection, ids, with_vectors))
+        }
+
+        /// Deletes the points with `ids`.
+        pub $($kw)? fn delete(&mut self, collection: &str, ids: &[PointId<'_>], wait: bool) -> Result<Update> {
+            $aw!(self.core.delete(collection, ids, wait))
+        }
+
+        /// Deletes the points `filter` selects.
+        pub $($kw)? fn delete_where(&mut self, collection: &str, filter: &Filter<'_>, wait: bool) -> Result<Update> {
+            $aw!(self.core.delete_where(collection, filter, wait))
+        }
+
+        /// Merges `payload` into the payloads of the points with `ids`.
+        pub $($kw)? fn set_payload(
+            &mut self,
+            collection: &str,
+            ids: &[PointId<'_>],
+            payload: &[(&str, Value<'_>)],
+            wait: bool,
+        ) -> Result<Update> {
+            $aw!(self.core.set_payload(collection, ids, payload, wait))
+        }
+
+        /// Finds the points nearest a vector, nearest first, each with its
+        /// score.
+        pub $($kw)? fn search(&mut self, collection: &str, search: &Search<'_>) -> Result<Points<'_>> {
+            $aw!(self.core.search(collection, search))
+        }
+
+        /// Reads a page of the points `filter` selects (all, for `None`), in
+        /// id order from `offset` (the start, for `None`), with their
+        /// payloads; [`Points::next_offset`] is the next page's offset.
+        pub $($kw)? fn scroll(
+            &mut self,
+            collection: &str,
+            filter: Option<&Filter<'_>>,
+            offset: Option<PointId<'_>>,
+            limit: u32,
+            with_vectors: bool,
+        ) -> Result<Points<'_>> {
+            $aw!(self.core.scroll(collection, filter, offset, limit, with_vectors))
+        }
+
+        /// Counts the points `filter` selects (all, for `None`). Without
+        /// `exact`, the count may be an estimate.
+        pub $($kw)? fn count(&mut self, collection: &str, filter: Option<&Filter<'_>>, exact: bool) -> Result<u64> {
+            $aw!(self.core.count(collection, filter, exact))
+        }
+
+        /// Whether [`close`](Self::close) was called.
+        pub fn is_closed(&self) -> bool {
+            self.core.is_closed()
+        }
+
+        /// Checks, without a round trip, that the connection is still good,
+        /// dropping it if not (the next call opens another); false once
+        /// closed.
+        pub fn check_conn(&mut self) -> bool {
+            self.core.check_conn()
+        }
+
+        /// Closes the client.
+        pub fn close(&mut self) {
+            self.core.close_now()
+        }
+    };
+}
