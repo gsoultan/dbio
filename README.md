@@ -10,11 +10,12 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-cassandra`](crates/dbio-cassandra) | Cassandra and ScyllaDB |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
 More drivers follow caduceus's: SQL Server, ClickHouse, Redis, MongoDB,
-Cassandra, Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
+Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
 
 ```rust
 use dbio_postgres::Conn;
@@ -159,6 +160,45 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Cassandra and ScyllaDB
+
+```rust
+use dbio_cassandra::{BatchKind, Conn, List};
+
+let mut conn = Conn::connect("cassandra://app:secret@db:9042/shop")?;
+conn.execute("INSERT INTO items (id, name, tags) VALUES (?, ?, ?)", &(1, "widget", ["a", "b"]))?;
+let mut rows = conn.query("SELECT name, tags FROM items WHERE id = ?", &(1,))?;
+while let Some(r) = rows.next()? {
+    let name: &str = r.get("name")?; // points into the read buffer: no copy
+    let tags: List<&str> = r.get(1)?;
+}
+let mut b = conn.batch(BatchKind::Unlogged);
+b.add("UPDATE items SET name = ? WHERE id = ?", &("gadget", 1));
+b.send()?;
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `cassandra://` (or `scylla://`, `cql://`) URLs with one or more hosts, tried in turn; connect and I/O timeouts, consistency and serial consistency, page size. Native protocol v4, `PasswordAuthenticator` (SASL PLAIN), LZ4 frame compression (`compression=lz4`). TLS with the `tls` feature: `tls`, `tls_ca`, `tls_server_name` |
+| **Statements** | `execute`, `query` (rows streamed page by page: the next page is asked for when the last row of this one is read), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`; parameters as tuples or `&[&dyn ToCql]`. A statement with parameters is prepared once, cached by its CQL (LRU, 512 by default) and executed without its result metadata; an unprepared or changed statement is prepared again and retried once, and a schema change clears the cache. `prepare` for statements kept apart |
+| **Batch** | logged, unlogged and counter batches in one frame, of prepared statements |
+| **Lightweight transactions** | `execute` and a batch's `send` return whether an `IF` condition applied |
+| **Types** | every CQL type: integers to `varint`, `float`, `double`, `decimal`, `boolean`, `text`/`ascii`, `blob`, `uuid`/`timeuuid`, `inet`, `timestamp`, `date`, `time`, `duration`, `counter`, lists, sets, maps, tuples, user-defined types and vectors; `Option` for null and `Unset` to leave a column alone. Collections and UDTs are read in place (`List`, `Map`, `Udt`) |
+| **More** | `use_keyspace`, `ping`, server errors with their code and details (`is_timeout`, `is_retryable`), `check_conn`, a pool |
+
+### Performance
+
+One connection, one caller, Cassandra 5.0 on the same 4-core machine,
+against caduceus's `cassandra` package. Medians of three rounds; details in
+[BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 525 µs | **364 µs** | 373 µs | 161 µs | **33.7 µs** (−79%) | 38.2 µs | 50 / **0** |
+| Rows1000 | 5.49 ms | **4.49 ms** | 4.52 ms | 1.51 ms | **188 µs** (−88%) | 197 µs | 12777 / **0** |
+| Insert | 516 µs | **361 µs** | 376 µs | 168 µs | **35.2 µs** (−79%) | 40.3 µs | 41 / **0** |
+| Batch100 | 1.77 ms | **1.40 ms** | 1.42 ms | 516 µs | **66.5 µs** (−87%) | 72.0 µs | 1649 / **0** |
 
 ## Safety
 

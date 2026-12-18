@@ -149,6 +149,7 @@ dependencies = [
 name = "dbio"
 version = "0.1.0"
 dependencies = [
+ "dbio-cassandra",
  "dbio-core",
  "dbio-mysql",
  "dbio-postgres",
@@ -158,8 +159,17 @@ dependencies = [
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
+ "dbio-cassandra",
  "dbio-mysql",
  "dbio-postgres",
+ "kinetio",
+]
+
+[[package]]
+name = "dbio-cassandra"
+version = "0.1.0"
+dependencies = [
+ "dbio-core",
  "kinetio",
 ]
 

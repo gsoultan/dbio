@@ -131,3 +131,147 @@ the write, `COMMIT`); its wall time is mostly the server's.
     # caduceus, from its repository
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
+
+## Cassandra and ScyllaDB
+
+caduceus has no Cassandra benchmark of its own, so the same four workloads
+run against its `cassandra` package's public API, from a Go benchmark kept
+outside its repository (below). The table: `(p int, c int, name text,
+amount double, tags list<text>, PRIMARY KEY (p, c))`, a partition of 1000
+rows.
+
+| workload | what |
+| :--- | :--- |
+| QueryRow | one row by its key, every column decoded |
+| Rows1000 | a partition of 1000 rows, every column of each decoded (one page) |
+| Insert | one `INSERT` with five parameters |
+| Batch100 | an unlogged batch of 100 `INSERT`s |
+
+Cassandra 5.0.9 (one node, `PasswordAuthenticator`) on the same 4-core
+Linux machine, over 127.0.0.1 without TLS or compression. caduceus e297ee3
+on Go 1.27.5, whose `Session` also keeps a control connection and routes by
+token; dbio-cassandra from this repository, one connection, blocking and on
+kinetio (`KINETIO_SPIN_US=0`). In turn, three rounds; each cell is the
+median. dbio reads `name` and the tags as `&str`, borrowed from the read
+buffer; caduceus scans into a `string` and a `[]string`.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 525 µs | **364 µs** | 373 µs | 161 µs | **33.7 µs** (−79%) | 38.2 µs | 50 / **0** |
+| Rows1000 | 5.49 ms | **4.49 ms** | 4.52 ms | 1.51 ms | **188 µs** (−88%) | 197 µs | 12777 / **0** |
+| Insert | 516 µs | **361 µs** | 376 µs | 168 µs | **35.2 µs** (−79%) | 40.3 µs | 41 / **0** |
+| Batch100 | 1.77 ms | **1.40 ms** | 1.42 ms | 516 µs | **66.5 µs** (−87%) | 72.0 µs | 1649 / **0** |
+
+The wall time is mostly the server's: a single-node Cassandra answers a
+read by key in about 0.3 ms.
+
+### Running it
+
+    # dbio
+    CASSANDRA_URL='cassandra://user:pass@127.0.0.1:9042/keyspace' \
+        KINETIO_SPIN_US=0 cargo run --release -p dbio-bench Cass
+
+    # caduceus: save the file below as cassandra/zz_bench_test.go in its
+    # repository, then
+    cd cassandra && CASSANDRA_URL='cassandra://user:pass@127.0.0.1:9042/keyspace' \
+        go test -run x -bench ZZCass -benchtime 2s .
+
+```go
+package cassandra
+
+import (
+	"syscall"
+	"testing"
+)
+
+func zzCPU() int64 {
+	var u syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+	return u.Utime.Nano() + u.Stime.Nano()
+}
+
+func zzRun(b *testing.B, f func(i int)) {
+	b.ReportAllocs()
+	for i := 0; i < 200; i++ {
+		f(i)
+	}
+	b.ResetTimer()
+	c0 := zzCPU()
+	for i := 0; i < b.N; i++ {
+		f(i)
+	}
+	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
+}
+
+func BenchmarkZZCass(b *testing.B) {
+	s := liveSession(b) // from live_test.go: keyspace caduceus
+	ctx := b.Context()
+	for _, q := range []string{
+		"DROP TABLE IF EXISTS bench",
+		"CREATE TABLE bench (p int, c int, name text, amount double, tags list<text>, PRIMARY KEY (p, c))",
+	} {
+		if err := s.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	ins := "INSERT INTO bench (p, c, name, amount, tags) VALUES (?, ?, ?, ?, ?)"
+	for i := 0; i < 1000; i += 100 {
+		bt := &Batch{Type: UnloggedBatch}
+		for j := i; j < i+100; j++ {
+			bt.Add(ins, 1, j, "customer", 1.5, []string{"a", "b"})
+		}
+		if err := s.ExecBatch(ctx, bt); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.Run("QueryRow", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			var c int
+			var name string
+			var amount float64
+			var tags []string
+			if err := s.QueryRow(ctx, "SELECT c, name, amount, tags FROM bench WHERE p = ? AND c = ?", 1, i%1000).
+				Scan(&c, &name, &amount, &tags); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Rows1000", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			it := s.Query(ctx, "SELECT c, name, amount, tags FROM bench WHERE p = ?", 1)
+			n := 0
+			for it.Next() {
+				var c int
+				var name string
+				var amount float64
+				var tags []string
+				if err := it.Scan(&c, &name, &amount, &tags); err != nil {
+					b.Fatal(err)
+				}
+				n++
+			}
+			if err := it.Close(); err != nil || n != 1000 {
+				b.Fatal(err, n)
+			}
+		})
+	})
+	b.Run("Insert", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			if err := s.Exec(ctx, ins, 2, i%1000, "customer", 1.5, []string{"a", "b"}); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Batch100", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			bt := &Batch{Type: UnloggedBatch}
+			for j := 0; j < 100; j++ {
+				bt.Add(ins, 3, j, "customer", 1.5, []string{"a", "b"})
+			}
+			if err := s.ExecBatch(ctx, bt); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+}
+```
