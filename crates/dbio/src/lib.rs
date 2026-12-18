@@ -6,9 +6,12 @@
 //! | :--- | :--- | :--- |
 //! | `postgres` (default) | [`dbio-postgres`](postgres) | PostgreSQL, and servers that speak its protocol |
 //! | `mysql` | [`dbio-mysql`](mysql) | MySQL and MariaDB |
+//! | `druid` | [`dbio-druid`](druid) | Apache Druid |
 #![forbid(unsafe_code)]
 
 pub use dbio_core as core;
+#[cfg(feature = "druid")]
+pub use dbio_druid as druid;
 #[cfg(feature = "mysql")]
 pub use dbio_mysql as mysql;
 #[cfg(feature = "postgres")]

@@ -47,6 +47,7 @@ jobs:
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
       MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
+      DRUID_URL: druid://127.0.0.1:8888
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,14 +59,34 @@ jobs:
           for port in 3306 3307; do
             mysql -h 127.0.0.1 -P $port -uroot -proot -e "SET GLOBAL max_allowed_packet = 67108864"
           done
+      # Druid's micro-quickstart in one container: ZooKeeper and every
+      # service. Ready once a historical has registered.
+      - name: Start Druid
+        run: |
+          docker run -d --name druid -p 8888:8888 --entrypoint bash apache/druid:34.0.0 -c '
+            cd /opt/druid && mkdir -p var/tmp var/druid log
+            java -Xmx256m -cp "conf/zk:lib/*" org.apache.zookeeper.server.quorum.QuorumPeerMain conf/zk/zoo.cfg &
+            sleep 5
+            for s in coordinator-overlord broker historical middleManager router; do
+              bin/run-druid $s conf/druid/single-server/micro-quickstart &
+            done
+            wait'
+          for i in $(seq 180); do
+            curl -sf -XPOST http://127.0.0.1:8888/druid/v2/sql -H 'Content-Type: application/json' \
+              -d '{"query":"SELECT COUNT(*) AS n FROM sys.servers WHERE server_type = '"'"'historical'"'"'"}' \
+              | grep -q '"n":1' && exit 0
+            sleep 2
+          done
+          docker logs druid
+          exit 1
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       # Each driver on its own, so no other crate's features reach it.
-      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql --all-targets -- -D warnings
-      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-druid --all-targets -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-druid
       # The kinetio API on epoll too, for kernels that refuse io_uring.
-      - run: cargo test -p dbio-postgres -p dbio-mysql --all-features --test kinetio
+      - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-druid --all-features --test kinetio
         env:
           KINETIO_DRIVER: epoll
       # MySQL 8.4: caching_sha2_password's full login over TLS, then without

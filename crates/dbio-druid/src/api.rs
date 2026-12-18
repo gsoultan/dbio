@@ -1,0 +1,197 @@
+//! The public API, written once for both front ends.
+//!
+//! The macros take the keyword the methods are declared with (nothing for
+//! the blocking API, `async` for kinetio's) and the macro that finishes a
+//! call into the shared core: [`blocking!`] runs it to completion at once,
+//! [`awaiting!`] awaits it. `Conn` and `Rows` are the types of the module
+//! the macros are expanded in.
+
+/// Runs a core future over a blocking socket.
+macro_rules! blocking {
+    ($e:expr) => {
+        dbio_core::transport::block_on($e)
+    };
+}
+
+/// Awaits a core future.
+#[cfg(feature = "kinetio")]
+macro_rules! awaiting {
+    ($e:expr) => {
+        $e.await
+    };
+}
+
+macro_rules! conn_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Connects with a URL, `druid://user:pass@host:8888?sqlTimeZone=UTC`
+        /// (see [`Config`]'s `from_str`), and asks the server whether it is
+        /// up.
+        pub $($kw)? fn connect(params: &str) -> Result<Conn> {
+            let config: Config = params.parse()?;
+            Ok(Conn { core: $aw!(Core::connect_config(&config))? })
+        }
+
+        /// Connects with a [`Config`].
+        pub $($kw)? fn connect_config(config: &Config) -> Result<Conn> {
+            Ok(Conn { core: $aw!(Core::connect_config(config))? })
+        }
+
+        /// Runs a statement whose rows are not wanted, with parameters for
+        /// its `?` placeholders (`&()` for none), reading its rows to their
+        /// end; returns how many there were. For ingestion, an `INSERT` or
+        /// `REPLACE`, use [`Conn::submit_sql_task`].
+        #[inline]
+        pub $($kw)? fn execute<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<u64> {
+            $aw!(self.core.execute(sql, params))
+        }
+
+        /// Runs a query and returns its rows, read as they arrive. Dropping
+        /// the rows before their end closes the connection and cancels the
+        /// query on Druid, before the client's next request.
+        #[inline]
+        pub $($kw)? fn query<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Rows<'_>> {
+            Ok(Rows { raw: $aw!(self.core.query(sql, params))? })
+        }
+
+        /// Runs a query that must return exactly one row.
+        #[inline]
+        pub $($kw)? fn query_one<R: FromRow, P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<R> {
+            $aw!(self.core.query_opt(sql, params))?.ok_or(Error::NoRows)
+        }
+
+        /// Runs a query that returns at most one row.
+        #[inline]
+        pub $($kw)? fn query_opt<R: FromRow, P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Option<R>> {
+            $aw!(self.core.query_opt(sql, params))
+        }
+
+        /// Runs a query that returns exactly one row of one value.
+        #[inline]
+        pub $($kw)? fn query_scalar<R: for<'a> FromValue<'a>, P: Params + ?Sized>(
+            &mut self,
+            sql: &str,
+            params: &P,
+        ) -> Result<R> {
+            match $aw!(self.core.query_opt::<(R,), P>(sql, params)) {
+                Ok(Some((v,))) => Ok(v),
+                Ok(None) => Err(Error::NoRows),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Calls `f` on each row, returning how many there were; the first
+        /// error `f` returns ends the calls and is returned.
+        pub $($kw)? fn for_each<P: Params + ?Sized, F>(&mut self, sql: &str, params: &P, f: F) -> Result<u64>
+        where
+            F: FnMut(&Row<'_>) -> Result<()>,
+        {
+            $aw!(self.core.for_each(sql, params, f))
+        }
+
+        /// Collects every row.
+        pub $($kw)? fn query_all<R: FromRow, P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Vec<R>> {
+            $aw!(self.core.query_all(sql, params))
+        }
+
+        /// Runs a native JSON query, such as a `timeseries` or `topN`, and
+        /// returns Druid's answer as it is, borrowed until the next request.
+        pub $($kw)? fn native(&mut self, query: &str) -> Result<&str> {
+            $aw!(self.core.native(query))
+        }
+
+        /// Cancels a running SQL query by its id.
+        pub $($kw)? fn cancel(&mut self, query_id: &str) -> Result<()> {
+            $aw!(self.core.cancel(query_id))
+        }
+
+        /// Submits SQL-based ingestion, an `INSERT` or `REPLACE` that the
+        /// multi-stage query engine runs as a task, with parameters for its
+        /// `?` placeholders; returns the task's id.
+        pub $($kw)? fn submit_sql_task<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<String> {
+            $aw!(self.core.submit_sql_task(sql, params))
+        }
+
+        /// An ingestion task's status.
+        pub $($kw)? fn task_status(&mut self, task_id: &str) -> Result<Task> {
+            $aw!(self.core.task_status(task_id))
+        }
+
+        /// Waits for a task to end, `timeout` at most; a task that failed
+        /// is an error.
+        pub $($kw)? fn wait_task(&mut self, task_id: &str, timeout: std::time::Duration) -> Result<Task> {
+            $aw!(self.core.wait_task(task_id, timeout))
+        }
+
+        /// The datasources that have segments loaded.
+        pub $($kw)? fn datasources(&mut self) -> Result<Vec<String>> {
+            $aw!(self.core.datasources())
+        }
+
+        /// Marks a datasource's segments unused, which unloads them; a kill
+        /// task deletes them for good.
+        pub $($kw)? fn drop_datasource(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.drop_datasource(name))
+        }
+
+        /// Asks the server whether it is up.
+        pub $($kw)? fn ping(&mut self) -> Result<()> {
+            $aw!(self.core.ping())
+        }
+
+        /// The server's Druid version, such as `34.0.0`.
+        pub $($kw)? fn server_version(&mut self) -> Result<String> {
+            $aw!(self.core.server_version())
+        }
+
+        /// The id of the last query, which [`Conn::cancel`] takes.
+        pub fn query_id(&self) -> &str {
+            self.core.query_id()
+        }
+
+        /// Whether the client is closed, by [`Conn::close`].
+        pub fn is_closed(&self) -> bool {
+            self.core.is_closed()
+        }
+
+        /// Looks at the socket, with no round trip, for a server that hung
+        /// up, and lets the connection go if it did: the next request opens
+        /// another. Returns whether the client is open.
+        pub fn check_conn(&mut self) -> bool {
+            self.core.check_conn()
+        }
+
+        /// Cancels a query dropped unread, waiting five seconds at most, and
+        /// closes the connection.
+        pub $($kw)? fn close(mut self) -> Result<()> {
+            $aw!(self.core.close());
+            Ok(())
+        }
+    };
+}
+
+macro_rules! rows_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The next row, or `None` after the last. It borrows the line it
+        /// came in, and lives until the next call.
+        #[inline]
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Option<Row<'_>>> {
+            $aw!(self.raw.next())
+        }
+
+        /// The result's columns.
+        pub fn columns(&self) -> &[Column] {
+            self.raw.columns()
+        }
+
+        /// The query's id, which [`Conn::cancel`] takes.
+        pub fn query_id(&self) -> &str {
+            self.raw.query_id()
+        }
+
+        /// Reads to the end and returns how many rows the result had.
+        pub $($kw)? fn finish(mut self) -> Result<u64> {
+            $aw!(self.raw.finish())
+        }
+    };
+}

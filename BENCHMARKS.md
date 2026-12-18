@@ -131,3 +131,144 @@ the write, `COMMIT`); its wall time is mostly the server's.
     # caduceus, from its repository
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
+
+## Apache Druid
+
+Druid 34.0.0 (the `apache/druid:34.0.0` image, ZooKeeper and every Druid
+service of the micro-quickstart configuration in one container) on the same
+4-core Linux machine, over 127.0.0.1 to the router with plain HTTP.
+caduceus e297ee3 on Go 1.27.5; dbio-druid from this repository, one client,
+blocking and on kinetio (`KINETIO_SPIN_US=0`). In turn, three rounds after a
+round that warms Druid's JVM; each cell is the median. The datasource
+`dbio_bench` has 1000 rows of `(id BIGINT, name VARCHAR, amount DOUBLE)`.
+dbio reads `name` as `&str`, borrowed from the line; caduceus scans it into
+a Go string.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Scalar | 2.01 ms | 1.81 ms | **1.78 ms** | 377 µs | **43.9 µs** (−88%) | 51.9 µs | 128 / **0** |
+| QueryOne | 3.62 ms | 3.60 ms | **3.36 ms** | 405 µs | **48.0 µs** (−88%) | 55.0 µs | 138 / **0** |
+| Rows1000 | 6.00 ms | **4.88 ms** | 4.99 ms | 946 µs | **252 µs** (−73%) | 269 µs | 1145 / **0** |
+| Exec | 1.75 ms | **1.51 ms** | 1.54 ms | 370 µs | **41.6 µs** (−89%) | 51.1 µs | 119 / **0** |
+
+Scalar is `SELECT ? + 1`; QueryOne reads one row by id; Rows1000 reads the
+whole datasource; Exec is `SELECT 1` with its row read past (caduceus's
+`Exec`). Each is one POST to `/druid/v2/sql` whose rows stream back, so the
+wall time is mostly Druid planning and running it; the driver's cost is the
+CPU column. caduceus goes through `net/http`; dbio writes the request into
+a buffer it keeps, de-chunks the response in place and reads each row where
+it lies.
+
+### Running it
+
+    # dbio: loads the datasource
+    DRUID_URL='druid://127.0.0.1:8888' KINETIO_SPIN_US=0 \
+        cargo run --release -p dbio-bench Druid
+
+    # caduceus: save the file below as druid/zz_druid_bench_test.go in its
+    # repository, then
+    cd druid && DRUID_URL='druid://127.0.0.1:8888' \
+        go test -run x -bench ZZDruid -benchtime 3s .
+
+```go
+package druid
+
+import (
+	"os"
+	"syscall"
+	"testing"
+)
+
+func zzCPU() int64 {
+	var u syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+	return u.Utime.Nano() + u.Stime.Nano()
+}
+
+func zzRun(b *testing.B, f func(i int)) {
+	b.ReportAllocs()
+	for i := 0; i < 20; i++ {
+		f(i)
+	}
+	b.ResetTimer()
+	c0 := zzCPU()
+	for i := 0; i < b.N; i++ {
+		f(i)
+	}
+	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
+}
+
+func BenchmarkZZDruid(b *testing.B) {
+	ctx := b.Context()
+	c, err := Connect(ctx, os.Getenv("DRUID_URL"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	const one = "SELECT id, name, amount FROM dbio_bench WHERE id = ?"
+	const rows = "SELECT id, name, amount FROM dbio_bench"
+	b.Run("Scalar", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, "SELECT ? + 1", i)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var v int64
+			if !r.Next() || r.Scan(&v) != nil || v != int64(i+1) {
+				b.Fatal(r.Err(), v)
+			}
+			if r.Next() {
+				b.Fatal("more rows")
+			}
+			r.Close()
+		})
+	})
+	b.Run("QueryOne", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, one, i%1000)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var id int32
+			var name string
+			var amount float64
+			if !r.Next() || r.Scan(&id, &name, &amount) != nil || id != int32(i%1000) {
+				b.Fatal(r.Err(), id)
+			}
+			if r.Next() {
+				b.Fatal("more rows")
+			}
+			r.Close()
+		})
+	})
+	b.Run("Rows1000", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, rows)
+			if err != nil {
+				b.Fatal(err)
+			}
+			n := 0
+			var id int32
+			var name string
+			var amount float64
+			for r.Next() {
+				if err := r.Scan(&id, &name, &amount); err != nil {
+					b.Fatal(err)
+				}
+				n += len(name)
+			}
+			if r.Err() != nil || n != 8000 {
+				b.Fatal(r.Err(), n)
+			}
+			r.Close()
+		})
+	})
+	b.Run("Exec", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			if err := c.Exec(ctx, "SELECT 1"); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+}
+```

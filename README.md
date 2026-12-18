@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-druid`](crates/dbio-druid) | Apache Druid |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,39 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Apache Druid
+
+```rust
+use dbio_druid::Conn;
+
+let mut conn = Conn::connect("druid://localhost:8888?sqlTimeZone=UTC")?;
+let mut rows = conn.query("SELECT channel, SUM(added) FROM wikipedia WHERE delta > ? GROUP BY 1", &(100,))?;
+while let Some(row) = rows.next()? {
+    let channel: &str = row.get("channel")?; // points into the line: no copy
+    let added: i64 = row.get(1)?;
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `druid://user:pass@host:8888` to the router or a broker (plain HTTP; `druids://`, or `tls=true` or `insecure`, for HTTPS with the `tls` feature); HTTP basic for Druid's basic security; every other option a query context entry sent with each query (`sqlTimeZone`, `timeout`, `useCache`, ...); connect and read timeouts, bounds on a row and on other responses. Its own HTTP/1.1: one kept-alive connection, opened again when the server closes it |
+| **Queries** | `query` (rows streamed and read a line at a time, so a result of any size takes the memory of its longest row), `execute`, `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. Parameters as Druid's typed `parameters`: tuples, or `&[&dyn ToSql]`. A result cut short by a failing query is an error, not a short result |
+| **Types** | `BOOLEAN`, the integer types (checked into narrower ones), `DOUBLE`, `FLOAT` and `DECIMAL` (NaN and the infinities too), `VARCHAR`, `TIMESTAMP` and `DATE` (to the millisecond, as `Timestamp`, with any offset `sqlTimeZone` gives), arrays and complex types as their JSON; parameters also take `SystemTime` and arrays of text and numbers; `Option` for NULL |
+| **More** | native JSON queries, SQL-based ingestion as a task (`submit_sql_task`, `task_status`, `wait_task`), `datasources`, `drop_datasource`, `cancel`; rows dropped part-way are read past when little is left, otherwise their connection is closed and the query cancelled; `ping`, `server_version`, `query_id`, `check_conn`, a pool |
+
+### Performance
+
+One client, one caller, Druid 34 (the `apache/druid` image, every service in
+one container) on the same 4-core machine, against caduceus's `druid`
+package. Medians of three rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Scalar | 2.01 ms | 1.81 ms | **1.78 ms** | 377 µs | **43.9 µs** (−88%) | 51.9 µs | 128 / **0** |
+| QueryOne | 3.62 ms | 3.60 ms | **3.36 ms** | 405 µs | **48.0 µs** (−88%) | 55.0 µs | 138 / **0** |
+| Rows1000 | 6.00 ms | **4.88 ms** | 4.99 ms | 946 µs | **252 µs** (−73%) | 269 µs | 1145 / **0** |
+| Exec | 1.75 ms | **1.51 ms** | 1.54 ms | 370 µs | **41.6 µs** (−89%) | 51.1 µs | 119 / **0** |
 
 ## Safety
 
