@@ -152,6 +152,7 @@ dependencies = [
  "dbio-core",
  "dbio-mysql",
  "dbio-postgres",
+ "dbio-trino",
 ]
 
 [[package]]
@@ -160,6 +161,7 @@ version = "0.0.0"
 dependencies = [
  "dbio-mysql",
  "dbio-postgres",
+ "dbio-trino",
  "kinetio",
 ]
 
@@ -195,6 +197,14 @@ dependencies = [
  "kinetio",
  "md-5",
  "sha2",
+]
+
+[[package]]
+name = "dbio-trino"
+version = "0.1.0"
+dependencies = [
+ "dbio-core",
+ "kinetio",
 ]
 
 [[package]]

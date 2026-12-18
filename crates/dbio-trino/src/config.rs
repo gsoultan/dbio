@@ -1,0 +1,340 @@
+//! Client settings and URLs.
+
+use crate::error::{Error, Result};
+use dbio_core::url::percent_decode;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// The largest response body taken by default. A broken or hostile
+/// coordinator cannot make the client hold more.
+pub const MAX_RESPONSE: usize = 64 << 20;
+
+/// How the connection uses TLS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tls {
+    /// Plain HTTP (`ssl=false`, or an `http://` URL).
+    Off,
+    /// HTTPS with the coordinator's certificate checked against the trusted
+    /// roots and its name: the default for `trino://`.
+    #[default]
+    Verify,
+    /// HTTPS without checking the certificate (`ssl=insecure`): encrypted,
+    /// but open to an impostor.
+    Insecure,
+}
+
+/// How a client reaches the coordinator and how its session starts.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) password: String,
+    pub(crate) access_token: String,
+    pub(crate) catalog: String,
+    pub(crate) schema: String,
+    pub(crate) source: String,
+    pub(crate) client_tags: Vec<String>,
+    pub(crate) session: Vec<(String, String)>,
+    pub(crate) time_zone: String,
+    pub(crate) presto: bool,
+    pub(crate) tls: Tls,
+    pub(crate) tls_ca: Option<PathBuf>,
+    pub(crate) connect_timeout: Option<Duration>,
+    pub(crate) poll_timeout: Duration,
+    pub(crate) max_response: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Config {
+    /// `localhost:8080` over plain HTTP as `dbio`, a 30-second connect
+    /// timeout and a minute for each request.
+    pub fn new() -> Self {
+        Config {
+            host: "localhost".into(),
+            port: 8080,
+            user: "dbio".into(),
+            password: String::new(),
+            access_token: String::new(),
+            catalog: String::new(),
+            schema: String::new(),
+            source: "dbio".into(),
+            client_tags: Vec::new(),
+            session: Vec::new(),
+            time_zone: String::new(),
+            presto: false,
+            tls: Tls::Off,
+            tls_ca: None,
+            connect_timeout: Some(Duration::from_secs(30)),
+            poll_timeout: Duration::from_secs(60),
+            max_response: MAX_RESPONSE,
+        }
+    }
+
+    /// The coordinator.
+    pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
+        self.host = host.into();
+        self.port = port;
+        self
+    }
+
+    /// Who queries run as, which Trino requires, and a password for HTTP
+    /// basic authentication, which Trino takes only over HTTPS.
+    pub fn user(&mut self, user: &str, password: &str) -> &mut Self {
+        self.user = user.into();
+        self.password = password.into();
+        self
+    }
+
+    /// A bearer token, as for OAuth 2 or a JWT, in place of a password.
+    pub fn access_token(&mut self, token: &str) -> &mut Self {
+        self.access_token = token.into();
+        self
+    }
+
+    /// Where unqualified names resolve.
+    pub fn catalog(&mut self, catalog: &str, schema: &str) -> &mut Self {
+        self.catalog = catalog.into();
+        self.schema = schema.into();
+        self
+    }
+
+    /// The name the client goes by in the coordinator's query list.
+    pub fn source(&mut self, source: &str) -> &mut Self {
+        self.source = source.into();
+        self
+    }
+
+    /// A tag for every query, for resource groups.
+    pub fn client_tag(&mut self, tag: &str) -> &mut Self {
+        self.client_tags.push(tag.into());
+        self
+    }
+
+    /// A session property, such as `query_max_run_time`.
+    pub fn session(&mut self, name: &str, value: &str) -> &mut Self {
+        self.session.push((name.into(), value.into()));
+        self
+    }
+
+    /// The session's time zone, an IANA name.
+    pub fn time_zone(&mut self, zone: &str) -> &mut Self {
+        self.time_zone = zone.into();
+        self
+    }
+
+    /// Speaks the protocol with `X-Presto-` headers, for PrestoDB.
+    pub fn presto(&mut self, presto: bool) -> &mut Self {
+        self.presto = presto;
+        self
+    }
+
+    /// TLS.
+    pub fn tls(&mut self, tls: Tls) -> &mut Self {
+        self.tls = tls;
+        self
+    }
+
+    /// A PEM file of certificate authorities to trust, in place of the
+    /// public roots.
+    pub fn tls_ca(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.tls_ca = Some(path.into());
+        self
+    }
+
+    /// How long connecting may take; `None` waits as long as the system
+    /// does.
+    pub fn connect_timeout(&mut self, d: Option<Duration>) -> &mut Self {
+        self.connect_timeout = d;
+        self
+    }
+
+    /// How long each request may wait for its response, and how long a
+    /// busy coordinator's 502, 503 and 504 are retried. Trino answers a
+    /// request for results within a second or so whether or not it has
+    /// any, so this bounds a coordinator gone silent, not a long query.
+    pub fn poll_timeout(&mut self, d: Duration) -> &mut Self {
+        self.poll_timeout = d.max(Duration::from_millis(1));
+        self
+    }
+
+    /// The largest response body taken, in bytes.
+    pub fn max_response(&mut self, n: usize) -> &mut Self {
+        // Positions in a page are kept in 32 bits.
+        self.max_response = n.clamp(1024, u32::MAX as usize >> 1);
+        self
+    }
+}
+
+impl std::str::FromStr for Config {
+    type Err = Error;
+
+    /// Parses `trino://user:pass@host:8443/catalog/schema?source=app`.
+    /// `trino://` is HTTPS on port 443 by default; with `ssl=false`, or an
+    /// `http://` URL, plain HTTP on port 8080. `presto://` is the same for
+    /// PrestoDB. The options are `ssl` (`true`, `false`, or `insecure` to
+    /// skip checking the certificate), `source`, `client_tags` (separated
+    /// by commas), `session` (`name:value` pairs separated by commas),
+    /// `time_zone`, `access_token`, `poll_timeout`, `connect_timeout`,
+    /// `max_response_size`, `tls_ca` and the pool's.
+    fn from_str(url: &str) -> Result<Self> {
+        let (scheme, rest) = url.split_once("://").ok_or(Error::Config("a URL needs a scheme, such as trino://"))?;
+        let mut c = Config::new();
+        c.tls = Tls::Verify;
+        match scheme.to_ascii_lowercase().as_str() {
+            "trino" | "https" => {}
+            "presto" => c.presto = true,
+            "http" => c.tls = Tls::Off,
+            _ => return Err(Error::Config("an unknown scheme")),
+        }
+        let decode = |s: &str, plus| {
+            percent_decode(s, plus).map(|c| c.into_owned()).map_err(|_| Error::Config("a malformed escape"))
+        };
+        let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let hostport = match authority.rsplit_once('@') {
+            Some((userinfo, h)) => {
+                let (u, p) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+                c.user = decode(u, false)?;
+                c.password = decode(p, false)?;
+                h
+            }
+            None => authority,
+        };
+        let (host, port) = match hostport.strip_prefix('[') {
+            Some(v6) => {
+                let (host, after) = v6.split_once(']').ok_or(Error::Config("a malformed IPv6 host"))?;
+                (host, after.strip_prefix(':'))
+            }
+            None => match hostport.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (hostport, None),
+            },
+        };
+        if host.is_empty() || host.contains(['/', ' ', ',']) {
+            return Err(Error::Config("an invalid host"));
+        }
+        c.host = decode(host, false)?;
+        let mut parts = path.trim_matches('/').split('/');
+        c.catalog = decode(parts.next().unwrap_or_default(), false)?;
+        c.schema = decode(parts.next().unwrap_or_default(), false)?;
+        if parts.next().is_some() {
+            return Err(Error::Config("the path is /catalog/schema"));
+        }
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = decode(k, true)?;
+            let v = decode(v, true)?;
+            match k.as_str() {
+                "ssl" | "tls" => {
+                    c.tls = match v.as_str() {
+                        "true" | "1" => Tls::Verify,
+                        "false" | "0" => Tls::Off,
+                        "insecure" => Tls::Insecure,
+                        _ => return Err(Error::Config("ssl is true, false or insecure")),
+                    }
+                }
+                "source" => c.source = v,
+                "client_tags" => c.client_tags = v.split(',').filter(|t| !t.is_empty()).map(str::to_owned).collect(),
+                "session" => {
+                    for pair in v.split(',').filter(|p| !p.is_empty()) {
+                        let (name, value) =
+                            pair.split_once(':').ok_or(Error::Config("a session property is name:value"))?;
+                        if name.is_empty() {
+                            return Err(Error::Config("a session property is name:value"));
+                        }
+                        c.session.push((name.into(), value.into()));
+                    }
+                }
+                "time_zone" => c.time_zone = v,
+                "access_token" => c.access_token = v,
+                "poll_timeout" => {
+                    let d = duration(&v)?;
+                    if d.is_zero() {
+                        return Err(Error::Config("an invalid poll_timeout"));
+                    }
+                    c.poll_timeout = d;
+                }
+                "connect_timeout" => c.connect_timeout = Some(duration(&v)?).filter(|d| !d.is_zero()),
+                "max_response_size" => {
+                    let n: usize = v.parse().map_err(|_| Error::Config("an invalid max_response_size"))?;
+                    c.max_response(n);
+                }
+                "tls_ca" | "sslrootcert" => c.tls_ca = Some(PathBuf::from(v)),
+                "pool_max_conns" | "pool_min_conns" | "pool_max_conn_lifetime" | "pool_max_conn_idle_time" => {}
+                _ => return Err(Error::Config("an unknown option")),
+            }
+        }
+        c.port = match port {
+            Some(p) => p.parse().ok().filter(|&p| p != 0).ok_or(Error::Config("an invalid port"))?,
+            None if c.tls == Tls::Off => 8080,
+            None => 443,
+        };
+        if c.user.is_empty() {
+            return Err(Error::Config("Trino needs a user"));
+        }
+        if !c.password.is_empty() && c.tls == Tls::Off {
+            return Err(Error::Config("a password needs HTTPS, which Trino requires for it"));
+        }
+        Ok(c)
+    }
+}
+
+/// A duration: a number of seconds, or a number and `ms`, `s`, `m` or `h`.
+fn duration(v: &str) -> Result<Duration> {
+    let bad = || Error::Config("an invalid duration");
+    let (num, unit) = v.find(|c: char| !c.is_ascii_digit()).map_or((v, ""), |i| v.split_at(i));
+    let n: u64 = num.parse().map_err(|_| bad())?;
+    Ok(match unit {
+        "" | "s" => Duration::from_secs(n),
+        "ms" => Duration::from_millis(n),
+        "m" => Duration::from_secs(n.saturating_mul(60)),
+        "h" => Duration::from_secs(n.saturating_mul(3600)),
+        _ => return Err(bad()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        let c: Config = "trino://ada:p%40ss@h.example:8443/hive/sales?source=app&session=a:1,b:x&client_tags=t1,t2"
+            .parse()
+            .unwrap();
+        assert_eq!((c.host.as_str(), c.port, c.tls), ("h.example", 8443, Tls::Verify));
+        assert_eq!((c.user.as_str(), c.password.as_str()), ("ada", "p@ss"));
+        assert_eq!((c.catalog.as_str(), c.schema.as_str()), ("hive", "sales"));
+        assert_eq!(c.session, [("a".into(), "1".into()), ("b".into(), "x".into())]);
+        assert_eq!(c.client_tags, ["t1", "t2"]);
+        let c: Config = "trino://u@[::1]?ssl=false&poll_timeout=5s".parse().unwrap();
+        assert_eq!((c.host.as_str(), c.port, c.tls), ("::1", 8080, Tls::Off));
+        assert_eq!(c.poll_timeout, Duration::from_secs(5));
+        let c: Config = "presto://u@h/c".parse().unwrap();
+        assert!(c.presto);
+        assert_eq!((c.port, c.catalog.as_str(), c.schema.as_str()), (443, "c", ""));
+        for bad in [
+            "mysql://u@h",
+            "h:8080",
+            "trino://u@h:x",
+            "trino://u@h:0",
+            "trino://u@h/a/b/c",
+            "trino://u@h?ssl=maybe",
+            "trino://u@h?bogus=1",
+            "trino://u@h?session=x",
+            "trino://u@h?poll_timeout=0",
+            "http://u:p@h",
+            "trino://%zz@h",
+            "trino://u@a,b",
+        ] {
+            assert!(bad.parse::<Config>().is_err(), "{bad}");
+        }
+    }
+}

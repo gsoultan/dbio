@@ -131,3 +131,143 @@ the write, `COMMIT`); its wall time is mostly the server's.
     # caduceus, from its repository
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
+
+## Trino
+
+Trino 484 (the `trinodb/trino:484` image, its `memory` catalog, the
+container held to 3 GiB) on the same 4-core Linux machine, over 127.0.0.1
+with plain HTTP. caduceus e297ee3 on Go 1.27.5; dbio-trino from this
+repository, one client, blocking and on kinetio (`KINETIO_SPIN_US=0`). In
+turn, three rounds; each cell is the median. The table
+`memory.default.dbio_bench` has 1000 rows of `(id INTEGER, name VARCHAR,
+amount DOUBLE)`. dbio reads `name` as `&str`, borrowed from the page;
+caduceus scans it into a Go string.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Scalar | 13.67 ms | 11.37 ms | **10.92 ms** | 2.61 ms | **369 µs** (−86%) | 410 µs | 661 / **0** |
+| QueryOne | 17.06 ms | **14.03 ms** | 15.72 ms | 2.77 ms | **407 µs** (−85%) | 442 µs | 700 / **0** |
+| Rows1000 | 15.99 ms | **14.26 ms** | 15.62 ms | 4.30 ms | **616 µs** (−86%) | 647 µs | 1811 / **0** |
+| Exec | 4.04 ms | 2.87 ms | **2.73 ms** | 1.38 ms | **176 µs** (−87%) | 203 µs | 389 / **0** |
+
+Scalar is `SELECT ? + 1`; QueryOne reads one row by id; Rows1000 reads the
+whole table; Exec is `SET SESSION query_max_run_time = '1h'`,
+whose change comes back in a header. A query is a POST and at least one
+GET for its results in both, so the wall time is mostly Trino planning and
+scheduling it; the driver's cost is the CPU column. caduceus decodes each
+page with `encoding/json` and goes through `net/http`; dbio reads the
+page where it lies.
+
+### Running it
+
+    # dbio: makes the table
+    TRINO_URL='http://dbio@127.0.0.1:8080/memory/default' KINETIO_SPIN_US=0 \
+        cargo run --release -p dbio-bench Trino
+
+    # caduceus: save the file below as trino/zz_trino_bench_test.go in its
+    # repository, then
+    cd trino && TRINO_URL='http://dbio@127.0.0.1:8080/memory/default' \
+        go test -run x -bench ZZTrino -benchtime 2s .
+
+```go
+package trino
+
+import (
+	"os"
+	"syscall"
+	"testing"
+)
+
+func zzCPU() int64 {
+	var u syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+	return u.Utime.Nano() + u.Stime.Nano()
+}
+
+func zzRun(b *testing.B, f func(i int)) {
+	b.ReportAllocs()
+	for i := 0; i < 20; i++ {
+		f(i)
+	}
+	b.ResetTimer()
+	c0 := zzCPU()
+	for i := 0; i < b.N; i++ {
+		f(i)
+	}
+	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
+}
+
+func BenchmarkZZTrino(b *testing.B) {
+	ctx := b.Context()
+	c, err := Connect(ctx, os.Getenv("TRINO_URL"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	const one = "SELECT id, name, amount FROM dbio_bench WHERE id = ?"
+	const rows = "SELECT id, name, amount FROM dbio_bench"
+	b.Run("Scalar", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, "SELECT ? + 1", i)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var v int64
+			if !r.Next() || r.Scan(&v) != nil || v != int64(i+1) {
+				b.Fatal(r.Err(), v)
+			}
+			if r.Next() {
+				b.Fatal("more rows")
+			}
+			r.Close()
+		})
+	})
+	b.Run("QueryOne", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, one, i%1000)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var id int32
+			var name string
+			var amount float64
+			if !r.Next() || r.Scan(&id, &name, &amount) != nil || id != int32(i%1000) {
+				b.Fatal(r.Err(), id)
+			}
+			if r.Next() {
+				b.Fatal("more rows")
+			}
+			r.Close()
+		})
+	})
+	b.Run("Rows1000", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, rows)
+			if err != nil {
+				b.Fatal(err)
+			}
+			n := 0
+			var id int32
+			var name string
+			var amount float64
+			for r.Next() {
+				if err := r.Scan(&id, &name, &amount); err != nil {
+					b.Fatal(err)
+				}
+				n += len(name)
+			}
+			if r.Err() != nil || n != 8000 {
+				b.Fatal(r.Err(), n)
+			}
+			r.Close()
+		})
+	})
+	b.Run("Exec", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			if _, err := c.Exec(ctx, "SET SESSION query_max_run_time = '1h'"); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+}
+```

@@ -7,4 +7,5 @@ publish = false
 [dependencies]
 dbio-postgres = { workspace = true, features = ["kinetio"] }
 dbio-mysql = { workspace = true, features = ["kinetio"] }
+dbio-trino = { workspace = true, features = ["kinetio"] }
 kinetio = { workspace = true, default-features = true }

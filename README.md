@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-trino`](crates/dbio-trino) | Trino and PrestoDB |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,40 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Trino and PrestoDB
+
+```rust
+use dbio_trino::Conn;
+
+let mut conn = Conn::connect("trino://analyst@trino.example.com:8443/hive/sales")?;
+let mut rows = conn.query("SELECT region, sum(total) FROM orders WHERE total > ? GROUP BY 1", &(100,))?;
+while let Some(row) = rows.next()? {
+    let region: &str = row.get("region")?; // points into the page: no copy
+    let total: f64 = row.get(1)?;
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `trino://user:pass@host:8443/catalog/schema` (HTTPS by default, with the `tls` feature; `ssl=false` or `http://` for plain HTTP), `presto://` for PrestoDB's headers; a password (HTTP basic, over HTTPS only) or a bearer token; the source, client tags, session properties and time zone; connect and poll timeouts, a bound on a page's size. Its own HTTP/1.1: one kept-alive connection, opened again when the coordinator closes it |
+| **Queries** | `query` (pages followed as the rows are read), `execute` (to its end, returning the rows it changed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. Parameters are prepared in the request's headers and run with `EXECUTE ... USING`, each a SQL literal: tuples, or `&[&dyn ToSql]`. A busy coordinator's 502, 503 and 504 are retried with pauses |
+| **Session** | what `USE`, `SET SESSION`, `SET ROLE`, `PREPARE`, `DEALLOCATE` and `START TRANSACTION` change comes back in headers, is kept, and goes with every later query: `catalog`, `schema` and `session_property` show it |
+| **Types** | `boolean`, the integer types (checked into narrower ones), `real` and `double` (NaN and the infinities too), `decimal` (as its text, every digit kept, or `f64`), the text types, `json`, `uuid`, `varbinary`, `date`, `timestamp` and `timestamp with time zone` (to the nanosecond, as `Date`, `Timestamp` and `TimestampTz`), `array`, `map` and `row` as their JSON, `Option` for NULL |
+| **More** | rows dropped part-way cancel the query before the next request, and a dropped or closed client cancels the one it was reading; `ping`, `server_version`, `query_id`, `update_type`, `check_conn`, a pool |
+
+### Performance
+
+One client, one caller, Trino 484 (the `trinodb/trino` image, its memory
+catalog) on the same 4-core machine, against caduceus's `trino` package.
+Medians of three rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Scalar | 13.67 ms | 11.37 ms | **10.92 ms** | 2.61 ms | **369 µs** (−86%) | 410 µs | 661 / **0** |
+| QueryOne | 17.06 ms | **14.03 ms** | 15.72 ms | 2.77 ms | **407 µs** (−85%) | 442 µs | 700 / **0** |
+| Rows1000 | 15.99 ms | **14.26 ms** | 15.62 ms | 4.30 ms | **616 µs** (−86%) | 647 µs | 1811 / **0** |
+| Exec | 4.04 ms | 2.87 ms | **2.73 ms** | 1.38 ms | **176 µs** (−87%) | 203 µs | 389 / **0** |
 
 ## Safety
 
