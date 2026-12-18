@@ -131,3 +131,155 @@ the write, `COMMIT`); its wall time is mostly the server's.
     # caduceus, from its repository
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
+
+## Hive
+
+HiveServer2 4.0.1 (the `apache/hive:4.0.1` image, `SERVICE_NAME=hiveserver2`,
+its embedded metastore, `HADOOP_HEAPSIZE=4096`) on the same 4-core Linux
+machine, over 127.0.0.1 with SASL PLAIN as `anonymous`. caduceus e297ee3 on
+Go 1.27.5; dbio-hive from this repository, one connection, blocking and on
+kinetio (`KINETIO_SPIN_US=0`). The table `dbio_bench` has 1000 rows of
+`(id INT, name STRING, amount DOUBLE)`. dbio reads `name` as `&str`,
+borrowed from the reply; caduceus scans it into a Go string.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Scalar | 52.8 ms | 45.8 ms | **44.3 ms** | 727 µs | **145 µs** (−80%) | 165 µs | 161 / **0** |
+| QueryOne | 93.5 ms | **78.6 ms** | 86.7 ms | 866 µs | **147 µs** (−83%) | 179 µs | 224 / **0** |
+| Rows1000 | 51.6 ms | 47.4 ms | **44.0 ms** | 1.17 ms | **217 µs** (−81%) | 275 µs | 3963 / **0** |
+| Exec | 17.4 ms | 1.77 ms | **1.73 ms** (−90%) | 308 µs | **52 µs** (−83%) | 61 µs | 68 / **0** |
+
+Scalar is `SELECT ? + 1`; QueryOne reads one row by id; Rows1000 reads the
+whole table; Exec is `SET hive.exec.parallel=true`. caduceus's column is
+the median of five runs on a server restarted or warmed between them;
+dbio's is a run on a warm server with its statements last. The wall time
+is HiveServer2's: compiling a query takes it 40 to 90 ms, and a burst of a
+thousand statements leaves it slower for the next workload for a while,
+whichever driver runs it; across all six dbio runs the medians were 50.6,
+87.7 and 47.8 ms for the three queries, the same range as caduceus. The
+driver's cost is the CPU column, which does not move with the server. A
+statement is one round trip in dbio (`runAsync=false`, the closing of the
+statement before in the same write) and in caduceus an asynchronous run
+and a poll for its end, hence Exec.
+
+HiveServer2 4.0.1 in its default image runs out of heap after some
+minutes of these loops; give it `HADOOP_HEAPSIZE=4096`, and restart it
+between rounds.
+
+### Running it
+
+    # dbio: makes the table
+    HIVE_URL='hive://127.0.0.1:10000/default' KINETIO_SPIN_US=0 \
+        cargo run --release -p dbio-bench Hive
+
+    # caduceus: save the file below as hive/zz_hive_bench_test.go in its
+    # repository, then
+    cd hive && HIVE_URL='hive://127.0.0.1:10000/default' \
+        go test -run x -bench ZZHive -benchtime 2s .
+
+```go
+package hive
+
+import (
+	"os"
+	"syscall"
+	"testing"
+)
+
+func zzCPU() int64 {
+	var u syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+	return u.Utime.Nano() + u.Stime.Nano()
+}
+
+func zzRun(b *testing.B, f func(i int)) {
+	b.ReportAllocs()
+	for i := 0; i < 200; i++ {
+		f(i)
+	}
+	b.ResetTimer()
+	c0 := zzCPU()
+	for i := 0; i < b.N; i++ {
+		f(i)
+	}
+	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
+}
+
+func BenchmarkZZHive(b *testing.B) {
+	ctx := b.Context()
+	cfg, err := ParseConfig(os.Getenv("HIVE_URL"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	c, err := Connect(ctx, cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close(ctx)
+	const one = "SELECT id, name, amount FROM dbio_bench WHERE id = ?"
+	const rows = "SELECT id, name, amount FROM dbio_bench"
+	b.Run("Scalar", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, "SELECT ? + 1", i)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var v int64
+			if !r.Next() || r.Scan(&v) != nil || v != int64(i+1) {
+				b.Fatal(r.Err(), v)
+			}
+			if r.Next() {
+				b.Fatal("more rows")
+			}
+			r.Close()
+		})
+	})
+	b.Run("QueryOne", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, one, i%1000)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var id int32
+			var name string
+			var amount float64
+			if !r.Next() || r.Scan(&id, &name, &amount) != nil || id != int32(i%1000) {
+				b.Fatal(r.Err(), id)
+			}
+			if r.Next() {
+				b.Fatal("more rows")
+			}
+			r.Close()
+		})
+	})
+	b.Run("Rows1000", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			r, err := c.Query(ctx, rows)
+			if err != nil {
+				b.Fatal(err)
+			}
+			n := 0
+			var id int32
+			var name string
+			var amount float64
+			for r.Next() {
+				if err := r.Scan(&id, &name, &amount); err != nil {
+					b.Fatal(err)
+				}
+				n += len(name)
+			}
+			if r.Err() != nil || n != 8000 {
+				b.Fatal(r.Err(), n)
+			}
+			r.Close()
+		})
+	})
+	b.Run("Exec", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			if err := c.Exec(ctx, "SET hive.exec.parallel=true"); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+}
+```

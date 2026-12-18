@@ -1,0 +1,24 @@
+[package]
+name = "dbio-hive"
+description = "An Apache Hive and Spark Thrift Server driver written from the HiveServer2 wire protocol up: pipelined calls, columnar results read in place, zero allocations per statement once warm, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["hive", "hiveserver2", "spark", "sql", "database"]
+categories = ["database"]
+
+[features]
+default = []
+# TLS through rustls (hives://).
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows).
+kinetio = ["dbio-core/kinetio", "dep:kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+kinetio = { workspace = true, optional = true }
+
+[dev-dependencies]
+kinetio = { workspace = true, default-features = true }

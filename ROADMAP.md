@@ -15,7 +15,8 @@ leading Rust driver for that database.
 | 7 | Redis (RESP3, client-side caching) | |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
-| 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
+| 10 | Hive (HiveServer2 and the Spark Thrift Server): TCLIService over Thrift's binary protocol, SASL PLAIN or NOSASL, pipelined calls, columnar batches read in place and fetched one ahead, literal parameters, metadata calls, pool, TLS | done |
+| 10b | Trino, Druid, Elasticsearch, vector databases, graph databases, Pebble | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
@@ -29,3 +30,9 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for Hive: the HTTP transport (`transportMode=http`, for
+Knox and cloud gateways), Kerberos (SASL GSSAPI), compressed result sets
+(`hive.server2.thrift.resultset.serialize.in.tasks`), asynchronous
+statements with progress, cancel and a query timeout, and the server's
+logs for an operation.

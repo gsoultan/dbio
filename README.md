@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-hive`](crates/dbio-hive) | Apache Hive (HiveServer2) and the Spark Thrift Server |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,44 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Hive and Spark SQL
+
+```rust
+use dbio_hive::Conn;
+
+let mut conn = Conn::connect("hive://hive@localhost:10000/sales")?;
+let mut rows = conn.query("SELECT id, name FROM users WHERE id < ?", &(10,))?;
+while let Some(row) = rows.next()? {
+    let id: i32 = row.get(0)?;
+    let name: &str = row.get("name")?; // points into the reply: no copy
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `hive://user:pass@host:10000/db` (also `hive2://` and `spark://`), `hives://` for TLS with the `tls` feature; SASL PLAIN (Hive's `NONE`, `LDAP` and `CUSTOM` authentication, `anonymous` with no user) or `auth=NOSASL`; the session's database and any Hive setting, as URL options or on `Config`; the fetch size, connect and I/O timeouts, a bound on a reply's size |
+| **Statements** | `execute` (one round trip: the statement runs to its end before the server replies, in the same write as the closing of the statement before), `query` (two: the statement, then its columns and first two batches asked for in one write; each later batch asked for while the one before is read), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. HiveServer2 takes no parameters, so each `?` outside quotes and comments is written as a SQL literal straight into the request: tuples, or `&[&dyn ToSql]` |
+| **Types** | `BOOLEAN`, the integer types (checked into narrower ones), `FLOAT` and `DOUBLE`, the text types, `BINARY`, `DECIMAL` (as its text or `f64`), `DATE` and `TIMESTAMP` (as `Date` and `Timestamp`, or their text), the intervals and the complex types as the server's text, `Option` for NULL. Columns come with their names, types (with precision, scale and length) and comments |
+| **More** | `schemas`, `tables` and `table_columns` (JDBC's metadata calls), `ping`, `server_version`, `check_conn`, a pool. Rows let go of part-way are closed with the next call, in its write |
+
+### Performance
+
+One connection, one caller, HiveServer2 4.0.1 (the `apache/hive` image, an
+embedded metastore) on the same 4-core machine, against caduceus's `hive`
+package. Details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Scalar | 52.8 ms | 45.8 ms | **44.3 ms** | 727 µs | **145 µs** (−80%) | 165 µs | 161 / **0** |
+| QueryOne | 93.5 ms | **78.6 ms** | 86.7 ms | 866 µs | **147 µs** (−83%) | 179 µs | 224 / **0** |
+| Rows1000 | 51.6 ms | 47.4 ms | **44.0 ms** | 1.17 ms | **217 µs** (−81%) | 275 µs | 3963 / **0** |
+| Exec | 17.4 ms | 1.77 ms | **1.73 ms** (−90%) | 308 µs | **52 µs** (−83%) | 61 µs | 68 / **0** |
+
+The wall time is HiveServer2 compiling and running each query, tens of
+milliseconds that swing by a third between runs; the driver's own cost is
+the CPU column. A statement is one round trip here and several in
+caduceus, which runs it asynchronously and polls for its end.
 
 ## Safety
 

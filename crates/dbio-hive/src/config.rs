@@ -1,0 +1,315 @@
+//! Connection settings and URLs.
+
+use crate::error::{Error, Result};
+use dbio_core::url::percent_decode;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// HiveServer2's default port for the binary transport.
+pub const DEFAULT_PORT: u16 = 10000;
+
+/// The largest reply the driver takes by default. A broken or hostile
+/// server cannot make it hold more.
+pub const MAX_MESSAGE: usize = 256 << 20;
+
+/// How many rows a fetch asks for by default.
+pub const FETCH_SIZE: u32 = 10_000;
+
+/// How the connection uses TLS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tls {
+    /// No TLS (`hive://`).
+    #[default]
+    Off,
+    /// TLS with the server's certificate checked against the trusted roots
+    /// and its name (`hives://`).
+    Verify,
+    /// TLS without checking the certificate (`tls=insecure`): encrypted,
+    /// but open to an impostor.
+    Insecure,
+}
+
+/// How the client logs in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Auth {
+    /// SASL PLAIN, which HiveServer2's `NONE`, `LDAP` and `CUSTOM`
+    /// authentication all take; with no user, as `anonymous`. Every
+    /// message after the login is framed.
+    #[default]
+    Plain,
+    /// No SASL (`hive.server2.authentication=NOSASL`): bare Thrift.
+    NoSasl,
+}
+
+/// How a connection is made and how its session starts.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) password: String,
+    pub(crate) auth: Auth,
+    pub(crate) database: String,
+    pub(crate) settings: Vec<(String, String)>,
+    pub(crate) tls: Tls,
+    pub(crate) tls_ca: Option<PathBuf>,
+    pub(crate) connect_timeout: Option<Duration>,
+    pub(crate) io_timeout: Option<Duration>,
+    pub(crate) max_message: usize,
+    pub(crate) fetch_size: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Config {
+    /// `localhost:10000`, SASL PLAIN as `anonymous`, the `default` database,
+    /// a 30-second connect timeout.
+    pub fn new() -> Self {
+        Config {
+            host: "localhost".into(),
+            port: DEFAULT_PORT,
+            user: String::new(),
+            password: String::new(),
+            auth: Auth::Plain,
+            database: String::new(),
+            settings: Vec::new(),
+            tls: Tls::Off,
+            tls_ca: None,
+            connect_timeout: Some(Duration::from_secs(30)),
+            io_timeout: None,
+            max_message: MAX_MESSAGE,
+            fetch_size: FETCH_SIZE,
+        }
+    }
+
+    /// The server.
+    pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
+        self.host = host.into();
+        self.port = port;
+        self
+    }
+
+    /// The login; an empty user logs in as `anonymous`.
+    pub fn user(&mut self, user: &str, password: &str) -> &mut Self {
+        self.user = user.into();
+        self.password = password.into();
+        self
+    }
+
+    /// How the client logs in.
+    pub fn auth(&mut self, auth: Auth) -> &mut Self {
+        self.auth = auth;
+        self
+    }
+
+    /// The database the session starts in; empty for the server's default.
+    pub fn database(&mut self, database: &str) -> &mut Self {
+        self.database = database.into();
+        self
+    }
+
+    /// A Hive setting for the session, such as
+    /// `hive.exec.dynamic.partition.mode`.
+    pub fn set(&mut self, key: &str, value: &str) -> &mut Self {
+        self.settings.push((key.into(), value.into()));
+        self
+    }
+
+    /// TLS.
+    pub fn tls(&mut self, tls: Tls) -> &mut Self {
+        self.tls = tls;
+        self
+    }
+
+    /// A PEM file of certificate authorities to trust, in place of the
+    /// public roots.
+    pub fn tls_ca(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.tls_ca = Some(path.into());
+        self
+    }
+
+    /// How long connecting and logging in may take; `None` waits as long as
+    /// the system does.
+    pub fn connect_timeout(&mut self, d: Option<Duration>) -> &mut Self {
+        self.connect_timeout = d;
+        self
+    }
+
+    /// How long a read or a write may wait once connected; `None` (the
+    /// default) waits for as long as a statement runs.
+    pub fn io_timeout(&mut self, d: Option<Duration>) -> &mut Self {
+        self.io_timeout = d;
+        self
+    }
+
+    /// The largest reply taken, in bytes.
+    pub fn max_message(&mut self, n: usize) -> &mut Self {
+        // Offsets into a reply are kept in 32 bits.
+        self.max_message = n.clamp(64, u32::MAX as usize - 16);
+        self
+    }
+
+    /// How many rows each fetch asks for.
+    pub fn fetch_size(&mut self, n: u32) -> &mut Self {
+        self.fetch_size = n.clamp(1, i32::MAX as u32);
+        self
+    }
+}
+
+impl std::str::FromStr for Config {
+    type Err = Error;
+
+    /// Parses `hive://user:pass@host:10000/db?auth=NOSASL&fetch_size=5000`.
+    /// `hive2://` and `spark://` are the same; `hives://` is TLS. The
+    /// options are `auth` (`PLAIN`, `NONE`, `LDAP`, `CUSTOM` or `NOSASL`),
+    /// `fetch_size`, `max_message_size`, `connect_timeout`, `timeout`, `tls`
+    /// (`true`, or `insecure` to skip checking the certificate), `tls_ca`
+    /// and the pool's; any other is a Hive setting for the session.
+    fn from_str(url: &str) -> Result<Self> {
+        let (scheme, rest) = url.split_once("://").ok_or(Error::Config("a URL needs a scheme, such as hive://"))?;
+        let mut c = Config::new();
+        match scheme.to_ascii_lowercase().as_str() {
+            "hive" | "hive2" | "spark" => {}
+            "hives" => c.tls = Tls::Verify,
+            _ => return Err(Error::Config("an unknown scheme")),
+        }
+        let decode = |s: &str, plus| {
+            percent_decode(s, plus).map(|c| c.into_owned()).map_err(|_| Error::Config("a malformed escape"))
+        };
+        let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let hostport = match authority.rsplit_once('@') {
+            Some((userinfo, h)) => {
+                let (u, p) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+                c.user = decode(u, false)?;
+                c.password = decode(p, false)?;
+                h
+            }
+            None => authority,
+        };
+        let (host, port) = match hostport.strip_prefix('[') {
+            Some(v6) => {
+                let (host, after) = v6.split_once(']').ok_or(Error::Config("a malformed IPv6 host"))?;
+                (host, after.strip_prefix(':'))
+            }
+            None => match hostport.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (hostport, None),
+            },
+        };
+        if host.is_empty() || host.contains(['/', ' ', ',']) {
+            return Err(Error::Config("an invalid host"));
+        }
+        c.port = match port {
+            Some(p) => p.parse().ok().filter(|&p| p != 0).ok_or(Error::Config("an invalid port"))?,
+            None => DEFAULT_PORT,
+        };
+        c.host = decode(host, false)?;
+        c.database = decode(path.trim_matches('/'), false)?;
+        if c.database.contains('/') {
+            return Err(Error::Config("the path is the database"));
+        }
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = decode(k, true)?;
+            let v = decode(v, true)?;
+            match k.as_str() {
+                "auth" => {
+                    c.auth = match v.to_ascii_uppercase().as_str() {
+                        "PLAIN" | "NONE" | "LDAP" | "CUSTOM" => Auth::Plain,
+                        "NOSASL" => Auth::NoSasl,
+                        _ => return Err(Error::Config("auth is PLAIN or NOSASL")),
+                    }
+                }
+                "transport" | "transportMode" => {
+                    if !v.eq_ignore_ascii_case("binary") {
+                        return Err(Error::Config("only the binary transport is supported"));
+                    }
+                }
+                "fetch_size" => {
+                    let n: u32 = v.parse().ok().filter(|&n| n > 0).ok_or(Error::Config("an invalid fetch_size"))?;
+                    c.fetch_size(n);
+                }
+                "connect_timeout" => c.connect_timeout = Some(duration(&v)?).filter(|d| !d.is_zero()),
+                "timeout" | "io_timeout" => c.io_timeout = Some(duration(&v)?).filter(|d| !d.is_zero()),
+                "max_message_size" => {
+                    let n: usize = v.parse().map_err(|_| Error::Config("an invalid max_message_size"))?;
+                    c.max_message(n);
+                }
+                "tls" | "ssl" => match v.as_str() {
+                    "true" | "1" => {
+                        if c.tls == Tls::Off {
+                            c.tls = Tls::Verify;
+                        }
+                    }
+                    "insecure" => c.tls = Tls::Insecure,
+                    "false" | "0" if c.tls == Tls::Off => {}
+                    _ => return Err(Error::Config("an invalid tls")),
+                },
+                "tls_ca" | "sslrootcert" => c.tls_ca = Some(PathBuf::from(v)),
+                // The pool's settings, which the pool takes apart.
+                "pool_max_conns" | "pool_min_conns" | "pool_max_conn_lifetime" | "pool_max_conn_idle_time" => {}
+                _ => {
+                    if k.is_empty() || k.contains([' ', '\r', '\n']) {
+                        return Err(Error::Config("an invalid setting name"));
+                    }
+                    c.settings.push((k, v));
+                }
+            }
+        }
+        Ok(c)
+    }
+}
+
+/// A duration: a number of seconds, or a number and `ms`, `s` or `m`.
+fn duration(v: &str) -> Result<Duration> {
+    let bad = || Error::Config("an invalid duration");
+    let (num, unit) = v.find(|c: char| !c.is_ascii_digit()).map_or((v, ""), |i| v.split_at(i));
+    let n: u64 = num.parse().map_err(|_| bad())?;
+    Ok(match unit {
+        "" | "s" => Duration::from_secs(n),
+        "ms" => Duration::from_millis(n),
+        "m" => Duration::from_secs(n.saturating_mul(60)),
+        _ => return Err(bad()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        let c: Config = "hives://ada:p%40ss@h.example:10001/sales?timeout=5s&hive.exec.parallel=true".parse().unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("h.example", 10001));
+        assert_eq!((c.user.as_str(), c.password.as_str()), ("ada", "p@ss"));
+        assert_eq!(c.database, "sales");
+        assert_eq!(c.tls, Tls::Verify);
+        assert_eq!(c.io_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(c.settings, [("hive.exec.parallel".to_string(), "true".to_string())]);
+        let c: Config = "spark://[::1]?auth=nosasl&fetch_size=7&max_message_size=1000".parse().unwrap();
+        assert_eq!((c.host.as_str(), c.port, c.auth), ("::1", DEFAULT_PORT, Auth::NoSasl));
+        assert_eq!((c.fetch_size, c.max_message, c.database.as_str()), (7, 1000, ""));
+        for bad in [
+            "http://h",
+            "h:10000",
+            "hive://h:x",
+            "hive://h:0",
+            "hive://h/a/b",
+            "hive://h?auth=kerberos",
+            "hive://h?transport=http",
+            "hive://h?tls=maybe",
+            "hive://h?fetch_size=0",
+            "hive://%zz@h",
+            "hive://a,b",
+            "hive://h?a%20b=1",
+        ] {
+            assert!(bad.parse::<Config>().is_err(), "{bad}");
+        }
+    }
+}
