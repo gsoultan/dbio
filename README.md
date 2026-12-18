@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-cockroach`](crates/dbio-cockroach) | CockroachDB, on `dbio-postgres`: retried transactions and reads in the past |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,46 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## CockroachDB
+
+CockroachDB speaks PostgreSQL's protocol, so `dbio-postgres` connects to it
+as it is. `dbio-cockroach` adds what CockroachDB asks of its clients:
+
+```rust
+use dbio_cockroach::{AsOf, Conn, Error, TxOptions, execute_tx, read_as_of};
+use std::time::Duration;
+
+let mut conn = Conn::connect("postgres://root@db:26257/bank?sslmode=verify-full")?;
+execute_tx(&mut conn, TxOptions::default(), |tx| {
+    tx.execute("UPDATE accounts SET balance = balance - $1 WHERE id = $2", &(100i64, 1i64))?;
+    tx.execute("UPDATE accounts SET balance = balance + $1 WHERE id = $2", &(100i64, 2i64))?;
+    Ok::<_, Error>(())
+})?;
+let balance: i64 = read_as_of(&mut conn, AsOf::Ago(Duration::from_secs(10)), |tx| {
+    tx.query_scalar("SELECT balance FROM accounts WHERE id = $1", &(1i64,))
+})?;
+```
+
+| | |
+| :--- | :--- |
+| **Retried transactions** | `execute_tx` runs a function inside the `cockroach_restart` savepoint and runs it again on a retryable error (SQLSTATE `40001`), keeping the priority the transaction gained. `RELEASE SAVEPOINT` and `COMMIT` go in one round trip. Retries are bounded (50 by default, `Retrier::new(n)`) with a jittered backoff of at most 100 ms; the error says whether the function failed, the retries ran out, or the commit's outcome is unknown (`TxError::Ambiguous`). The function's error type is the caller's, read through `SqlState` |
+| **Reads in the past** | `AsOf` (`FollowerRead`, `At`, `Ago`, `MaxStaleness`) writes an `AS OF SYSTEM TIME` clause, and `read_as_of` runs a read-only transaction at that time |
+| **Everything else** | `dbio-postgres`'s: statements, the statement cache, batches, COPY, the pools, TLS. Both on the blocking API and on kinetio's |
+
+### Performance
+
+Against caduceus's `cockroach` package, CockroachDB 26.4 (one node) on the
+same 4-core machine; medians of three rounds; details in
+[BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| ExecuteTx | 2.43 ms | **2.23 ms** | 2.38 ms | 350 µs | **125 µs** (−64%) | 148 µs | 8 / **0** |
+| ReadAsOf | **1.11 ms** | 1.14 ms | 1.12 ms | 197 µs | **85.8 µs** (−56%) | 91.6 µs | 12 / **0** |
+
+The wall time is the node's: a transaction that writes waits for its
+consensus round.
 
 ## Safety
 

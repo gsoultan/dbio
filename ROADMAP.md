@@ -15,6 +15,7 @@ leading Rust driver for that database.
 | 7 | Redis (RESP3, client-side caching) | |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
+| 9c | CockroachDB: retried transactions, `AS OF SYSTEM TIME` reads, on dbio-postgres | done |
 | 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
@@ -29,3 +30,8 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for CockroachDB: changefeeds as a change data source
+(`EXPERIMENTAL CHANGEFEED FOR`, with resolved timestamps), and
+`BEGIN AS OF SYSTEM TIME`, which would save a read in the past its
+separate `SET TRANSACTION`.

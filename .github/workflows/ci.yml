@@ -47,7 +47,16 @@ jobs:
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
       MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
+      COCKROACH_URL: postgres://root@127.0.0.1:26257/dbio_test?sslmode=disable
     steps:
+      # Not a service: CockroachDB's image needs its start command.
+      - name: Start CockroachDB
+        run: |
+          docker run -d --name cockroach -p 26257:26257 cockroachdb/cockroach:latest start-single-node --insecure
+          for i in $(seq 1 60); do
+            docker exec cockroach ./cockroach sql --insecure -e 'CREATE DATABASE IF NOT EXISTS dbio_test' && break
+            sleep 2
+          done
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -62,10 +71,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       # Each driver on its own, so no other crate's features reach it.
-      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql --all-targets -- -D warnings
-      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-cockroach --all-targets -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-cockroach
       # The kinetio API on epoll too, for kernels that refuse io_uring.
-      - run: cargo test -p dbio-postgres -p dbio-mysql --all-features --test kinetio
+      - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-cockroach --all-features --test kinetio
         env:
           KINETIO_DRIVER: epoll
       # MySQL 8.4: caching_sha2_password's full login over TLS, then without

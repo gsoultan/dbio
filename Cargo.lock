@@ -149,6 +149,7 @@ dependencies = [
 name = "dbio"
 version = "0.1.0"
 dependencies = [
+ "dbio-cockroach",
  "dbio-core",
  "dbio-mysql",
  "dbio-postgres",
@@ -158,7 +159,16 @@ dependencies = [
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
+ "dbio-cockroach",
  "dbio-mysql",
+ "dbio-postgres",
+ "kinetio",
+]
+
+[[package]]
+name = "dbio-cockroach"
+version = "0.1.0"
+dependencies = [
  "dbio-postgres",
  "kinetio",
 ]
