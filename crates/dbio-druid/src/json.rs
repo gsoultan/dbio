@@ -273,6 +273,11 @@ pub(crate) fn set_str(b: &[u8], vs: usize, ve: usize, out: &mut String) -> Resul
         return Err(BAD);
     }
     let raw = b.get(vs + 1..ve.checked_sub(1).ok_or(BAD)?).ok_or(BAD)?;
+    // Cursors, ids and next URIs change length from response to response:
+    // room for twice the longest seen keeps a longer one from reallocating.
+    if out.capacity() < raw.len() {
+        out.reserve(raw.len().saturating_mul(2).next_power_of_two());
+    }
     if !raw.contains(&b'\\') {
         out.push_str(std::str::from_utf8(raw).map_err(|_| BAD)?);
         return Ok(());
