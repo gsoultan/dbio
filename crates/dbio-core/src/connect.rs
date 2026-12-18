@@ -23,6 +23,16 @@ pub trait Connect: Transport + Sized {
         server_name: &str,
     ) -> impl Future<Output = Result<Self, crate::tls::TlsError>>;
 
+    /// [`Connect::start_tls`], offering the application protocols `alpn`
+    /// (such as `h2`) in the handshake.
+    #[cfg(feature = "tls")]
+    fn start_tls_alpn(
+        self,
+        options: &crate::tls::TlsOptions,
+        server_name: &str,
+        alpn: &[&[u8]],
+    ) -> impl Future<Output = Result<Self, crate::tls::TlsError>>;
+
     /// Whether this is a plain TCP connection, which TLS can start on.
     fn is_tcp(&self) -> bool;
 
@@ -76,8 +86,18 @@ impl Connect for crate::stream::Stream {
         options: &crate::tls::TlsOptions,
         server_name: &str,
     ) -> Result<Self, crate::tls::TlsError> {
+        self.start_tls_alpn(options, server_name, &[]).await
+    }
+
+    #[cfg(feature = "tls")]
+    async fn start_tls_alpn(
+        self,
+        options: &crate::tls::TlsOptions,
+        server_name: &str,
+        alpn: &[&[u8]],
+    ) -> Result<Self, crate::tls::TlsError> {
         match self {
-            Self::Tcp(s) => Ok(Self::Tls(Box::new(crate::tls::connect(options, server_name, s)?))),
+            Self::Tcp(s) => Ok(Self::Tls(Box::new(crate::tls::connect_alpn(options, server_name, s, alpn)?))),
             _ => Err(crate::tls::TlsError::Config("TLS needs a TCP connection")),
         }
     }

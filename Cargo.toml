@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dbio-core", "crates/dbio-postgres", "crates/dbio-mysql", "crates/dbio", "bench"]
+members = ["crates/dbio-core", "crates/dbio-postgres", "crates/dbio-mysql", "crates/dbio-milvus", "crates/dbio", "bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ repository = "https://github.com/gsoultan/dbio"
 dbio-core = { path = "crates/dbio-core", version = "0.1.0" }
 dbio-postgres = { path = "crates/dbio-postgres", version = "0.1.0" }
 dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.0" }
+dbio-milvus = { path = "crates/dbio-milvus", version = "0.1.0" }
 # The async runtime the async API runs on: thread per core, io_uring (or
 # epoll) on Linux, kqueue on macOS, I/O completion ports on Windows.
 kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "144a71e27e7e47266b7ae035170391e26ec39211", default-features = false }

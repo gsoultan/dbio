@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-milvus`](crates/dbio-milvus) | Milvus |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,56 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Milvus
+
+```rust
+use dbio_milvus::{CollectionOptions, Column, Conn, DataType, Field, Index, Schema, Search};
+
+let mut conn = Conn::connect("milvus://root:Milvus@localhost:19530")?;
+let fields = [
+    Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+    Field { name: "title", data_type: DataType::VARCHAR, max_length: 200, ..Default::default() },
+    Field { name: "embedding", data_type: DataType::FLOAT_VECTOR, dim: 3, ..Default::default() },
+];
+conn.create_collection(&Schema { name: "books", fields: &fields, ..Default::default() }, &CollectionOptions::default())?;
+conn.create_index("books", "embedding", &Index { index_type: "HNSW", metric: "COSINE", ..Default::default() })?;
+conn.load_collection("books")?;
+conn.insert("books", "", &[
+    Column::int64("id", &[1, 2]),
+    Column::varchar("title", &["The Rust Book", "Programming Rust"]),
+    Column::float_vector("embedding", 3, &[0.1, 0.2, 0.3, 0.3, 0.2, 0.1]),
+])?;
+let query: &[f32] = &[0.1, 0.2, 0.3];
+let search = Search { vectors: &[query], limit: 5, output_fields: &["title"], filter: "id > 0", ..Default::default() };
+let mut hits = conn.search("books", &search)?;
+while let Some(hit) = hits.next() {
+    let title: &str = hit.fields.get("title")?; // points into the response: no copy
+    println!("{} {} {title}", hit.id, hit.score);
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `milvus://user:password@host:19530/database`, the gRPC port, or a `token` (`milvuss://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect, read and load timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection |
+| **Data** | `insert`, `upsert` and `delete` column by column from borrowed slices: booleans, integers, floats, doubles, `VarChar`, JSON (checked before it is sent), arrays, dense, binary, float16 and bfloat16 vectors, sparse vectors, nullable fields, dynamic fields |
+| **Search and query** | `search` with dense or sparse query vectors, a filter expression, output fields, partitions, offset, group-by and index parameters; `query` with a filter, limit and offset; `count(*)`. Hits and rows read in place, field by name or column by column |
+| **More** | collections, schemas, partitions, databases, indexes, load and release (`load_collection` waits, bounded), flush, `invoke` for any other call, `check_conn`, a pool |
+
+### Performance
+
+One client, one caller, Milvus 2.5 (standalone, in Docker) on the same
+4-core machine, against caduceus's `milvus` package. Medians of three
+interleaved rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Query | 3.56 ms | 3.41 ms | **3.27 ms** | 352 µs | **80.1 µs** (−77%) | 91.2 µs | 112 / **0** |
+| Upsert | 2.47 ms | **2.29 ms** | 2.31 ms | 324 µs | **59.7 µs** (−82%) | 73.9 µs | 108 / **0** |
+| Search10 | 3.08 ms | **3.05 ms** | 3.10 ms | 380 µs | **76.3 µs** (−80%) | 94.9 µs | 207 / **0** |
+| Search100Filter | 4.94 ms | 4.54 ms | **4.37 ms** | 548 µs | **94.9 µs** (−83%) | 112 µs | 763 / **0** |
+| Count | 3.08 ms | **2.84 ms** | **2.84 ms** | 405 µs | **72.5 µs** (−82%) | 87.5 µs | 98 / **0** |
+| Batch100 | 3.45 ms | 3.12 ms | **3.02 ms** | 443 µs | **76.3 µs** (−83%) | 89.9 µs | 230 / **0** |
 
 ## Safety
 

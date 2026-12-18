@@ -1,0 +1,32 @@
+//! The blocking API: [`Conn`], over std sockets.
+
+use crate::config::Config;
+use crate::conn::Nap;
+use crate::conn::{Core, Query, Search};
+use crate::data::{Column, Hits, Mutation, Results};
+use crate::error::Result;
+use crate::h2::Stream;
+use crate::schema::{CollectionInfo, CollectionOptions, Index, Indexes, LoadState, Names, Schema};
+use std::time::Duration;
+
+impl Nap for Stream {
+    async fn nap(d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// A Milvus client on a blocking socket.
+#[derive(Debug)]
+pub struct Conn {
+    pub(crate) core: Core<Stream>,
+}
+
+impl Conn {
+    conn_api!(; blocking);
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.core.drop_close();
+    }
+}

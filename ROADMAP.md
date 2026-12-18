@@ -15,7 +15,8 @@ leading Rust driver for that database.
 | 7 | Redis (RESP3, client-side caching) | |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
-| 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
+| 10 | Milvus: the gRPC API over its own HTTP/2, HPACK and protocol buffers, collections, schemas, partitions, databases, indexes, column-by-column writes of every field type, search (dense and sparse), query, pool, TLS with ALPN | done |
+| 10b | Trino, Druid, Hive, Elasticsearch, other vector databases, graph databases, Pebble | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
@@ -29,3 +30,8 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for Milvus: hybrid search across vector fields with
+rerankers, search and query iterators, aliases, users and roles, resource
+groups, bulk import, `int8` vectors, gRPC compression and several calls in
+flight on one connection.

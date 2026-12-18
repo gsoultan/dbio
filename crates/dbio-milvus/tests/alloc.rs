@@ -1,0 +1,272 @@
+//! Once warm, the common operations allocate nothing. Counted with a global
+//! allocator; skipped unless MILVUS_URL is set.
+
+use dbio_milvus::{
+    CollectionOptions, Column, Conn, ConsistencyLevel, DataType, Field, Id, Index, Query, Schema, Search, SparseVector,
+};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+struct Counting;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static ON: AtomicBool = AtomicBool::new(false);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// Runs `f` a few times to warm up, then counts what 20 more runs allocate.
+fn allocs(mut f: impl FnMut(usize)) -> u64 {
+    for i in 0..5 {
+        f(i);
+    }
+    ALLOCS.store(0, Ordering::SeqCst);
+    ON.store(true, Ordering::SeqCst);
+    for i in 5..25 {
+        f(i);
+    }
+    ON.store(false, Ordering::SeqCst);
+    ALLOCS.load(Ordering::SeqCst)
+}
+
+struct Fixture {
+    coll: String,
+    ids: Vec<i64>,
+    flat: Vec<f32>,
+    names: Vec<String>,
+}
+
+const FIELDS: [Field<'static>; 5] = [
+    Field {
+        name: "id",
+        description: "",
+        data_type: DataType::INT64,
+        primary_key: true,
+        auto_id: false,
+        dim: 0,
+        max_length: 0,
+        element_type: DataType::NONE,
+        max_capacity: 0,
+        partition_key: false,
+        nullable: false,
+    },
+    Field {
+        name: "name",
+        description: "",
+        data_type: DataType::VARCHAR,
+        primary_key: false,
+        auto_id: false,
+        dim: 0,
+        max_length: 64,
+        element_type: DataType::NONE,
+        max_capacity: 0,
+        partition_key: false,
+        nullable: false,
+    },
+    Field {
+        name: "n",
+        description: "",
+        data_type: DataType::INT64,
+        primary_key: false,
+        auto_id: false,
+        dim: 0,
+        max_length: 0,
+        element_type: DataType::NONE,
+        max_capacity: 0,
+        partition_key: false,
+        nullable: false,
+    },
+    Field {
+        name: "v",
+        description: "",
+        data_type: DataType::FLOAT_VECTOR,
+        primary_key: false,
+        auto_id: false,
+        dim: 4,
+        max_length: 0,
+        element_type: DataType::NONE,
+        max_capacity: 0,
+        partition_key: false,
+        nullable: false,
+    },
+    Field {
+        name: "sv",
+        description: "",
+        data_type: DataType::SPARSE_FLOAT_VECTOR,
+        primary_key: false,
+        auto_id: false,
+        dim: 0,
+        max_length: 0,
+        element_type: DataType::NONE,
+        max_capacity: 0,
+        partition_key: false,
+        nullable: false,
+    },
+];
+
+const IDX: [u32; 2] = [7, 3];
+const VALS: [f32; 2] = [0.5, 1.0];
+
+fn sparse(n: usize) -> Vec<SparseVector<'static>> {
+    (0..n).map(|_| SparseVector { indices: &IDX, values: &VALS }).collect()
+}
+
+fn fixture(c: &mut Conn) -> Fixture {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let coll = format!("dbio_alloc_{nanos}");
+    let opts = CollectionOptions { consistency: ConsistencyLevel::STRONG, ..Default::default() };
+    c.create_collection(&Schema { name: &coll, fields: &FIELDS, ..Default::default() }, &opts).unwrap();
+    c.create_index(&coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).unwrap();
+    c.create_index(&coll, "sv", &Index { index_type: "SPARSE_INVERTED_INDEX", metric: "IP", ..Default::default() })
+        .unwrap();
+    c.load_collection(&coll).unwrap();
+    let ids: Vec<i64> = (0..100).collect();
+    let flat: Vec<f32> = (0..100).flat_map(|i| [i as f32 + 1.0, 1.0, 0.5, 0.25]).collect();
+    let names: Vec<String> = (0..100).map(|i| format!("name \"{i}\" é")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let sv = sparse(100);
+    c.insert(
+        &coll,
+        "",
+        &[
+            Column::int64("id", &ids),
+            Column::varchar("name", &refs),
+            Column::int64("n", &ids),
+            Column::float_vector("v", 4, &flat),
+            Column::sparse("sv", &sv),
+        ],
+    )
+    .unwrap();
+    Fixture { coll, ids, flat, names }
+}
+
+// One test, so the counter sees one thread only.
+#[test]
+fn steady_state_allocates_nothing() {
+    let Some(url) = std::env::var("MILVUS_URL").ok().filter(|u| !u.is_empty()) else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let f = fixture(&mut c);
+    let coll = f.coll.as_str();
+    let refs: Vec<&str> = f.names.iter().map(String::as_str).collect();
+    let sv = sparse(10);
+
+    let n = allocs(|i| {
+        let r = i % 90;
+        let cols = [
+            Column::int64("id", &f.ids[r..r + 10]),
+            Column::varchar("name", &refs[r..r + 10]),
+            Column::int64("n", &f.ids[r..r + 10]),
+            Column::float_vector("v", 4, &f.flat[r * 4..(r + 10) * 4]),
+            Column::sparse("sv", &sv),
+        ];
+        assert_eq!(c.upsert(coll, "", &cols).unwrap().count, 10);
+    });
+    assert_eq!(n, 0, "upsert");
+    let n = allocs(|i| {
+        let q: &[f32] = &f.flat[i * 4..i * 4 + 4];
+        let s = Search {
+            field: "v",
+            vectors: &[q],
+            limit: 10,
+            filter: "n < 50",
+            output_fields: &["name", "n"],
+            ..Default::default()
+        };
+        let mut hits = c.search(coll, &s).unwrap();
+        let mut k = 0;
+        while let Some(h) = hits.next() {
+            assert!(h.fields.get::<i64>("n").unwrap() < 50);
+            assert!(h.fields.get::<&str>("name").unwrap().starts_with("name"));
+            assert!(matches!(h.id, Id::Int(_)));
+            k += 1;
+        }
+        assert_eq!(k, 10);
+    });
+    assert_eq!(n, 0, "search");
+    let n = allocs(|_| {
+        let q = [SparseVector { indices: &[3, 7], values: &[1.0, 1.0] }];
+        let s = Search { field: "sv", sparse: &q, limit: 5, ..Default::default() };
+        assert_eq!(c.search(coll, &s).unwrap().len(), 5);
+    });
+    assert_eq!(n, 0, "sparse search");
+    let n = allocs(|i| {
+        let rs =
+            c.query(coll, &Query { filter: "id < 20", output_fields: &["name", "v"], ..Default::default() }).unwrap();
+        assert_eq!(rs.len(), 20);
+        let names = rs.column("name").unwrap();
+        assert_eq!(names.iter().count(), 20);
+        let v: dbio_milvus::Floats = rs.row(i % 20).get("v").unwrap();
+        assert_eq!(v.len(), 4);
+    });
+    assert_eq!(n, 0, "query");
+    let n = allocs(|i| {
+        let _ = c.delete(coll, "", if i % 2 == 0 { "id == 99" } else { "id == 98" }).unwrap();
+    });
+    assert_eq!(n, 0, "delete");
+    let n = allocs(|_| {
+        assert!(c.has_collection(coll).unwrap());
+        assert_eq!(c.load_state(coll).unwrap(), dbio_milvus::LoadState::Loaded);
+        assert!(!c.version().unwrap().is_empty());
+    });
+    assert_eq!(n, 0, "has_collection, load_state, version");
+    #[cfg(feature = "kinetio")]
+    kinetio_steady_state(&url, &f);
+    c.drop_collection(coll).unwrap();
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_steady_state(url: &str, f: &Fixture) {
+    use dbio_milvus::kinetio::Conn;
+    let url = url.to_owned();
+    let coll = f.coll.as_str();
+    let refs: Vec<&str> = f.names.iter().map(String::as_str).collect();
+    let sv = sparse(10);
+    kinetio::block_on(async move {
+        let mut c = Conn::connect(&url).await.unwrap();
+        // `allocs` takes a closure; the async runs are counted by hand.
+        for i in 0..25 {
+            if i == 5 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            let r = i % 90;
+            let cols = [
+                Column::int64("id", &f.ids[r..r + 10]),
+                Column::varchar("name", &refs[r..r + 10]),
+                Column::int64("n", &f.ids[r..r + 10]),
+                Column::float_vector("v", 4, &f.flat[r * 4..(r + 10) * 4]),
+                Column::sparse("sv", &sv),
+            ];
+            c.upsert(coll, "", &cols).await.unwrap();
+            let q: &[f32] = &f.flat[i * 4..i * 4 + 4];
+            let s = Search { field: "v", vectors: &[q], limit: 10, output_fields: &["name"], ..Default::default() };
+            let mut hits = c.search(coll, &s).await.unwrap();
+            while let Some(h) = hits.next() {
+                assert!(h.fields.get::<&str>("name").unwrap().starts_with("name"));
+            }
+            let rs =
+                c.query(coll, &Query { filter: "id < 20", output_fields: &["n"], ..Default::default() }).await.unwrap();
+            assert_eq!(rs.len(), 20);
+            assert!(c.has_collection(coll).await.unwrap());
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+    });
+}

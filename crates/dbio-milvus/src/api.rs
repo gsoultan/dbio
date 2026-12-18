@@ -1,0 +1,193 @@
+//! The public API, written once for both front ends.
+//!
+//! The macros take the keyword the methods are declared with (nothing for
+//! the blocking API, `async` for kinetio's) and the macro that finishes a
+//! call into the shared core: [`blocking!`] runs it to completion at once,
+//! [`awaiting!`] awaits it. `Conn` is the type of the module the macros are
+//! expanded in.
+
+/// Runs a core future over a blocking socket.
+macro_rules! blocking {
+    ($e:expr) => {
+        dbio_core::transport::block_on($e)
+    };
+}
+
+/// Awaits a core future.
+#[cfg(feature = "kinetio")]
+macro_rules! awaiting {
+    ($e:expr) => {
+        $e.await
+    };
+}
+
+macro_rules! conn_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Connects with a URL, `milvus://root:Milvus@localhost:19530` (see
+        /// [`Config`]'s `from_str`), and lists the collections, which
+        /// checks the login.
+        pub $($kw)? fn connect(params: &str) -> Result<Conn> {
+            let config: Config = params.parse()?;
+            Ok(Conn { core: $aw!(Core::connect_config(&config))? })
+        }
+
+        /// Connects with a [`Config`].
+        pub $($kw)? fn connect_config(config: &Config) -> Result<Conn> {
+            Ok(Conn { core: $aw!(Core::connect_config(config))? })
+        }
+
+        /// The server's version, such as `v2.5.4`.
+        pub $($kw)? fn version(&mut self) -> Result<&str> {
+            $aw!(self.core.version())
+        }
+
+        /// Makes any call: `method` such as
+        /// `/milvus.proto.milvus.MilvusService/GetMetrics`, `request` the
+        /// encoded request message. Returns the encoded response message,
+        /// borrowed until the next call, its status unchecked.
+        pub $($kw)? fn invoke(&mut self, method: &str, request: &[u8]) -> Result<&[u8]> {
+            $aw!(self.core.invoke(method, request))
+        }
+
+        /// Creates a collection.
+        pub $($kw)? fn create_collection(&mut self, schema: &Schema<'_>, options: &CollectionOptions<'_>) -> Result<()> {
+            $aw!(self.core.create_collection(schema, options))
+        }
+
+        /// Drops a collection.
+        pub $($kw)? fn drop_collection(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.drop_collection(name))
+        }
+
+        /// Whether a collection exists.
+        pub $($kw)? fn has_collection(&mut self, name: &str) -> Result<bool> {
+            $aw!(self.core.has_collection(name))
+        }
+
+        /// The database's collections.
+        pub $($kw)? fn collections(&mut self) -> Result<Names<'_>> {
+            $aw!(self.core.collections())
+        }
+
+        /// What Milvus says of a collection; a missing one is
+        /// [`Error::is_not_found`](crate::Error::is_not_found).
+        pub $($kw)? fn describe_collection<'a>(&'a mut self, name: &'a str) -> Result<CollectionInfo<'a>> {
+            $aw!(self.core.describe_collection(name))
+        }
+
+        /// Creates an index on a field. Milvus builds it in the background;
+        /// [`load_collection`](Self::load_collection) waits for it.
+        pub $($kw)? fn create_index(&mut self, collection: &str, field: &str, index: &Index<'_>) -> Result<()> {
+            $aw!(self.core.create_index(collection, field, index))
+        }
+
+        /// The collection's indexes, or the one on `field` if it is not
+        /// empty.
+        pub $($kw)? fn describe_indexes(&mut self, collection: &str, field: &str) -> Result<Indexes<'_>> {
+            $aw!(self.core.describe_indexes(collection, field))
+        }
+
+        /// Drops the index on `field`, or the one named `name`.
+        pub $($kw)? fn drop_index(&mut self, collection: &str, field: &str, name: &str) -> Result<()> {
+            $aw!(self.core.drop_index(collection, field, name))
+        }
+
+        /// Whether a collection is loaded.
+        pub $($kw)? fn load_state(&mut self, collection: &str) -> Result<LoadState> {
+            $aw!(self.core.load_state(collection))
+        }
+
+        /// Loads a collection into memory, which search and query need,
+        /// and waits until it is loaded, as long as the configuration's
+        /// `load_timeout`. Every vector field needs an index first.
+        pub $($kw)? fn load_collection(&mut self, collection: &str) -> Result<()> {
+            $aw!(self.core.load_collection(collection))
+        }
+
+        /// Releases a loaded collection from memory.
+        pub $($kw)? fn release_collection(&mut self, collection: &str) -> Result<()> {
+            $aw!(self.core.release_collection(collection))
+        }
+
+        /// Seals the collections' growing segments, persisting what was
+        /// written to them.
+        pub $($kw)? fn flush(&mut self, collections: &[&str]) -> Result<()> {
+            $aw!(self.core.flush(collections))
+        }
+
+        /// Creates a partition of a collection.
+        pub $($kw)? fn create_partition(&mut self, collection: &str, partition: &str) -> Result<()> {
+            $aw!(self.core.create_partition(collection, partition))
+        }
+
+        /// Drops a partition, which must be released first.
+        pub $($kw)? fn drop_partition(&mut self, collection: &str, partition: &str) -> Result<()> {
+            $aw!(self.core.drop_partition(collection, partition))
+        }
+
+        /// Whether a partition exists.
+        pub $($kw)? fn has_partition(&mut self, collection: &str, partition: &str) -> Result<bool> {
+            $aw!(self.core.has_partition(collection, partition))
+        }
+
+        /// Creates a database.
+        pub $($kw)? fn create_database(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.create_database(name))
+        }
+
+        /// Drops a database, which must have no collections.
+        pub $($kw)? fn drop_database(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.drop_database(name))
+        }
+
+        /// The databases.
+        pub $($kw)? fn databases(&mut self) -> Result<Names<'_>> {
+            $aw!(self.core.databases())
+        }
+
+        /// Inserts rows, given column by column, into a collection, or into
+        /// one of its partitions if `partition` is not empty.
+        pub $($kw)? fn insert(&mut self, collection: &str, partition: &str, columns: &[Column<'_>]) -> Result<Mutation<'_>> {
+            $aw!(self.core.insert(collection, partition, columns))
+        }
+
+        /// Inserts rows, replacing those with the same primary keys.
+        pub $($kw)? fn upsert(&mut self, collection: &str, partition: &str, columns: &[Column<'_>]) -> Result<Mutation<'_>> {
+            $aw!(self.core.upsert(collection, partition, columns))
+        }
+
+        /// Deletes the rows a boolean expression matches, such as
+        /// `id in [1, 2, 3]`, and returns how many.
+        pub $($kw)? fn delete(&mut self, collection: &str, partition: &str, expr: &str) -> Result<i64> {
+            $aw!(self.core.delete(collection, partition, expr))
+        }
+
+        /// The rows a filter matches, column by column.
+        pub $($kw)? fn query(&mut self, collection: &str, query: &Query<'_>) -> Result<Results<'_>> {
+            $aw!(self.core.query(collection, query))
+        }
+
+        /// Finds the rows nearest each query vector: for each, its hits,
+        /// best first.
+        pub $($kw)? fn search(&mut self, collection: &str, search: &Search<'_>) -> Result<Hits<'_>> {
+            $aw!(self.core.search(collection, search))
+        }
+
+        /// Whether [`close`](Self::close) was called.
+        pub fn is_closed(&self) -> bool {
+            self.core.is_closed()
+        }
+
+        /// Checks, without a round trip, that the connection is still good,
+        /// dropping it if not (the next call opens another); false once
+        /// closed.
+        pub fn check_conn(&mut self) -> bool {
+            self.core.check_conn()
+        }
+
+        /// Closes the client.
+        pub fn close(&mut self) {
+            self.core.close_now()
+        }
+    };
+}

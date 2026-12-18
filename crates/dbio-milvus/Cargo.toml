@@ -1,0 +1,24 @@
+[package]
+name = "dbio-milvus"
+description = "A Milvus client written from the gRPC API up: its own HTTP/2, HPACK and protobuf, columns written from borrowed slices, results and search hits read in place, zero allocations per call once warm, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["milvus", "vector", "search", "database", "grpc"]
+categories = ["database"]
+
+[features]
+default = []
+# TLS through rustls (milvuss://).
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows).
+kinetio = ["dbio-core/kinetio", "dep:kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+kinetio = { workspace = true, optional = true }
+
+[dev-dependencies]
+kinetio = { workspace = true, default-features = true }
