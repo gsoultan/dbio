@@ -1889,8 +1889,9 @@ mod tests {
         write_time(&mut o, t);
         assert_eq!(o, b"2026-01-02 03:04:05.000000006");
         assert_eq!(Timestamp::from_unix_micros(-1), Timestamp { secs: -1, nanos: 999_999_000 });
-        assert_eq!(SystemTime::from(Timestamp { secs: -2, nanos: 5 }), UNIX_EPOCH - Duration::new(1, 999_999_995));
-        assert_eq!(Timestamp::from(UNIX_EPOCH - Duration::new(1, 999_999_995)), Timestamp { secs: -2, nanos: 5 });
+        // Whole multiples of 100 ns: Windows keeps SystemTime in those.
+        assert_eq!(SystemTime::from(Timestamp { secs: -2, nanos: 500 }), UNIX_EPOCH - Duration::new(1, 999_999_500));
+        assert_eq!(Timestamp::from(UNIX_EPOCH - Duration::new(1, 999_999_500)), Timestamp { secs: -2, nanos: 500 });
     }
 
     #[test]
