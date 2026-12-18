@@ -151,6 +151,7 @@ version = "0.1.0"
 dependencies = [
  "dbio-core",
  "dbio-mysql",
+ "dbio-nebula",
  "dbio-postgres",
 ]
 
@@ -159,6 +160,7 @@ name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
  "dbio-mysql",
+ "dbio-nebula",
  "dbio-postgres",
  "kinetio",
 ]
@@ -184,6 +186,14 @@ dependencies = [
  "sha1 0.10.7",
  "sha1 0.11.0",
  "sha2",
+]
+
+[[package]]
+name = "dbio-nebula"
+version = "0.1.0"
+dependencies = [
+ "dbio-core",
+ "kinetio",
 ]
 
 [[package]]

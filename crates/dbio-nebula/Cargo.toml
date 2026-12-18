@@ -1,0 +1,24 @@
+[package]
+name = "dbio-nebula"
+description = "A NebulaGraph driver written from the Thrift wire protocol up: results read in place, values decoded on demand, zero allocations per statement once warm, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["nebula", "nebulagraph", "graph", "ngql", "database"]
+categories = ["database"]
+
+[features]
+default = []
+# TLS through rustls (nebulas://).
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows).
+kinetio = ["dbio-core/kinetio", "dep:kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+kinetio = { workspace = true, optional = true }
+
+[dev-dependencies]
+kinetio = { workspace = true, default-features = true }

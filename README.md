@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-nebula`](crates/dbio-nebula) | NebulaGraph 3.x (Thrift) |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,39 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## NebulaGraph
+
+```rust
+use dbio_nebula::{Conn, Vertex};
+
+let mut conn = Conn::connect("nebula://root:nebula@db:9669/social")?;
+let rs = conn.execute("MATCH (v:person) WHERE v.person.age > $age RETURN v, v.person.name AS name", &(("age", 30),))?;
+for row in rs.rows() {
+    let v: Vertex = row.get(0)?;
+    let name: &str = row.get("name")?; // points into the reply: no copy
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `nebula://user:pass@host1,host2/space` and `nebulas://` for TLS; the hosts are tried in turn, each connection starting at the next; connect and I/O timeouts, a bound on the reply's size. TLS with the `tls` feature |
+| **Statements** | `execute` (one write, one reply read whole; the `ResultSet` borrows it), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`; latency, space, partial success and its warning. Parameters as tuples of `(name, value)`, a slice of `(&str, &dyn ToValue)`, `Props` or a map |
+| **Types** | null (with its reason), booleans, integers (checked into narrower ones), floats, strings, lists, sets, maps; vertices with their tags, edges and paths; date, time, date-time, duration; geography points, line strings and polygons; nested data sets. All read in place, as they are asked for |
+| **More** | `ping`, the server's error codes (`code`), the session's space and time zone, a lost session closing its connection, sign-out on close and on drop, `check_conn`, a pool |
+
+### Performance
+
+One connection, one caller, NebulaGraph 3.8 on the same 4-core machine,
+against caduceus's `nebula` package. Medians of three rounds (five for
+QueryOne's wall time); details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryOne | 1.44 ms | **1.36 ms** | 1.38 ms | 107 µs | **36.7 µs** (−66%) | 40.6 µs | 52 / **0** |
+| Rows1000 | 3.01 ms | **1.27 ms** | 1.28 ms | 2.62 ms | **210 µs** (−92%) | 218 µs | 18517 / **0** |
+| Vertices100 | 2.37 ms | 1.86 ms | **1.77 ms** | 747 µs | **117 µs** (−84%) | 119 µs | 5025 / **0** |
+| Write | 927 µs | 884 µs | **771 µs** | 93.0 µs | 29.7 µs | **29.1 µs** (−69%) | 17 / **0** |
 
 ## Safety
 
