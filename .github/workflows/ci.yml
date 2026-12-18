@@ -44,9 +44,20 @@ jobs:
         ports: ["3307:3306"]
         options: >-
           --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot" --health-interval 2s --health-timeout 5s --health-retries 30
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_DB: dbio_test
+          CLICKHOUSE_USER: dbio
+          CLICKHOUSE_PASSWORD: dbio
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports: ["9000:9000"]
+        options: >-
+          --health-cmd "clickhouse-client --user dbio --password dbio -q 'SELECT 1'" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
       MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
+      CLICKHOUSE_URL: clickhouse://dbio:dbio@127.0.0.1:9000/dbio_test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -62,10 +73,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       # Each driver on its own, so no other crate's features reach it.
-      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql --all-targets -- -D warnings
-      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-clickhouse --all-targets -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-clickhouse
       # The kinetio API on epoll too, for kernels that refuse io_uring.
-      - run: cargo test -p dbio-postgres -p dbio-mysql --all-features --test kinetio
+      - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-clickhouse --all-features --test kinetio
         env:
           KINETIO_DRIVER: epoll
       # MySQL 8.4: caching_sha2_password's full login over TLS, then without
@@ -78,8 +89,8 @@ jobs:
           MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3307/dbio_test?allow-public-key-retrieval=true
 
   # The blocking and kinetio APIs on macOS (kqueue) and Windows (I/O
-  # completion ports), against a local PostgreSQL. The MySQL tests skip
-  # here: no MYSQL_URL.
+  # completion ports), against a local PostgreSQL. The MySQL and ClickHouse
+  # tests skip here: no MYSQL_URL or CLICKHOUSE_URL.
   other-os:
     strategy:
       fail-fast: false

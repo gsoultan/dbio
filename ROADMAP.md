@@ -13,7 +13,7 @@ leading Rust driver for that database.
 | 5 | MySQL binlog and CDC | |
 | 6 | SQL Server (TDS) | |
 | 7 | Redis (RESP3, client-side caching) | |
-| 8 | ClickHouse (native protocol) | |
+| 8 | ClickHouse (native protocol): LZ4, blocks read in place, every common column type, bound parameters, block inserts, pool, blocking and kinetio | done |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
 | 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
 
@@ -29,3 +29,11 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for ClickHouse: the `Variant`, `Dynamic` and `JSON` object
+types read natively (cast them in the query today; `JSON` reads as text),
+`AggregateFunction` states, sparse columns (the driver asks the server not
+to send them), ZSTD compression, external tables, query cancellation by
+`KILL QUERY` from another connection, query IDs and progress callbacks,
+server logs (`send_logs_level`), and inserts of `Map`, `Tuple` and `Nested`
+built from columns rather than rows.

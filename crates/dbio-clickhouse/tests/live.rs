@@ -1,0 +1,711 @@
+//! Tests against a running server. They are skipped unless CLICKHOUSE_URL is
+//! set, e.g. `clickhouse://dbio:dbio@127.0.0.1:9000/dbio_test`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+use dbio_clickhouse::{Array, Config, Conn, Date, Decimal, Error, PoolConfig, Timestamp, ToSql, Uuid};
+
+fn url() -> Option<String> {
+    std::env::var("CLICKHOUSE_URL").ok().filter(|u| !u.is_empty())
+}
+
+/// Both a plain and an LZ4-compressed connection.
+fn conns() -> Vec<Conn> {
+    match url() {
+        Some(u) => {
+            let mut cfg: Config = u.parse().unwrap();
+            let plain = Conn::connect_config(&cfg).unwrap();
+            cfg.compress(true);
+            vec![plain, Conn::connect_config(&cfg).unwrap()]
+        }
+        None => {
+            eprintln!("CLICKHOUSE_URL not set; skipping");
+            Vec::new()
+        }
+    }
+}
+
+fn table(c: &mut Conn, ddl: &str) -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let name = format!("dbio_t_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    c.execute(&format!("DROP TABLE IF EXISTS {name}"), &()).unwrap();
+    c.execute(&format!("CREATE TABLE {name} ({ddl}) ENGINE = Memory"), &()).unwrap();
+    name
+}
+
+fn drop_table(c: &mut Conn, name: &str) {
+    c.execute(&format!("DROP TABLE IF EXISTS {name}"), &()).unwrap();
+}
+
+#[test]
+fn scalars_and_params() {
+    for mut c in conns() {
+        assert!(c.server_version().0 >= 21);
+        assert!(!c.server_timezone().is_empty());
+        let v: u8 = c.query_scalar("SELECT 1", &()).unwrap();
+        assert_eq!(v, 1);
+        let v: i64 = c.query_scalar("SELECT ? + ?", &(-5i64, 3i32)).unwrap();
+        assert_eq!(v, -2);
+        let v: u64 = c.query_scalar("SELECT ?", &(u64::MAX,)).unwrap();
+        assert_eq!(v, u64::MAX);
+        let v: i64 = c.query_scalar("SELECT ?", &(i64::MIN,)).unwrap();
+        assert_eq!(v, i64::MIN);
+        let v: f64 = c.query_scalar("SELECT ?", &(1.5e300f64,)).unwrap();
+        assert_eq!(v, 1.5e300);
+        let v: f64 = c.query_scalar("SELECT ?", &(-0.1f64,)).unwrap();
+        assert_eq!(v, -0.1);
+        let v: bool = c.query_scalar("SELECT ?", &(true,)).unwrap();
+        assert!(v);
+        for s in ["", "it's", "back\\slash", "tab\tnew\nline\r", "nul\0byte", "ünïcødé ✓", "{p0:String}", "?"] {
+            let v: String = c.query_scalar("SELECT ?", &(s,)).unwrap();
+            assert_eq!(v, s);
+        }
+        let v: Vec<u8> = c.query_scalar("SELECT ?", &(&b"\x00\xff\x80bytes"[..],)).unwrap();
+        assert_eq!(v, b"\x00\xff\x80bytes");
+        let v: Option<i32> = c.query_scalar("SELECT ?", &(None::<i32>,)).unwrap();
+        assert_eq!(v, None);
+        let v: Option<i32> = c.query_scalar("SELECT ?", &(Some(7i32),)).unwrap();
+        assert_eq!(v, Some(7));
+        // A question mark in a string or a comment is not a placeholder.
+        let (a, b): (String, i32) = c.query_one("SELECT '?', /* ? */ ? -- ?\n", &(4,)).unwrap();
+        assert_eq!((a.as_str(), b), ("?", 4));
+        let v: Vec<i64> = c.query_scalar("SELECT ?", &(vec![1i64, -2, 3],)).unwrap();
+        assert_eq!(v, [1, -2, 3]);
+        let v: Vec<String> = c.query_scalar("SELECT ?", &(["a'b", "c"],)).unwrap();
+        assert_eq!(v, ["a'b", "c"]);
+        let v: u64 =
+            c.query_scalar("SELECT count() FROM numbers(?) WHERE number IN ?", &(100, vec![1u64, 5, 500])).unwrap();
+        assert_eq!(v, 2);
+        // Dynamic parameters.
+        let ps: [&(dyn ToSql + Sync); 2] = [&1i32, &"x"];
+        let (a, b): (i32, String) = c.query_one("SELECT ?, ?", &ps[..]).unwrap();
+        assert_eq!((a, b.as_str()), (1, "x"));
+        // With no parameters the SQL goes as it is, a `?` and all.
+        assert!(c.query_scalar::<i32, _>("SELECT ?", &()).is_err());
+        assert!(matches!(c.query_scalar::<i32, _>("SELECT 1", &(1,)), Err(Error::Usage(_))));
+        assert!(!c.is_closed());
+        let v: i32 = c.query_scalar("SELECT 2", &()).unwrap();
+        assert_eq!(v, 2);
+    }
+}
+
+#[test]
+fn integer_types() {
+    for mut c in conns() {
+        let r: (i8, i16, i32, i64, u8, u16, u32, u64) = c
+            .query_one(
+                "SELECT toInt8(-128), toInt16(-32768), toInt32(-2147483648), toInt64(-9223372036854775808), \
+                 toUInt8(255), toUInt16(65535), toUInt32(4294967295), toUInt64(18446744073709551615)",
+                &(),
+            )
+            .unwrap();
+        assert_eq!(r, (i8::MIN, i16::MIN, i32::MIN, i64::MIN, u8::MAX, u16::MAX, u32::MAX, u64::MAX));
+        let (a, b, d, e): (i128, u128, i128, i64) = c
+            .query_one(
+                "SELECT toInt128('-170141183460469231731687303715884105728'), \
+                 toUInt128('340282366920938463463374607431768211455'), toInt256(-5), toUInt256(9)",
+                &(),
+            )
+            .unwrap();
+        assert_eq!((a, b, d, e), (i128::MIN, u128::MAX, -5, 9));
+        // Widening is allowed, narrowing that loses the value is refused.
+        let v: i64 = c.query_scalar("SELECT toUInt8(200)", &()).unwrap();
+        assert_eq!(v, 200);
+        let e = c.query_scalar::<i8, _>("SELECT toInt32(300)", &()).unwrap_err();
+        assert!(matches!(e, Error::Conversion(_)), "{e:?}");
+        let e = c.query_scalar::<u64, _>("SELECT toInt256('-1')", &()).unwrap_err();
+        assert!(matches!(e, Error::Conversion(_)), "{e:?}");
+        let e = c.query_scalar::<i64, _>("SELECT toUInt256('100000000000000000000000000000')", &()).unwrap_err();
+        assert!(matches!(e, Error::Conversion(_)), "{e:?}");
+        // A conversion error leaves the connection usable.
+        let v: i32 = c.query_scalar("SELECT 3", &()).unwrap();
+        assert_eq!(v, 3);
+    }
+}
+
+#[test]
+fn value_types() {
+    for mut c in conns() {
+        let (f32v, f64v, b, s, fs): (f32, f64, bool, String, String) =
+            c.query_one("SELECT toFloat32(1.25), toFloat64(-2.5), true, 'text', toFixedString('ab', 5)", &()).unwrap();
+        assert_eq!((f32v, f64v, b, s.as_str(), fs.as_str()), (1.25, -2.5, true, "text", "ab"));
+        let raw: Vec<u8> = c.query_scalar("SELECT toFixedString('ab', 4)", &()).unwrap();
+        assert_eq!(raw, b"ab\0\0");
+
+        let u = "6ba7b810-9dad-11d1-80b4-00c04fd430c8".parse::<Uuid>().unwrap();
+        let (v, text): (Uuid, String) = c.query_one("SELECT toUUID(?), toString(toUUID(?))", &(&u, &u)).unwrap();
+        assert_eq!(v, u);
+        assert_eq!(text, "6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+        assert_eq!(v.to_string(), text);
+
+        let (v4, v6, any4, any6): (Ipv4Addr, Ipv6Addr, IpAddr, IpAddr) = c
+            .query_one(
+                "SELECT toIPv4('10.1.2.3'), toIPv6('2001:db8::1'), toIPv4(?), toIPv6(?)",
+                &(Ipv4Addr::new(192, 168, 0, 1), "::ffff:1.2.3.4".parse::<Ipv6Addr>().unwrap()),
+            )
+            .unwrap();
+        assert_eq!(v4, Ipv4Addr::new(10, 1, 2, 3));
+        assert_eq!(v6, "2001:db8::1".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(any4, IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)));
+        assert_eq!(any6, IpAddr::V6("::ffff:1.2.3.4".parse().unwrap()));
+
+        let (d, d32, dt, dt64, dt64tz): (Date, Date, Timestamp, Timestamp, Timestamp) = c
+            .query_one(
+                "SELECT toDate('2024-02-29'), toDate32('1900-01-01'), toDateTime('2024-02-29 12:34:56', 'UTC'), \
+                 toDateTime64('2024-02-29 12:34:56.123456', 6, 'UTC'), \
+                 toDateTime64('1960-01-01 00:00:00.5', 3, 'Asia/Tokyo')",
+                &(),
+            )
+            .unwrap();
+        assert_eq!(d.ymd(), (2024, 2, 29));
+        assert_eq!(d32.ymd(), (1900, 1, 1));
+        assert_eq!(dt.utc(), (2024, 2, 29, 12, 34, 56));
+        assert_eq!(dt64, Timestamp::from_utc(2024, 2, 29, 12, 34, 56, 123_456_000));
+        assert_eq!(dt64tz, Timestamp::from_utc(1959, 12, 31, 15, 0, 0, 500_000_000));
+        // Times round-trip as parameters, before 1970 too.
+        for t in [
+            Timestamp::from_utc(2024, 2, 29, 12, 34, 56, 123_456_789),
+            Timestamp::from_utc(1900, 1, 1, 0, 0, 0, 1),
+            Timestamp::from_unix_nanos(0),
+        ] {
+            let v: Timestamp = c.query_scalar("SELECT ?", &(t,)).unwrap();
+            assert_eq!(v, t);
+        }
+        for dd in [Date::from_ymd(2024, 2, 29), Date::from_ymd(1900, 1, 1), Date::from_ymd(2299, 12, 31)] {
+            let v: Date = c.query_scalar("SELECT ?", &(dd,)).unwrap();
+            assert_eq!(v, dd);
+        }
+        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789);
+        let v: std::time::SystemTime = c.query_scalar("SELECT ?", &(now,)).unwrap();
+        assert_eq!(v, now);
+
+        let (d1, d2, d3, d4): (Decimal, Decimal, Decimal, Decimal) = c
+            .query_one(
+                "SELECT toDecimal32('-1.25', 2), toDecimal64('123456789.123456789', 9), \
+                 toDecimal128('-1.5', 20), toDecimal256('7', 3)",
+                &(),
+            )
+            .unwrap();
+        assert_eq!(d1.to_string(), "-1.25");
+        assert_eq!(d2.to_string(), "123456789.123456789");
+        assert_eq!(d3, Decimal::new(-15, 1).rescale(20).unwrap());
+        assert_eq!(d4.to_string(), "7.000");
+        let v: Decimal = c.query_scalar("SELECT ?", &(Decimal::new(-12345, 3),)).unwrap();
+        assert_eq!(v.to_string(), "-12.345");
+        let v: f64 = c.query_scalar("SELECT toDecimal64('2.5', 4)", &()).unwrap();
+        assert_eq!(v, 2.5);
+
+        let (e8, e16, n8): (String, String, i8) = c
+            .query_one(
+                "SELECT CAST('b' AS Enum8('a' = 1, 'b' = -2)), CAST('z' AS Enum16('y' = 1000, 'z' = 2000)), \
+                 CAST('b' AS Enum8('a' = 1, 'b' = -2))",
+                &(),
+            )
+            .unwrap();
+        assert_eq!((e8.as_str(), e16.as_str(), n8), ("b", "z", -2));
+
+        let (lc, lcn, lcnull): (String, Option<String>, Option<String>) = c
+            .query_one(
+                "SELECT toLowCardinality('x'), toLowCardinality(toNullable('y')), \
+                 CAST(NULL AS LowCardinality(Nullable(String)))",
+                &(),
+            )
+            .unwrap();
+        assert_eq!((lc.as_str(), lcn.as_deref(), lcnull), ("x", Some("y"), None));
+
+        let interval: i64 = c.query_scalar("SELECT toIntervalSecond(90)", &()).unwrap();
+        assert_eq!(interval, 90);
+        let nothing: Option<i32> = c.query_scalar("SELECT NULL", &()).unwrap();
+        assert_eq!(nothing, None);
+        let e = c.query_scalar::<i32, _>("SELECT NULL", &()).unwrap_err();
+        assert!(matches!(e, Error::Conversion(_)), "{e:?}");
+        let e = c.query_scalar::<i32, _>("SELECT 'text'", &()).unwrap_err();
+        assert!(matches!(e, Error::Conversion(_)), "{e:?}");
+    }
+}
+
+#[test]
+fn composite_types() {
+    for mut c in conns() {
+        let v: Vec<Vec<Option<i32>>> = c.query_scalar("SELECT [[1, NULL], [], [3]]", &()).unwrap();
+        assert_eq!(v, vec![vec![Some(1), None], vec![], vec![Some(3)]]);
+        let v: Vec<String> = c.query_scalar("SELECT CAST([] AS Array(LowCardinality(String)))", &()).unwrap();
+        assert!(v.is_empty());
+        let v: Vec<Vec<String>> =
+            c.query_scalar("SELECT CAST([[], ['a', 'b'], []] AS Array(Array(LowCardinality(String))))", &()).unwrap();
+        assert_eq!(v, vec![vec![], vec!["a".to_string(), "b".to_string()], vec![]]);
+        let m: HashMap<String, u64> = c.query_scalar("SELECT map('a', 1, 'b', 2)", &()).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["b"], 2);
+        let m: BTreeMap<u8, Vec<String>> = c.query_scalar("SELECT map(1, ['x'], 2, [])", &()).unwrap();
+        assert_eq!(m.get(&1).unwrap(), &vec!["x".to_string()]);
+        assert!(m.get(&2).unwrap().is_empty());
+        let t: (i32, String, Option<f64>) = c.query_scalar("SELECT tuple(1, 'two', NULL)", &()).unwrap();
+        assert_eq!(t, (1, "two".to_string(), None));
+        let t: (u8, (String, Vec<u16>)) = c.query_scalar("SELECT tuple(1, tuple('n', [1, 2]))", &()).unwrap();
+        assert_eq!(t, (1, ("n".to_string(), vec![1, 2])));
+        let t: (i64, String) = c.query_scalar("SELECT CAST((5, 'x') AS Tuple(id Int64, name String))", &()).unwrap();
+        assert_eq!(t, (5, "x".to_string()));
+        let v: Vec<(String, u32)> = c.query_scalar("SELECT [('a', toUInt32(1)), ('b', toUInt32(2))]", &()).unwrap();
+        assert_eq!(v, vec![("a".to_string(), 1), ("b".to_string(), 2)]);
+        let v: Vec<Option<String>> = c.query_scalar("SELECT [NULL, 'a']::Array(Nullable(String))", &()).unwrap();
+        assert_eq!(v, vec![None, Some("a".to_string())]);
+
+        // Array views borrow the row.
+        let mut rows = c.query("SELECT [10, 20, 30], ['p', 'q'] FROM numbers(3)", &()).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            let a: Array<'_> = r.get(0).unwrap();
+            assert_eq!(a.len(), 3);
+            let s: i64 = a.iter().map(|v| v.get::<i64>().unwrap()).sum();
+            assert_eq!(s, 60);
+            let b: Array<'_> = r.get(1).unwrap();
+            let q: &str = b.get(1).unwrap().get().unwrap();
+            assert_eq!(q, "q");
+            assert!(b.get(2).is_none());
+        }
+        drop(rows);
+
+        // Points and other geo aliases.
+        let p: (f64, f64) = c.query_scalar("SELECT CAST((1.5, 2.5) AS Point)", &()).unwrap();
+        assert_eq!(p, (1.5, 2.5));
+        let ring: Vec<(f64, f64)> = c.query_scalar("SELECT CAST([(0, 0), (1, 0)] AS Ring)", &()).unwrap();
+        assert_eq!(ring.len(), 2);
+        // Tuples and maps as parameters.
+        let t: (i64, String, Option<i32>) = c.query_scalar("SELECT ?", &((5i64, "it's", None::<i32>),)).unwrap();
+        assert_eq!(t, (5, "it's".to_string(), None));
+        let t: (u64,) = c.query_scalar("SELECT ?", &((9u64,),)).unwrap();
+        assert_eq!(t, (9,));
+        let m: BTreeMap<String, Vec<i32>> = [("k'1".to_string(), vec![1, 2]), ("k2".to_string(), vec![])].into();
+        let v: BTreeMap<String, Vec<i32>> = c.query_scalar("SELECT ?", &(&m,)).unwrap();
+        assert_eq!(v, m);
+        let v: Vec<(String, u64)> = c.query_scalar("SELECT ?", &(vec![("a", 1u64), ("b", 2)],)).unwrap();
+        assert_eq!(v, [("a".to_string(), 1), ("b".to_string(), 2)]);
+        let j: String = c.query_scalar("SELECT '{\"a\":1}'::JSON", &()).unwrap();
+        assert!(j.contains("\"a\""), "{j}");
+    }
+}
+
+#[test]
+fn nulls_and_names() {
+    for mut c in conns() {
+        let mut rows = c
+            .query("SELECT number AS n, if(number % 2 = 0, NULL, toString(number)) AS s FROM numbers(4)", &())
+            .unwrap();
+        assert_eq!(rows.columns().len(), 2);
+        assert_eq!(rows.columns()[0].name(), "n");
+        assert_eq!(rows.columns()[1].type_name(), "Nullable(String)");
+        assert!(rows.columns()[1].nullable());
+        let mut seen = 0;
+        while let Some(r) = rows.next().unwrap() {
+            let n: u64 = r.get("n").unwrap();
+            let s: Option<&str> = r.get("s").unwrap();
+            assert_eq!(r.is_null(1), n % 2 == 0);
+            assert_eq!(s.map(str::to_owned), (n % 2 == 1).then(|| n.to_string()));
+            assert!(matches!(r.get::<u64, _>("missing"), Err(Error::ColumnNotFound)));
+            assert!(r.get::<u64, _>(5usize).is_err());
+            seen += 1;
+        }
+        assert_eq!(seen, 4);
+    }
+}
+
+#[test]
+fn many_rows_and_blocks() {
+    for mut c in conns() {
+        let mut rows = c
+            .query(
+                "SELECT number, toString(number), [number, 1], toNullable(number) FROM numbers(200000) \
+                 SETTINGS max_block_size = 7919",
+                &(),
+            )
+            .unwrap();
+        let mut n = 0u64;
+        while let Some(r) = rows.next().unwrap() {
+            let (a, b, arr, o): (u64, &str, Vec<u64>, Option<u64>) =
+                (r.get(0).unwrap(), r.get(1).unwrap(), r.get(2).unwrap(), r.get(3).unwrap());
+            assert_eq!(a, n);
+            assert_eq!(b, n.to_string());
+            assert_eq!(arr, [n, 1]);
+            assert_eq!(o, Some(n));
+            n += 1;
+        }
+        assert_eq!(n, 200_000);
+        drop(rows);
+        let total = c.for_each("SELECT number FROM numbers(1000)", &(), |_| Ok(())).unwrap();
+        assert_eq!(total, 1000);
+        let all: Vec<(u64, String)> = c.query_all("SELECT number, 'x' FROM numbers(10)", &()).unwrap();
+        assert_eq!(all.len(), 10);
+        assert_eq!(all[9], (9, "x".to_string()));
+        let none: Option<(u64,)> = c.query_opt("SELECT 1 WHERE 0", &()).unwrap();
+        assert_eq!(none, None);
+        assert!(matches!(c.query_one::<(u64,), _>("SELECT 1 WHERE 0", &()), Err(Error::NoRows)));
+        let n = c.query("SELECT number FROM numbers(12345)", &()).unwrap().finish().unwrap();
+        assert_eq!(n, 12345);
+        // An error from the callback ends the calls and comes back once the
+        // reply is read; the connection goes on.
+        let mut calls = 0;
+        let r = c.for_each("SELECT number FROM numbers(100000)", &(), |_| {
+            calls += 1;
+            if calls == 3 { Err(Error::Usage("stop")) } else { Ok(()) }
+        });
+        assert!(matches!(r, Err(Error::Usage("stop"))));
+        assert_eq!(calls, 3);
+        let v: i32 = c.query_scalar("SELECT 5", &()).unwrap();
+        assert_eq!(v, 5);
+    }
+}
+
+#[test]
+fn dropping_rows_early_leaves_the_connection_ready() {
+    for mut c in conns() {
+        {
+            let mut rows = c.query("SELECT number FROM system.numbers LIMIT 100000000", &()).unwrap();
+            for _ in 0..10 {
+                rows.next().unwrap().unwrap();
+            }
+        }
+        let t = std::time::Instant::now();
+        let v: i32 = c.query_scalar("SELECT 6", &()).unwrap();
+        assert_eq!(v, 6);
+        assert!(t.elapsed() < Duration::from_secs(10));
+        // A result never read at all.
+        drop(c.query("SELECT number FROM numbers(1000000)", &()).unwrap());
+        let v: i32 = c.query_scalar("SELECT 7", &()).unwrap();
+        assert_eq!(v, 7);
+    }
+}
+
+#[test]
+fn errors() {
+    for mut c in conns() {
+        let e = c.execute("SELECT * FROM no_such_table_dbio", &()).unwrap_err();
+        assert_eq!(e.code(), Some(60), "{e}");
+        assert!(!e.is_fatal());
+        let db = e.as_db().unwrap();
+        assert_eq!(db.name, "DB::Exception");
+        assert!(db.message.contains("no_such_table_dbio"), "{}", db.message);
+        match c.query("SELECT throwIf(number = 50000, 'boom') FROM numbers(100000) SETTINGS max_block_size = 1000", &())
+        {
+            Ok(mut rows) => {
+                let mut r = Ok(None);
+                for _ in 0..200_000 {
+                    r = rows.next().map(|o| o.map(|_| ()));
+                    if !matches!(r, Ok(Some(()))) {
+                        break;
+                    }
+                }
+                let e = r.unwrap_err();
+                assert_eq!(e.code(), Some(395), "{e}");
+            }
+            Err(e) => assert_eq!(e.code(), Some(395), "{e}"),
+        };
+        let e = c.execute("SELEKT 1", &()).unwrap_err();
+        assert_eq!(e.code(), Some(62));
+        let v: i32 = c.query_scalar("SELECT 8", &()).unwrap();
+        assert_eq!(v, 8);
+        assert!(!c.is_closed());
+        assert!(c.check_conn());
+        c.ping().unwrap();
+    }
+}
+
+#[test]
+fn insert_blocks() {
+    for mut c in conns() {
+        let t = table(
+            &mut c,
+            "id Int64, name String, lc LowCardinality(String), lcn LowCardinality(Nullable(String)), \
+             t DateTime64(6, 'UTC'), d Date, a Float64, n Nullable(String), arr Array(Int32), \
+             lca Array(LowCardinality(String)), m Map(String, UInt64), tup Tuple(UInt8, String), \
+             u UUID, ip IPv6, dec Decimal(18, 4), fs FixedString(3)",
+        );
+        let mut ins = c.insert(&format!("INSERT INTO {t}")).unwrap();
+        assert_eq!(ins.columns().len(), 16);
+        let u = "01234567-89ab-cdef-0123-456789abcdef".parse::<Uuid>().unwrap();
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        for i in 0..5000i64 {
+            let m: HashMap<&str, u64> = [("k", i as u64)].into_iter().collect();
+            ins.append(&(
+                i,
+                format!("n{i}"),
+                if i % 3 == 0 { "a" } else { "b" },
+                if i % 2 == 0 { None } else { Some("v") },
+                Timestamp::from_unix_micros(i * 1_000_001),
+                Date::from_ymd(2024, 1, 1 + (i % 28) as u32),
+                i as f64 + 0.5,
+                if i % 2 == 0 { None } else { Some("x") },
+                vec![i as i32, 2],
+                if i % 4 == 0 { Vec::new() } else { vec!["p", "q"] },
+                m,
+                (7u8, "tup"),
+                u,
+                ip,
+                Decimal::new(i as i128 * 10_000 + 1, 4),
+                &b"abc"[..],
+            ))
+            .unwrap();
+        }
+        // A row that does not fit is refused whole and the insert goes on.
+        assert!(ins.append(&(1i64,)).is_err());
+        assert!(
+            ins.append(&(1i64, "n", "a", None::<&str>, Timestamp::from_unix_micros(0), Date(0), "not a float"))
+                .is_err()
+        );
+        assert_eq!(ins.pending(), 5000);
+        assert_eq!(ins.end().unwrap(), 5000);
+        assert_eq!(c.affected_rows(), 5000);
+
+        let (n, s, lcs, nulls, empties): (u64, i64, u64, u64, u64) = c
+            .query_one(
+                &format!(
+                    "SELECT count(), sum(id), countIf(lc = 'a'), countIf(lcn IS NULL), countIf(empty(lca)) FROM {t}"
+                ),
+                &(),
+            )
+            .unwrap();
+        assert_eq!((n, s, lcs, nulls, empties), (5000, 4999 * 5000 / 2, 1667, 2500, 1250));
+        type Wide = (i64, String, String, Option<String>, Timestamp, Date, f64, Option<String>, Vec<i32>, Vec<String>);
+        let r: Wide = c
+            .query_one(&format!("SELECT id, name, lc, lcn, t, d, a, n, arr, lca FROM {t} WHERE id = ?"), &(7,))
+            .unwrap();
+        assert_eq!(r.0, 7);
+        assert_eq!(r.1, "n7");
+        assert_eq!(r.2, "b");
+        assert_eq!(r.3.as_deref(), Some("v"));
+        assert_eq!(r.4, Timestamp::from_unix_micros(7_000_007));
+        assert_eq!(r.5.ymd(), (2024, 1, 8));
+        assert_eq!(r.6, 7.5);
+        assert_eq!(r.7.as_deref(), Some("x"));
+        assert_eq!(r.8, [7, 2]);
+        assert_eq!(r.9, ["p", "q"]);
+        let r: (HashMap<String, u64>, (u8, String), Uuid, Ipv6Addr, Decimal, String) =
+            c.query_one(&format!("SELECT m, tup, u, ip, dec, fs FROM {t} WHERE id = ?"), &(8,)).unwrap();
+        assert_eq!(r.0["k"], 8);
+        assert_eq!(r.1, (7, "tup".to_string()));
+        assert_eq!(r.2, u);
+        assert_eq!(r.3, ip);
+        assert_eq!(r.4.to_string(), "8.0001");
+        assert_eq!(r.5, "abc");
+
+        // Enums take names or numbers; Bool takes bool.
+        let t2 = table(&mut c, "e Enum8('x' = 1, 'y' = -2), e16 Enum16('big' = 1000), b Bool");
+        let mut ins = c.insert(&format!("INSERT INTO {t2}")).unwrap();
+        ins.append(&("y", "big", true)).unwrap();
+        ins.append(&(1i8, 1000i16, false)).unwrap();
+        assert!(ins.append(&("nope", "big", true)).is_err());
+        assert_eq!(ins.end().unwrap(), 2);
+        let all: Vec<(String, String, bool)> =
+            c.query_all(&format!("SELECT * FROM {t2} ORDER BY b DESC"), &()).unwrap();
+        assert_eq!(all, [("y".into(), "big".into(), true), ("x".into(), "big".into(), false)]);
+        drop_table(&mut c, &t2);
+
+        // A column list, the rest from their defaults; dynamic rows.
+        let mut ins = c.insert(&format!("INSERT INTO {t} (id, name)")).unwrap();
+        assert_eq!(ins.columns().len(), 2);
+        for i in 0..3i64 {
+            let row: [&(dyn ToSql + Sync); 2] = [&(10_000 + i), &"dyn"];
+            ins.append(&row[..]).unwrap();
+        }
+        assert_eq!(ins.end().unwrap(), 3);
+        let n: u64 = c.query_scalar(&format!("SELECT count() FROM {t} WHERE name = 'dyn' AND lc = ''"), &()).unwrap();
+        assert_eq!(n, 3);
+
+        // An insert with no rows.
+        let ins = c.insert(&format!("INSERT INTO {t} (id)")).unwrap();
+        assert_eq!(ins.end().unwrap(), 0);
+
+        // Statements that write.
+        assert_eq!(c.execute(&format!("INSERT INTO {t} (id) VALUES (1), (2)"), &()).unwrap(), 2);
+        assert_eq!(c.execute(&format!("INSERT INTO {t} (id) SELECT number FROM numbers(5)"), &()).unwrap(), 5);
+        assert_eq!(c.execute(&format!("INSERT INTO {t} (id, name) VALUES (?, ?)"), &(3, "it's")).unwrap(), 1);
+        let n: u64 = c.query_scalar(&format!("SELECT count() FROM {t} WHERE name = ?"), &("it's",)).unwrap();
+        assert_eq!(n, 1);
+        drop_table(&mut c, &t);
+    }
+}
+
+#[test]
+fn insert_in_many_blocks() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.insert_block_rows(1000).compress(true);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let t = table(&mut c, "id UInt64, s String, a Array(LowCardinality(String))");
+    let mut ins = c.insert(&format!("INSERT INTO {t}")).unwrap();
+    for i in 0..25_500u64 {
+        ins.append(&(i, "row", ["l"])).unwrap();
+        assert!(ins.pending() < 1000);
+    }
+    assert_eq!(ins.end().unwrap(), 25_500);
+    let (n, s): (u64, u64) = c.query_one(&format!("SELECT count(), sum(id) FROM {t}"), &()).unwrap();
+    assert_eq!((n, s), (25_500, 25_499 * 25_500 / 2));
+    drop_table(&mut c, &t);
+}
+
+#[test]
+fn insert_errors() {
+    for mut c in conns() {
+        let e = c.insert("INSERT INTO no_such_table_dbio").err().unwrap();
+        assert_eq!(e.code(), Some(60), "{e}");
+        assert!(!c.is_closed());
+        assert!(matches!(c.insert("INSERT INTO t VALUES (1)"), Err(Error::Usage(_))));
+        assert!(!c.is_closed());
+        let t = table(&mut c, "id UInt8, s String");
+        // A dropped insert closes its connection rather than leaving it
+        // half-sent.
+        {
+            let mut ins = c.insert(&format!("INSERT INTO {t}")).unwrap();
+            ins.append(&(1u8, "a")).unwrap();
+        }
+        assert!(c.is_closed());
+        assert!(matches!(c.execute("SELECT 1", &()), Err(Error::Closed)));
+    }
+}
+
+#[test]
+fn settings_and_config() {
+    let Some(u) = url() else { return };
+    let sep = if u.contains('?') { '&' } else { '?' };
+    let mut c = Conn::connect(&format!("{u}{sep}max_threads=1&compress=lz4")).unwrap();
+    let v: u64 = c.query_scalar("SELECT getSetting('max_threads')", &()).unwrap();
+    assert_eq!(v, 1);
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.setting("max_result_rows", "10").setting("result_overflow_mode", "throw");
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let e = c.execute("SELECT number FROM numbers(100000)", &()).unwrap_err();
+    assert_eq!(e.code(), Some(396), "{e}");
+    let v: u8 = c.query_scalar("SELECT 1", &()).unwrap();
+    assert_eq!(v, 1);
+    // A wrong password is a server error.
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.password("wrong password");
+    let e = Conn::connect_config(&cfg).err().unwrap();
+    assert_eq!(e.code(), Some(516), "{e}");
+    // A database that does not exist.
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.database("no_such_db_dbio");
+    let e = Conn::connect_config(&cfg).err().unwrap();
+    assert_eq!(e.code(), Some(81), "{e}");
+}
+
+#[test]
+fn pool() {
+    let Some(u) = url() else { return };
+    let pool = dbio_clickhouse::pool(&u, PoolConfig { max_size: 4, ..Default::default() }).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..8i64 {
+            let pool = &pool;
+            s.spawn(move || {
+                for i in 0..20 {
+                    let mut c = pool.get().unwrap();
+                    let v: i64 = c.query_scalar("SELECT ?", &(t * 100 + i,)).unwrap();
+                    assert_eq!(v, t * 100 + i);
+                }
+            });
+        }
+    });
+    // A connection given back mid-insert is closed, and not lent again.
+    {
+        let mut c = pool.get().unwrap();
+        let mut ins = c.insert("INSERT INTO system.one").ok();
+        if let Some(i) = ins.as_mut() {
+            let _ = i.append(&(0u8,));
+        }
+    }
+    let mut c = pool.get().unwrap();
+    let v: u8 = c.query_scalar("SELECT 1", &()).unwrap();
+    assert_eq!(v, 1);
+}
+
+/// A proxy to the server that stops passing its replies on once `mute`
+/// is set: a server that goes silent mid-session.
+fn silent_proxy(target: &str) -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let mute = std::sync::Arc::new(AtomicBool::new(false));
+    let (target, m) = (target.to_string(), mute.clone());
+    std::thread::spawn(move || {
+        let Ok((client, _)) = l.accept() else { return };
+        let server = TcpStream::connect(target).unwrap();
+        let (mut c2, mut s2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut b = [0u8; 65536];
+            while let Ok(n @ 1..) = c2.read(&mut b) {
+                if s2.write_all(&b[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+        let (mut client, mut server) = (client, server);
+        let mut b = [0u8; 65536];
+        while let Ok(n @ 1..) = server.read(&mut b) {
+            if !m.load(Ordering::SeqCst) && client.write_all(&b[..n]).is_err() {
+                break;
+            }
+        }
+    });
+    (port, mute)
+}
+
+#[test]
+fn io_timeout_bounds_a_silent_server() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    // host:port, from the URL.
+    let rest = u.split_once("://").map_or(u.as_str(), |x| x.1);
+    let rest = rest.rsplit_once('@').map_or(rest, |x| x.1);
+    let addr = rest.split(['/', '?']).next().unwrap();
+    let addr = if addr.contains(':') { addr.to_string() } else { format!("{addr}:9000") };
+    let (port, mute) = silent_proxy(&addr);
+    cfg.host("127.0.0.1", port).io_timeout(Some(Duration::from_millis(300)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let v: u8 = c.query_scalar("SELECT 1", &()).unwrap();
+    assert_eq!(v, 1);
+    mute.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    let r = c.execute("SELECT 1", &());
+    assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+    assert!(c.is_closed());
+    assert!(matches!(c.execute("SELECT 1", &()), Err(Error::Closed)));
+}
+
+/// A slow query is not a silent server: the server reports progress while
+/// it works, and the wait goes on.
+#[test]
+fn io_timeout_spares_a_slow_query() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.io_timeout(Some(Duration::from_millis(500)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    c.execute("SELECT sleep(1.5)", &()).unwrap();
+    let v: u8 = c.query_scalar("SELECT 1", &()).unwrap();
+    assert_eq!(v, 1);
+}
+
+#[test]
+fn connect_timeout_bounds_an_unroutable_host() {
+    let mut cfg = Config::new();
+    cfg.host("10.255.255.1", 9000).connect_timeout(Duration::from_millis(300));
+    let t = std::time::Instant::now();
+    assert!(Conn::connect_config(&cfg).is_err());
+    assert!(t.elapsed() < Duration::from_secs(3));
+}
+
+/// TLS to a listener that does not speak it fails with an error, within the
+/// connect timeout.
+#[cfg(feature = "tls")]
+#[test]
+fn tls_to_a_plain_listener_fails_cleanly() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.tls(dbio_clickhouse::Tls::Insecure).connect_timeout(Duration::from_secs(2));
+    let t = std::time::Instant::now();
+    assert!(Conn::connect_config(&cfg).is_err());
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
