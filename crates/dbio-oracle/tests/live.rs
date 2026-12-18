@@ -1,0 +1,493 @@
+//! Tests against a running server. They are skipped unless ORACLE_URL is
+//! set, e.g. `oracle://dbio:pass@127.0.0.1:1521/FREEPDB1`.
+
+use dbio_oracle::{
+    Config, Conn, Error, IntervalDs, IntervalYm, IsolationLevel, Number, PoolConfig, Timestamp, TimestampTz, ToSql,
+    TxOptions,
+};
+
+fn url() -> Option<String> {
+    std::env::var("ORACLE_URL").ok().filter(|u| !u.is_empty())
+}
+
+macro_rules! conn {
+    () => {
+        match url() {
+            Some(u) => Conn::connect(&u).unwrap(),
+            None => {
+                eprintln!("ORACLE_URL not set; skipping");
+                return;
+            }
+        }
+    };
+}
+
+fn table(c: &mut Conn, ddl: &str) -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let name = format!("dbio_t_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    c.execute(&format!("DROP TABLE IF EXISTS {name} PURGE"), &()).unwrap();
+    c.execute(&format!("CREATE TABLE {name} ({ddl})"), &()).unwrap();
+    name
+}
+
+fn drop_table(c: &mut Conn, name: &str) {
+    c.execute(&format!("DROP TABLE IF EXISTS {name} PURGE"), &()).unwrap();
+}
+
+#[test]
+fn scalars_and_cache() {
+    let mut c = conn!();
+    assert!(c.server_version().0 >= 11);
+    let v: i32 = c.query_scalar("SELECT 41 + 1 FROM dual", &()).unwrap();
+    assert_eq!(v, 42);
+    let v: i64 = c.query_scalar("SELECT :1 + 1 FROM dual", &(41i64,)).unwrap();
+    assert_eq!(v, 42);
+    // Again, now on the cached cursor.
+    let v: i64 = c.query_scalar("SELECT :1 + 1 FROM dual", &(1i64,)).unwrap();
+    assert_eq!(v, 2);
+    // The same SQL with another parameter type is parsed again.
+    let v: i64 = c.query_scalar("SELECT :1 + 1 FROM dual", &("4",)).unwrap();
+    assert_eq!(v, 5);
+    let v: i64 = c.query_scalar("SELECT :1 + 1 FROM dual", &(9i64,)).unwrap();
+    assert_eq!(v, 10);
+    let s: String = c.query_scalar("SELECT :a || '-' || :b FROM dual", &("a", 7i32)).unwrap();
+    assert_eq!(s, "a-7");
+    let s: String = c.query_scalar("SELECT N'héllo 日本' FROM dual", &()).unwrap();
+    assert_eq!(s, "héllo 日本");
+    let s: String = c.query_scalar("SELECT 'héllo 日本' FROM dual", &()).unwrap();
+    assert_eq!(s, "héllo 日本");
+    let none: Option<i64> = c.query_scalar("SELECT :1 FROM dual", &(None::<i64>,)).unwrap();
+    assert_eq!(none, None);
+    // Oracle's empty string is NULL.
+    let none: Option<String> = c.query_scalar("SELECT '' FROM dual", &()).unwrap();
+    assert_eq!(none, None);
+    let r = c.query_scalar::<i64, _>("SELECT NULL FROM dual", &());
+    assert!(matches!(r, Err(Error::Conversion(_))), "{r:?}");
+    let r = c.query_scalar::<u8, _>("SELECT 1000 FROM dual", &());
+    assert!(matches!(r, Err(Error::Conversion(_))), "{r:?}");
+    assert!(matches!(c.query_one::<(i32,), _>("SELECT 1 FROM dual WHERE 1 = 0", &()), Err(Error::NoRows)));
+    assert!(matches!(
+        c.query_one::<(i32,), _>("SELECT level FROM dual CONNECT BY level <= 2", &()),
+        Err(Error::TooManyRows)
+    ));
+    let (a, b, n): (i32, String, Option<f64>) =
+        c.query_one("SELECT 1 AS a, 'x' AS b, NULL AS n FROM dual", &()).unwrap();
+    assert_eq!((a, b.as_str(), n), (1, "x", None));
+    c.ping().unwrap();
+    c.clear_statement_cache();
+    let v: i64 = c.query_scalar("SELECT :1 + 1 FROM dual", &(1i64,)).unwrap();
+    assert_eq!(v, 2);
+    c.close().unwrap();
+}
+
+#[test]
+fn rows_and_fetches() {
+    let mut c = conn!();
+    for _ in 0..3 {
+        let mut rows = c.query("SELECT level, 'row ' || level FROM dual CONNECT BY level <= 2000", &()).unwrap();
+        assert_eq!(rows.columns().len(), 2);
+        assert_eq!(rows.columns()[0].name(), "LEVEL");
+        let mut n = 0i64;
+        while let Some(row) = rows.next().unwrap() {
+            n += 1;
+            let v: i64 = row.get(0).unwrap();
+            let s: &str = row.get(1).unwrap();
+            assert_eq!(v, n);
+            assert_eq!(s, format!("row {n}"));
+            let s: &str = row.get("level").unwrap_or("");
+            let _ = s;
+        }
+        assert_eq!(n, 2000);
+    }
+    // Dropped part-way: the connection is usable, and the query runs again.
+    {
+        let mut rows = c.query("SELECT level FROM dual CONNECT BY level <= 5000", &()).unwrap();
+        for _ in 0..300 {
+            rows.next().unwrap().unwrap();
+        }
+    }
+    let v: i64 = c.query_scalar("SELECT COUNT(*) FROM (SELECT level FROM dual CONNECT BY level <= 5000)", &()).unwrap();
+    assert_eq!(v, 5000);
+    let n = c.query("SELECT level FROM dual CONNECT BY level <= 5000", &()).unwrap().finish().unwrap();
+    assert_eq!(n, 5000);
+    let mut sum = 0i64;
+    let n = c
+        .for_each("SELECT level FROM dual CONNECT BY level <= :1", &(100i32,), |r| {
+            sum += r.get::<i64, _>(0)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((n, sum), (100, 5050));
+    // Repeated values the server leaves out of a row.
+    let all: Vec<(String, i64, Option<String>)> = c
+        .query_all(
+            "SELECT 'same value', level, CASE WHEN level > 100 THEN 'x' END FROM dual CONNECT BY level <= 600",
+            &(),
+        )
+        .unwrap();
+    assert_eq!(all.len(), 600);
+    for (i, (s, l, x)) in all.iter().enumerate() {
+        assert_eq!(s, "same value");
+        assert_eq!(*l, i as i64 + 1);
+        assert_eq!(x.as_deref(), if *l > 100 { Some("x") } else { None });
+    }
+}
+
+#[test]
+fn types_round_trip() {
+    let mut c = conn!();
+    // Numbers.
+    for v in [0i64, 1, -1, 42, -42, 100, 1_000_000, i64::MAX, i64::MIN + 1, 123456789012345678] {
+        let got: i64 = c.query_scalar("SELECT :1 FROM dual", &(v,)).unwrap();
+        assert_eq!(got, v);
+        let got: String = c.query_scalar("SELECT TO_CHAR(:1) FROM dual", &(v,)).unwrap();
+        assert_eq!(got, v.to_string());
+    }
+    let got: i128 = c.query_scalar("SELECT 12345678901234567890123456789012345678 FROM dual", &()).unwrap();
+    assert_eq!(got, 12345678901234567890123456789012345678);
+    for v in [0.5f64, -2.25, 1e-30, 6.02214076e23, std::f64::consts::PI] {
+        let got: f64 = c.query_scalar("SELECT :1 FROM dual", &(v,)).unwrap();
+        assert!((got - v).abs() <= v.abs() * 1e-15, "{got} {v}");
+    }
+    let n: Number = c.query_scalar("SELECT 123.4500 FROM dual", &()).unwrap();
+    assert_eq!(n.to_string(), "123.45");
+    let n: Number = c.query_scalar("SELECT -0.000123 FROM dual", &()).unwrap();
+    assert_eq!(n.to_string(), "-0.000123");
+    let n: Number = c.query_scalar("SELECT :1 FROM dual", &("99999.0001".parse::<Number>().unwrap(),)).unwrap();
+    assert_eq!(n.to_string(), "99999.0001");
+    let s: String = c.query_scalar("SELECT 1.5 FROM dual", &()).unwrap();
+    assert_eq!(s, "1.5");
+    let d: f64 = c.query_scalar("SELECT BINARY_DOUBLE_INFINITY FROM dual", &()).unwrap();
+    assert!(d.is_infinite());
+    let d: f64 = c.query_scalar("SELECT TO_BINARY_DOUBLE(2.5) FROM dual", &()).unwrap();
+    assert_eq!(d, 2.5);
+    let f: f32 = c.query_scalar("SELECT TO_BINARY_FLOAT(-1.25) FROM dual", &()).unwrap();
+    assert_eq!(f, -1.25);
+    let d: f64 = c.query_scalar("SELECT :1 FROM dual", &(f64::NAN,)).unwrap();
+    assert!(d.is_nan());
+    // Booleans.
+    let b: bool = c.query_scalar("SELECT :1 FROM dual", &(true,)).unwrap();
+    assert!(b);
+    let b: bool = c.query_scalar("SELECT 0 FROM dual", &()).unwrap();
+    assert!(!b);
+    // Text and bytes.
+    let long = "é".repeat(3000);
+    let got: String = c.query_scalar("SELECT :1 FROM dual", &(long.as_str(),)).unwrap();
+    assert_eq!(got, long);
+    let got: String = c.query_scalar("SELECT CAST(:1 AS CHAR(5)) FROM dual", &("ab",)).unwrap();
+    assert_eq!(got, "ab   ");
+    let got: String = c.query_scalar("SELECT TO_NCHAR(:1) FROM dual", &("ünï",)).unwrap();
+    assert_eq!(got, "ünï");
+    let bytes: Vec<u8> = (0..=255u8).collect();
+    let got: Vec<u8> = c.query_scalar("SELECT :1 FROM dual", &(bytes.as_slice(),)).unwrap();
+    assert_eq!(got, bytes);
+    let got: Vec<u8> = c.query_scalar("SELECT HEXTORAW('DEADBEEF') FROM dual", &()).unwrap();
+    assert_eq!(got, [0xde, 0xad, 0xbe, 0xef]);
+    // Dates and times.
+    let ts = Timestamp::new(2024, 2, 29, 13, 45, 6, 0);
+    let got: Timestamp = c.query_scalar("SELECT :1 FROM dual", &(ts,)).unwrap();
+    assert_eq!(got, ts);
+    let got: Timestamp = c.query_scalar("SELECT DATE '1999-12-31' FROM dual", &()).unwrap();
+    assert_eq!(got, Timestamp::date(1999, 12, 31));
+    let got: Timestamp = c.query_scalar("SELECT TIMESTAMP '2001-02-03 04:05:06.123456789' FROM dual", &()).unwrap();
+    assert_eq!(got, Timestamp::new(2001, 2, 3, 4, 5, 6, 123456789));
+    let ts = Timestamp::new(1, 1, 1, 0, 0, 0, 1);
+    let got: Timestamp = c.query_scalar("SELECT :1 FROM dual", &(ts,)).unwrap();
+    assert_eq!(got, ts);
+    let ts = Timestamp::new(-4000, 6, 1, 0, 0, 0, 0);
+    let got: Timestamp = c.query_scalar("SELECT :1 FROM dual", &(ts,)).unwrap();
+    assert_eq!(got, ts);
+    let s: String = c
+        .query_scalar(
+            "SELECT TO_CHAR(:1, 'YYYY-MM-DD HH24:MI:SS') FROM dual",
+            &(Timestamp::new(2020, 5, 6, 7, 8, 9, 0),),
+        )
+        .unwrap();
+    assert_eq!(s, "2020-05-06 07:08:09");
+    let tz: TimestampTz = c.query_scalar("SELECT TIMESTAMP '2020-01-02 03:04:05.5 +05:30' FROM dual", &()).unwrap();
+    assert_eq!(tz.local, Timestamp::new(2020, 1, 2, 3, 4, 5, 500_000_000));
+    assert_eq!(tz.offset_minutes, 330);
+    let tz: TimestampTz = c.query_scalar("SELECT TIMESTAMP '2020-01-02 03:04:05 -08:45' FROM dual", &()).unwrap();
+    assert_eq!(tz.offset_minutes, -525);
+    assert_eq!(tz.to_utc(), Timestamp::new(2020, 1, 2, 11, 49, 5, 0));
+    let v = TimestampTz { local: Timestamp::new(2021, 7, 8, 9, 10, 11, 12000), offset_minutes: -210 };
+    let got: TimestampTz = c.query_scalar("SELECT :1 FROM dual", &(v,)).unwrap();
+    assert_eq!(got, v);
+    let s: String = c.query_scalar("SELECT TO_CHAR(:1, 'YYYY-MM-DD HH24:MI:SS.FF3 TZH:TZM') FROM dual", &(v,)).unwrap();
+    assert_eq!(s, "2021-07-08 09:10:11.000 -03:30");
+    // A named region's value may come in its local time, which only the
+    // server's time zone file can place.
+    let r = c.query_scalar::<TimestampTz, _>("SELECT TIMESTAMP '2020-06-01 12:00:00 Europe/Paris' FROM dual", &());
+    match r {
+        Ok(tz) => assert_eq!(tz.to_utc(), Timestamp::new(2020, 6, 1, 10, 0, 0, 0)),
+        Err(e) => assert!(matches!(e, Error::Conversion(_)), "{e:?}"),
+    }
+    let utc: Timestamp =
+        c.query_scalar("SELECT SYS_EXTRACT_UTC(TIMESTAMP '2020-06-01 12:00:00 Europe/Paris') FROM dual", &()).unwrap();
+    assert_eq!(utc, Timestamp::new(2020, 6, 1, 10, 0, 0, 0));
+    let utc: Timestamp = c
+        .query_scalar(
+            "SELECT CAST(TIMESTAMP '2020-06-01 12:00:00 +02:00' AS TIMESTAMP WITH LOCAL TIME ZONE) FROM dual",
+            &(),
+        )
+        .unwrap();
+    assert_eq!(utc, Timestamp::new(2020, 6, 1, 10, 0, 0, 0));
+    let now = std::time::SystemTime::now();
+    let got: std::time::SystemTime = c.query_scalar("SELECT :1 FROM dual", &(now,)).unwrap();
+    let d = got.duration_since(now).unwrap_or_else(|e| e.duration());
+    assert!(d < std::time::Duration::from_micros(1), "{d:?}");
+    let iv: IntervalDs = c.query_scalar("SELECT INTERVAL '3 04:05:06.7' DAY TO SECOND FROM dual", &()).unwrap();
+    assert_eq!(iv, IntervalDs { days: 3, hours: 4, minutes: 5, seconds: 6, nanoseconds: 700_000_000 });
+    let iv: IntervalDs = c.query_scalar("SELECT INTERVAL '-1 02:00:00' DAY TO SECOND FROM dual", &()).unwrap();
+    assert_eq!(iv, IntervalDs { days: -1, hours: -2, minutes: 0, seconds: 0, nanoseconds: 0 });
+    let d: std::time::Duration = c.query_scalar("SELECT INTERVAL '90' SECOND FROM dual", &()).unwrap();
+    assert_eq!(d, std::time::Duration::from_secs(90));
+    let iv: IntervalYm = c.query_scalar("SELECT INTERVAL '5-3' YEAR TO MONTH FROM dual", &()).unwrap();
+    assert_eq!(iv, IntervalYm { years: 5, months: 3 });
+    let s: String = c.query_scalar("SELECT INTERVAL '-5-3' YEAR TO MONTH FROM dual", &()).unwrap();
+    assert_eq!(s, "-05-03");
+    // ROWIDs.
+    let r: String = c.query_scalar("SELECT ROWID FROM dual", &()).unwrap();
+    assert_eq!(r.len(), 18);
+    let r2: String = c.query_scalar("SELECT ROWIDTOCHAR(ROWID) FROM dual", &()).unwrap();
+    assert_eq!(r, r2);
+    // Many parameters of mixed types.
+    let p: [&(dyn ToSql + Sync); 6] = [&1i32, &"two", &3.5f64, &None::<String>, &Timestamp::date(2000, 1, 1), &true];
+    let s: String = c
+        .query_scalar("SELECT :1 || '/' || :2 || '/' || :3 || '/' || NVL(:4, 'null') || '/' || TO_CHAR(:5, 'YYYY') || '/' || :6 FROM dual", &p[..])
+        .unwrap();
+    assert_eq!(s, "1/two/3.5/null/2000/1");
+}
+
+#[test]
+fn lobs_and_longs() {
+    let mut c = conn!();
+    let t = table(&mut c, "id NUMBER PRIMARY KEY, c CLOB, n NCLOB, b BLOB, v VARCHAR2(4000)");
+    let big = "abcdé".repeat(50_000);
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    c.execute(&format!("INSERT INTO {t} (id, c, n, b, v) VALUES (1, 'small', N'ñ', HEXTORAW('00FF'), 'v')"), &())
+        .unwrap();
+    c.execute(&format!("INSERT INTO {t} (id) VALUES (2)"), &()).unwrap();
+    c.execute(&format!("INSERT INTO {t} (id, c, b) VALUES (3, :1, :2)"), &(big.as_str(), bytes.as_slice())).unwrap();
+    for _ in 0..2 {
+        type LobRow = (i64, Option<String>, Option<String>, Option<Vec<u8>>, Option<String>);
+        let rows: Vec<LobRow> = c.query_all(&format!("SELECT id, c, n, b, v FROM {t} ORDER BY id"), &()).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], (1, Some("small".into()), Some("ñ".into()), Some(vec![0, 255]), Some("v".into())));
+        assert_eq!(rows[1], (2, None, None, None, None));
+        assert_eq!(rows[2].1.as_deref(), Some(big.as_str()));
+        assert_eq!(rows[2].3.as_deref(), Some(bytes.as_slice()));
+    }
+    let n: i64 = c.query_scalar(&format!("SELECT DBMS_LOB.GETLENGTH(c) FROM {t} WHERE id = 3"), &()).unwrap();
+    assert_eq!(n, 250_000);
+    drop_table(&mut c, &t);
+    let t = table(&mut c, "id NUMBER, l LONG");
+    c.execute(&format!("INSERT INTO {t} VALUES (1, :1)"), &("x".repeat(70_000).as_str(),)).unwrap();
+    let s: String = c.query_scalar(&format!("SELECT l FROM {t}"), &()).unwrap();
+    assert_eq!(s.len(), 70_000);
+    drop_table(&mut c, &t);
+}
+
+#[test]
+fn dml_errors_and_transactions() {
+    let mut c = conn!();
+    let t = table(&mut c, "id NUMBER PRIMARY KEY, name VARCHAR2(100) NOT NULL");
+    assert_eq!(c.execute(&format!("INSERT INTO {t} VALUES (:1, :2)"), &(1i32, "a")).unwrap(), 1);
+    assert_eq!(c.execute(&format!("INSERT INTO {t} VALUES (:1, :2)"), &(2i32, "b")).unwrap(), 1);
+    assert_eq!(c.affected_rows(), 1);
+    // A unique violation, then the connection carries on.
+    let e = c.execute(&format!("INSERT INTO {t} VALUES (:1, :2)"), &(1i32, "dup")).unwrap_err();
+    assert_eq!(e.code(), Some(dbio_oracle::code::UNIQUE_VIOLATION), "{e}");
+    let e = c.execute(&format!("INSERT INTO {t} VALUES (:1, :2)"), &(3i32, None::<&str>)).unwrap_err();
+    assert_eq!(e.code(), Some(dbio_oracle::code::CANNOT_INSERT_NULL), "{e}");
+    let e = c.query_scalar::<i64, _>("SELECT x FROM no_such_table_dbio", &()).unwrap_err();
+    assert_eq!(e.code(), Some(dbio_oracle::code::TABLE_NOT_FOUND), "{e}");
+    let e = c.execute("SELEKT 1 FROM dual", &()).unwrap_err();
+    assert!(e.as_db().is_some(), "{e}");
+    assert_eq!(c.execute(&format!("UPDATE {t} SET name = name || '!'"), &()).unwrap(), 2);
+    // Autocommitted: another session sees it.
+    let mut other = conn!();
+    let n: i64 = other.query_scalar(&format!("SELECT COUNT(*) FROM {t} WHERE name LIKE '%!'"), &()).unwrap();
+    assert_eq!(n, 2);
+
+    // A transaction, rolled back.
+    let mut tx = c.transaction().unwrap();
+    assert!(tx.in_transaction());
+    tx.execute(&format!("INSERT INTO {t} VALUES (10, 'tx')"), &()).unwrap();
+    let n: i64 = other.query_scalar(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap();
+    assert_eq!(n, 2);
+    tx.rollback().unwrap();
+    assert!(!c.in_transaction());
+    let n: i64 = c.query_scalar(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap();
+    assert_eq!(n, 2);
+    // Committed, with a savepoint rolled back.
+    let mut tx = c.transaction().unwrap();
+    tx.execute(&format!("INSERT INTO {t} VALUES (:1, :2)"), &(11i32, "kept")).unwrap();
+    {
+        let mut sp = tx.savepoint().unwrap();
+        sp.execute(&format!("INSERT INTO {t} VALUES (:1, :2)"), &(12i32, "gone")).unwrap();
+        sp.rollback().unwrap();
+    }
+    {
+        let mut sp = tx.savepoint().unwrap();
+        sp.execute(&format!("INSERT INTO {t} VALUES (:1, :2)"), &(13i32, "kept too")).unwrap();
+        sp.commit().unwrap();
+    }
+    tx.commit().unwrap();
+    let ids: Vec<(i64,)> = other.query_all(&format!("SELECT id FROM {t} ORDER BY id"), &()).unwrap();
+    assert_eq!(ids, [(1,), (2,), (11,), (13,)]);
+    // Dropped: rolled back.
+    {
+        let mut tx = c
+            .transaction_with(TxOptions { isolation: Some(IsolationLevel::Serializable), ..Default::default() })
+            .unwrap();
+        tx.execute(&format!("DELETE FROM {t}"), &()).unwrap();
+    }
+    let n: i64 = c.query_scalar(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap();
+    assert_eq!(n, 4);
+    let r: Result<(), Error> = c.transaction_fn(|tx| {
+        tx.execute(&format!("DELETE FROM {t}"), &())?;
+        Err(Error::NoRows)
+    });
+    assert!(r.is_err());
+    let n: i64 = c.query_scalar(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap();
+    assert_eq!(n, 4);
+    // Read only.
+    let mut tx = c.transaction_with(TxOptions { read_only: true, ..Default::default() }).unwrap();
+    let e = tx.execute(&format!("DELETE FROM {t}"), &()).unwrap_err();
+    assert!(e.as_db().is_some());
+    tx.rollback().unwrap();
+    // PL/SQL.
+    c.execute(&format!("BEGIN UPDATE {t} SET name = :1 WHERE id = :2; END;"), &("plsql", 1i32)).unwrap();
+    let s: String = c.query_scalar(&format!("SELECT name FROM {t} WHERE id = 1"), &()).unwrap();
+    assert_eq!(s, "plsql");
+    let e = c.execute("BEGIN RAISE_APPLICATION_ERROR(-20001, 'boom'); END;", &()).unwrap_err();
+    assert_eq!(e.code(), Some(20001));
+    assert!(e.to_string().contains("boom"), "{e}");
+    // The cached cursor of a statement whose table changed is parsed again.
+    let q = format!("SELECT * FROM {t} WHERE id = :1");
+    let _: (i64, String) = c.query_one(&q, &(1i32,)).unwrap();
+    c.execute(&format!("ALTER TABLE {t} ADD extra NUMBER DEFAULT 7"), &()).unwrap();
+    let (_, _, x): (i64, String, i64) = c.query_one(&q, &(1i32,)).unwrap();
+    assert_eq!(x, 7);
+    drop_table(&mut c, &t);
+}
+
+#[test]
+fn logon_and_config() {
+    let Some(u) = url() else { return };
+    let mut config: Config = u.parse().unwrap();
+    config.password("wrong");
+    let e = Conn::connect_config(&config).unwrap_err();
+    assert_eq!(e.code(), Some(dbio_oracle::code::INVALID_LOGON), "{e}");
+    let mut config: Config = u.parse().unwrap();
+    config.service("NO_SUCH_SERVICE");
+    let e = Conn::connect_config(&config).unwrap_err();
+    assert!(matches!(e, Error::Db(_) | Error::Protocol(_) | Error::Auth(_)), "{e:?}");
+    let mut config: Config = u.parse().unwrap();
+    let mut c = Conn::connect_config(config.prefetch_rows(7).statement_cache_capacity(0)).unwrap();
+    let n = c.query("SELECT level FROM dual CONNECT BY level <= 100", &()).unwrap().finish().unwrap();
+    assert_eq!(n, 100);
+    let v: i64 = c.query_scalar("SELECT :1 FROM dual", &(5i64,)).unwrap();
+    assert_eq!(v, 5);
+    let v: i64 = c.query_scalar("SELECT :1 FROM dual", &(6i64,)).unwrap();
+    assert_eq!(v, 6);
+    let e = Conn::connect("oracle://u:p@127.0.0.1:1/x").unwrap_err();
+    assert!(matches!(e, Error::Io(_)), "{e:?}");
+}
+
+#[test]
+fn statement_cache_eviction() {
+    let Some(u) = url() else { return };
+    let mut config: Config = u.parse().unwrap();
+    let mut c = Conn::connect_config(config.statement_cache_capacity(4)).unwrap();
+    for round in 0..3i64 {
+        for i in 0..20 {
+            let v: i64 = c.query_scalar(&format!("SELECT :1 + {i} FROM dual"), &(round,)).unwrap();
+            assert_eq!(v, round + i);
+        }
+    }
+    // The server's open cursors stay few.
+    let n: i64 = c
+        .query_scalar(
+            "SELECT COUNT(*) FROM v$open_cursor WHERE sid = SYS_CONTEXT('USERENV', 'SID') AND sql_text LIKE 'SELECT :1 + %'",
+            &(),
+        )
+        .unwrap_or(0);
+    assert!(n <= 6, "{n} cursors open");
+}
+
+#[test]
+fn pool() {
+    let Some(u) = url() else { return };
+    let pool = dbio_oracle::pool(&u, PoolConfig { max_size: 4, ..Default::default() }).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..8 {
+            let pool = &pool;
+            s.spawn(move || {
+                for i in 0..20 {
+                    let mut c = pool.get().unwrap();
+                    let v: i64 = c.query_scalar("SELECT :1 FROM dual", &(t * 100 + i,)).unwrap();
+                    assert_eq!(v, t * 100 + i);
+                }
+            });
+        }
+    });
+    // A connection given back in a transaction is not lent again.
+    {
+        let mut c = pool.get().unwrap();
+        let tx = c.transaction().unwrap();
+        std::mem::forget(tx);
+    }
+    let c = pool.get().unwrap();
+    assert!(!c.in_transaction());
+}
+
+#[test]
+fn lob_query_after_its_table_changes() {
+    let mut c = conn!();
+    let t = table(&mut c, "id NUMBER, c CLOB");
+    c.execute(&format!("INSERT INTO {t} VALUES (1, 'first')"), &()).unwrap();
+    let q = format!("SELECT * FROM {t} WHERE id = :1");
+    for _ in 0..2 {
+        let (_, s): (i64, String) = c.query_one(&q, &(1i32,)).unwrap();
+        assert_eq!(s, "first");
+    }
+    c.execute(&format!("ALTER TABLE {t} ADD b BLOB DEFAULT HEXTORAW('AB')"), &()).unwrap();
+    for _ in 0..2 {
+        let (_, s, b): (i64, String, Vec<u8>) = c.query_one(&q, &(1i32,)).unwrap();
+        assert_eq!((s.as_str(), b.as_slice()), ("first", &[0xab][..]));
+    }
+    c.execute(&format!("ALTER TABLE {t} DROP COLUMN b"), &()).unwrap();
+    let (_, s): (i64, String) = c.query_one(&q, &(1i32,)).unwrap();
+    assert_eq!(s, "first");
+    drop_table(&mut c, &t);
+}
+
+#[test]
+fn io_timeout_bounds_a_silent_server() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.io_timeout(Some(std::time::Duration::from_millis(300)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let t = std::time::Instant::now();
+    let r = c.execute("BEGIN DBMS_SESSION.SLEEP(5); END;", &());
+    assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(3));
+    assert!(c.is_closed());
+    assert!(matches!(c.execute("SELECT 1 FROM dual", &()), Err(Error::Closed)));
+}
+
+/// TLS to a listener that does not speak it fails with an error, within the
+/// connect timeout.
+#[cfg(feature = "tls")]
+#[test]
+fn tls_to_a_plain_listener_fails_cleanly() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.tls(dbio_oracle::Tls::Insecure).connect_timeout(std::time::Duration::from_secs(2));
+    let t = std::time::Instant::now();
+    let r = Conn::connect_config(&cfg);
+    assert!(r.is_err());
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+}

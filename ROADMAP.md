@@ -14,8 +14,9 @@ leading Rust driver for that database.
 | 6 | SQL Server (TDS) | |
 | 7 | Redis (RESP3, client-side caching) | |
 | 8 | ClickHouse (native protocol) | |
-| 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
-| 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
+| 9 | Oracle (TNS/TTC): O5LOGON, cursor cache with re-execute-and-fetch, LOBs and LONGs as values, transactions, pool, blocking and kinetio | done |
+| 10 | MongoDB, Cassandra/ScyllaDB | |
+| 11 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
@@ -29,3 +30,12 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for Oracle: OUT and IN OUT binds of PL/SQL blocks (their
+values are read and skipped today), REF CURSORs and implicit results, LOB
+locators for streaming LOBs larger than memory (LOBs are read whole, as
+values, up to `max_value_size`), `JSON`, `VECTOR`, object and collection
+types (select them serialized), array DML and batch errors for bulk
+inserts in one round trip, Oracle native network encryption and
+checksumming (use TLS), Kerberos and other external logons, DRCP, and the
+redo-log and LogMiner change capture caduceus has.

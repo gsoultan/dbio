@@ -1,10 +1,11 @@
 //! The dbio drivers on the workloads of caduceus/benchmarks (driver_test.go
-//! for PostgreSQL, mysql_test.go for MySQL): one connection, one caller, the
+//! for PostgreSQL, mysql_test.go for MySQL, and caduceus/oracle's for Oracle): one connection, one caller, the
 //! same SQL. Reports wall ns/op, client CPU ns/op (user + system, from
 //! /proc/self/task/*/schedstat) and heap allocations per op, as caduceus's benchmarks do.
 //!
 //!     DATABASE_URL=postgres://user:pass@127.0.0.1:5432/db cargo run --release -p dbio-bench [filter]
 //!     MYSQL_URL=mysql://user:pass@127.0.0.1:3306/db cargo run --release -p dbio-bench [filter]
+//!     ORACLE_URL=oracle://user:pass@127.0.0.1:1521/FREEPDB1 cargo run --release -p dbio-bench [filter]
 //!
 //! Each driver runs when its variable is set, on its blocking API and then on
 //! its kinetio API (one core; KINETIO_SPIN_US sets kinetio's idle spin).
@@ -122,6 +123,7 @@ const ROWS_SQL: &str = "SELECT g, 'customer-' || g, now(), g * 1.5 FROM generate
 
 mod kinetio_bench;
 mod mysql;
+mod oracle;
 
 fn main() {
     let only = std::env::args().nth(1).unwrap_or_default();
@@ -133,6 +135,9 @@ fn main() {
     if let Ok(url) = std::env::var("MYSQL_URL") {
         mysql::run(&url, &want);
         kinetio_bench::mysql(&url, &want);
+    }
+    if let Ok(url) = std::env::var("ORACLE_URL") {
+        oracle::run(&url, &want);
     }
 }
 

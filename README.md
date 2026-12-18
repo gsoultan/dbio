@@ -10,11 +10,12 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-oracle`](crates/dbio-oracle) | Oracle Database, with no Oracle client installed |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
 More drivers follow caduceus's: SQL Server, ClickHouse, Redis, MongoDB,
-Cassandra, Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
+Cassandra and the rest. See [ROADMAP.md](ROADMAP.md).
 
 ```rust
 use dbio_postgres::Conn;
@@ -71,8 +72,8 @@ connection, since where its exchange stood is unknown.
 
 ## Dependencies
 
-Only cryptography and TLS come from outside: `sha2`, `hmac`, `md-5`, `sha1`
-and `rsa` for the login methods, `rustls` and `webpki-roots` behind the `tls`
+Only cryptography and TLS come from outside: `sha2`, `hmac`, `md-5`, `sha1`,
+`rsa` and `aes` for the login methods, `rustls` and `webpki-roots` behind the `tls`
 feature, and on Windows `getrandom` for the operating system's random source.
 Everything else is written here: base64, randomness (from `/dev/urandom` on
 Unix), dates and times, UUIDs, the pool. The async runtime is
@@ -160,13 +161,41 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
 
+## Oracle Database
+
+| | |
+| :--- | :--- |
+| **Connect** | `oracle://user:pass@host:1521/service` URLs (`?sid=` for a SID), the listener's redirects followed, connect and I/O timeouts. O5LOGON with the 11g and 12c password verifiers, the password never sent in clear; `role=sysdba` or `sysoper`. The session's time zone is UTC. TLS with the `tls` feature (`tls=verify`, `verify-ca`, `insecure`, `tls_ca`, `tls_server_name`) for a listener's TCPS port |
+| **Statements** | the same API as the other drivers: `execute`, `query` (streamed, `prefetch_rows` at a time, 256 by default), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, tuples or `&[&dyn ToSql]` bound by position (`:1`, `:name`). A statement is parsed once and its cursor cached by its SQL and its parameters' types (LRU, 64 by default); after that a query runs again on its cursor with its first rows in the same round trip, and a change with its commit in the same request. A cursor the server lost, or whose table changed, is parsed again and the statement retried once. Cursors let go of are closed with the next request, not in a round trip of their own. PL/SQL blocks run, with IN binds |
+| **Transactions** | `transaction`, `transaction_with` (`SERIALIZABLE`, `READ ONLY`), savepoints, `transaction_fn`. Starting one sends nothing: outside a transaction each change commits in its own request, inside one nothing commits until `commit`. A dropped transaction is rolled back at once |
+| **Types** | `NUMBER` as integers (checked narrowing), `f64`, `bool` or the exact `Number`; `BINARY_FLOAT`/`DOUBLE` (NaN and infinities too); `VARCHAR2`, `CHAR`, `NVARCHAR2`, `NCHAR`, `CLOB`, `NCLOB`, `LONG` as `&str` or `String` (database character sets AL32UTF8, UTF8, AL16UTF16, WE8MSWIN1252, WE8ISO8859P1, US7ASCII); `RAW`, `BLOB`, `LONG RAW` as bytes; `DATE`, `TIMESTAMP` as `Timestamp` or `SystemTime`, `TIMESTAMP WITH (LOCAL) TIME ZONE` as `TimestampTz`; `INTERVAL DAY TO SECOND` as `IntervalDs` or `Duration`, `INTERVAL YEAR TO MONTH`; `ROWID`, `UROWID`; `BOOLEAN` (23ai); `Option` for NULL. LOBs come whole, as values, in the same round trips as their rows |
+| **More** | `affected_rows`, `server_version`, `ping`, `check_conn`, a pool, `clear_statement_cache` |
+
+### Performance
+
+On the workloads of caduceus/oracle (a table of `(id NUMBER(10) PRIMARY
+KEY, name VARCHAR2(64), created TIMESTAMP(6), amount BINARY_DOUBLE)`, 1000
+rows, 10 for Rows10), one connection, one caller, Oracle Database 23 Free
+on the same 4-core machine. Medians of three rounds; details in
+[BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryRow | 128.8 µs | **75.8 µs** | 82.0 µs | 47.6 µs | **14.9 µs** (−69%) | 16.8 µs | 43 / **1** (the caller's `String`) |
+| Rows10 | 136.5 µs | **84.1 µs** | 87.7 µs | 50.6 µs | **17.0 µs** (−66%) | 18.4 µs | 197 / **0** |
+| Rows1000 | 1.12 ms | **460.8 µs** | 475.0 µs | 871.8 µs | **149.2 µs** (−83%) | 157.3 µs | 17047 / **0** |
+| Rows1000Arg | 1.14 ms | **469.2 µs** | 472.2 µs | 878.6 µs | **150.3 µs** (−83%) | 153.7 µs | 17050 / **0** |
+| Exec | 240.5 µs | 200.5 µs | **194.7 µs** | 44.1 µs | **16.5 µs** (−63%) | 19.1 µs | 17 / **0** |
+| Transaction | 514.6 µs | **390.3 µs** | 409.5 µs | 130.3 µs | **46.7 µs** (−64%) | 55.6 µs | 47 / **0** |
+
 ## Safety
 
 No `unsafe` code (`#![forbid(unsafe_code)]`). Every length the server sends
 is checked before it is used, and no count it sends sizes an allocation the
 bytes could not fill: a broken or hostile server gets an error, not a panic
 or an out-of-memory. Messages are capped before login (1 MiB for
-PostgreSQL, 64 KiB for MySQL) and at 1 GiB after, and the read buffer grows
+PostgreSQL, 64 KiB for MySQL) and at 1 GiB after (Oracle: a value at
+`max_value_size`, 256 MiB by default), and the read buffer grows
 as bytes arrive, not to the length a message claims.
 
 Library code denies `unwrap`, `expect`, `panic!`, `unreachable!` and
