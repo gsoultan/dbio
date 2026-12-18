@@ -129,6 +129,17 @@ fn be32(b: &[u8], at: usize) -> u32 {
     b.get(at..at + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, u32::from_be_bytes)
 }
 
+/// Makes room for `extra` more bytes in `v`, with up to 64 KiB to spare:
+/// the control frames owed and the answers vary in length from call to
+/// call, and one a few bytes longer than any before must not reallocate on
+/// a warm connection.
+fn room(v: &mut Vec<u8>, extra: usize) {
+    let need = v.len().saturating_add(extra);
+    if v.capacity() < need {
+        v.reserve(need.saturating_add(need.min(64 << 10)).next_power_of_two() - v.len());
+    }
+}
+
 impl<S: Connect> H2<S> {
     /// A connection over `stream`: `fixed` is the header block's fields
     /// after `:path`.
@@ -145,7 +156,7 @@ impl<S: Connect> H2<S> {
             head: 0,
             tail: 0,
             out,
-            pending: Vec::with_capacity(64),
+            pending: Vec::with_capacity(256),
             block: Vec::with_capacity(1024),
             scratch: Vec::with_capacity(256),
             body,
@@ -281,6 +292,8 @@ impl<S: Connect> H2<S> {
     /// Moves the control frames owed, and the window given back, into
     /// `out`.
     fn owe(&mut self) {
+        // The window updates: one frame of 13 bytes per 2 GiB owed.
+        room(&mut self.out, self.pending.len() + 13 * (1 + (self.owed >> 31) as usize));
         self.out.extend_from_slice(&self.pending);
         self.pending.clear();
         if self.owed > 0 {
@@ -324,6 +337,10 @@ impl<S: Connect> H2<S> {
         hpack::indexed(b, if self.https { hpack::SCHEME_HTTPS } else { hpack::SCHEME_HTTP });
         hpack::literal_indexed_name(b, hpack::NAME_PATH, path);
         b.extend_from_slice(&self.fixed);
+        // Everything the request writes: the header block and the message,
+        // each in frames with 9-byte heads.
+        let frames = (b.len() + 5 + msg.len()) / self.peer_frame.max(1) + 2;
+        room(&mut self.out, b.len() + 5 + msg.len() + 9 * frames);
         let mut at = 0;
         let mut first = true;
         while at < b.len() || first {
@@ -417,6 +434,7 @@ impl<S: Connect> H2<S> {
                     if self.body.len() + (e - s) > max.saturating_add(5) {
                         return Err(Error::Protocol("a response larger than the limit"));
                     }
+                    room(&mut self.body, e - s);
                     self.body.extend_from_slice(self.buf.get(s..e).unwrap_or_default());
                     if flags & END_STREAM != 0 {
                         resp.ended = true;
