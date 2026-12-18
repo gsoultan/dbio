@@ -211,7 +211,8 @@ impl<S: Connect> Core<S> {
             database: config.database.clone(),
             fetch: config.fetch_size,
             max_retry_time: config.max_retry_time,
-            bookmark: String::new(),
+            // Room for any bookmark, so a longer one later does not grow it.
+            bookmark: String::with_capacity(256),
             names: Vec::new(),
             keys: Vec::new(),
             spans: Vec::new(),
