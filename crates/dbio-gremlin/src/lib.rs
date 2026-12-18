@@ -1,0 +1,91 @@
+//! A Gremlin driver written from the wire format up: GraphSON 3.0 over a
+//! WebSocket, for TinkerPop's Gremlin Server and the graphs that speak its
+//! protocol (JanusGraph, Amazon Neptune, ...).
+//!
+//! ```no_run
+//! use dbio_gremlin::{Conn, Vertex};
+//!
+//! let mut conn = Conn::connect("gremlin://localhost:8182/gremlin")?;
+//! conn.execute("g.addV('person').property('name', name).property('age', age)", &(("name", "Ada"), ("age", 36)))?;
+//!
+//! let mut results = conn.submit("g.V().hasLabel('person')", &())?;
+//! while let Some(v) = results.next()? {
+//!     let v: Vertex = v.get()?;
+//!     let name: &str = v.value("name")?; // borrowed from the reply, no allocation
+//!     println!("{:?} {name}", v.id()?);
+//! }
+//! # Ok::<(), dbio_gremlin::Error>(())
+//! ```
+//!
+//! # Scripts
+//!
+//! [`Conn::submit`] sends a script, with its bindings, in one write, and
+//! returns its results as a lending iterator: the server answers in
+//! batches, and each batch is read whole into the connection's buffer
+//! when the one before is used up. A [`Value`] is a view of the batch,
+//! valid until the next call: a string, a vertex, a list or a map is read
+//! where it lies. [`Conn::query_one`], [`Conn::query_all`],
+//! [`Conn::for_each`] and [`Conn::execute`] are the usual shortcuts.
+//!
+//! A server that asks for a login is answered with SASL PLAIN, from the
+//! URL's user and password.
+//!
+//! # Blocking and async
+//!
+//! [`Conn`] blocks the calling thread. With the `kinetio` feature,
+//! `kinetio::Conn` has the same methods as `async fn`s on the
+//! [kinetio](https://github.com/gsoultan/kinetio) runtime. Both run one
+//! protocol implementation, so they cost the same.
+//!
+//! # Performance
+//!
+//! A reply is checked once, as it comes, and the strings with escapes in
+//! it unescaped into a buffer the connection keeps; values are then read
+//! in place. The request is written straight from the caller's values into
+//! a buffer kept for the next, and masked there. Once a connection is warm,
+//! scripts, bindings and results allocate nothing.
+//!
+//! # Safety
+//!
+//! Every length the server sends is checked before it is used, nesting is
+//! bounded, no message larger than 64 MiB (by default) is read, and the
+//! items traversers stand for are bounded. The crate has no `unsafe` code.
+#![forbid(unsafe_code)]
+// No panics in library code: what can fail returns an error.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing
+    )
+)]
+#![warn(missing_docs)]
+
+#[macro_use]
+mod api;
+mod blocking;
+mod config;
+mod conn;
+mod error;
+mod graphson;
+mod io;
+mod json;
+#[cfg(feature = "kinetio")]
+pub mod kinetio;
+mod pool;
+
+pub use blocking::{Conn, Results};
+pub use config::{Config, DEFAULT_PORT, MAX_MESSAGE, Tls};
+pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
+pub use error::{ConversionError, Error, Result, ServerError, status};
+pub use graphson::{
+    Bindings, BulkSet, ByteBuffer, Bytes, Edge, FromValue, List, Map, Object, Path, Property, Props, RawJson, ToValue,
+    Traverser, Typed, Uuid, Value, Vertex, VertexProperty,
+};
+pub use json::Str;
+pub use pool::{Manager, Pool, PooledConn, pool};

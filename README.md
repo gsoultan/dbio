@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-gremlin`](crates/dbio-gremlin) | Gremlin Server, JanusGraph, Amazon Neptune (GraphSON 3 over WebSocket) |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,39 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Gremlin
+
+```rust
+use dbio_gremlin::{Conn, Vertex};
+
+let mut conn = Conn::connect("gremlin://localhost:8182/gremlin")?;
+let mut results = conn.submit("g.V().has('person', 'age', gt(age))", &(("age", 30),))?;
+while let Some(v) = results.next()? {
+    let v: Vertex = v.get()?;
+    let name: &str = v.value("name")?; // points into the reply: no copy
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `gremlin://user:pass@host:8182/gremlin` (also `ws://`), `gremlins://` (also `wss://`) for TLS with the `tls` feature; the traversal source scripts know as `g`, the server's evaluation timeout, headers for the WebSocket upgrade, connect and I/O timeouts, a bound on a message's size. A server that asks for a login gets SASL PLAIN |
+| **Scripts** | `submit` (one write; the results come as the server's batches arrive, each read whole and lent until the next call), `query_one`, `query_opt`, `query_all`, `for_each`, `execute`. Bindings as tuples of `(name, value)`, a slice of `(&str, &dyn ToValue)`, `Props` or a map. Results let go of part-way are read off before the next script |
+| **Types** | GraphSON 3: null, booleans, the integer types (checked into narrower ones), floats with NaN and the infinities, `BigInteger` and `BigDecimal` as their digits, strings, UUIDs, dates, byte buffers, lists, sets, maps with keys of any type, bulk sets, vertices with their properties and meta-properties, edges, paths, traversers (a value standing for its bulk), tokens, and any other typed value as it came. All read in place, as they are asked for; an id read back goes out as it came |
+| **More** | `ping` (a WebSocket ping), the server's status and the exceptions it names, `check_conn`, a pool |
+
+### Performance
+
+One connection, one caller, Gremlin Server 3.7.3 with TinkerGraph on the
+same 4-core machine, against caduceus's `gremlin` package. Medians of three
+rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| QueryOne | 340 µs | 294 µs | **284 µs** | 129 µs | **33.8 µs** (−74%) | 34.9 µs | 111 / **0** |
+| Rows1000 | 10.17 ms | **2.10 ms** | 2.15 ms | 10.69 ms | **1.11 ms** (−90%) | 1.17 ms | 47527 / **0** |
+| Vertices100 | 4.26 ms | **1.24 ms** | 1.25 ms | 3.92 ms | **367 µs** (−91%) | 374 µs | 15442 / **0** |
+| Write | 283 µs | 275 µs | **266 µs** | 90.0 µs | **29.8 µs** (−67%) | 32.2 µs | 45 / **0** |
 
 ## Safety
 

@@ -1,0 +1,153 @@
+//! Once warm, the common operations allocate nothing. Counted with a global
+//! allocator; skipped unless GREMLIN_URL is set.
+
+use dbio_gremlin::{Config, Conn, List, Map, Vertex};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+struct Counting;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static ON: AtomicBool = AtomicBool::new(false);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// Runs `f` a few times to warm up, then counts what 100 more runs allocate.
+fn allocs(mut f: impl FnMut(i64)) -> u64 {
+    for i in 0..10 {
+        f(i);
+    }
+    ALLOCS.store(0, Ordering::SeqCst);
+    ON.store(true, Ordering::SeqCst);
+    for i in 0..100 {
+        f(i);
+    }
+    ON.store(false, Ordering::SeqCst);
+    ALLOCS.load(Ordering::SeqCst)
+}
+
+/// 300 results, in five messages.
+const MANY: &str = "(1..300).collect { [i: it, s: 'customer', l: [1, 2]] }";
+const VERTEX: &str = "g.V().hasLabel(l).limit(1)";
+
+fn read(m: Map<'_>) -> i64 {
+    let l: List = m.get("l").unwrap();
+    assert_eq!(m.get::<&str>("s").unwrap(), "customer");
+    assert_eq!(l.iter().filter(|v| v.is_ok()).count(), 2);
+    m.get("i").unwrap()
+}
+
+fn vertex(v: Vertex<'_>) -> i64 {
+    let _: &str = v.value("name").unwrap();
+    v.value("age").unwrap()
+}
+
+// One test, so the counter sees one thread only.
+#[test]
+fn steady_state_allocates_nothing() {
+    let Some(url) = std::env::var("GREMLIN_URL").ok().filter(|u| !u.is_empty()) else { return };
+    let cfg: Config = url.parse().unwrap();
+    let label = format!("alloc{}", std::process::id());
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    c.execute("g.addV(l).property('name', 'customer').property('age', 41)", &(("l", label.as_str()),)).unwrap();
+    steady_state(&cfg, &label);
+    #[cfg(feature = "kinetio")]
+    kinetio_steady_state(&cfg, &label);
+    c.execute("g.V().hasLabel(l).drop()", &(("l", label.as_str()),)).unwrap();
+}
+
+fn steady_state(cfg: &Config, label: &str) {
+    let mut c = Conn::connect_config(cfg).unwrap();
+    let n = allocs(|i| {
+        let v: i64 = c.query_one("x + 1", &(("x", i),)).unwrap();
+        assert_eq!(v, i + 1);
+    });
+    assert_eq!(n, 0, "a scalar");
+    let n = allocs(|i| {
+        let mut r = c.submit("[a, b, s]", &(("a", i), ("b", 1.5), ("s", "text \"with\" escapes"))).unwrap();
+        assert_eq!(r.next_as::<i64>().unwrap(), Some(i));
+        assert_eq!(r.next_as::<f64>().unwrap(), Some(1.5));
+        assert_eq!(r.next_as::<&str>().unwrap(), Some("text \"with\" escapes"));
+        assert!(r.next().unwrap().is_none());
+    });
+    assert_eq!(n, 0, "bindings");
+    let n = allocs(|_| {
+        let mut r = c.submit(MANY, &()).unwrap();
+        let mut k = 0;
+        while let Some(m) = r.next_as::<Map>().unwrap() {
+            k += read(m);
+        }
+        assert_eq!(k, 300 * 301 / 2);
+    });
+    assert_eq!(n, 0, "300 results");
+    let n = allocs(|_| {
+        let mut r = c.submit(VERTEX, &(("l", label),)).unwrap();
+        assert_eq!(vertex(r.next_as().unwrap().unwrap()), 41);
+    });
+    assert_eq!(n, 0, "a vertex");
+    let n = allocs(|_| {
+        let k = c.for_each(MANY, &(), |v| read(v.get()?).gt(&0).then_some(()).ok_or(dbio_gremlin::Error::NoRows));
+        assert_eq!(k.unwrap(), 300);
+    });
+    assert_eq!(n, 0, "for_each");
+    let n = allocs(|_| assert_eq!(c.execute(MANY, &()).unwrap(), 300));
+    assert_eq!(n, 0, "execute");
+    let n = allocs(|_| {
+        // Let go of part-way: read off at the next call.
+        let mut r = c.submit(MANY, &()).unwrap();
+        r.next().unwrap().unwrap();
+    });
+    assert_eq!(n, 0, "results let go of");
+    let n = allocs(|_| c.ping().unwrap());
+    assert_eq!(n, 0, "ping");
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_steady_state(cfg: &Config, label: &str) {
+    use dbio_gremlin::kinetio::Conn;
+    kinetio::block_on(async {
+        let mut c = Conn::connect_config(cfg).await.unwrap();
+        // Warm, then count, by hand: the closures of `allocs` cannot await.
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for i in 0..20 {
+                let v: i64 = c.query_one("x + 1", &(("x", i),)).await.unwrap();
+                assert_eq!(v, i + 1);
+                let mut r = c.submit(MANY, &()).await.unwrap();
+                let mut k = 0;
+                while let Some(m) = r.next_as::<Map>().await.unwrap() {
+                    k += read(m);
+                }
+                assert_eq!(k, 300 * 301 / 2);
+                let mut r = c.submit(VERTEX, &(("l", label),)).await.unwrap();
+                assert_eq!(vertex(r.next_as().await.unwrap().unwrap()), 41);
+                assert_eq!(c.execute(MANY, &()).await.unwrap(), 300);
+                c.ping().await.unwrap();
+            }
+            ON.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+        c.close().await.unwrap();
+    });
+}

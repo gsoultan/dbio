@@ -15,7 +15,8 @@ leading Rust driver for that database.
 | 7 | Redis (RESP3, client-side caching) | |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
-| 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
+| 10 | Gremlin (Gremlin Server, JanusGraph, Neptune): scripts over a WebSocket, GraphSON 3 replies checked once and read in place, streamed batches, bindings, SASL PLAIN, traversers, pool, TLS | done |
+| 10b | Trino, Druid, Hive, Elasticsearch, vector databases, other graph databases, Pebble | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
@@ -29,3 +30,8 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for Gremlin: bytecode requests (traversals sent as GraphBinary
+or GraphSON bytecode rather than scripts), sessions (`op: "eval"` on the
+session processor, with commit and rollback), GraphBinary replies, and a
+hook to sign the upgrade request (Neptune's IAM authentication).
