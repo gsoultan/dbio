@@ -79,8 +79,9 @@ mod tests {
 
     #[test]
     fn clauses() {
-        let t = UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789);
-        assert_eq!(AsOf::At(t).to_string(), "AS OF SYSTEM TIME '1700000000123456789.0000000000'");
+        // Whole 100 ns: Windows keeps SystemTime no finer.
+        let t = UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_700);
+        assert_eq!(AsOf::At(t).to_string(), "AS OF SYSTEM TIME '1700000000123456700.0000000000'");
         assert_eq!(AsOf::Ago(Duration::from_secs(10)).to_string(), "AS OF SYSTEM TIME '-10000000us'");
         assert_eq!(
             AsOf::MaxStaleness(Duration::from_millis(5)).to_string(),
