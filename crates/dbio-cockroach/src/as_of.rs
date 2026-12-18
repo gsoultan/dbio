@@ -88,9 +88,17 @@ mod tests {
             "AS OF SYSTEM TIME with_max_staleness('5000us')"
         );
         assert_eq!(AsOf::FollowerRead.to_string(), "AS OF SYSTEM TIME follower_read_timestamp()");
-        // The longest any of them can be still fits.
+        // The longest any of them can be still fits. The latest time is the
+        // platform's: Windows' SystemTime ends in the year 30828.
+        let mut secs = 1u64 << 62;
+        let latest = loop {
+            match UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
+                Some(t) => break t,
+                None => secs /= 2,
+            }
+        };
         for at in [
-            AsOf::At(UNIX_EPOCH + Duration::from_secs(1 << 62)),
+            AsOf::At(latest),
             AsOf::Ago(Duration::MAX),
             AsOf::MaxStaleness(Duration::MAX),
             AsOf::At(UNIX_EPOCH - Duration::from_secs(u32::MAX as u64)),
