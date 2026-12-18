@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-weaviate`](crates/dbio-weaviate) | Weaviate |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,54 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Weaviate
+
+```rust
+use dbio_weaviate::{Conn, GetRequest, NearVector, Object, Where};
+
+let mut conn = Conn::connect("weaviate://api-key@localhost:8080")?;
+conn.create_class(r#"{"class":"Book","vectorizer":"none","properties":[{"name":"title","dataType":["text"]}]}"#)?;
+let vector = [0.1, 0.2, 0.3];
+conn.create(&Object { class: "Book", properties: r#"{"title":"The Rust Book"}"#, vector: &vector, ..Default::default() })?;
+let filter = Where::like(&["title"], "*Rust*");
+let req = GetRequest {
+    class: "Book",
+    properties: &["title"],
+    additional: &["distance"],
+    near_vector: Some(NearVector { vector: &vector, ..Default::default() }),
+    filter: Some(&filter),
+    limit: 5,
+    ..Default::default()
+};
+let mut hits = conn.search(&req)?;
+while let Some(hit) = hits.next()? {
+    let title: &str = hit.get("title")?; // points into the response: no copy
+    println!("{} {:?} {title}", hit.id, hit.distance);
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `weaviate://api-key@host:8080` (`http://` too; `weaviates://` or `https://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); API key as a bearer token, extra headers; connect and read timeouts, a bound on responses. Its own HTTP/1.1, one kept-alive connection |
+| **Objects** | `create`, `get` (a missing object is `None`), `exists`, `replace`, `merge`, `delete`, with tenants, vectors and named vectors; `Batch` with `batch_create` (each object's id and errors) and `batch_delete` by filter |
+| **Search** | `search` from a `GetRequest`: near a vector or an object, BM25, hybrid, filters (`Where`: comparisons, `And`, `Or`, arrays), limit, offset, `after`, autocut, tenant; written as GraphQL with names checked and values quoted. Each hit's id, distance, certainty, score and vector, and its properties read in place. `count`, `graphql` for a query of your own |
+| **More** | classes, properties, tenants, `meta`, `ping`, `request` for any other API, `check_conn`, a pool |
+
+### Performance
+
+One client, one caller, Weaviate 1.28 (one node, in Docker) on the same
+4-core machine, against caduceus's `weaviate` package. Medians of three
+rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Get | 379 µs | **266 µs** | 274 µs | 206 µs | **32.6 µs** (−84%) | 37.6 µs | 85 / **0** |
+| Replace | 575 µs | **523 µs** | 534 µs | 227 µs | **41.4 µs** (−82%) | 48.5 µs | 84 / **0** |
+| Search10 | 1.90 ms | **1.62 ms** | 1.62 ms | 489 µs | **75.5 µs** (−85%) | 84.9 µs | 427 / **0** |
+| Search100Filter | 6.23 ms | **5.42 ms** | 5.43 ms | 1.78 ms | **204 µs** (−89%) | 216 µs | 3164 / **0** |
+| Count | 3.24 ms | **3.08 ms** | 3.15 ms | 318 µs | **52.8 µs** (−83%) | 63.7 µs | 109 / **0** |
+| Batch100 | 6.25 ms | 5.46 ms | **5.21 ms** | 1.94 ms | **282 µs** (−85%) | 289 µs | 1134 / **0** |
 
 ## Safety
 

@@ -47,6 +47,7 @@ jobs:
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
       MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
+      WEAVIATE_URL: weaviate://dbio-key@127.0.0.1:8080
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,14 +59,28 @@ jobs:
           for port in 3306 3307; do
             mysql -h 127.0.0.1 -P $port -uroot -proot -e "SET GLOBAL max_allowed_packet = 67108864"
           done
+      - name: Start Weaviate
+        run: |
+          docker run -d --name weaviate -p 8080:8080 \
+            -e AUTHENTICATION_APIKEY_ENABLED=true -e AUTHENTICATION_APIKEY_ALLOWED_KEYS=dbio-key \
+            -e AUTHENTICATION_APIKEY_USERS=admin -e AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=false \
+            -e AUTHORIZATION_ADMINLIST_ENABLED=true -e AUTHORIZATION_ADMINLIST_USERS=admin \
+            -e DEFAULT_VECTORIZER_MODULE=none -e PERSISTENCE_DATA_PATH=/var/lib/weaviate \
+            cr.weaviate.io/semitechnologies/weaviate:1.28.4
+          for i in $(seq 60); do
+            curl -sf http://127.0.0.1:8080/v1/.well-known/ready >/dev/null && exit 0
+            sleep 2
+          done
+          docker logs weaviate
+          exit 1
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       # Each driver on its own, so no other crate's features reach it.
-      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql --all-targets -- -D warnings
-      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-weaviate --all-targets -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-weaviate
       # The kinetio API on epoll too, for kernels that refuse io_uring.
-      - run: cargo test -p dbio-postgres -p dbio-mysql --all-features --test kinetio
+      - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-weaviate --all-features --test kinetio
         env:
           KINETIO_DRIVER: epoll
       # MySQL 8.4: caching_sha2_password's full login over TLS, then without

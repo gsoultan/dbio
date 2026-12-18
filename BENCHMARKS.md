@@ -131,3 +131,166 @@ the write, `COMMIT`); its wall time is mostly the server's.
     # caduceus, from its repository
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
+
+## Weaviate
+
+Weaviate 1.28.4 (the `semitechnologies/weaviate:1.28.4` image, one node,
+API-key authentication, no vectorizer) on the same 4-core Linux machine,
+over 127.0.0.1. caduceus e297ee3 on Go 1.27.5; dbio-weaviate from this
+repository, one client, blocking and on kinetio (`KINETIO_SPIN_US=0`).
+Three rounds; each cell is the median. The class `Bench` has 1000 objects
+`{n, name, amount}` with 8-dimensional vectors. dbio hands out values as
+`&str`, numbers and booleans read where they lie in the response; caduceus
+decodes with `encoding/json` into maps.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Get | 379 µs | **266 µs** | 274 µs | 206 µs | **32.6 µs** (−84%) | 37.6 µs | 85 / **0** |
+| Replace | 575 µs | **523 µs** | 534 µs | 227 µs | **41.4 µs** (−82%) | 48.5 µs | 84 / **0** |
+| Search10 | 1.90 ms | **1.62 ms** | 1.62 ms | 489 µs | **75.5 µs** (−85%) | 84.9 µs | 427 / **0** |
+| Search100Filter | 6.23 ms | **5.42 ms** | 5.43 ms | 1.78 ms | **204 µs** (−89%) | 216 µs | 3164 / **0** |
+| Count | 3.24 ms | **3.08 ms** | 3.15 ms | 318 µs | **52.8 µs** (−83%) | 63.7 µs | 109 / **0** |
+| Batch100 | 6.25 ms | 5.46 ms | **5.21 ms** | 1.94 ms | **282 µs** (−85%) | 289 µs | 1134 / **0** |
+
+Get reads one object by id, without its vector; Replace replaces one with
+its vector; Search10 asks for the 10 objects nearest a vector and
+Search100Filter for the 100 nearest with `n < 500`, each hit's `n`, `name`,
+`amount` and distance read; Count counts the objects with `n < 500`;
+Batch100 writes 100 objects in one batch request. The wall time is mostly
+the server's; the driver's cost is the CPU column. caduceus goes through
+`net/http` and `encoding/json`; dbio writes the request into a buffer it
+keeps and reads the response where it lies.
+
+### Running it
+
+    # dbio: loads the class
+    WEAVIATE_URL='weaviate://api-key@127.0.0.1:8080' KINETIO_SPIN_US=0 \
+        cargo run --release -p dbio-bench Weaviate
+
+    # caduceus, after dbio has loaded the class: save the file below as
+    # weaviate/zz_weaviate_bench_test.go in its repository, then
+    cd weaviate && WEAVIATE_URL='weaviate://api-key@127.0.0.1:8080' \
+        go test -run x -bench ZZWeaviate -benchtime 2s .
+
+```go
+package weaviate
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+	"testing"
+)
+
+func zzCPU() int64 {
+	var u syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+	return u.Utime.Nano() + u.Stime.Nano()
+}
+
+func zzRun(b *testing.B, f func(i int)) {
+	b.ReportAllocs()
+	for i := 0; i < 20; i++ {
+		f(i)
+	}
+	b.ResetTimer()
+	c0 := zzCPU()
+	for i := 0; i < b.N; i++ {
+		f(i)
+	}
+	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
+}
+
+func zzVector(i int) []float32 {
+	v := make([]float32, 8)
+	for j := range v {
+		v[j] = float32((i*31+j*17)%97) / 97.0
+	}
+	return v
+}
+
+func zzRead(b *testing.B, hits []Object) int {
+	n := 0
+	for _, h := range hits {
+		name, _ := h.Properties["name"].(string)
+		if _, ok := h.Properties["n"]; !ok {
+			b.Fatal("no n")
+		}
+		if _, ok := h.Properties["amount"]; !ok {
+			b.Fatal("no amount")
+		}
+		if _, ok := h.Additional["distance"]; !ok {
+			b.Fatal("no distance")
+		}
+		n += len(name)
+	}
+	return n
+}
+
+// Runs against the Bench class dbio-bench loads.
+func BenchmarkZZWeaviate(b *testing.B) {
+	ctx := b.Context()
+	c, err := Connect(ctx, os.Getenv("WEAVIATE_URL"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	objs := make([]Object, 1000)
+	for i := range objs {
+		objs[i] = Object{Class: "Bench", ID: fmt.Sprintf("00000000-0000-0000-0000-%012d", i),
+			Properties: map[string]any{"n": i, "name": "customer", "amount": float64(i) * 1.5}, Vector: zzVector(i)}
+	}
+	half := Lt("n", 500)
+	search := func(i, limit int, w *Where) GetRequest {
+		return GetRequest{Class: "Bench", Properties: []string{"n", "name", "amount"}, Additional: []string{"distance"},
+			NearVector: &NearVector{Vector: objs[i%1000].Vector}, Where: w, Limit: limit}
+	}
+	b.Run("Get", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			o, err := c.Get(ctx, "Bench", objs[i%1000].ID, "", false)
+			if err != nil || o == nil || len(o.Properties) == 0 {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Replace", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			if err := c.Replace(ctx, objs[i%1000]); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Search10", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			hits, err := c.Search(ctx, search(i, 10, nil))
+			if err != nil || zzRead(b, hits) != 80 {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Search100Filter", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			hits, err := c.Search(ctx, search(i, 100, half))
+			if err != nil || zzRead(b, hits) != 800 {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Count", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			n, err := c.Count(ctx, "Bench", half, "")
+			if err != nil || n != 500 {
+				b.Fatal(err, n)
+			}
+		})
+	})
+	b.Run("Batch100", func(b *testing.B) {
+		zzRun(b, func(i int) {
+			s := (i * 100) % 1000
+			if _, err := c.BatchCreate(ctx, objs[s:s+100]); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+}
+```

@@ -9,7 +9,7 @@ use std::time::Duration;
 /// A one-core runtime. KINETIO_SPIN_US sets how long an idle core polls
 /// before it sleeps (kinetio's default is 50 µs: lower latency, more CPU);
 /// 0 sleeps at once.
-fn runtime() -> kinetio::Runtime {
+pub(crate) fn runtime() -> kinetio::Runtime {
     let mut b = kinetio::Builder::new();
     if let Some(us) = std::env::var("KINETIO_SPIN_US").ok().and_then(|v| v.parse().ok()) {
         b = b.spin(Duration::from_micros(us));
