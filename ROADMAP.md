@@ -15,7 +15,8 @@ leading Rust driver for that database.
 | 7 | Redis (RESP3, client-side caching) | |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
-| 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
+| 10 | Elasticsearch and OpenSearch: the REST API over its own HTTP/1.1 and JSON, responses read in place, documents, search, kNN, scroll, bulk, SQL with cursors, node failover, pool, TLS | done |
+| 10b | Trino, Druid, Hive, vector databases, graph databases, Pebble | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
@@ -29,3 +30,7 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for Elasticsearch and OpenSearch: point-in-time searches and
+`search_after`, `_msearch` and `_mget` helpers, gzip of request bodies,
+sniffing the cluster's nodes, and a typed reader for `_source`.

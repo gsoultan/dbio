@@ -1,0 +1,50 @@
+//! The blocking API: [`Conn`], its [`Rows`] and [`Scroll`], over std
+//! sockets.
+
+use crate::config::Config;
+use crate::conn::{Core, RawRows, RawScroll};
+use crate::error::{Error, Result};
+use crate::http::Stream;
+use crate::result::{Bulk, BulkResult, Info, Refresh, SearchResult, WriteResult};
+use crate::row::{Column, FromRow, Params, Row};
+use crate::value::FromValue;
+
+/// An Elasticsearch or OpenSearch client on a blocking socket.
+#[derive(Debug)]
+pub struct Conn {
+    pub(crate) core: Core<Stream>,
+}
+
+impl Conn {
+    conn_api!(; blocking);
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.core.drop_close();
+    }
+}
+
+/// A SQL query's rows, read a page at a time.
+///
+/// Dropping it before the end closes the query's cursor before the
+/// client's next request, or when the client is closed.
+pub struct Rows<'c> {
+    pub(crate) raw: RawRows<'c, Stream>,
+}
+
+impl Rows<'_> {
+    rows_api!(; blocking);
+}
+
+/// A scroll over a search's hits, a page at a time.
+///
+/// Dropping it before the end clears the scroll before the client's next
+/// request, or when the client is closed.
+pub struct Scroll<'c> {
+    pub(crate) raw: RawScroll<'c, Stream>,
+}
+
+impl Scroll<'_> {
+    scroll_api!(; blocking);
+}

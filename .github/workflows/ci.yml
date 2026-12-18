@@ -47,6 +47,8 @@ jobs:
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
       MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
+      ELASTIC_URL: http://elastic:dbio-secret@127.0.0.1:9200
+      OPENSEARCH_URL: opensearch://127.0.0.1:9201
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,14 +60,33 @@ jobs:
           for port in 3306 3307; do
             mysql -h 127.0.0.1 -P $port -uroot -proot -e "SET GLOBAL max_allowed_packet = 67108864"
           done
+      # Elasticsearch 8 (security on, plain HTTP) and OpenSearch 2 (no
+      # security plugin), one node each.
+      - name: Start Elasticsearch and OpenSearch
+        run: |
+          docker run -d --name es -p 9200:9200 -e discovery.type=single-node \
+            -e ELASTIC_PASSWORD=dbio-secret -e xpack.security.http.ssl.enabled=false \
+            -e cluster.routing.allocation.disk.threshold_enabled=false -e ES_JAVA_OPTS='-Xms512m -Xmx512m' \
+            docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+          docker run -d --name os -p 9201:9200 -e discovery.type=single-node \
+            -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true \
+            -e cluster.routing.allocation.disk.threshold_enabled=false -e OPENSEARCH_JAVA_OPTS='-Xms512m -Xmx512m' \
+            opensearchproject/opensearch:2.18.0
+          for i in $(seq 120); do
+            curl -sf -u elastic:dbio-secret 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=1s' >/dev/null \
+              && curl -sf 'http://127.0.0.1:9201/_cluster/health?wait_for_status=yellow&timeout=1s' >/dev/null && exit 0
+            sleep 2
+          done
+          docker logs es; docker logs os
+          exit 1
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       # Each driver on its own, so no other crate's features reach it.
-      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql --all-targets -- -D warnings
-      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-elastic --all-targets -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-elastic
       # The kinetio API on epoll too, for kernels that refuse io_uring.
-      - run: cargo test -p dbio-postgres -p dbio-mysql --all-features --test kinetio
+      - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-elastic --all-features --test kinetio
         env:
           KINETIO_DRIVER: epoll
       # MySQL 8.4: caching_sha2_password's full login over TLS, then without

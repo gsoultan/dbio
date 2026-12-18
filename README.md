@@ -10,6 +10,7 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
+| [`dbio-elastic`](crates/dbio-elastic) | Elasticsearch and OpenSearch |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
@@ -159,6 +160,44 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Rows1000Text | 555.4 µs | 500.3 µs | **454.0 µs** | 177.2 µs | **89.6 µs** (−49%) | 90.7 µs | 1015 / **0** |
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
+
+## Elasticsearch and OpenSearch
+
+```rust
+use dbio_elastic::{Conn, Refresh};
+
+let mut conn = Conn::connect("https://elastic:secret@es1:9200,es2:9200")?;
+conn.index("books", "1", r#"{"title":"The Rust Book","year":2018}"#, Refresh::WaitFor)?;
+let found = conn.search("books", r#"{"query":{"match":{"title":"rust"}}}"#)?;
+for hit in found.hits() {
+    println!("{} {}", hit.id, hit.source); // points into the response: no copy
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `http://user:pass@es1:9200,es2:9200/prefix` (`elasticsearch://`, `opensearch://` and their `s` forms too; `https` with the `tls` feature, `insecure=true` to skip the certificate check, `tls_ca`); HTTP basic, `api_key` or `bearer_token`; connect, read and dead-node timeouts, a bound on responses. Its own HTTP/1.1: one kept-alive connection to one node, clients spread over the nodes; a node that cannot be reached is passed over and the request sent to the next (any request that never left; a GET, HEAD, PUT or DELETE also on a failed connection or a 502, 503 or 504; never a POST twice) |
+| **Documents** | `index` (with an id or the cluster's), `create`, `get` (the `_source`, or `None`), `update` (with upsert), `delete`, all with `Refresh`; `create_index`, `delete_index`, `index_exists`, `refresh` |
+| **Search** | `search` with the query DSL (hits with index, id, score, `_source` and the whole hit's JSON; total and its relation, max score, aggregations), `count`, `knn` (Elasticsearch's `knn` or OpenSearch's `knn` query, whichever the cluster is), `scroll` a page at a time, cleared at its end or before the next request if left |
+| **Bulk** | a reusable `Bulk` of index, create, update and delete writes as NDJSON, sent in one request; each write's action, id, status, result and error |
+| **SQL** | Elasticsearch SQL or OpenSearch's SQL plugin: `query` (pages read by the cursor, rows read in place; the cursor closed if the rows are dropped), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, parameters as tuples or `&[&dyn ToSql]` (Elasticsearch) |
+| **More** | `request` for any other API, `info`, `ping`, `check_conn`, a pool. Documents and queries are JSON text, so any JSON writer will do; answers borrow the response until the next request |
+
+### Performance
+
+One client, one caller, Elasticsearch 8.17 (one node, in Docker) on the same
+4-core machine, against caduceus's `elastic` package. Medians of three
+rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Get | 946 µs | **652 µs** | 660 µs | 286 µs | **34.5 µs** (−88%) | 40.2 µs | 72 / **0** |
+| Index | 1.50 ms | 1.33 ms | **1.24 ms** | 302 µs | **42.3 µs** (−86%) | 53.6 µs | 78 / **0** |
+| Search10 | 2.05 ms | **1.78 ms** | **1.78 ms** | 373 µs | **58.0 µs** (−84%) | 66.3 µs | 110 / **0** |
+| Count | 1.06 ms | **806 µs** | 811 µs | 267 µs | **37.2 µs** (−86%) | 44.3 µs | 68 / **0** |
+| Bulk100 | 4.53 ms | 3.00 ms | **2.84 ms** | 2.10 ms | **164 µs** (−92%) | 177 µs | 3505 / **0** |
+| SQL1000 | 16.3 ms | 12.9 ms | **12.5 ms** | 4.93 ms | **343 µs** (−93%) | 344 µs | 15229 / **0** |
+
 
 ## Safety
 

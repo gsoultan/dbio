@@ -1,0 +1,24 @@
+[package]
+name = "dbio-elastic"
+description = "An Elasticsearch and OpenSearch client written from the REST API up: its own HTTP/1.1 and JSON, responses read in place, zero allocations per request once warm, node failover, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["elasticsearch", "opensearch", "search", "database", "sql"]
+categories = ["database"]
+
+[features]
+default = []
+# TLS through rustls (https).
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows).
+kinetio = ["dbio-core/kinetio", "dep:kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+kinetio = { workspace = true, optional = true }
+
+[dev-dependencies]
+kinetio = { workspace = true, default-features = true }
