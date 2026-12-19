@@ -411,7 +411,11 @@ impl<S: Connect> Core<S> {
     }
 
     pub(crate) fn check_conn(&mut self) -> bool {
-        if self.is_closed() || self.io.has_buffered() || !self.io.stream.idle_ok() {
+        // Replies still owed (a dropped transaction's ROLLBACK or RESET) may
+        // be arriving: they are read before the next request, so bytes on
+        // the socket are no sign of a broken connection then.
+        let owed = self.skip > 0;
+        if self.is_closed() || (!owed && (self.io.has_buffered() || !self.io.stream.idle_ok())) {
             self.close_now();
         }
         !self.broken
