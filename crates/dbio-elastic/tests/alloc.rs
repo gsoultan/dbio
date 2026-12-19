@@ -1,0 +1,215 @@
+//! Once warm, the common operations allocate nothing. Counted with a global
+//! allocator; skipped unless ELASTIC_URL (or OPENSEARCH_URL) is set.
+
+use dbio_elastic::{Bulk, Config, Conn, Refresh, Row};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+struct Counting;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static ON: AtomicBool = AtomicBool::new(false);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// Runs `f` a few times to warm up, then counts what 20 more runs allocate.
+fn allocs(mut f: impl FnMut(usize)) -> u64 {
+    for i in 0..5 {
+        f(i);
+    }
+    ALLOCS.store(0, Ordering::SeqCst);
+    ON.store(true, Ordering::SeqCst);
+    for i in 5..25 {
+        f(i);
+    }
+    ON.store(false, Ordering::SeqCst);
+    ALLOCS.load(Ordering::SeqCst)
+}
+
+fn read(r: &Row<'_>) -> usize {
+    r.get::<i64, _>(0).unwrap() as usize + r.get::<&str, _>(1).unwrap().len()
+}
+
+/// Ids, documents and queries, made before counting.
+struct Fixture {
+    index: String,
+    ids: Vec<String>,
+    docs: Vec<String>,
+    sql: String,
+    sql_param: String,
+}
+
+fn fixture(c: &mut Conn) -> Fixture {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let index = format!("dbio_alloc_{nanos}");
+    c.create_index(
+        &index,
+        r#"{"settings":{"number_of_replicas":0},"mappings":{"properties":{"n":{"type":"long"},"name":{"type":"keyword"}}}}"#,
+    )
+    .unwrap();
+    let ids: Vec<String> = (0..100).map(|i| format!("doc-{i}")).collect();
+    let docs: Vec<String> = (0..100).map(|i| format!(r#"{{"n":{i},"name":"name \"{i}\" é"}}"#)).collect();
+    let mut bulk = Bulk::new();
+    for (id, doc) in ids.iter().zip(&docs) {
+        bulk.index(&index, id, doc);
+    }
+    assert!(!c.bulk(&mut bulk, Refresh::WaitFor).unwrap().errors());
+    let sql = format!("SELECT n, name FROM {index} ORDER BY n");
+    let sql_param = format!("SELECT n, name FROM {index} WHERE n >= ? ORDER BY n");
+    Fixture { index, ids, docs, sql, sql_param }
+}
+
+// One test, so the counter sees one thread only.
+#[test]
+fn steady_state_allocates_nothing() {
+    for v in ["ELASTIC_URL", "OPENSEARCH_URL"] {
+        let Some(url) = std::env::var(v).ok().filter(|u| !u.is_empty()) else { continue };
+        steady_state(&url);
+        #[cfg(feature = "kinetio")]
+        kinetio_steady_state(&url);
+    }
+}
+
+fn steady_state(url: &str) {
+    let mut c = Conn::connect(url).unwrap();
+    let opensearch = c.info().unwrap().is_opensearch();
+    let f = fixture(&mut c);
+    let ix = f.index.as_str();
+    let n = allocs(|i| {
+        let w = c.index(ix, &f.ids[i], &f.docs[i], Refresh::No).unwrap();
+        assert_eq!(w.result, "updated");
+    });
+    assert_eq!(n, 0, "index");
+    let n = allocs(|i| assert_eq!(c.get(ix, &f.ids[i]).unwrap().unwrap(), f.docs[i]));
+    assert_eq!(n, 0, "get");
+    let n = allocs(|_| assert!(c.get(ix, "missing").unwrap().is_none()));
+    assert_eq!(n, 0, "get a missing document");
+    let n = allocs(|i| {
+        let r = c.update(ix, &f.ids[i], r#"{"x":1}"#, false, Refresh::No).unwrap();
+        assert!(r.version > 0);
+    });
+    assert_eq!(n, 0, "update");
+    let n = allocs(|_| {
+        let r = c.search(ix, r#"{"query":{"range":{"n":{"lt":50}}},"size":50,"sort":["n"]}"#).unwrap();
+        assert_eq!(r.len(), 50);
+        assert!(r.hits().all(|h| !h.source.is_empty() && h.id.starts_with("doc-")));
+    });
+    assert_eq!(n, 0, "search");
+    let n = allocs(|_| assert_eq!(c.count(ix, "").unwrap(), 100));
+    assert_eq!(n, 0, "count");
+    let mut bulk = Bulk::with_capacity(16 << 10);
+    let n = allocs(|i| {
+        for j in 0..20 {
+            bulk.index(ix, &f.ids[(i + j) % 100], &f.docs[(i + j) % 100]);
+        }
+        let r = c.bulk(&mut bulk, Refresh::No).unwrap();
+        assert!(!r.errors() && r.len() == 20);
+    });
+    assert_eq!(n, 0, "bulk");
+    let n = allocs(|_| {
+        let mut s = c.scroll(ix, r#"{"size":30}"#, Duration::from_secs(30)).unwrap();
+        let mut seen = 0;
+        while let Some(p) = s.next().unwrap() {
+            seen += p.len();
+        }
+        assert_eq!(seen, 100);
+    });
+    assert_eq!(n, 0, "scroll");
+    let n = allocs(|_| {
+        let mut rows = c.query(&f.sql, &()).unwrap();
+        let mut total = 0;
+        while let Some(r) = rows.next().unwrap() {
+            total += read(&r);
+        }
+        assert!(total > 0);
+    });
+    assert_eq!(n, 0, "SQL rows");
+    if !opensearch {
+        let n = allocs(|i| {
+            let mut rows = c.query(&f.sql_param, &(i as i64,)).unwrap();
+            assert_eq!(rows.next().unwrap().unwrap().get::<i64, _>(0).unwrap(), i as i64);
+        });
+        assert_eq!(n, 0, "SQL with a parameter, dropped early");
+    }
+    // Pages of 30, by the cursor, and rows dropped with a cursor left open.
+    let mut cfg: Config = url.parse().unwrap();
+    cfg.fetch_size(30);
+    let mut p = Conn::connect_config(&cfg).unwrap();
+    let n = allocs(|_| {
+        let mut rows = p.query(&f.sql, &()).unwrap();
+        let mut count = 0;
+        while let Some(r) = rows.next().unwrap() {
+            read(&r);
+            count += 1;
+        }
+        assert_eq!(count, 100);
+        let mut rows = p.query(&f.sql, &()).unwrap();
+        rows.next().unwrap().unwrap();
+    });
+    assert_eq!(n, 0, "SQL pages");
+    c.delete_index(ix).unwrap();
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_steady_state(url: &str) {
+    use dbio_elastic::kinetio::Conn;
+    let url = url.to_owned();
+    kinetio::block_on(async move {
+        let mut c = Conn::connect(&url).await.unwrap();
+        let mut bc = dbio_elastic::Conn::connect(&url).unwrap();
+        let f = fixture(&mut bc);
+        let ix = f.index.as_str();
+        // `allocs` takes a closure; the async runs are counted by hand.
+        for i in 0..5 {
+            c.index(ix, &f.ids[i], &f.docs[i], Refresh::No).await.unwrap();
+            c.get(ix, &f.ids[i]).await.unwrap().unwrap();
+            c.search(ix, r#"{"size":20}"#).await.unwrap();
+            let mut rows = c.query(&f.sql, &()).await.unwrap();
+            while rows.next().await.unwrap().is_some() {}
+        }
+        let mut bulk = Bulk::with_capacity(16 << 10);
+        for j in 0..10 {
+            bulk.index(ix, &f.ids[j], &f.docs[j]);
+        }
+        c.bulk(&mut bulk, Refresh::No).await.unwrap();
+        ALLOCS.store(0, Ordering::SeqCst);
+        ON.store(true, Ordering::SeqCst);
+        for i in 5..25 {
+            assert_eq!(c.index(ix, &f.ids[i], &f.docs[i], Refresh::No).await.unwrap().result, "updated");
+            assert_eq!(c.get(ix, &f.ids[i]).await.unwrap().unwrap(), f.docs[i]);
+            assert_eq!(c.search(ix, r#"{"size":20}"#).await.unwrap().len(), 20);
+            let mut rows = c.query(&f.sql, &()).await.unwrap();
+            let mut total = 0;
+            while let Some(r) = rows.next().await.unwrap() {
+                total += read(&r);
+            }
+            assert!(total > 0);
+            for j in 0..10 {
+                bulk.index(ix, &f.ids[j], &f.docs[j]);
+            }
+            assert!(!c.bulk(&mut bulk, Refresh::No).await.unwrap().errors());
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+        c.delete_index(ix).await.unwrap();
+    });
+}
