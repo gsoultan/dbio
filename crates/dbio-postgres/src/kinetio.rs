@@ -38,7 +38,7 @@
 use crate::batch::RawBatch;
 use crate::cache::Statement;
 use crate::config::Config;
-use crate::conn::{CancelToken, Core, Notification, RawRows, ToStatement};
+use crate::conn::{CancelToken, Core, Notification, RawRows, StreamState, ToStatement};
 use crate::copy::RawCopyIn;
 use crate::error::{DbError, Error, Result};
 use crate::replication::{Commit, Event, Lsn, Relation, ReplState, ReplicationOptions, SlotInfo, SystemIdentity};
@@ -73,6 +73,18 @@ impl CancelToken {
     pub async fn cancel_async(&self) -> Result<()> {
         self.send::<KStream>().await
     }
+}
+
+/// The rows of a query that owns its connection: see
+/// [`Conn::query_stream`].
+#[derive(Debug)]
+pub struct RowStream {
+    conn: Conn,
+    state: StreamState,
+}
+
+impl RowStream {
+    row_stream_api!(async; awaiting);
 }
 
 /// The rows of a query, read from the socket as they are asked for.

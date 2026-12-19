@@ -363,6 +363,47 @@ impl<S: Connect> Core<S> {
         }
     }
 
+    /// [`recv`](Self::recv) with a deadline: `None` once it passes with no
+    /// whole message read. A message read in part stays buffered, so ending
+    /// the wait loses nothing.
+    pub(crate) async fn recv_by(&mut self, deadline: Option<Instant>) -> Result<Option<(u8, usize, usize)>> {
+        let Some(deadline) = deadline else { return self.recv().await.map(Some) };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() && !self.io.has_buffered() {
+                return Ok(None);
+            }
+            self.io.stream.set_timeout(Some(left.max(Duration::from_millis(1))))?;
+            let r = self.io.read_msg().await;
+            self.io.stream.set_timeout(self.io_timeout)?;
+            let (tag, s, e) = match r {
+                Ok(m) => m,
+                Err(Error::Io(e))
+                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                {
+                    self.io.interrupted = false;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.broken = true;
+                    return Err(err);
+                }
+            };
+            match tag {
+                b'N' => self.notice(s, e),
+                b'A' => self.notification(s, e),
+                b'S' => self.parameter_status(s, e),
+                _ if self.owed > 0 => {
+                    if tag == b'Z' {
+                        self.owed -= 1;
+                        self.status = self.io.byte(s).unwrap_or(b'I');
+                    }
+                }
+                _ => return Ok(Some((tag, s, e))),
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn body(&self, s: usize, e: usize) -> &[u8] {
         self.io.body(s, e)
@@ -1019,6 +1060,88 @@ impl ToStatement for Statement {
 }
 
 /// The rows of a query over any transport, read as they are asked for.
+/// Where an owned query stream is: [`RawRows`] without the borrow, so a
+/// stream can own its connection and read a result that never ends, as a
+/// changefeed's does.
+#[derive(Debug)]
+pub(crate) struct StreamState {
+    slot: u32,
+    pub(crate) done: bool,
+    affected: u64,
+    err: Option<Error>,
+}
+
+impl StreamState {
+    pub(crate) fn new(slot: u32) -> Self {
+        Self { slot, done: false, affected: 0, err: None }
+    }
+
+    /// The next row; `None` at the end of the result, or when `deadline`
+    /// passes first (then `done` stays false).
+    pub(crate) async fn next<'a, S: Connect>(
+        &mut self,
+        conn: &'a mut Core<S>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Row<'a>>> {
+        if self.done {
+            return match self.err.take() {
+                Some(e) => Err(e),
+                None => Ok(None),
+            };
+        }
+        conn.check()?;
+        loop {
+            let (tag, s, e) = match conn.recv_by(deadline).await {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    self.done = true;
+                    return Err(e);
+                }
+            };
+            match tag {
+                b'D' => {
+                    let info = conn.cache.info(self.slot)?;
+                    let body = conn.io.body(s, e);
+                    if let Err(err) = split_data_row(body, info.columns.len(), &mut conn.spans) {
+                        conn.broken = true;
+                        self.done = true;
+                        return Err(err);
+                    }
+                    return Ok(Some(Row { body, spans: &conn.spans, columns: &info.columns }));
+                }
+                b'C' => self.affected = proto::rows_affected(conn.body(s, e)),
+                b'I' | b's' => {}
+                b'E' => {
+                    let err = DbError::parse(conn.body(s, e));
+                    self.err = Some(Error::Db(Box::new(err)));
+                }
+                b'Z' => {
+                    conn.status = conn.body(s, e).first().copied().unwrap_or(b'I');
+                    self.done = true;
+                    return match self.err.take() {
+                        Some(e) => Err(e),
+                        None => Ok(None),
+                    };
+                }
+                _ => {
+                    conn.broken = true;
+                    self.done = true;
+                    return Err(Error::Protocol("unexpected message in a result"));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn columns<'a, S>(&self, conn: &'a Core<S>) -> &'a [Column] {
+        conn.cache.info(self.slot).map_or(&[], |i| &i.columns)
+    }
+
+    pub(crate) fn rows_affected(&self) -> u64 {
+        self.affected
+    }
+}
+
 pub(crate) struct RawRows<'c, S> {
     pub(crate) conn: &'c mut Core<S>,
     slot: u32,

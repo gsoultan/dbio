@@ -195,3 +195,91 @@ fn reads_in_the_past() {
     let v: i64 = c.query_scalar(q.as_str(), &()).unwrap();
     assert_eq!(v, 2);
 }
+
+/// Changes, in commit order, until `n` of them, then the resolved
+/// timestamp after the last: (op, id, v).
+fn changes(
+    s: &mut dbio_cockroach::ChangefeedStream,
+    n: usize,
+) -> (Vec<(dbio_core::cdc::Op, i64, Option<String>)>, dbio_cockroach::changefeed::Hlc) {
+    use dbio_cockroach::changefeed::Event;
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let mut seen = Vec::new();
+    loop {
+        assert!(std::time::Instant::now() < deadline, "timed out with {seen:?}");
+        match s.next_timeout(Duration::from_secs(5)).unwrap() {
+            Some(Event::Change(c)) => {
+                let img = c.after().or(c.before()).unwrap();
+                let v = img.get("v").and_then(|v| v.as_str()).map(|v| v.into_owned());
+                seen.push((c.op(), c.key_value("id").unwrap().as_i64().unwrap(), v));
+            }
+            Some(Event::Resolved(h)) if seen.len() >= n => return (seen, h),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn changefeeds() {
+    use dbio_cockroach::ChangefeedStream;
+    use dbio_cockroach::changefeed::ChangefeedOptions;
+    use dbio_core::cdc::Op;
+    let Some(mut c) = conn() else { return };
+    c.batch_execute("SET CLUSTER SETTING kv.rangefeed.enabled = true").unwrap();
+    let t = format!("cf_{}", std::process::id());
+    let fam = format!("cf_fam_{}", std::process::id());
+    c.batch_execute(&format!(
+        "DROP TABLE IF EXISTS {t}; DROP TABLE IF EXISTS {fam}; \
+         CREATE TABLE {t} (id INT8 PRIMARY KEY, v STRING, n DECIMAL); \
+         CREATE TABLE {fam} (id INT8 PRIMARY KEY, v STRING, n INT8, FAMILY f1 (id, v), FAMILY f2 (n))"
+    ))
+    .unwrap();
+    let mut o = ChangefeedOptions::new(&[&t, &fam]);
+    o.resolved(Duration::from_millis(200));
+    let url = url().unwrap();
+    let mut s = ChangefeedStream::connect(&url, &o).unwrap();
+
+    c.execute(&format!("INSERT INTO {t} VALUES (1, 'a', 12345678901234567890.25)"), &()).unwrap();
+    c.batch_execute(&format!(
+        "BEGIN; UPDATE {t} SET v = 'b' WHERE id = 1; INSERT INTO {t} VALUES (2, 'é\"', NULL); COMMIT"
+    ))
+    .unwrap();
+    c.execute(&format!("DELETE FROM {t} WHERE id = 2"), &()).unwrap();
+    let (seen, first) = changes(&mut s, 4);
+    assert_eq!(
+        seen,
+        [
+            (Op::Insert, 1, Some("a".into())),
+            (Op::Update, 1, Some("b".into())),
+            (Op::Insert, 2, Some("é\"".into())),
+            (Op::Delete, 2, Some("é\"".into())),
+        ]
+    );
+
+    // Families: one change per row, whichever families a write touched.
+    c.execute(&format!("INSERT INTO {fam} VALUES (1, 'x', 5)"), &()).unwrap();
+    c.execute(&format!("UPDATE {fam} SET n = 6 WHERE id = 1"), &()).unwrap();
+    c.execute(&format!("DELETE FROM {fam} WHERE id = 1"), &()).unwrap();
+    let (seen, _) = changes(&mut s, 3);
+    let ops: Vec<_> = seen.iter().map(|x| x.0).collect();
+    assert_eq!(ops, [Op::Insert, Op::Update, Op::Delete], "{seen:?}");
+    s.close().unwrap();
+
+    // Resumed after the first part: only the families' changes again.
+    let mut o2 = ChangefeedOptions::new(&[&t, &fam]);
+    o2.resolved(Duration::from_millis(200)).after(first);
+    let mut s = ChangefeedStream::connect(&url, &o2).unwrap();
+    let (seen, _) = changes(&mut s, 3);
+    let ops: Vec<_> = seen.iter().map(|x| (x.0, x.1)).collect();
+    assert_eq!(ops, [(Op::Insert, 1), (Op::Update, 1), (Op::Delete, 1)], "{seen:?}");
+    s.close().unwrap();
+
+    // An initial scan: the rows the table holds, as inserts.
+    let mut o3 = ChangefeedOptions::new(&[&t]);
+    o3.resolved(Duration::from_millis(200)).initial_scan();
+    let mut s = ChangefeedStream::connect(&url, &o3).unwrap();
+    let (seen, _) = changes(&mut s, 1);
+    assert_eq!(seen[0], (Op::Insert, 1, Some("b".into())));
+    s.close().unwrap();
+    c.batch_execute(&format!("DROP TABLE {t}; DROP TABLE {fam}")).unwrap();
+}

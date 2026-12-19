@@ -89,7 +89,7 @@ mod tls;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, Conn, CopyIn, ReplicationStream, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, Conn, CopyIn, ReplicationStream, RowStream, Rows, Transaction};
 pub use cache::Statement;
 pub use config::{Config, Host, SslMode};
 pub use conn::{CancelToken, Notification, StatementRef, ToStatement};

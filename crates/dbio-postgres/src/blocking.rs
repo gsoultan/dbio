@@ -3,7 +3,7 @@
 use crate::batch::RawBatch;
 use crate::cache::Statement;
 use crate::config::Config;
-use crate::conn::{CancelToken, Core, Notification, RawRows, ToStatement};
+use crate::conn::{CancelToken, Core, Notification, RawRows, StreamState, ToStatement};
 use crate::copy::RawCopyIn;
 use crate::error::{DbError, Error, Result};
 use crate::io::Stream;
@@ -49,6 +49,18 @@ impl Drop for Conn {
     fn drop(&mut self) {
         self.core.close_now();
     }
+}
+
+/// The rows of a query that owns its connection: see
+/// [`Conn::query_stream`].
+#[derive(Debug)]
+pub struct RowStream {
+    conn: Conn,
+    state: StreamState,
+}
+
+impl RowStream {
+    row_stream_api!(; blocking);
 }
 
 /// The rows of a query, read from the socket as they are asked for.
