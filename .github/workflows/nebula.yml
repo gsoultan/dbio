@@ -1,0 +1,67 @@
+# dbio-nebula: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-nebula
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-nebula/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/nebula.yml
+  pull_request:
+    paths:
+    - crates/dbio-nebula/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/nebula.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # One test at a time: on NebulaGraph 3.8, statements of sessions
+      # running side by side now and then fail with "Execution had been
+      # killed" (one in four runs of live.rs in parallel, none of fifteen
+      # one at a time).
+      RUST_TEST_THREADS: 1
+      NEBULA_URL: nebula://root:nebula@127.0.0.1:9669/dbio_test
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start a NebulaGraph cluster
+      run: |
+        v=v3.8.0
+        docker network create nebula
+        docker run -d --name nmeta --network nebula vesoft/nebula-metad:$v \
+          --meta_server_addrs=nmeta:9559 --local_ip=nmeta --ws_ip=nmeta --port=9559 --data_path=/data/meta
+        docker run -d --name nstorage --network nebula vesoft/nebula-storaged:$v \
+          --meta_server_addrs=nmeta:9559 --local_ip=nstorage --ws_ip=nstorage --port=9779 --data_path=/data/storage
+        docker run -d --name ngraph --network nebula -p 9669:9669 vesoft/nebula-graphd:$v \
+          --meta_server_addrs=nmeta:9559 --local_ip=ngraph --ws_ip=ngraph --port=9669
+        ngql() { docker run --rm --network nebula vesoft/nebula-console:$v -addr ngraph -port 9669 -u root -p nebula -e "$1" 2>&1; }
+        # The console exits 0 on a failed statement: its output says.
+        wait_for() { for i in $(seq 90); do ngql "$1" | grep -q "$2" && return 0; sleep 2; done; ngql "$1"; return 1; }
+        wait_for 'YIELD 1' 'Got 1 rows'
+        ngql 'ADD HOSTS "nstorage":9779'
+        wait_for 'SHOW HOSTS' 'ONLINE'
+        ngql 'CREATE SPACE IF NOT EXISTS dbio_test(partition_num=1, replica_factor=1, vid_type=FIXED_STRING(32))'
+        wait_for 'USE dbio_test; YIELD 1' 'Got 1 rows'
+    - run: cargo clippy -p dbio-nebula --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-nebula --all-features
+    - run: cargo clippy -p dbio-nebula --all-targets -- -D warnings
+    - run: cargo test -p dbio-nebula
+    - run: cargo clippy -p dbio-nebula --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-nebula --no-default-features
+    - run: cargo test -p dbio-nebula --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll
