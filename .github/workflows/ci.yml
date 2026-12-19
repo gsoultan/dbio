@@ -82,6 +82,9 @@ jobs:
       # The blocking API alone, without the kinetio runtime.
       - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-mssql --all-targets --no-default-features -- -D warnings
       - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-mssql --no-default-features
+        env:
+          # Without the tls feature the login goes in the clear.
+          MSSQL_URL: sqlserver://sa:Dbio_test1!@127.0.0.1:1433?database=dbio_test&encrypt=disable
       # The kinetio API on epoll too, for kernels that refuse io_uring.
       - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-mssql --all-features --test kinetio
         env:
