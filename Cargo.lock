@@ -149,8 +149,8 @@ dependencies = [
 name = "dbio"
 version = "0.1.0"
 dependencies = [
- "dbio-clickhouse",
  "dbio-core",
+ "dbio-mssql",
  "dbio-mysql",
  "dbio-postgres",
 ]
@@ -159,17 +159,17 @@ dependencies = [
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
- "dbio-clickhouse",
+ "dbio-bench-harness",
+ "dbio-mssql",
  "dbio-mysql",
  "dbio-postgres",
  "kinetio",
 ]
 
 [[package]]
-name = "dbio-clickhouse"
-version = "0.1.0"
+name = "dbio-bench-harness"
+version = "0.0.0"
 dependencies = [
- "dbio-core",
  "kinetio",
 ]
 
@@ -181,6 +181,15 @@ dependencies = [
  "kinetio",
  "rustls",
  "webpki-roots",
+]
+
+[[package]]
+name = "dbio-mssql"
+version = "0.1.0"
+dependencies = [
+ "dbio-core",
+ "kinetio",
+ "rustls",
 ]
 
 [[package]]

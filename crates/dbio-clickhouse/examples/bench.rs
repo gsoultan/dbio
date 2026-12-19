@@ -1,8 +1,11 @@
 //! dbio-clickhouse on the workloads of caduceus/benchmarks/clickhouse_test.go
 //! (the same table, SQL and row counts, uncompressed), on the blocking API
 //! and on kinetio's.
+//!
+//!     CLICKHOUSE_URL=... cargo run --release -p dbio-clickhouse --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async};
+
 use dbio_clickhouse::{Conn, Timestamp};
 
 const COLUMNS: &str = "SELECT id, name, created, amount FROM bench_customers";
@@ -113,4 +116,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("CLICKHOUSE_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set CLICKHOUSE_URL to the server to measure"),
+    }
 }
