@@ -206,15 +206,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dbio-nebula"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
 name = "dbio-postgres"
 version = "0.1.0"
 dependencies = [
