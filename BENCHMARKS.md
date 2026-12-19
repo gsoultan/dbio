@@ -1,5 +1,9 @@
 # Benchmarks
 
+PostgreSQL, MySQL and SQL Server are measured here. Every other driver keeps
+its numbers in its own crate's README, and its benchmark in its crate:
+`cargo run --release -p dbio-<driver> --example bench`.
+
 ## PostgreSQL
 
 The workloads of caduceus's `benchmarks/driver_test.go`, the same SQL on one
@@ -132,169 +136,56 @@ the write, `COMMIT`); its wall time is mostly the server's.
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
 
-## Elasticsearch and OpenSearch
+## SQL Server
 
-Elasticsearch 8.17.0 (the `elasticsearch:8.17.0` image, one node, security
-on over plain HTTP) on the same 4-core Linux machine, over 127.0.0.1.
-caduceus e297ee3 on Go 1.27.5; dbio-elastic from this repository, one
-client, blocking and on kinetio (`KINETIO_SPIN_US=0`). Three rounds; each
-cell is the median. The index `dbio_bench` has 1000 documents
-`{id, name, amount}` in one shard. dbio hands out the `_source` and the
-other strings as `&str` borrowed from the response; caduceus decodes the
-answer with `encoding/json`, the `_source` kept raw (`json.RawMessage`).
+The workloads of caduceus's `benchmarks/mssql_test.go`, on its fixture: a
+table of `(id int PRIMARY KEY, name nvarchar(64), created datetime2(6),
+amount float)`, 1000 rows (10 for Rows10).
+
+| workload | what |
+| :--- | :--- |
+| QueryRow | one row by primary key, every column decoded, `name` into a `String` as Go's `Scan` does |
+| Rows10 | `WHERE id > @p1` over 10 rows: prepared, `sp_execute` |
+| Rows1000RPC | `WHERE id > @p1` over 1000 rows: prepared, `sp_execute` |
+| Rows1000Batch | the same 1000 rows with no parameter: a SQL batch |
+| Exec | `UPDATE … SET amount = @p1 WHERE id = @p2` |
+| Transaction | `BEGIN TRANSACTION`, a read, a write, `COMMIT` |
+
+SQL Server 2022 (16.0.4335.5, the `mcr.microsoft.com/mssql/server:2022-latest`
+image) on the same 4-core Linux machine, over 127.0.0.1 with the login
+encrypted and the rest in the clear (`encrypt=false` for both). caduceus
+v0.3's native `mssql.Conn` on Go 1.27.5; dbio-mssql from this repository,
+blocking and on kinetio (`KINETIO_SPIN_US=0`). The two ran alternately, three
+rounds of three seconds a workload; each cell is the median. The row
+workloads read `name` as `&str`: TDS sends it as UTF-16, and dbio converts it
+into a buffer the connection reuses.
 
 | workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| Get | 946 µs | **652 µs** | 660 µs | 286 µs | **34.5 µs** (−88%) | 40.2 µs | 72 / **0** |
-| Index | 1.50 ms | 1.33 ms | **1.24 ms** | 302 µs | **42.3 µs** (−86%) | 53.6 µs | 78 / **0** |
-| Search10 | 2.05 ms | **1.78 ms** | **1.78 ms** | 373 µs | **58.0 µs** (−84%) | 66.3 µs | 110 / **0** |
-| Count | 1.06 ms | **806 µs** | 811 µs | 267 µs | **37.2 µs** (−86%) | 44.3 µs | 68 / **0** |
-| Bulk100 | 4.53 ms | 3.00 ms | **2.84 ms** | 2.10 ms | **164 µs** (−92%) | 177 µs | 3505 / **0** |
-| SQL1000 | 16.3 ms | 12.9 ms | **12.5 ms** | 4.93 ms | **343 µs** (−93%) | 344 µs | 15229 / **0** |
+| QueryRow | 162.9 µs | **147.0 µs** | 152.0 µs | 38.6 µs | **16.3 µs** (−58%) | 17.6 µs | 2 / **1** (the caller's `String`) |
+| Rows10 | 148.5 µs | 149.0 µs | 149.2 µs | 35.4 µs | **17.2 µs** (−51%) | 18.4 µs | 11 / **0** |
+| Rows1000Batch | 517.4 µs | **395.7 µs** | 408.4 µs | 155.5 µs | **117.1 µs** (−25%) | 117.8 µs | 1001 / **0** |
+| Rows1000RPC | 714.4 µs | **387.0 µs** | 398.5 µs | 183.9 µs | **117.2 µs** (−36%) | 119.6 µs | 1001 / **0** |
+| Exec | 380.1 µs | 382.4 µs | **330.9 µs** | 41.7 µs | 18.0 µs | **17.5 µs** (−58%) | 2 / **0** |
+| Transaction | 1035.2 µs | 859.3 µs | **785.2 µs** | 170.2 µs | 66.7 µs | **65.2 µs** (−62%) | 6 / **0** |
 
-Get reads one document's `_source` by id; Index writes one by id; Search10
-is a range query for 10 hits, each hit's id and `_source` read; Count counts
-the index; Bulk100 sends 100 index writes in one `_bulk`; SQL1000 reads the
-whole index with SQL, a page of 1000, scanning each row (caduceus's
-`SQLRows.Scan`). The wall time is mostly the cluster's; the driver's cost is
-the CPU column. caduceus goes through `net/http`; dbio writes the request
-into a buffer it keeps and reads the response where it lies.
+SQL Server's own time is most of every round trip here, and it moved by
+±15% from round to round for both drivers; the client's CPU did not. For
+reference, microsoft/go-mssqldb in the same runs took 270 µs wall and 108 µs
+CPU for Rows10, 1.04 ms and 1.08 ms for Rows1000RPC (prepared), and 1.10 ms
+and 345 µs for Transaction, with 161 to 7837 allocations an operation.
+
+A transaction is four round trips for both drivers: SQL Server takes one
+request at a time and an RPC cannot carry `BEGIN TRANSACTION`, so it goes
+alone before a first statement that has parameters, then the read, the
+write and `COMMIT`.
 
 ### Running it
 
-    # dbio: loads the index
-    ELASTIC_URL='http://elastic:secret@127.0.0.1:9200' KINETIO_SPIN_US=0 \
-        cargo run --release -p dbio-bench Elastic
+    # dbio
+    MSSQL_URL='sqlserver://sa:pass@127.0.0.1:1433?database=db&TrustServerCertificate=true' \
+        cargo run --release -p dbio-bench MSSQL
 
-    # caduceus: save the file below as elastic/zz_elastic_bench_test.go in
-    # its repository, then
-    cd elastic && ELASTIC_URL='http://elastic:secret@127.0.0.1:9200' \
-        go test -run x -bench ZZElastic -benchtime 1s .
-
-```go
-package elastic
-
-import (
-	"encoding/json"
-	"fmt"
-	"os"
-	"syscall"
-	"testing"
-)
-
-func zzCPU() int64 {
-	var u syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
-	return u.Utime.Nano() + u.Stime.Nano()
-}
-
-func zzRun(b *testing.B, f func(i int)) {
-	b.ReportAllocs()
-	for i := 0; i < 20; i++ {
-		f(i)
-	}
-	b.ResetTimer()
-	c0 := zzCPU()
-	for i := 0; i < b.N; i++ {
-		f(i)
-	}
-	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
-}
-
-type zzDoc struct {
-	ID     int     `json:"id"`
-	Name   string  `json:"name"`
-	Amount float64 `json:"amount"`
-}
-
-func BenchmarkZZElastic(b *testing.B) {
-	ctx := b.Context()
-	c, err := Connect(ctx, os.Getenv("ELASTIC_URL"))
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer c.Close()
-	const index = "dbio_bench"
-	ids := make([]string, 1000)
-	docs := make([]json.RawMessage, 1000)
-	for i := range ids {
-		ids[i] = fmt.Sprint(i)
-		docs[i] = json.RawMessage(fmt.Sprintf(`{"id":%d,"name":"customer","amount":%g}`, i, float64(i)*1.5))
-	}
-	b.Run("Get", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			var src json.RawMessage
-			ok, err := c.Get(ctx, index, ids[i%1000], &src)
-			if err != nil || !ok || len(src) == 0 {
-				b.Fatal(err, ok)
-			}
-		})
-	})
-	b.Run("Index", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			if _, err := c.Index(ctx, index, ids[i%1000], docs[i%1000], RefreshDefault); err != nil {
-				b.Fatal(err)
-			}
-		})
-	})
-	b.Run("Search10", func(b *testing.B) {
-		body := json.RawMessage(`{"query":{"range":{"id":{"lt":500}}},"size":10}`)
-		zzRun(b, func(i int) {
-			r, err := c.Search(ctx, index, body)
-			if err != nil || len(r.Hits.Hits) != 10 {
-				b.Fatal(err)
-			}
-			n := 0
-			for _, h := range r.Hits.Hits {
-				n += len(h.ID) + len(h.Source)
-			}
-			if n == 0 {
-				b.Fatal("no hits")
-			}
-		})
-	})
-	b.Run("Count", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			n, err := c.Count(ctx, index, nil)
-			if err != nil || n != 1000 {
-				b.Fatal(err, n)
-			}
-		})
-	})
-	b.Run("Bulk100", func(b *testing.B) {
-		bulk := c.Bulk()
-		zzRun(b, func(i int) {
-			for j := 0; j < 100; j++ {
-				k := (i*100 + j) % 1000
-				bulk.Index(index, ids[k], docs[k])
-			}
-			r, err := bulk.Do(ctx, RefreshDefault)
-			if err != nil || r.Errors || len(r.Items) != 100 {
-				b.Fatal(err)
-			}
-		})
-	})
-	b.Run("SQL1000", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			r, err := c.SQL(ctx, "SELECT id, name, amount FROM dbio_bench", 1000)
-			if err != nil {
-				b.Fatal(err)
-			}
-			n := 0
-			var id int32
-			var name string
-			var amount float64
-			for r.Next(ctx) {
-				if err := r.Scan(&id, &name, &amount); err != nil {
-					b.Fatal(err)
-				}
-				n += len(name)
-			}
-			if r.Err() != nil || n != 8000 {
-				b.Fatal(r.Err(), n)
-			}
-			_ = r.Close(ctx)
-		})
-	})
-}
-```
+    # caduceus, from its repository
+    cd benchmarks && MSSQL_DSN='sqlserver://sa:pass@127.0.0.1:1433?database=db&encrypt=false&TrustServerCertificate=true' \
+        go test -run x -bench 'MSSQL(QueryRow|Rows|Exec|Transaction)/caduceus$' -benchtime 3s .

@@ -3,8 +3,11 @@
 //! documents; a get by id, an index by id, a search for 10 hits, a count, a
 //! bulk of 100 writes, and SQL reading all 1000, on the blocking API and on
 //! kinetio's.
+//!
+//!     ELASTIC_URL=... cargo run --release -p dbio-elastic --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_elastic::{Bulk, Conn, Refresh, Row};
 
 const INDEX: &str = "dbio_bench";
@@ -93,7 +96,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_elastic::kinetio::Conn::connect(url).await.unwrap();
         let k = |i: i64| (i % 1000) as usize;
         if want("ElasticGet") {
@@ -140,4 +143,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("ELASTIC_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set ELASTIC_URL to the server to measure"),
+    }
 }

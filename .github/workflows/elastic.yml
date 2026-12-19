@@ -1,0 +1,62 @@
+# dbio-elastic: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-elastic
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-elastic/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/elastic.yml
+  pull_request:
+    paths:
+    - crates/dbio-elastic/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/elastic.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      ELASTIC_URL: http://elastic:dbio-secret@127.0.0.1:9200
+      OPENSEARCH_URL: opensearch://127.0.0.1:9201
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start Elasticsearch and OpenSearch
+      run: |
+        docker run -d --name es -p 9200:9200 -e discovery.type=single-node \
+          -e ELASTIC_PASSWORD=dbio-secret -e xpack.security.http.ssl.enabled=false \
+          -e cluster.routing.allocation.disk.threshold_enabled=false -e ES_JAVA_OPTS='-Xms512m -Xmx512m' \
+          docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+        docker run -d --name os -p 9201:9200 -e discovery.type=single-node \
+          -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true \
+          -e cluster.routing.allocation.disk.threshold_enabled=false -e OPENSEARCH_JAVA_OPTS='-Xms512m -Xmx512m' \
+          opensearchproject/opensearch:2.18.0
+        for i in $(seq 120); do
+          curl -sf -u elastic:dbio-secret 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=1s' >/dev/null \
+            && curl -sf 'http://127.0.0.1:9201/_cluster/health?wait_for_status=yellow&timeout=1s' >/dev/null && exit 0
+          sleep 2
+        done
+        docker logs es; docker logs os
+        exit 1
+    - run: cargo clippy -p dbio-elastic --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-elastic --all-features
+    - run: cargo clippy -p dbio-elastic --all-targets -- -D warnings
+    - run: cargo test -p dbio-elastic
+    - run: cargo clippy -p dbio-elastic --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-elastic --no-default-features
+    - run: cargo test -p dbio-elastic --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

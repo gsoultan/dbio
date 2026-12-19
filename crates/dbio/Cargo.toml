@@ -11,15 +11,15 @@ repository.workspace = true
 default = ["postgres", "kinetio"]
 postgres = ["dep:dbio-postgres"]
 mysql = ["dep:dbio-mysql"]
-elastic = ["dep:dbio-elastic"]
+mssql = ["dep:dbio-mssql"]
 # TLS for the enabled drivers (rustls).
-tls = ["dbio-postgres?/tls", "dbio-mysql?/tls", "dbio-elastic?/tls"]
+tls = ["dbio-postgres?/tls", "dbio-mysql?/tls", "dbio-mssql?/tls"]
 # The async API on the kinetio runtime for the enabled drivers (Linux,
 # macOS, Windows), on by default.
-kinetio = ["dbio-postgres?/kinetio", "dbio-mysql?/kinetio", "dbio-elastic?/kinetio"]
+kinetio = ["dbio-postgres?/kinetio", "dbio-mysql?/kinetio", "dbio-mssql?/kinetio"]
 
 [dependencies]
 dbio-core.workspace = true
 dbio-postgres = { workspace = true, optional = true }
 dbio-mysql = { workspace = true, optional = true }
-dbio-elastic = { workspace = true, optional = true }
+dbio-mssql = { workspace = true, optional = true }

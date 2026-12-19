@@ -1,0 +1,227 @@
+//! Once warm, the common operations allocate nothing. Counted with a global
+//! allocator; skipped unless MSSQL_URL is set.
+
+use dbio_mssql::{Conn, DateTime};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+struct Counting;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static ON: AtomicBool = AtomicBool::new(false);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// Runs `f` a few times to warm up, then counts what 100 more runs allocate.
+fn allocs(mut f: impl FnMut(i32)) -> u64 {
+    for i in 0..10 {
+        f(i);
+    }
+    ALLOCS.store(0, Ordering::SeqCst);
+    ON.store(true, Ordering::SeqCst);
+    for i in 0..100 {
+        f(i);
+    }
+    ON.store(false, Ordering::SeqCst);
+    ALLOCS.load(Ordering::SeqCst)
+}
+
+// One test, so the counter sees one thread only.
+#[test]
+fn steady_state_allocates_nothing() {
+    let Some(url) = std::env::var("MSSQL_URL").ok().filter(|u| !u.is_empty()) else { return };
+    // The login alone is encrypted (encrypt=false, the default), so what is
+    // counted is the driver's own path, not rustls's records. Without the
+    // tls feature the URL's encrypt=disable stands.
+    #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
+    let mut cfg: dbio_mssql::Config = url.parse().unwrap();
+    #[cfg(feature = "tls")]
+    cfg.encrypt(dbio_mssql::Encrypt::Login);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let table = format!("dbio_alloc_{}", std::process::id());
+    c.execute(&format!("DROP TABLE IF EXISTS {table}"), &()).unwrap();
+    c.execute(
+        &format!("CREATE TABLE {table} (id int PRIMARY KEY, name nvarchar(64), created datetime2(6), amount float)"),
+        &(),
+    )
+    .unwrap();
+    c.execute(
+        &format!(
+            "INSERT INTO {table} SELECT TOP (100) n, CONCAT(N'customer-', n), SYSDATETIME(), n * 1.5 \
+             FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects) s"
+        ),
+        &(),
+    )
+    .unwrap();
+    let one = format!("SELECT id, name, created, amount FROM {table} WHERE id = @p1");
+    let all_rpc = format!("SELECT id, name, created, amount FROM {table} WHERE id > @p1");
+    let all_batch = format!("SELECT id, name, created, amount FROM {table}");
+    let update = format!("UPDATE {table} SET amount = @p1 WHERE id = @p2");
+
+    let n = allocs(|i| {
+        let v: i32 = c.query_scalar("SELECT @p1 + 1", &(i,)).unwrap();
+        assert_eq!(v, i + 1);
+    });
+    assert_eq!(n, 0, "query_scalar");
+
+    let n = allocs(|i| {
+        let (id, _, _, _): (i32, String, DateTime, f64) = c.query_one(&one, &(i % 100 + 1,)).unwrap();
+        assert_eq!(id, i % 100 + 1);
+    });
+    // The String in the tuple is the caller's own; the driver adds nothing.
+    assert_eq!(n, 100, "query_one with an owned String");
+
+    for q in [&all_rpc, &all_batch] {
+        let n = allocs(|_| {
+            let mut rows = if q.contains('@') { c.query(q, &(0i32,)) } else { c.query(q, &()) }.unwrap();
+            let mut k = 0;
+            while let Some(r) = rows.next().unwrap() {
+                let _: i32 = r.get(0).unwrap();
+                let _: &str = r.get(1).unwrap();
+                let _: DateTime = r.get(2).unwrap();
+                let _: f64 = r.get(3).unwrap();
+                k += 1;
+            }
+            assert_eq!(k, 100);
+        });
+        assert_eq!(n, 0, "rows: {q}");
+    }
+
+    let mut k = 0.0;
+    let n = allocs(|i| {
+        k += 1.0;
+        assert_eq!(c.execute(&update, &(k + 0.25, i % 100 + 1)).unwrap(), 1);
+    });
+    assert_eq!(n, 0, "execute");
+
+    let read = format!("SELECT amount FROM {table} WHERE id = @p1");
+    let n = allocs(|i| {
+        let id = i % 100 + 1;
+        let mut tx = c.transaction().unwrap();
+        let a: f64 = tx.query_scalar(&read, &(id,)).unwrap();
+        tx.execute(&update, &(a + 1.0, id)).unwrap();
+        tx.commit().unwrap();
+    });
+    assert_eq!(n, 0, "transaction");
+
+    let n = allocs(|i| {
+        let mut tx = c.transaction().unwrap();
+        tx.execute(&format!("UPDATE {table} SET amount = amount WHERE id = 1"), &()).unwrap_or(0);
+        let mut sp = tx.savepoint().unwrap();
+        sp.execute(&update, &(1.0, i % 100 + 1)).unwrap();
+        sp.rollback().unwrap();
+        tx.rollback().unwrap();
+    });
+    // The format! in the closure is the test's own.
+    assert_eq!(n, 100, "savepoint");
+
+    let n = allocs(|_| {
+        let mut b = c.batch();
+        for i in 0..10i32 {
+            b.add("SELECT @p1 * 2", &(i,));
+        }
+        b.add("SELECT 7", &());
+        let mut r = b.send().unwrap();
+        for i in 0..10i32 {
+            assert_eq!(r.query_scalar::<i32>().unwrap(), i * 2);
+        }
+        assert_eq!(r.query_scalar::<i32>().unwrap(), 7);
+        r.finish().unwrap();
+    });
+    assert_eq!(n, 0, "batch");
+
+    // Larger than a window: sent a window at a time.
+    let n = allocs(|_| {
+        let mut b = c.batch();
+        for i in 0..2000i32 {
+            b.add("SELECT @p1 * 2", &(i,));
+        }
+        let mut r = b.send().unwrap();
+        for i in 0..2000i32 {
+            assert_eq!(r.query_scalar::<i32>().unwrap(), i * 2);
+        }
+        r.finish().unwrap();
+    });
+    assert_eq!(n, 0, "windowed batch");
+
+    let n = allocs(|_| c.ping().unwrap());
+    assert_eq!(n, 0, "ping");
+
+    c.execute(&format!("DROP TABLE {table}"), &()).unwrap();
+
+    #[cfg(feature = "kinetio")]
+    kinetio_steady_state(&cfg);
+}
+
+/// The same paths on the kinetio API, which share the protocol code, and
+/// kinetio's own I/O, which allocates nothing per operation either.
+#[cfg(feature = "kinetio")]
+fn kinetio_steady_state(cfg: &dbio_mssql::Config) {
+    use dbio_mssql::kinetio::Conn;
+    kinetio::block_on(async {
+        let mut c = Conn::connect_config(cfg).await.unwrap();
+        macro_rules! count {
+            ($what:literal, |$i:ident| $body:expr) => {{
+                for $i in 0..10i32 {
+                    $body;
+                }
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+                for $i in 0..100i32 {
+                    $body;
+                }
+                ON.store(false, Ordering::SeqCst);
+                assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, $what);
+            }};
+        }
+        count!("kinetio query_scalar", |i| {
+            let v: i32 = c.query_scalar("SELECT @p1 + 1", &(i,)).await.unwrap();
+            assert_eq!(v, i + 1);
+        });
+        let seq = "SELECT TOP (@p1) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), N'customer' FROM sys.all_objects";
+        count!("kinetio rows", |_i| {
+            let mut rows = c.query(seq, &(100i64,)).await.unwrap();
+            let mut k = 0;
+            while let Some(r) = rows.next().await.unwrap() {
+                let _: i64 = r.get(0).unwrap();
+                let _: &str = r.get(1).unwrap();
+                k += 1;
+            }
+            assert_eq!(k, 100);
+        });
+        count!("kinetio transaction", |i| {
+            let mut tx = c.transaction().await.unwrap();
+            tx.execute("SELECT @p1", &(i,)).await.unwrap();
+            tx.commit().await.unwrap();
+        });
+        count!("kinetio batch", |_i| {
+            let mut b = c.batch();
+            for i in 0..10i32 {
+                b.add("SELECT @p1 * 2", &(i,)).await;
+            }
+            let mut r = b.send().await.unwrap();
+            for i in 0..10i32 {
+                assert_eq!(r.query_scalar::<i32>().await.unwrap(), i * 2);
+            }
+            r.finish().await.unwrap();
+        });
+    });
+}
