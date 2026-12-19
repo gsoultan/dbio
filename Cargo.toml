@@ -16,7 +16,7 @@ dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.0" }
 dbio-qdrant = { path = "crates/dbio-qdrant", version = "0.1.0" }
 # The async runtime the async API runs on: thread per core, io_uring (or
 # epoll) on Linux, kqueue on macOS, I/O completion ports on Windows.
-kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "144a71e27e7e47266b7ae035170391e26ec39211", default-features = false }
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "40ced537496a1c5717657bfac810e947fd55b7a4", default-features = false }
 
 [profile.release]
 lto = "fat"
