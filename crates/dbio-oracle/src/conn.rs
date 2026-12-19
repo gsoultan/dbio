@@ -88,6 +88,11 @@ enum Raw {
     Cursor(u32),
 }
 
+/// The most rows one array DML request carries.
+const MAX_ITERS: usize = 65_535;
+/// Bind values held past this are let go of after array DML.
+const BIG_VALS: usize = 1 << 20;
+
 /// A cursor a statement opened and handed back: a REF CURSOR OUT bind or
 /// an implicit result, with its columns.
 #[derive(Default)]
@@ -128,6 +133,11 @@ struct Reply {
     nchildren: usize,
     /// Which of them are implicit results.
     implicit: (usize, usize),
+    /// The rows of an array DML that failed, as the last reply listed
+    /// them: offset, code, message. The list is reused; `nbatch` are this
+    /// reply's.
+    batch: Vec<(u32, u32, String)>,
+    nbatch: usize,
     ended: bool,
     described: bool,
     /// A describe of a statement run on its cached cursor keeps the
@@ -179,6 +189,19 @@ pub(crate) struct Core<S> {
     meta: Vec<u8>,
     vals: Vec<u8>,
     longs: Vec<u8>,
+    /// A later row's bind types, compared with the first's.
+    meta2: Vec<u8>,
+    /// How many rows of values the request carries (array DML), each
+    /// framed in `vals` as a message of its own when `framed`.
+    iters: u32,
+    framed: bool,
+    /// The request asks for the errors of each row (array DML).
+    want_batch_errors: bool,
+    /// Array DML outside a transaction commits with its last request only.
+    defer_commit: bool,
+    /// The rows array DML found errors in, across its requests.
+    batch_errors: Vec<crate::error::BatchError>,
+    nbatch_errors: usize,
     /// Cursors to close with the next request.
     close: Vec<u32>,
     pub(crate) tx_depth: u32,
@@ -280,6 +303,13 @@ impl<S: Connect> Core<S> {
             meta: Vec::with_capacity(256),
             vals: Vec::with_capacity(1024),
             longs: Vec::new(),
+            meta2: Vec::new(),
+            iters: 1,
+            framed: false,
+            want_batch_errors: false,
+            defer_commit: false,
+            batch_errors: Vec::new(),
+            nbatch_errors: 0,
             close: Vec::new(),
             tx_depth: 0,
             prefetch: config.prefetch_rows,
@@ -652,7 +682,7 @@ impl<S: Connect> Core<S> {
             }
             al8i4[7] = 1;
         } else {
-            al8i4[1] = 1;
+            al8i4[1] = self.iters as u64;
         }
         if op & OP_EXECUTE != 0 {
             al8i4[9] = 0x8000;
@@ -691,7 +721,9 @@ impl<S: Connect> Core<S> {
     /// Writes the values of the binds: message 7, the `LONG` ones last.
     #[inline]
     fn write_values(&mut self, nbinds: usize) {
-        if nbinds > 0 {
+        if self.framed {
+            self.io.wbuf.extend_from_slice(&self.vals);
+        } else if nbinds > 0 {
             let o = &mut self.io.wbuf;
             o.push(MSG_ROW_DATA);
             o.extend_from_slice(&self.vals);
@@ -719,8 +751,17 @@ impl<S: Connect> Core<S> {
             longs: &mut self.longs,
             ctx,
         })?;
+        self.iters = 1;
+        self.framed = false;
+        self.want_batch_errors = false;
+        self.defer_commit = false;
+        self.run_encoded(sql, n).await
+    }
+
+    /// Runs a statement whose binds are encoded.
+    async fn run_encoded(&mut self, sql: &str, n: usize) -> Result<Tok> {
         let kind = statement_kind(sql);
-        let autocommit = self.tx_depth == 0 && matches!(kind, Kind::Dml | Kind::Plsql);
+        let autocommit = self.tx_depth == 0 && matches!(kind, Kind::Dml | Kind::Plsql) && !self.defer_commit;
         let mut retried = false;
         loop {
             self.reply.nbinds = n;
@@ -771,11 +812,17 @@ impl<S: Connect> Core<S> {
                             op |= OP_COMMIT;
                         }
                         self.write_oall8(op, cursor, "", kind, 0, n, false);
+                    } else if self.want_batch_errors {
+                        let mut op = OP_EXECUTE | OP_BIND | OP_NOT_PLSQL | OP_BATCH_ERRORS;
+                        if autocommit {
+                            op |= OP_COMMIT;
+                        }
+                        self.write_oall8(op, cursor, "", kind, 0, n, false);
                     } else {
                         let o = &mut self.io.wbuf;
                         o.extend_from_slice(&[MSG_FUNCTION, FN_REEXECUTE, 0]);
                         put_ub(o, cursor as u64);
-                        put_ub(o, 1);
+                        put_ub(o, self.iters as u64);
                         put_ub(o, 0);
                         put_ub(o, autocommit as u64);
                     }
@@ -833,6 +880,9 @@ impl<S: Connect> Core<S> {
                     op |= if kind == Kind::Plsql { OP_PLSQL } else { OP_NOT_PLSQL };
                     if autocommit {
                         op |= OP_COMMIT;
+                    }
+                    if self.want_batch_errors {
+                        op |= OP_BATCH_ERRORS;
                     }
                     self.start_req();
                     self.write_oall8(op, 0, sql, kind, 0, n, false);
@@ -1165,6 +1215,130 @@ impl<S: Connect> Core<S> {
         r
     }
 
+    /// Runs a DML statement or PL/SQL block once for each row of `rows`, as
+    /// few requests as the rows' bind types allow (one when they all match).
+    /// Returns the rows affected. With `batch_errors`, every row runs and
+    /// those that failed are listed in `self.batch_errors`; without, the
+    /// first failure ends the call, the rows before it applied.
+    pub(crate) async fn execute_many<P: Params>(&mut self, sql: &str, rows: &[P], batch_errors: bool) -> Result<u64> {
+        self.check().await?;
+        self.nbatch_errors = 0;
+        if statement_kind(sql) == Kind::Query {
+            return Err(Error::Unsupported("execute_many runs DML or PL/SQL, not a query"));
+        }
+        let ctx = self.bind_ctx();
+        let auto = self.tx_depth == 0;
+        let mut total = 0u64;
+        let mut start = 0;
+        while start < rows.len() {
+            self.release_cursor();
+            self.meta.clear();
+            self.vals.clear();
+            self.reply.kinds.clear();
+            self.reply.out_ready = false;
+            self.drop_children();
+            let n = rows.get(start).map_or(0, |r| r.count());
+            let mut end = start;
+            while let Some(row) = rows.get(end) {
+                if row.count() != n {
+                    return Err(Error::Config("every row of execute_many needs the same number of parameters"));
+                }
+                if end - start >= MAX_ITERS {
+                    break;
+                }
+                let mark = self.vals.len();
+                self.vals.push(MSG_ROW_DATA);
+                self.longs.clear();
+                let first = end == start;
+                self.meta2.clear();
+                row.encode(&mut Binds {
+                    meta: if first { &mut self.meta } else { &mut self.meta2 },
+                    kinds: &mut self.reply.kinds,
+                    vals: &mut self.vals,
+                    longs: &mut self.longs,
+                    ctx,
+                })?;
+                self.reply.kinds.truncate(n);
+                if !first && self.meta2 != self.meta {
+                    // Other bind types: the rest go in a request of their own.
+                    self.vals.truncate(mark);
+                    break;
+                }
+                self.vals.extend_from_slice(&self.longs);
+                end += 1;
+            }
+            self.iters = (end - start) as u32;
+            self.framed = true;
+            self.want_batch_errors = batch_errors;
+            self.defer_commit = auto && end < rows.len();
+            let ran = match self.run_encoded(sql, n).await {
+                Ok(_) => self.drain().await,
+                Err(e) => Err(e),
+            };
+            self.release_cursor();
+            self.iters = 1;
+            self.framed = false;
+            self.want_batch_errors = false;
+            self.defer_commit = false;
+            if let Err(e) = ran {
+                return Err(self.undo_many(auto, e).await);
+            }
+            let listed = self.reply.nbatch;
+            let before = self.nbatch_errors;
+            if batch_errors && listed > 0 {
+                // The rows that failed, at their place among all the rows.
+                for (off, code, msg) in self.reply.batch.iter().take(listed) {
+                    let at = self.nbatch_errors;
+                    if self.batch_errors.len() <= at {
+                        self.batch_errors.push(crate::error::BatchError::default());
+                    }
+                    if let Some(b) = self.batch_errors.get_mut(at) {
+                        b.row = start + *off as usize;
+                        b.error.code = *code;
+                        b.error.message.clone_from(msg);
+                        b.error.position = 0;
+                    }
+                    self.nbatch_errors += 1;
+                }
+                self.reply.err = None;
+                if let Some(list) = self.batch_errors.get_mut(before..self.nbatch_errors) {
+                    list.sort_unstable_by_key(|b| b.row);
+                }
+            }
+            if let Err(e) = self.reply_result() {
+                return Err(self.undo_many(auto, e).await);
+            }
+            total += self.reply.rows;
+            start = end;
+            if auto && listed > 0 && start == rows.len() {
+                // A request whose rows failed in part does not commit.
+                self.simple(FN_COMMIT).await?;
+            }
+        }
+        if self.vals.capacity() > BIG_VALS {
+            self.vals = Vec::with_capacity(1024);
+        }
+        Ok(total)
+    }
+
+    /// Array DML outside a transaction is all or nothing: a failure rolls
+    /// back the rows the rows before it changed.
+    async fn undo_many(&mut self, auto: bool, e: Error) -> Error {
+        if auto && !e.is_fatal() {
+            if let Err(r) = self.simple(FN_ROLLBACK).await {
+                if r.is_fatal() {
+                    return r;
+                }
+            }
+        }
+        e
+    }
+
+    /// The rows the last `execute_many` with batch errors found errors in.
+    pub(crate) fn batch_errors(&self) -> &[crate::error::BatchError] {
+        self.batch_errors.get(..self.nbatch_errors).unwrap_or_default()
+    }
+
     /// Runs a PL/SQL block and returns its OUT and IN OUT binds' values, in
     /// the order of the binds; a block with none gives an empty row.
     pub(crate) async fn call<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Row<'_>> {
@@ -1460,6 +1634,7 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
     if caps.ttc >= 3 && caps.fsap {
         r.sb()?;
     }
+    st.nbatch = 0;
     let rows = r.sb()?;
     let mut code = r.sb()?;
     r.sb()?; // the array element with an error
@@ -1496,7 +1671,13 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
         }
     } else {
         // Batch errors: codes, row offsets, messages.
-        let chunked_ints = |r: &mut Rd<'_>, n: usize, first: &mut Option<i64>| -> Parse<()> {
+        // Each list's values; `field` 1 is a row's code, 0 its offset.
+        let chunked_ints = |r: &mut Rd<'_>,
+                            n: usize,
+                            first: &mut Option<i64>,
+                            list: &mut Vec<(u32, u32, String)>,
+                            field: u8|
+         -> Parse<()> {
             let mark = r.u8()?;
             for i in 0..n {
                 if mark == 0xfe {
@@ -1510,6 +1691,17 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
                 if i == 0 {
                     *first = Some(v);
                 }
+                if list.len() <= i {
+                    list.push((0, 0, String::new()));
+                }
+                if let Some(e) = list.get_mut(i) {
+                    let v = v.clamp(0, u32::MAX as i64) as u32;
+                    if field == 1 {
+                        *e = (0, v, std::mem::take(&mut e.2));
+                    } else {
+                        e.0 = v;
+                    }
+                }
             }
             if mark == 0xfe {
                 r.u8()?;
@@ -1519,11 +1711,12 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
         let mut first_code = None;
         let n = r.count(1 << 16)?;
         if n > 0 {
-            chunked_ints(r, n, &mut first_code)?;
+            chunked_ints(r, n, &mut first_code, &mut st.batch, 1)?;
         }
+        let nb = n;
         let n = r.count(1 << 16)?;
         if n > 0 {
-            chunked_ints(r, n, &mut None)?;
+            chunked_ints(r, n, &mut None, &mut st.batch, 0)?;
         }
         let n = r.count(1 << 16)?;
         if n > 0 {
@@ -1534,9 +1727,17 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
                 if i == 0 {
                     batch = Some((first_code.unwrap_or(0), m));
                 }
+                if let Some(e) = st.batch.get_mut(i) {
+                    let m = std::str::from_utf8(m).unwrap_or("").trim_end();
+                    if e.2 != m {
+                        e.2.clear();
+                        e.2.push_str(m);
+                    }
+                }
                 r.skip(2)?;
             }
         }
+        st.nbatch = nb;
         code = r.sb()?;
         rows = r.sb()?;
     }

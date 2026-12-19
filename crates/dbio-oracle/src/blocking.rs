@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
-use crate::error::{Error, Result};
+use crate::error::{BatchError, Error, Result};
 use crate::io::Stream;
 use crate::logminer::{
     ADD_FIRST_SQL, ADD_MORE_SQL, COLS_SQL, Charsets, ColumnMeta, END_SQL, Event, KEY_SQL, LOGS_SQL, LogMinerOptions,

@@ -641,3 +641,87 @@ fn ref_cursors_and_implicit_results() {
     assert_eq!(c.query_scalar::<i64, _>(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap(), 700);
     drop_table(&mut c, &t);
 }
+
+#[test]
+fn array_dml_and_batch_errors() {
+    let mut c = conn!();
+    let mut other = conn!();
+    let t = table(&mut c, "id NUMBER PRIMARY KEY, name VARCHAR2(10), note CLOB");
+    let ins = format!("INSERT INTO {t} (id, name) VALUES (:1, :2)");
+    let count = |c: &mut Conn| c.query_scalar::<i64, _>(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap();
+
+    // Many rows in one request, committed.
+    let rows: Vec<(i64, String)> = (1..=5000).map(|i| (i, format!("n{i}"))).collect();
+    assert_eq!(c.execute_many(&ins, &rows).unwrap(), 5000);
+    assert_eq!(count(&mut other), 5000);
+    let s: String = c.query_scalar(&format!("SELECT name FROM {t} WHERE id = 4321"), &()).unwrap();
+    assert_eq!(s, "n4321");
+    // More rows than one request carries.
+    let rows: Vec<(i64, Option<&str>)> = (10_001..=80_000).map(|i| (i, None)).collect();
+    assert_eq!(c.execute_many(&ins, &rows).unwrap(), 70_000);
+    assert_eq!(c.execute(&format!("DELETE FROM {t} WHERE id > 10000"), &()).unwrap(), 70_000);
+    // Rows whose bind types differ go in requests of their own.
+    let mixed: Vec<Vec<&(dyn ToSql + Sync)>> =
+        vec![vec![&6001i64, &"a"], vec![&6002i64, &Option::<i64>::None], vec![&6003i64, &"c"], vec![&6004i64, &7i64]];
+    assert_eq!(c.execute_many(&ins, &mixed).unwrap(), 4);
+    let s: String = c.query_scalar(&format!("SELECT name FROM {t} WHERE id = 6004"), &()).unwrap();
+    assert_eq!(s, "7");
+    // An UPDATE: rows affected across all rows; LONG values in rows.
+    let upd = format!("UPDATE {t} SET note = :1 WHERE id = :2");
+    let big = "x".repeat(40_000);
+    let ups = [(big.as_str(), 1i64), ("small", 2), (big.as_str(), 99_999)];
+    assert_eq!(c.execute_many(&upd, &ups).unwrap(), 2);
+    let n: i64 = c.query_scalar(&format!("SELECT LENGTH(note) FROM {t} WHERE id = 1"), &()).unwrap();
+    assert_eq!(n, 40_000);
+    // No rows.
+    assert_eq!(c.execute_many::<(i64, &str)>(&ins, &[]).unwrap(), 0);
+
+    // Outside a transaction a failure undoes the whole call.
+    let before = count(&mut c);
+    let e = c.execute_many(&ins, &[(7001i64, "a"), (1, "dup"), (7002, "b")]).unwrap_err();
+    assert_eq!(e.code(), Some(1));
+    assert_eq!(count(&mut c), before);
+    assert_eq!(count(&mut other), before);
+    assert!(!c.in_transaction());
+    // Even across requests of different bind types.
+    let mixed: Vec<Vec<&(dyn ToSql + Sync)>> = vec![vec![&7003i64, &"a"], vec![&7004i64, &1i64], vec![&2i64, &"dup"]];
+    assert!(c.execute_many(&ins, &mixed).is_err());
+    assert_eq!(count(&mut other), before);
+    // Inside one, the rows before the failure stay, until the rollback.
+    {
+        let mut tx = c.transaction().unwrap();
+        let e = tx.execute_many(&ins, &[(7001i64, "a"), (1, "dup")]).unwrap_err();
+        assert_eq!(e.code(), Some(1));
+        let n: i64 = tx.query_scalar(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap();
+        assert_eq!(n, before + 1);
+        tx.rollback().unwrap();
+    }
+    assert_eq!(count(&mut c), before);
+
+    // Batch errors: every row runs; the failures come back in order.
+    let rows = [(8001i64, "a"), (2, "dup"), (8002, "b"), (8003, "much too long name"), (8004, "d")];
+    for round in 0..3 {
+        let base = 8000 + round * 10;
+        let rows: Vec<(i64, &str)> =
+            rows.iter().map(|&(id, s)| (if id > 8000 { id - 8000 + base } else { id }, s)).collect();
+        let (n, errs) = c.execute_many_with_errors(&ins, &rows).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(errs.len(), 2);
+        assert_eq!((errs[0].row, errs[0].error.code), (1, 1));
+        assert_eq!((errs[1].row, errs[1].error.code), (3, 12899));
+        assert!(errs[1].error.message.contains("ORA-12899"), "{}", errs[1].error.message);
+    }
+    assert_eq!(count(&mut other), before + 9);
+    // None failing.
+    let (n, errs) = c.execute_many_with_errors(&ins, &[(9001i64, "z")]).unwrap();
+    assert_eq!((n, errs.len()), (1, 0));
+    // A PL/SQL block, many times.
+    let blk = format!("BEGIN INSERT INTO {t} (id, name) VALUES (:1, :2); END;");
+    assert_eq!(c.execute_many(&blk, &[(9101i64, "p"), (9102, "q")]).unwrap(), 2);
+    assert_eq!(count(&mut other), before + 12);
+    // A query is refused.
+    assert!(matches!(c.execute_many("SELECT :1 FROM dual", &[(1i32,)]), Err(Error::Unsupported(_))));
+    // The connection goes on.
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 3 FROM dual", &()).unwrap(), 3);
+    drop_table(&mut c, &t);
+}

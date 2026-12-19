@@ -139,6 +139,16 @@ pub struct DbError {
     pub position: u32,
 }
 
+/// A row of an array DML that failed, from
+/// [`Conn::execute_many_with_errors`](crate::Conn::execute_many_with_errors).
+#[derive(Debug, Default, Clone)]
+pub struct BatchError {
+    /// The row's place in the rows given, from 0.
+    pub row: usize,
+    /// Why it failed. Its position is 0.
+    pub error: DbError,
+}
+
 /// `ORA-` numbers a caller commonly branches on.
 pub mod code {
     /// Unique constraint violated.

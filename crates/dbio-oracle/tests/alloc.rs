@@ -189,6 +189,15 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "implicit results");
 
+    let many: Vec<(f64, i32)> = (1..=100).map(|i| (f64::from(i), i)).collect();
+    let n = allocs(|_| assert_eq!(c.execute_many(&update, &many).unwrap(), 100));
+    assert_eq!(n, 0, "execute_many");
+    let n = allocs(|_| {
+        let (k, errs) = c.execute_many_with_errors(&update, &many).unwrap();
+        assert_eq!((k, errs.len()), (100, 0));
+    });
+    assert_eq!(n, 0, "execute_many_with_errors");
+
     let n = allocs(|i| {
         let e = c.execute(&update, &("not a number", i % 100 + 1)).unwrap_err();
         assert!(e.as_db().is_some());
@@ -274,6 +283,10 @@ fn kinetio_steady_state(cfg: &dbio_oracle::Config) {
                 k += 1;
             }
             assert_eq!(k, 500);
+        });
+        let many: Vec<(i32,)> = (1..=50).map(|i| (i,)).collect();
+        count!("kinetio execute_many", |_i| {
+            assert_eq!(c.execute_many("DECLARE x NUMBER; BEGIN x := :1; END;", &many).await.unwrap(), 50);
         });
         count!("kinetio transaction dropped", |i| {
             let mut tx = c.transaction().await.unwrap();

@@ -259,3 +259,27 @@ fn ref_cursors_and_implicit_results() {
         assert_eq!(c.query_scalar::<i32, _>("SELECT 5 FROM dual", &()).await.unwrap(), 5);
     });
 }
+
+#[test]
+fn array_dml() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let t = table(&mut c, "id NUMBER PRIMARY KEY, name VARCHAR2(10)").await;
+        let ins = format!("INSERT INTO {t} VALUES (:1, :2)");
+        let rows: Vec<(i64, String)> = (1..=3000).map(|i| (i, format!("k{i}"))).collect();
+        assert_eq!(c.execute_many(&ins, &rows).await.unwrap(), 3000);
+        assert!(c.execute_many(&ins, &[(5000i64, "a"), (1, "dup")]).await.is_err());
+        let (n, errs) = c.execute_many_with_errors(&ins, &[(5000i64, "a"), (1, "dup"), (5001, "b")]).await.unwrap();
+        assert_eq!((n, errs.len(), errs[0].row), (2, 1, 1));
+        let k: i64 = c.query_scalar(&format!("SELECT COUNT(*) FROM {t}"), &()).await.unwrap();
+        assert_eq!(k, 3002);
+        // Dropped part-way: the connection closes rather than leave the
+        // reply half read.
+        let more: Vec<(i64, String)> = (10_001..=60_000).map(|i| (i, format!("k{i}"))).collect();
+        let r = kinetio::time::timeout(Duration::from_millis(1), c.execute_many(&ins, &more)).await;
+        assert!(r.is_err());
+        assert!(c.is_closed());
+        let mut d = Conn::connect(&u).await.unwrap();
+        d.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
+    });
+}

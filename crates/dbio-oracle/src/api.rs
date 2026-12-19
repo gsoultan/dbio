@@ -49,6 +49,27 @@ macro_rules! conn_api {
             $aw!(self.core.execute(sql, params))
         }
 
+        /// Runs a DML statement or PL/SQL block once for each row of
+        /// `rows` (array DML): in one round trip when the rows' bind types
+        /// match, as they do for tuples of the same types. Returns the rows
+        /// affected. The first row that fails ends the call with its error.
+        /// Outside a transaction the call is all or nothing: it commits once
+        /// every row ran, and rolls back on a failure. Inside one, the rows
+        /// before the failure stay applied, as Oracle leaves them.
+        pub $($kw)? fn execute_many<P: Params>(&mut self, sql: &str, rows: &[P]) -> Result<u64> {
+            $aw!(self.core.execute_many(sql, rows, false))
+        }
+
+        /// Like [`execute_many`](Self::execute_many), but every row runs:
+        /// returns the rows affected and the rows that failed, in order,
+        /// each with its place in `rows` and its error. Outside a
+        /// transaction the rows that succeeded are committed. A PL/SQL
+        /// block stops at its first failure as with `execute_many`.
+        pub $($kw)? fn execute_many_with_errors<P: Params>(&mut self, sql: &str, rows: &[P]) -> Result<(u64, &[BatchError])> {
+            let n = $aw!(self.core.execute_many(sql, rows, true))?;
+            Ok((n, self.core.batch_errors()))
+        }
+
         /// Runs a PL/SQL block and returns the values of its OUT binds
         /// ([`Out`](crate::Out)) and IN OUT binds, in the order of the binds.
         /// The row stays valid until the connection is next used.

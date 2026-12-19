@@ -96,7 +96,7 @@ pub mod types;
 pub use blocking::{Conn, LogMinerStream, Rows, Transaction};
 pub use config::{Config, DEFAULT_PREFETCH_ROWS, DEFAULT_STATEMENT_CACHE, Role, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
-pub use error::{ConversionError, DbError, Error, Result, code};
+pub use error::{BatchError, ConversionError, DbError, Error, Result, code};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
 pub use tx::{IsolationLevel, TxOptions};

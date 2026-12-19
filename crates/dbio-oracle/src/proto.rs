@@ -66,6 +66,8 @@ pub(crate) const OP_COMMIT: u32 = 0x100;
 pub(crate) const OP_PLSQL_BIND: u32 = 0x400;
 pub(crate) const OP_NOT_PLSQL: u32 = 0x8000;
 pub(crate) const OP_PLSQL: u32 = 0x40000;
+/// Runs every row of an array DML and reports the rows that failed.
+pub(crate) const OP_BATCH_ERRORS: u32 = 0x80000;
 
 /// Oracle's data type codes.
 pub mod types {
