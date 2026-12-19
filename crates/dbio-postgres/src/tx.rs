@@ -55,6 +55,41 @@ pub struct TxOptions {
     pub read_only: bool,
     /// `DEFERRABLE`, which matters only for a serializable read-only one.
     pub deferrable: bool,
+    /// CockroachDB's `AS OF SYSTEM TIME`: the whole transaction reads at a
+    /// time in the past, set by its `BEGIN`. PostgreSQL refuses it.
+    pub as_of: Option<TxAsOf>,
+}
+
+/// The time a CockroachDB transaction reads at, in its `BEGIN ... AS OF
+/// SYSTEM TIME`. Only numbers reach the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxAsOf {
+    /// `follower_read_timestamp()`: the most recent time any replica can
+    /// serve, so the reads go to the nearest one.
+    FollowerRead,
+    /// This time, which must be within the garbage collection window.
+    At(std::time::SystemTime),
+    /// This long before the transaction starts.
+    Ago(std::time::Duration),
+}
+
+impl TxAsOf {
+    fn write(self, w: &mut Vec<u8>) {
+        use std::io::Write as _;
+        w.extend_from_slice(b" AS OF SYSTEM TIME ");
+        // Writes into a Vec cannot fail.
+        let _ = match self {
+            TxAsOf::FollowerRead => w.write_all(b"follower_read_timestamp()"),
+            TxAsOf::At(t) => {
+                let nanos: i128 = match t.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => d.as_nanos() as i128,
+                    Err(e) => -(e.duration().as_nanos() as i128),
+                };
+                write!(w, "'{nanos}.0000000000'")
+            }
+            TxAsOf::Ago(d) => write!(w, "'-{}us'", d.as_micros()),
+        };
+    }
 }
 
 impl TxOptions {
@@ -73,6 +108,9 @@ impl TxOptions {
         }
         if self.deferrable {
             w.extend_from_slice(b" DEFERRABLE");
+        }
+        if let Some(a) = self.as_of {
+            a.write(w);
         }
     }
 }
@@ -174,5 +212,27 @@ impl<S: Connect> Core<S> {
             return Ok(None); // already ended, as for a commit
         }
         Ok(Some(Cow::Borrowed("ROLLBACK")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn begin_text() {
+        let text = |o: TxOptions| {
+            let mut w = Vec::new();
+            o.write_begin(&mut w);
+            String::from_utf8(w).unwrap_or_default()
+        };
+        assert_eq!(text(TxOptions::default()), "BEGIN");
+        let o = TxOptions { read_only: true, as_of: Some(TxAsOf::Ago(Duration::from_secs(10))), ..Default::default() };
+        assert_eq!(text(o), "BEGIN READ ONLY AS OF SYSTEM TIME '-10000000us'");
+        let o = TxOptions { as_of: Some(TxAsOf::At(UNIX_EPOCH + Duration::from_nanos(5))), ..Default::default() };
+        assert_eq!(text(o), "BEGIN AS OF SYSTEM TIME '5.0000000000'");
+        let o = TxOptions { as_of: Some(TxAsOf::FollowerRead), ..Default::default() };
+        assert_eq!(text(o), "BEGIN AS OF SYSTEM TIME follower_read_timestamp()");
     }
 }

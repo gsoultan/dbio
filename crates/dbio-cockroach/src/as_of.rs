@@ -42,6 +42,19 @@ impl fmt::Display for AsOf {
     }
 }
 
+impl AsOf {
+    /// The same time in a transaction's `BEGIN`; a bounded staleness read
+    /// has none.
+    pub(crate) fn in_begin(self) -> Option<dbio_postgres::TxAsOf> {
+        match self {
+            AsOf::FollowerRead => Some(dbio_postgres::TxAsOf::FollowerRead),
+            AsOf::At(t) => Some(dbio_postgres::TxAsOf::At(t)),
+            AsOf::Ago(d) => Some(dbio_postgres::TxAsOf::Ago(d)),
+            AsOf::MaxStaleness(_) => None,
+        }
+    }
+}
+
 /// Text written on the stack: room for any `SET TRANSACTION` an [`AsOf`]
 /// makes.
 pub(crate) struct StackStr {

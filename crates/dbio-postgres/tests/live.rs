@@ -387,6 +387,7 @@ fn transactions() {
             isolation: Some(IsolationLevel::Serializable),
             read_only: true,
             deferrable: false,
+            as_of: None,
         })
         .unwrap();
     let iso: String = tx.query_scalar("SHOW transaction_isolation", &()).unwrap();

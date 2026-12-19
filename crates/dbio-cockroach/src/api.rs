@@ -53,9 +53,15 @@ macro_rules! execute_tx_body {
 /// The body of `read_as_of`.
 macro_rules! read_as_of_body {
     ($conn:expr, $at:expr, $f:ident, $aw:ident) => {{
-        let opts = TxOptions { read_only: true, ..TxOptions::default() };
+        // The time rides in the BEGIN, which goes with the first statement:
+        // no round trip of its own. A bounded staleness read cannot be a
+        // transaction's, so the server is left to say so.
+        let as_of = $at.in_begin();
+        let opts = TxOptions { read_only: true, as_of, ..TxOptions::default() };
         let mut tx = $aw!($conn.transaction_with(opts))?;
-        $aw!(tx.batch_execute(StackStr::set_transaction($at).as_str()))?;
+        if as_of.is_none() {
+            $aw!(tx.batch_execute(StackStr::set_transaction($at).as_str()))?;
+        }
         let v = $aw!($f(&mut tx))?;
         $aw!(tx.commit())?;
         Ok(v)

@@ -98,5 +98,5 @@ pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
-pub use tx::{IsolationLevel, LoMode, TxOptions};
+pub use tx::{IsolationLevel, LoMode, TxAsOf, TxOptions};
 pub use types::{FromSql, ToSql, Uuid};
