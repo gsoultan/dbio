@@ -1231,8 +1231,7 @@ impl BinlogState {
                         c.labels = labels(&l.column_type);
                     }
                     if value::character(c.ty) && c.collation == 0 {
-                        // No collation is a binary column's.
-                        c.collation = l.collation.unwrap_or(value::BINARY_COLLATION);
+                        c.collation = l.collation.unwrap_or(0);
                     }
                 }
                 t.named = true;
@@ -1388,14 +1387,25 @@ impl<S: Connect> Core<S> {
 
     /// The columns of `schema.table` from `information_schema`.
     pub(crate) async fn column_names(&mut self, schema: &str, table: &str) -> Result<Vec<LookedUp>> {
-        let sql = "SELECT c.COLUMN_NAME, c.COLUMN_KEY, c.COLUMN_TYPE, co.ID FROM information_schema.COLUMNS c \
+        // A collation MariaDB 11 names but does not list (uca1400) falls
+        // back to its character set's default: text either way. A column
+        // with no character set is binary.
+        let sql = "SELECT c.COLUMN_NAME, c.COLUMN_KEY, c.COLUMN_TYPE, c.CHARACTER_SET_NAME, COALESCE(co.ID, cd.ID) \
+                   FROM information_schema.COLUMNS c \
                    LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = c.COLLATION_NAME \
+                   LEFT JOIN information_schema.COLLATIONS cd \
+                     ON cd.CHARACTER_SET_NAME = c.CHARACTER_SET_NAME AND cd.IS_DEFAULT = 'Yes' \
                    WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION";
-        let rows: Vec<(String, String, String, Option<u64>)> =
+        let rows: Vec<(String, String, String, Option<String>, Option<u64>)> =
             self.query_all(crate::conn::StatementRef::Sql(sql), &(schema, table)).await?;
         Ok(rows
             .into_iter()
-            .map(|(name, k, column_type, collation)| LookedUp { name, key: k == "PRI", column_type, collation })
+            .map(|(name, k, column_type, charset, id)| LookedUp {
+                name,
+                key: k == "PRI",
+                column_type,
+                collation: if charset.is_none() { Some(value::BINARY_COLLATION) } else { id },
+            })
             .collect())
     }
 

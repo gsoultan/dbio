@@ -28,6 +28,12 @@ fn setup() -> Option<(String, Conn)> {
         eprintln!("wal_level is {level}, not logical; skipping");
         return None;
     }
+    let may: bool =
+        c.query_scalar("SELECT rolreplication OR rolsuper FROM pg_roles WHERE rolname = current_user", &()).unwrap();
+    if !may {
+        eprintln!("the user may not replicate; skipping");
+        return None;
+    }
     Some((u, c))
 }
 
@@ -281,7 +287,7 @@ fn full_identity_and_unchanged_toast() {
 fn bad_options_are_refused() {
     let opts = ReplicationOptions::new("Bad-Name");
     // Refused before anything is sent: no server needed.
-    let Some(u) = url() else { return };
+    let Some((u, _)) = setup() else { return };
     assert!(repl_conn(&u).start_replication(&opts).is_err());
     let opts = ReplicationOptions::new("good_name");
     assert!(repl_conn(&u).start_replication(&opts).is_err(), "no publication");
