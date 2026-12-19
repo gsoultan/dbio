@@ -230,8 +230,9 @@ mod tests {
         assert_eq!(text(TxOptions::default()), "BEGIN");
         let o = TxOptions { read_only: true, as_of: Some(TxAsOf::Ago(Duration::from_secs(10))), ..Default::default() };
         assert_eq!(text(o), "BEGIN READ ONLY AS OF SYSTEM TIME '-10000000us'");
-        let o = TxOptions { as_of: Some(TxAsOf::At(UNIX_EPOCH + Duration::from_nanos(5))), ..Default::default() };
-        assert_eq!(text(o), "BEGIN AS OF SYSTEM TIME '5.0000000000'");
+        // Windows keeps time in steps of 100 ns.
+        let o = TxOptions { as_of: Some(TxAsOf::At(UNIX_EPOCH + Duration::from_nanos(500))), ..Default::default() };
+        assert_eq!(text(o), "BEGIN AS OF SYSTEM TIME '500.0000000000'");
         let o = TxOptions { as_of: Some(TxAsOf::FollowerRead), ..Default::default() };
         assert_eq!(text(o), "BEGIN AS OF SYSTEM TIME follower_read_timestamp()");
     }

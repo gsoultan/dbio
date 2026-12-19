@@ -265,12 +265,21 @@ fn session() {
         drop(c);
         // A statement dropped part-way leaves its connection closed, and
         // the session goes on with another.
-        let r = kinetio::time::timeout(
-            Duration::from_micros(1),
-            s.query_all::<(i32, String), _>(&format!("SELECT id, v FROM {t}"), &()),
-        )
-        .await;
-        assert!(r.is_err());
+        // The timer and the answer may come in the same wake, when the
+        // answer wins: tried until one is cut off.
+        let mut cut = false;
+        for _ in 0..50 {
+            let r = kinetio::time::timeout(
+                Duration::from_micros(1),
+                s.query_all::<(i32, String), _>(&format!("SELECT id, v FROM {t}"), &()),
+            )
+            .await;
+            if r.is_err() {
+                cut = true;
+                break;
+            }
+        }
+        assert!(cut);
         let all: Vec<(i32, String)> = s.query_all(&format!("SELECT id, v FROM {t}"), &()).await.unwrap();
         assert_eq!(all.len(), 100);
         let id = s.execute_traced(&sel, &(1,)).await.unwrap();
