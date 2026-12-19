@@ -16,7 +16,7 @@ leading Rust driver for that database.
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
 | 10 | Milvus: the gRPC API over its own HTTP/2, HPACK and protocol buffers, collections, schemas, partitions, databases, indexes, column-by-column writes of every field type, search (dense and sparse), query, pool, TLS with ALPN | done |
-| 10b | Trino, Druid, Hive, Elasticsearch, other vector databases, graph databases, Pebble | |
+| 10b | Trino, Druid, Hive, Elasticsearch, other vector databases, graph databases | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
@@ -30,6 +30,11 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Not planned: Pebble. caduceus opens Pebble stores through CockroachDB's own
+Go library, and Pebble has no wire protocol to speak. Bringing it to dbio
+would mean writing an LSM storage engine, not a driver, with no crates to
+lean on, so Pebble stays in caduceus.
 
 Still to come for Milvus: hybrid search across vector fields with
 rerankers, search and query iterators, aliases, users and roles, resource
