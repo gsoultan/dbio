@@ -43,7 +43,7 @@ use crate::logminer::{
 };
 use crate::row::{Column, FromRow, Params, Row};
 use crate::tx::TxOptions;
-use crate::types::FromSql;
+use crate::types::{FromSql, RefCursor};
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
 use dbio_core::pool::PoolConfig;

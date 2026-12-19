@@ -84,6 +84,16 @@ enum Raw {
     Null,
     Clr(Clr),
     Rowid([u64; 4]),
+    /// A cursor the statement opened: which of the reply's children.
+    Cursor(u32),
+}
+
+/// A cursor a statement opened and handed back: a REF CURSOR OUT bind or
+/// an implicit result, with its columns.
+#[derive(Default)]
+struct Child {
+    cursor: u32,
+    cols: Vec<Column>,
 }
 
 /// Where a result's columns are kept.
@@ -112,6 +122,12 @@ struct Reply {
     out_cols: Vec<Column>,
     /// Whether that row has come.
     out_ready: bool,
+    /// The cursors the statement opened; the list is reused. The first
+    /// `nchildren` are this reply's.
+    children: Vec<Child>,
+    nchildren: usize,
+    /// Which of them are implicit results.
+    implicit: (usize, usize),
     ended: bool,
     described: bool,
     /// A describe of a statement run on its cached cursor keeps the
@@ -135,6 +151,9 @@ pub(crate) struct Core<S> {
     pub(crate) acfl: (u8, u8),
     pub(crate) cache: Cache,
     reply: Reply,
+    /// Counts statements run, so that a [`RefCursor`](crate::RefCursor)
+    /// knows whether it is still the current reply's.
+    pub(crate) epoch: u32,
     /// Where each value of the current row lies.
     spans: Vec<Span>,
     /// Values sent in chunks, gathered; text converted to UTF-8; values a
@@ -245,6 +264,7 @@ impl<S: Connect> Core<S> {
             acfl: (0, 0),
             cache: Cache::new(config.statement_cache_capacity),
             reply: Reply { ended: true, ..Default::default() },
+            epoch: 0,
             spans: Vec::with_capacity(16),
             arena: Vec::new(),
             text: Vec::new(),
@@ -436,6 +456,63 @@ impl<S: Connect> Core<S> {
             Source::Stmt(slot) => self.cache.info(slot).map(|i| i.columns.as_slice()).unwrap_or_default(),
             Source::Out => &self.reply.out_cols,
         }
+    }
+
+    /// Lets go of the cursors the last statement opened and nobody took:
+    /// they are closed with the next request.
+    fn drop_children(&mut self) {
+        let n = self.reply.nchildren;
+        for c in self.reply.children.iter_mut().take(n) {
+            if c.cursor != 0 {
+                self.close.push(c.cursor);
+                c.cursor = 0;
+            }
+        }
+        self.reply.nchildren = 0;
+        self.reply.implicit = (0, 0);
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// The implicit results of the last statement, in the order it
+    /// returned them.
+    pub(crate) fn implicit_results(&self) -> impl ExactSizeIterator<Item = crate::types::RefCursor> + use<S> {
+        let (from, n) = self.reply.implicit;
+        let epoch = self.epoch;
+        (from..from + n).map(move |i| crate::types::RefCursor { idx: i as u32, epoch })
+    }
+
+    /// Reads the rows of a cursor the last statement opened.
+    pub(crate) async fn cursor_rows(&mut self, cur: crate::types::RefCursor) -> Result<RawRows<'_, S>> {
+        self.check().await?;
+        let idx = cur.idx as usize;
+        if cur.epoch != self.epoch || idx >= self.reply.nchildren {
+            return Err(Error::CursorGone);
+        }
+        let Some(child) = self.reply.children.get_mut(idx) else { return Err(Error::CursorGone) };
+        if child.cursor == 0 {
+            return Err(Error::CursorGone);
+        }
+        let cursor = std::mem::take(&mut child.cursor);
+        std::mem::swap(&mut self.last_cols, &mut child.cols);
+        self.release_cursor();
+        self.src = Source::Last;
+        self.cursor = cursor;
+        self.own_cursor = true;
+        self.needs_define = self.last_cols.iter().any(|c| needs_define(c.info.ty));
+        self.spans.clear();
+        self.reply.has_bitvec = false;
+        self.reply.keep_defines = false;
+        self.reply.ended = true;
+        self.reply.err = None;
+        self.reply.code = 0;
+        self.io.keep = usize::MAX;
+        if self.last_cols.iter().any(|c| unsupported(c.info.ty)) {
+            self.release_cursor();
+            return Err(Error::Unsupported(
+                "a column of a type the driver cannot read; convert it in the cursor's query",
+            ));
+        }
+        Ok(RawRows { conn: self, done: false, count: 0, first: false })
     }
 
     fn bind_ctx(&self) -> BindCtx {
@@ -633,6 +710,7 @@ impl<S: Connect> Core<S> {
         self.longs.clear();
         self.reply.kinds.clear();
         self.reply.out_ready = false;
+        self.drop_children();
         let ctx = self.bind_ctx();
         params.encode(&mut Binds {
             meta: &mut self.meta,
@@ -999,6 +1077,12 @@ impl<S: Connect> Core<S> {
             *span = match *raw {
                 Raw::Repeat => continue,
                 Raw::Null | Raw::Clr(Clr::Null) => Span::default(),
+                Raw::Cursor(k) => {
+                    let start = self.text.len();
+                    self.text.extend_from_slice(&k.to_le_bytes());
+                    self.text.extend_from_slice(&self.epoch.to_le_bytes());
+                    Span { start, len: 8, loc: Loc::Text }
+                }
                 Raw::Rowid([object, file, block, slot]) => {
                     let start = self.text.len();
                     rowid_text(object, file, block, slot, &mut self.text);
@@ -1318,7 +1402,10 @@ fn message(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, cols: &mut Vec<Column>, 
             Ok(Ev::Other)
         }
         MSG_FLUSH_OUT_BINDS => Ok(Ev::Flush),
-        MSG_IMPLICIT_RESULTSET => Err(Stop::Bad("implicit result sets are not supported")),
+        MSG_IMPLICIT_RESULTSET => {
+            implicit(r, st, caps)?;
+            Ok(Ev::Other)
+        }
         _ => {
             r.p -= 1;
             common(r, st, caps)
@@ -1544,10 +1631,42 @@ fn return_params(r: &mut Rd<'_>, caps: &Caps) -> Parse<()> {
     Ok(())
 }
 
+/// The child cursor at `i` of the reply's list, added if new.
+fn child_at(st: &mut Reply, i: usize) -> Parse<&mut Child> {
+    while st.children.len() <= i {
+        st.children.push(Child::default());
+    }
+    st.children.get_mut(i).ok_or(Stop::Bad("child cursor out of range"))
+}
+
+/// Message 27: the result sets a PL/SQL block returned with
+/// `DBMS_SQL.RETURN_RESULT`.
+fn implicit(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
+    let n = r.count(1 << 16)?;
+    let base = st.nchildren;
+    for i in 0..n {
+        let k = r.u8()? as usize;
+        r.skip(k)?;
+        let child = child_at(st, base + i)?;
+        describe_body(r, &mut child.cols, caps, false)?;
+        child.cursor = r.ub()?.min(u32::MAX as u64) as u32;
+    }
+    // Counted only once all are read: a message cut short is read again.
+    st.nchildren = base + n;
+    st.implicit = (base, n);
+    Ok(())
+}
+
 /// Message 16: the columns of a query.
 fn describe(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, keep_defines: bool) -> Parse<()> {
     let n = r.u8()? as usize;
     r.skip(n)?;
+    describe_body(r, cols, caps, keep_defines)
+}
+
+/// The columns of a query, as they also come for a cursor a statement
+/// opened.
+fn describe_body(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, keep_defines: bool) -> Parse<()> {
     r.sb()?; // the longest row
     let count = r.count(1000)?;
     if count > 0 {
@@ -1750,12 +1869,28 @@ fn out_binds(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, max: usize) -> Parse<(
     st.out_cols = cols;
     st.has_bitvec = false;
     st.raws.clear();
-    for _ in 0..n {
+    let base = st.nchildren;
+    let mut opened = 0;
+    for i in 0..n {
         // Each value, then its actual length, which a value that fits
         // leaves at 0.
-        st.raws.push(Raw::Clr(r.clr(max)?));
+        let cursor = st.out_cols.get(i).is_some_and(|c| c.info.ty == ty::CURSOR);
+        if cursor {
+            r.u8()?;
+            let k = base + opened;
+            let child = child_at(st, k)?;
+            describe_body(r, &mut child.cols, caps, false)?;
+            child.cursor = r.ub()?.min(u32::MAX as u64) as u32;
+            let open = child.cursor != 0;
+            st.raws.push(if open { Raw::Cursor(k as u32) } else { Raw::Null });
+            opened += 1;
+        } else {
+            st.raws.push(Raw::Clr(r.clr(max)?));
+        }
         r.sb()?;
     }
+    // Counted only once all are read: a message cut short is read again.
+    st.nchildren = base + opened;
     Ok(())
 }
 

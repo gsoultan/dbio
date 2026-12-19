@@ -38,6 +38,9 @@ pub enum Error {
     TooManyRows,
     /// The connection was closed, by this side or after an earlier error.
     Closed,
+    /// A [`RefCursor`](crate::RefCursor) the connection has moved past: one
+    /// from before its last statement, or one already opened.
+    CursorGone,
 }
 
 /// Why a conversion failed.
@@ -100,6 +103,7 @@ impl fmt::Display for Error {
             }
             Error::Unsupported(m) => write!(f, "not supported: {m}"),
             Error::ColumnNotFound => f.write_str("no such column"),
+            Error::CursorGone => f.write_str("the REF CURSOR is from an earlier statement, or already opened"),
             Error::NoRows => f.write_str("no rows in result"),
             Error::TooManyRows => f.write_str("more than one row in result"),
             Error::Closed => f.write_str("the connection is closed"),

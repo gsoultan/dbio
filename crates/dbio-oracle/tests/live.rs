@@ -2,8 +2,8 @@
 //! set, e.g. `oracle://dbio:pass@127.0.0.1:1521/FREEPDB1`.
 
 use dbio_oracle::{
-    Config, Conn, Error, IntervalDs, IntervalYm, IsolationLevel, Number, PoolConfig, Timestamp, TimestampTz, ToSql,
-    TxOptions,
+    Config, Conn, Error, IntervalDs, IntervalYm, IsolationLevel, Number, PoolConfig, RefCursor, Timestamp, TimestampTz,
+    ToSql, TxOptions,
 };
 
 fn url() -> Option<String> {
@@ -546,4 +546,98 @@ fn out_binds() {
     assert_eq!(row.get::<i64, _>(0).unwrap(), 40);
     assert_eq!(row.get::<&str, _>(1).unwrap(), "hi!");
     c.execute("DROP PROCEDURE dbio_out_proc", &()).unwrap();
+}
+
+#[test]
+fn ref_cursors_and_implicit_results() {
+    use dbio_oracle::Out;
+    let mut c = conn!();
+    let t = table(&mut c, "id NUMBER PRIMARY KEY, note CLOB, name VARCHAR2(20)");
+    c.execute(
+        &format!("INSERT INTO {t} SELECT level, TO_CLOB(RPAD('n', 3000, 'n')) || RPAD('m', 2000, 'm') || level, 'r' || level FROM dual CONNECT BY level <= 700"),
+        &(),
+    )
+    .unwrap();
+    let open =
+        format!("BEGIN OPEN :1 FOR SELECT id, note, name FROM {t} WHERE id <= :2 ORDER BY id; :3 := :2 * 2; END;");
+    for round in 0..3 {
+        let (cur, n): (RefCursor, i64) = {
+            let row = c.call(&open, &(Out::<RefCursor>::new(), 600i64, Out::<i64>::new())).unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        };
+        assert_eq!(n, 1200);
+        let mut rows = c.cursor_rows(cur).unwrap();
+        assert_eq!(rows.columns().len(), 3);
+        assert_eq!(rows.columns()[1].type_name(), "CLOB");
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            k += 1;
+            let id: i64 = r.get(0).unwrap();
+            let note: &str = r.get(1).unwrap();
+            let name: &str = r.get(2).unwrap();
+            assert_eq!(id, k);
+            assert_eq!(note.len(), 5000 + id.to_string().len());
+            assert_eq!(name, format!("r{id}"));
+        }
+        assert_eq!(k, 600, "round {round}");
+        drop(rows);
+        // Read once only, and only until the next statement.
+        assert!(matches!(c.cursor_rows(cur), Err(Error::CursorGone)));
+    }
+    // Rows dropped part-way, then the connection goes on.
+    let cur: RefCursor = c.call(&open, &(Out::<RefCursor>::new(), 600i64, Out::<i64>::new())).unwrap().get(0).unwrap();
+    {
+        let mut rows = c.cursor_rows(cur).unwrap();
+        assert!(rows.next().unwrap().is_some());
+    }
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 3 FROM dual", &()).unwrap(), 3);
+    // A cursor from before the last statement is gone.
+    let cur: RefCursor = c.call(&open, &(Out::<RefCursor>::new(), 1i64, Out::<i64>::new())).unwrap().get(0).unwrap();
+    c.execute("BEGIN NULL; END;", &()).unwrap();
+    assert!(matches!(c.cursor_rows(cur), Err(Error::CursorGone)));
+    // Cursors not read are closed: far more than OPEN_CURSORS allows.
+    for _ in 0..1000 {
+        c.call(&open, &(Out::<RefCursor>::new(), 1i64, Out::<i64>::new())).unwrap();
+    }
+    // An OUT cursor the block leaves unopened.
+    let e = c.call("DECLARE x NUMBER; BEGIN x := 1; END;", &()).unwrap();
+    assert!(e.is_empty());
+    match c.call("BEGIN IF 1 = 0 THEN OPEN :1 FOR SELECT 1 FROM dual; END IF; END;", &(Out::<RefCursor>::new(),)) {
+        Ok(row) => assert_eq!(row.get::<Option<RefCursor>, _>(0).unwrap(), None),
+        Err(e) => assert!(e.as_db().is_some(), "{e}"),
+    }
+
+    // Implicit results.
+    let block = format!(
+        "DECLARE c1 SYS_REFCURSOR; c2 SYS_REFCURSOR; BEGIN \
+         OPEN c1 FOR SELECT id FROM {t} WHERE id <= 3 ORDER BY id; DBMS_SQL.RETURN_RESULT(c1); \
+         OPEN c2 FOR SELECT name, id FROM {t} WHERE id BETWEEN 10 AND 11 ORDER BY id; DBMS_SQL.RETURN_RESULT(c2); END;"
+    );
+    for _ in 0..3 {
+        c.execute(&block, &()).unwrap();
+        let mut it = c.implicit_results();
+        assert_eq!(it.len(), 2);
+        let (a, b) = (it.next().unwrap(), it.next().unwrap());
+        let ids: Vec<(i64,)> = {
+            let mut v = Vec::new();
+            let mut rows = c.cursor_rows(a).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                v.push((r.get(0).unwrap(),));
+            }
+            v
+        };
+        assert_eq!(ids, vec![(1,), (2,), (3,)]);
+        let mut rows = c.cursor_rows(b).unwrap();
+        let r = rows.next().unwrap().unwrap();
+        assert_eq!((r.get::<&str, _>(0).unwrap(), r.get::<i64, _>(1).unwrap()), ("r10", 10));
+        let r = rows.next().unwrap().unwrap();
+        assert_eq!(r.get::<i64, _>(1).unwrap(), 11);
+        assert!(rows.next().unwrap().is_none());
+    }
+    // Implicit results not read are closed with the next statement.
+    for _ in 0..1000 {
+        c.execute(&block, &()).unwrap();
+    }
+    assert_eq!(c.query_scalar::<i64, _>(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap(), 700);
+    drop_table(&mut c, &t);
 }

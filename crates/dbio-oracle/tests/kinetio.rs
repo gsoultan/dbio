@@ -221,3 +221,41 @@ fn out_binds() {
         assert_eq!(c.query_scalar::<i32, _>("SELECT 5 FROM dual", &()).await.unwrap(), 5);
     });
 }
+
+#[test]
+fn ref_cursors_and_implicit_results() {
+    run(|u| async move {
+        use dbio_oracle::{Out, RefCursor};
+        let mut c = Conn::connect(&u).await.unwrap();
+        let open = "BEGIN OPEN :1 FOR SELECT level, RPAD('x', 200, 'x') FROM dual CONNECT BY level <= :2; END;";
+        for _ in 0..3 {
+            let cur: RefCursor = c.call(open, &(Out::<RefCursor>::new(), 20_000i64)).await.unwrap().get(0).unwrap();
+            let mut rows = c.cursor_rows(cur).await.unwrap();
+            let mut k = 0i64;
+            while let Some(r) = rows.next().await.unwrap() {
+                k += 1;
+                assert_eq!(r.get::<i64, _>(0).unwrap(), k);
+            }
+            assert_eq!(k, 20_000);
+        }
+        // Dropped part-way: read before the next request.
+        let cur: RefCursor = c.call(open, &(Out::<RefCursor>::new(), 20_000i64)).await.unwrap().get(0).unwrap();
+        {
+            let mut rows = c.cursor_rows(cur).await.unwrap();
+            assert!(rows.next().await.unwrap().is_some());
+        }
+        assert!(matches!(c.cursor_rows(cur).await, Err(Error::CursorGone)));
+        c.execute(
+            "DECLARE x SYS_REFCURSOR; BEGIN OPEN x FOR SELECT 'i' FROM dual; DBMS_SQL.RETURN_RESULT(x); END;",
+            &(),
+        )
+        .await
+        .unwrap();
+        let cur = c.implicit_results().next().unwrap();
+        let mut rows = c.cursor_rows(cur).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<&str, _>(0).unwrap(), "i");
+        assert!(rows.next().await.unwrap().is_none());
+        drop(rows);
+        assert_eq!(c.query_scalar::<i32, _>("SELECT 5 FROM dual", &()).await.unwrap(), 5);
+    });
+}

@@ -57,6 +57,20 @@ macro_rules! conn_api {
             $aw!(self.core.call(sql, params))
         }
 
+        /// The implicit results (`DBMS_SQL.RETURN_RESULT`) of the last
+        /// statement, in the order it returned them; read each with
+        /// [`cursor_rows`](Self::cursor_rows).
+        pub fn implicit_results(&self) -> impl ExactSizeIterator<Item = RefCursor> + use<> {
+            self.core.implicit_results()
+        }
+
+        /// Reads the rows of a cursor the last statement opened: a REF
+        /// CURSOR OUT bind or an implicit result. The cursor is closed once
+        /// its rows are read or dropped.
+        pub $($kw)? fn cursor_rows(&mut self, cursor: RefCursor) -> Result<Rows<'_>> {
+            Ok(Rows { raw: $aw!(self.core.cursor_rows(cursor))? })
+        }
+
         /// Runs a query and returns its first result's rows, read from the
         /// socket as they are asked for.
         #[inline]

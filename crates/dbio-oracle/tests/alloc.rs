@@ -164,6 +164,31 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "OUT binds");
 
+    let open = "BEGIN OPEN :1 FOR SELECT level, 'customer' FROM dual CONNECT BY level <= :2; END;";
+    let n = allocs(|_| {
+        let cur: dbio_oracle::RefCursor =
+            c.call(open, &(dbio_oracle::Out::<dbio_oracle::RefCursor>::new(), 1000i64)).unwrap().get(0).unwrap();
+        let mut rows = c.cursor_rows(cur).unwrap();
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            let _: i64 = r.get(0).unwrap();
+            let _: &str = r.get(1).unwrap();
+            k += 1;
+        }
+        assert_eq!(k, 1000);
+    });
+    assert_eq!(n, 0, "REF CURSOR");
+
+    let ret = "DECLARE c SYS_REFCURSOR; BEGIN OPEN c FOR SELECT level FROM dual CONNECT BY level <= 10; \
+               DBMS_SQL.RETURN_RESULT(c); END;";
+    let n = allocs(|_| {
+        c.execute(ret, &()).unwrap();
+        let cur = c.implicit_results().next().unwrap();
+        let mut rows = c.cursor_rows(cur).unwrap();
+        while rows.next().unwrap().is_some() {}
+    });
+    assert_eq!(n, 0, "implicit results");
+
     let n = allocs(|i| {
         let e = c.execute(&update, &("not a number", i % 100 + 1)).unwrap_err();
         assert!(e.as_db().is_some());
@@ -232,6 +257,23 @@ fn kinetio_steady_state(cfg: &dbio_oracle::Config) {
                 .unwrap();
             assert_eq!(row.get::<&str, _>(0).unwrap(), "ABC");
             assert_eq!(row.get::<i64, _>(1).unwrap(), i64::from(i) * 2);
+        });
+        count!("kinetio REF CURSOR", |_i| {
+            let cur: dbio_oracle::RefCursor = c
+                .call(
+                    "BEGIN OPEN :1 FOR SELECT level FROM dual CONNECT BY level <= 500; END;",
+                    &(dbio_oracle::Out::<dbio_oracle::RefCursor>::new(),),
+                )
+                .await
+                .unwrap()
+                .get(0)
+                .unwrap();
+            let mut rows = c.cursor_rows(cur).await.unwrap();
+            let mut k = 0;
+            while rows.next().await.unwrap().is_some() {
+                k += 1;
+            }
+            assert_eq!(k, 500);
         });
         count!("kinetio transaction dropped", |i| {
             let mut tx = c.transaction().await.unwrap();

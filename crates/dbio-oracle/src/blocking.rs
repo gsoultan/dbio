@@ -10,7 +10,7 @@ use crate::logminer::{
 };
 use crate::row::{Column, FromRow, Params, Row};
 use crate::tx::TxOptions;
-use crate::types::FromSql;
+use crate::types::{FromSql, RefCursor};
 use std::ops::{Deref, DerefMut};
 
 /// A connection to Oracle Database, over a blocking socket.

@@ -264,6 +264,39 @@ impl<T: ToSql> ToSql for Out<T> {
     }
 }
 
+/// A cursor a statement opened and handed back: a `REF CURSOR` OUT bind
+/// (`Out::<RefCursor>::new()`, read from [`Conn::call`](crate::Conn::call)'s
+/// row) or an implicit result (`DBMS_SQL.RETURN_RESULT`, from
+/// [`Conn::implicit_results`](crate::Conn::implicit_results)). Its rows are
+/// read with [`Conn::cursor_rows`](crate::Conn::cursor_rows) before the
+/// connection runs another statement; the cursors not read are closed then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefCursor {
+    pub(crate) idx: u32,
+    pub(crate) epoch: u32,
+}
+
+impl ToSql for RefCursor {
+    fn to_sql(&self, _: &mut Param<'_>) -> Result<()> {
+        Err(Error::Unsupported("a REF CURSOR as an IN bind"))
+    }
+    fn to_null(p: &mut Param<'_>) -> Result<()> {
+        p.null(ty::CURSOR, 1, false);
+        Ok(())
+    }
+}
+
+impl FromSql<'_> for RefCursor {
+    fn from_sql(t: &TypeInfo, raw: &[u8]) -> Result<Self> {
+        match (t.ty, raw) {
+            (ty::CURSOR, &[a, b, c, d, e, f, g, h]) => {
+                Ok(RefCursor { idx: u32::from_le_bytes([a, b, c, d]), epoch: u32::from_le_bytes([e, f, g, h]) })
+            }
+            _ => Err(wrong::<Self>(t)),
+        }
+    }
+}
+
 /// A value that can be read from a column.
 ///
 /// `'a` is the lifetime of the row, so `&str` and `&[u8]` borrow the bytes
