@@ -395,6 +395,26 @@ impl Meta {
         Type { b: self.buf.get(at..).unwrap_or_default() }
     }
 
+    /// Becomes a copy of `o`, into the buffers it has.
+    pub(crate) fn copy_from(&mut self, o: &Meta) {
+        self.buf.clear();
+        self.buf.extend_from_slice(&o.buf);
+        self.cols.clear();
+        self.cols.extend_from_slice(&o.cols);
+        self.pk.clear();
+        self.pk.extend_from_slice(&o.pk);
+    }
+
+    /// Whether `o` describes the same columns.
+    pub(crate) fn same(&self, o: &Meta) -> bool {
+        self.cols.len() == o.cols.len() && self.buf == o.buf
+    }
+
+    /// The name of column `i`.
+    pub(crate) fn name(&self, i: usize) -> &str {
+        self.cols.get(i).map_or("", |c| self.str(c.name))
+    }
+
     pub(crate) fn position(&self, name: &str) -> Option<usize> {
         self.cols.iter().position(|c| self.str(c.name) == name)
     }

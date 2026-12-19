@@ -84,7 +84,7 @@ pub(crate) struct Core<S> {
     bslots: Vec<u32>,
     bcount: u16,
     keyspace: String,
-    consistency: u16,
+    pub(crate) consistency: u16,
     serial: Option<u16>,
     page_size: i32,
 }

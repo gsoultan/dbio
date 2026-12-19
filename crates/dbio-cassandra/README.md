@@ -26,6 +26,7 @@ b.send()?;
 | **Batch** | logged, unlogged and counter batches in one frame, of prepared statements |
 | **Lightweight transactions** | `execute` and a batch's `send` return whether an `IF` condition applied |
 | **Types** | every CQL type: integers to `varint`, `float`, `double`, `decimal`, `boolean`, `text`/`ascii`, `blob`, `uuid`/`timeuuid`, `inet`, `timestamp`, `date`, `time`, `duration`, `counter`, lists, sets, maps, tuples, user-defined types and vectors; `Option` for null and `Unset` to leave a column alone. Collections and UDTs are read in place (`List`, `Map`, `Udt`) |
+| **Change data capture** | ScyllaDB's CDC log tables: `cdc_stream` reads the `keyspace.table`s named, from now, a saved position or the oldest change the logs keep. It follows the CDC generations and their streams, reads every stream a window of time at a time, staying a confidence window (30 s by default) behind the present so late timestamps still land, and merges them in time order. A `CdcStream` yields `Change` (insert, update, a row's, a range's or a partition's deletion, with the log row, the pre-image and post-image when the table keeps them, and which columns the write set to null, each a `Row` typed with `get` as a query's) and `Commit` after the last change of each write, whose `cdc$time` is the position to save. Apache Cassandra's own CDC writes commit log files on each node, which no client can read. Once warm, a change allocates nothing |
 | **More** | `use_keyspace`, `ping`, server errors with their code and details (`is_timeout`, `is_retryable`), `check_conn`, a pool |
 
 ### Performance
@@ -189,4 +190,4 @@ func BenchmarkZZCass(b *testing.B) {
 
 A session over many nodes with topology discovery and server events, token-
 and shard-aware routing, speculative retries, request tracing, protocol v5,
-Snappy compression, and change data capture.
+and Snappy compression.

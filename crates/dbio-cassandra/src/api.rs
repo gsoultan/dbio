@@ -13,6 +13,13 @@ macro_rules! blocking {
     };
 }
 
+/// A call of the front end's own method: as it is on the blocking API.
+macro_rules! now {
+    ($e:expr) => {
+        $e
+    };
+}
+
 /// Awaits a core future.
 #[cfg(feature = "kinetio")]
 macro_rules! awaiting {
@@ -207,6 +214,145 @@ macro_rules! batch_api {
                 return Err(e);
             }
             $aw!(self.conn.core.batch_send())
+        }
+    };
+}
+
+/// A ScyllaDB CDC stream's methods; `$sleep` waits on the front end's
+/// clock.
+macro_rules! cdc_api {
+    ($($kw:ident)?; $aw:ident; $own:ident; $sleep:ident) => {
+        pub(crate) $($kw)? fn open(mut conn: Conn, opts: &CdcOptions) -> Result<Self> {
+            opts.check()?;
+            let mut tables = Vec::with_capacity(opts.tables.len());
+            for (ks, name) in &opts.tables {
+                let cols: Vec<(String, String, i32)> =
+                    $aw!(conn.core.query_all(COLUMNS_CQL, &(ks.as_str(), name.as_str())))?;
+                tables.push(TableInfo::new(ks, name, cols)?);
+            }
+            if let Some(c) = opts.consistency {
+                conn.core.consistency = c as u16;
+            }
+            Ok(CdcStream { conn, state: CdcState::new(tables, opts.start), opts: opts.clone() })
+        }
+
+        /// The next change or end of a write, reading the logs window by
+        /// window and waiting the poll interval while caught up. The event
+        /// borrows the stream until the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Event<'_>> {
+            while !$own!(self.fill(None))? {}
+            self.state.pop().ok_or(Error::Usage("a CDC event went missing"))
+        }
+
+        /// Waits up to about `timeout` for the next event; `None` if none
+        /// came. A window being read is read to its end first.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<Event<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            if !$own!(self.fill(Some(deadline)))? {
+                return Ok(None);
+            }
+            Ok(self.state.pop())
+        }
+
+        $($kw)? fn fill(&mut self, deadline: Option<std::time::Instant>) -> Result<bool> {
+            loop {
+                if self.state.has_ready() {
+                    return Ok(true);
+                }
+                let moved = $own!(self.window())?;
+                if self.state.has_ready() {
+                    return Ok(true);
+                }
+                let now = std::time::Instant::now();
+                let wait = match deadline {
+                    Some(d) if now >= d => return Ok(false),
+                    Some(d) => (d - now).min(self.opts.poll),
+                    None => self.opts.poll,
+                };
+                if !moved {
+                    $sleep!(wait);
+                }
+            }
+        }
+
+        /// Reads the next window of the logs, if one is due; whether it
+        /// moved on.
+        $($kw)? fn window(&mut self) -> Result<bool> {
+            // The generation tables are written to every node before they
+            // are used, and system_distributed's replication may outnumber
+            // a small cluster: they are read at ONE.
+            let cl = std::mem::replace(&mut self.conn.core.consistency, crate::Consistency::One as u16);
+            let r = $own!(self.generations());
+            self.conn.core.consistency = cl;
+            let g = r?;
+            let Some((_, to)) = g else { return Ok(false) };
+            self.state.start_window();
+            let (after, upper) = (self.state.after, min_at(to));
+            let CdcState { tables, streams, win, .. } = &mut self.state;
+            for (t, table) in tables.iter().enumerate() {
+                for chunk in streams.chunks(crate::cdc::CHUNK * 16) {
+                    win.begin(t);
+                    $aw!(self.conn.core.for_each(&table.read, &(StreamIds(chunk), after, upper), |row| win.take(row)))?;
+                }
+            }
+            // A log whose columns changed is read again, from the same
+            // place, with its new ones.
+            self.state.end_window(to);
+            Ok(true)
+        }
+
+        /// The generations, the window due if one is, and its generation's
+        /// streams.
+        $($kw)? fn generations(&mut self) -> Result<Option<(u64, u64)>> {
+            let CdcState { gens, .. } = &mut self.state;
+            gens.clear();
+            $aw!(self.conn.core.for_each(GENERATIONS_CQL, &(), |row| {
+                let t: std::time::SystemTime = row.get(0)?;
+                let ms = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+                gens.push(ms_ticks(ms));
+                Ok(())
+            }))?;
+            gens.sort_unstable();
+            let Some((g, to)) = self.state.next_window(self.opts.confidence, self.opts.window) else {
+                return Ok(None);
+            };
+            if self.state.streams_of != Some(g) {
+                let CdcState { streams, streams_of, .. } = &mut self.state;
+                streams.clear();
+                *streams_of = None;
+                $aw!(self.conn.core.for_each(STREAMS_CQL, &(ticks_time(g),), |row| {
+                    let ids: List<'_, &[u8]> = row.get(0)?;
+                    for id in ids {
+                        let id = id?;
+                        if id.len() != 16 {
+                            return Err(Error::Usage("a CDC stream id not 16 bytes"));
+                        }
+                        streams.extend_from_slice(id);
+                    }
+                    Ok(())
+                }))?;
+                *streams_of = Some(g);
+            }
+            Ok(Some((g, to)))
+        }
+
+        /// Where the stream reads from once it has handed on every event of
+        /// the window read: after this `cdc$time`, past windows with no
+        /// change. `None` while events are waiting; save a
+        /// [`Commit::position`](crate::cdc::Commit::position) then.
+        pub fn position(&self) -> Option<CdcPosition> {
+            (!self.state.has_ready()).then_some(CdcPosition(self.state.after))
+        }
+
+        /// Whether the connection is closed.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        /// Ends the stream and gives its connection back.
+        pub fn into_conn(self) -> Conn {
+            self.conn
         }
     };
 }

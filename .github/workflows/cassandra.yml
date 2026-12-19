@@ -27,6 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CASSANDRA_URL: cassandra://dbio:dbio@127.0.0.1:9042/dbio_test
+      # ScyllaDB's CDC logs; the tests make their own keyspace.
+      SCYLLA_URL: cassandra://dbio:dbio@127.0.0.1:9043/system
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
@@ -44,6 +46,15 @@ jobs:
           sleep 2
         done
         docker exec cassandra cqlsh -u cassandra -p cassandra -e "CREATE ROLE IF NOT EXISTS dbio WITH PASSWORD = 'dbio' AND LOGIN = true AND SUPERUSER = true; CREATE KEYSPACE IF NOT EXISTS dbio_test WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"
+    - name: Start ScyllaDB, for change data capture
+      run: |
+        docker run -d --name scylla -p 9043:9042 scylladb/scylla:2025.1 \
+          --smp 1 --memory 750M --overprovisioned 1 --authenticator PasswordAuthenticator
+        for i in $(seq 1 120); do
+          docker exec scylla cqlsh -u cassandra -p cassandra -e 'SELECT now() FROM system.local' >/dev/null 2>&1 && break
+          sleep 2
+        done
+        docker exec scylla cqlsh -u cassandra -p cassandra -e "CREATE ROLE IF NOT EXISTS dbio WITH PASSWORD = 'dbio' AND LOGIN = true AND SUPERUSER = true"
     - run: cargo clippy -p dbio-cassandra --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-cassandra --all-features
     - run: cargo clippy -p dbio-cassandra --all-targets -- -D warnings

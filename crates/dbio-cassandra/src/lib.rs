@@ -27,6 +27,13 @@
 //! are read, and [`Conn::batch`] sends any number of statements as one
 //! BATCH.
 //!
+//! # Change data capture
+//!
+//! [`Conn::cdc_stream`] turns a connection into a [`CdcStream`] of the
+//! changes ScyllaDB's CDC logs hold for the tables named: inserts, updates
+//! and deletions with their pre- and post-images, in time order, each write
+//! ended by a commit with the position to resume from. See [`cdc`].
+//!
 //! # Blocking and async
 //!
 //! [`Conn`] blocks the calling thread. With the `kinetio` feature,
@@ -70,6 +77,7 @@
 mod api;
 mod blocking;
 mod cache;
+pub mod cdc;
 mod config;
 mod conn;
 mod error;
@@ -83,7 +91,7 @@ mod proto;
 mod row;
 mod types;
 
-pub use blocking::{Batch, Conn, Rows};
+pub use blocking::{Batch, CdcStream, Conn, Rows};
 pub use config::{Config, DEFAULT_PORT, Tls};
 pub use conn::BatchKind;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};

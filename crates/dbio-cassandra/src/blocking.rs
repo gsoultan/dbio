@@ -1,5 +1,9 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
+use crate::cdc::{
+    COLUMNS_CQL, CdcOptions, CdcPosition, CdcState, Event, GENERATIONS_CQL, STREAMS_CQL, StreamIds, TableInfo, min_at,
+    ms_ticks, ticks_time,
+};
 use crate::config::Config;
 use crate::conn::{BatchKind, Core, RawRows};
 use crate::error::{Error, Result};
@@ -7,6 +11,7 @@ use crate::io::Stream;
 use crate::meta::Columns;
 use crate::row::{FromRow, Params, Row};
 use crate::types::FromCql;
+use crate::types::List;
 
 /// A connection to a Cassandra or ScyllaDB node, on a blocking socket.
 #[derive(Debug)]
@@ -42,4 +47,31 @@ pub struct Batch<'c> {
 
 impl Batch<'_> {
     batch_api!(; blocking);
+}
+
+macro_rules! sleep {
+    ($d:expr) => {
+        std::thread::sleep($d)
+    };
+}
+
+/// Reads ScyllaDB's CDC logs; see [`cdc`](crate::cdc). It owns its
+/// connection.
+#[derive(Debug)]
+pub struct CdcStream {
+    conn: Conn,
+    state: CdcState,
+    opts: CdcOptions,
+}
+
+impl CdcStream {
+    cdc_api!(; blocking; now; sleep);
+}
+
+impl Conn {
+    /// Turns the connection into a stream of the changes ScyllaDB's CDC
+    /// logs hold for `opts`'s tables; see [`cdc`](crate::cdc).
+    pub fn cdc_stream(self, opts: &CdcOptions) -> Result<CdcStream> {
+        CdcStream::open(self, opts)
+    }
 }

@@ -126,3 +126,55 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn cdc_stream() {
+    let Some(u) = std::env::var("SCYLLA_URL").ok().filter(|u| !u.is_empty()) else {
+        eprintln!("SCYLLA_URL not set; skipping");
+        return;
+    };
+    use dbio_cassandra::cdc::{CdcOptions, ChangeKind, Event};
+    kinetio::block_on(async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let rf = "{'class': 'SimpleStrategy', 'replication_factor': 1}";
+        let tablets = format!(
+            "CREATE KEYSPACE IF NOT EXISTS dbio_cdc WITH replication = {rf} AND tablets = {{'enabled': false}}"
+        );
+        if c.execute(&tablets, &()).await.is_err() {
+            c.execute(&format!("CREATE KEYSPACE IF NOT EXISTS dbio_cdc WITH replication = {rf}"), &()).await.unwrap();
+        }
+        let t = format!("dbio_cdc.k_{}", std::process::id());
+        c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).await.unwrap();
+        c.execute(&format!("CREATE TABLE {t} (p int PRIMARY KEY, v text) WITH cdc = {{'enabled': true}}"), &())
+            .await
+            .unwrap();
+        let mut o = CdcOptions::new(&[&t]);
+        o.confidence_window(Duration::from_millis(300)).poll_interval(Duration::from_millis(50));
+        let mut s = Conn::connect(&u).await.unwrap().cdc_stream(&o).await.unwrap();
+        // A wait dropped part way: while it slept, the stream is as it was;
+        // in the middle of a read, its connection is closed.
+        assert!(kinetio::time::timeout(Duration::from_millis(100), s.next()).await.is_err());
+        if s.is_closed() {
+            assert!(s.next_timeout(Duration::from_millis(200)).await.is_err());
+            s = Conn::connect(&u).await.unwrap().cdc_stream(&o).await.unwrap();
+        }
+        assert!(s.next_timeout(Duration::from_millis(200)).await.unwrap().is_none());
+        c.execute(&format!("INSERT INTO {t} (p, v) VALUES (1, 'a')"), &()).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let pos = loop {
+            assert!(std::time::Instant::now() < deadline);
+            match s.next_timeout(Duration::from_secs(5)).await.unwrap() {
+                Some(Event::Change(ch)) => {
+                    assert_eq!(ch.kind(), ChangeKind::Insert);
+                    assert_eq!(ch.after().unwrap().get::<&str, _>("v").unwrap(), "a");
+                }
+                Some(Event::Commit(cm)) => break cm.position(),
+                None => {}
+            }
+        };
+        assert!(s.position().is_some());
+        assert_eq!(pos.to_string().parse::<dbio_cassandra::cdc::CdcPosition>().unwrap(), pos);
+        drop(s);
+        c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
+    });
+}

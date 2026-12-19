@@ -29,12 +29,17 @@
 //! waits on the socket, such as one a timeout cancels, leaves the
 //! connection closed: where its exchange stood is unknown.
 
+use crate::cdc::{
+    COLUMNS_CQL, CdcOptions, CdcPosition, CdcState, Event, GENERATIONS_CQL, STREAMS_CQL, StreamIds, TableInfo, min_at,
+    ms_ticks, ticks_time,
+};
 use crate::config::Config;
 use crate::conn::{BatchKind, Core, RawRows};
 use crate::error::{Error, Result};
 use crate::meta::Columns;
 use crate::row::{FromRow, Params, Row};
 use crate::types::FromCql;
+use crate::types::List;
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
 use dbio_core::pool::PoolConfig;
@@ -115,4 +120,31 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+macro_rules! sleep {
+    ($d:expr) => {
+        ::kinetio::time::sleep($d).await
+    };
+}
+
+/// Reads ScyllaDB's CDC logs; see [`cdc`](crate::cdc). It owns its
+/// connection.
+#[derive(Debug)]
+pub struct CdcStream {
+    conn: Conn,
+    state: CdcState,
+    opts: CdcOptions,
+}
+
+impl CdcStream {
+    cdc_api!(async; awaiting; awaiting; sleep);
+}
+
+impl Conn {
+    /// Turns the connection into a stream of the changes ScyllaDB's CDC
+    /// logs hold for `opts`'s tables; see [`cdc`](crate::cdc).
+    pub async fn cdc_stream(self, opts: &CdcOptions) -> Result<CdcStream> {
+        CdcStream::open(self, opts).await
+    }
 }
