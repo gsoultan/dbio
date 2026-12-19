@@ -211,6 +211,16 @@ fn steady_state_allocates_nothing() {
             assert!(got.iter::<f32>().eq(v.iter().copied()));
         });
         assert_eq!(n, 0, "VECTOR");
+
+        let n = allocs(|i| {
+            let mut rows = c
+                .query("SELECT JSON_OBJECT('a' VALUE :1, 'b' VALUE JSON('[1, 2.5, \"x\", null, true]') RETURNING JSON) FROM dual", &(i,))
+                .unwrap();
+            let r = rows.next().unwrap().unwrap();
+            let s: &str = r.get(0).unwrap();
+            assert!(s.starts_with("{\"a\":"), "{s}");
+        });
+        assert_eq!(n, 0, "JSON");
     }
 
     let n = allocs(|i| {

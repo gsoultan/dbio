@@ -86,7 +86,13 @@ enum Raw {
     Rowid([u64; 4]),
     /// A cursor the statement opened: which of the reply's children.
     Cursor(u32),
+    /// A native JSON value: its OSON image.
+    Json(Clr),
 }
+
+/// The largest JSON value fetched, and the flag that fetches it inline.
+const JSON_MAX: u32 = 32 << 20;
+const LOB_PREFETCH: u64 = 0x0200_0000;
 
 /// The most rows one array DML request carries.
 const MAX_ITERS: usize = 65_535;
@@ -699,6 +705,19 @@ impl<S: Connect> Core<S> {
             };
             for col in cols {
                 let typ = if col.define != 0 { col.define } else { col.info.ty };
+                if typ == ty::JSON {
+                    // Fetched inline, as LOBs are prefetched, up to 32 MiB.
+                    o.extend_from_slice(&[typ, 3, 0, 0]);
+                    put_ub(o, JSON_MAX as u64);
+                    o.push(0);
+                    put_ub(o, LOB_PREFETCH);
+                    o.extend_from_slice(&[0, 0, 0, 0]);
+                    put_ub(o, JSON_MAX as u64);
+                    if ttc >= 8 {
+                        o.push(0);
+                    }
+                    continue;
+                }
                 let long = matches!(col.info.ty, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW);
                 o.extend_from_slice(&[typ, 3, 0, 0]);
                 put_ub(o, if long { 0x3fff_ffff } else { 0x7fff_ffff });
@@ -951,8 +970,10 @@ impl<S: Connect> Core<S> {
             for col in cols.iter_mut() {
                 col.define = match col.info.ty {
                     ty::CLOB => ty::LONG_VARCHAR,
-                    // The server writes a vector out as text.
+                    // The server writes a vector out as text, a JSON value
+                    // as its OSON image, with the row.
                     ty::VECTOR => ty::LONG,
+                    ty::JSON => ty::JSON,
                     ty::BLOB => ty::LONG_RAW,
                     t => t,
                 };
@@ -1129,6 +1150,24 @@ impl<S: Connect> Core<S> {
             *span = match *raw {
                 Raw::Repeat => continue,
                 Raw::Null | Raw::Clr(Clr::Null) => Span::default(),
+                Raw::Json(c) => {
+                    let b: &[u8] = match c {
+                        Clr::Null => {
+                            *span = Span::default();
+                            continue;
+                        }
+                        Clr::Bytes { start, len } => self.io.buf.get(start..start + len).unwrap_or_default(),
+                        Clr::Chunked { start, len } => {
+                            let s = self.arena.len();
+                            gather(&self.io.buf, start, len, big, &mut self.arena)
+                                .map_err(|_| Error::Protocol("a chunked value that does not parse twice"))?;
+                            self.arena.get(s..).unwrap_or_default()
+                        }
+                    };
+                    let t = self.text.len();
+                    crate::oson::to_json(b, &mut self.text).map_err(Error::Protocol)?;
+                    Span { start: t, len: (self.text.len() - t) as u32, loc: Loc::Text }
+                }
                 Raw::Cursor(k) => {
                     let start = self.text.len();
                     self.text.extend_from_slice(&k.to_le_bytes());
@@ -1489,11 +1528,11 @@ impl<S: Connect> Core<S> {
 /// Whether a column of the type is fetched as a `LONG` value, which a
 /// define asks for.
 fn needs_define(t: u8) -> bool {
-    matches!(t, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW | ty::VECTOR)
+    matches!(t, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW | ty::VECTOR | ty::JSON)
 }
 
 fn unsupported(t: u8) -> bool {
-    matches!(t, ty::BFILE | ty::OBJECT | ty::JSON | ty::CURSOR)
+    matches!(t, ty::BFILE | ty::OBJECT | ty::CURSOR)
 }
 
 /// Whether text in `charset` is converted to UTF-8.
@@ -2025,6 +2064,19 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
                     } else {
                         Raw::Rowid([object, file, block, slot])
                     }
+                }
+            }
+            ty::JSON if col.define == ty::JSON => {
+                // Its length, then (if any) its size, chunk size, OSON
+                // image and locator.
+                if r.ub()? == 0 {
+                    Raw::Null
+                } else {
+                    r.ub()?;
+                    r.ub()?;
+                    let c = r.clr(max)?;
+                    r.skip_clr()?;
+                    Raw::Json(c)
                 }
             }
             ty::CLOB | ty::BLOB | ty::BFILE | ty::JSON | ty::VECTOR if col.define == 0 => {

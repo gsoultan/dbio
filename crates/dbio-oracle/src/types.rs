@@ -88,7 +88,7 @@ impl TypeInfo {
 
     /// Whether values of the type are text.
     pub(crate) fn is_text(&self) -> bool {
-        matches!(self.ty, ty::VARCHAR | ty::CHAR | ty::LONG | ty::CLOB | ty::LONG_VARCHAR | ty::VECTOR)
+        matches!(self.ty, ty::VARCHAR | ty::CHAR | ty::LONG | ty::CLOB | ty::LONG_VARCHAR | ty::VECTOR | ty::JSON)
     }
 
     /// Whether text of the type arrives in a character set other than
@@ -1182,7 +1182,7 @@ impl Timestamp {
         out[7..11].copy_from_slice(&self.nanosecond.to_be_bytes());
     }
 
-    fn decode(b: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(b: &[u8]) -> Option<Self> {
         let &[c, y, month, day, h, mi, s, ref rest @ ..] = b else { return None };
         let nanosecond = match rest {
             [a, b2, c2, d, ..] => u32::from_be_bytes([*a, *b2, *c2, *d]),

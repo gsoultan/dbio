@@ -787,3 +787,78 @@ fn vectors() {
     assert_eq!(id, 1);
     drop_table(&mut c, &t);
 }
+
+#[test]
+fn native_json() {
+    let mut c = conn!();
+    if c.server_version().0 < 21 {
+        return;
+    }
+    let t = table(&mut c, "id NUMBER, doc JSON");
+    let ins = format!("INSERT INTO {t} VALUES (:1, :2)");
+    let docs = [
+        r#"{"a":1,"b":[true,null,"xé",false],"c":{"d":1.5,"e":-12345678901234567890.123}}"#,
+        "[]",
+        "{}",
+        "42",
+        "\"str\"",
+        r#"{"z":"q\"uote\\\n\t\u0001"}"#,
+    ];
+    for (i, d) in docs.iter().enumerate() {
+        c.execute(&ins, &(i as i64, *d)).unwrap();
+    }
+    // Large: more than one chunk, many field names (two-byte ids), deep.
+    let mut big = String::from("{");
+    for i in 0..3000 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push_str(&format!("\"field_{i}\":[{i},\"value {i} {}\"]", "x".repeat(i % 50)));
+    }
+    big.push('}');
+    c.execute(&ins, &(100i64, big.as_str())).unwrap();
+    let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+    c.execute(&ins, &(101i64, deep.as_str())).unwrap();
+    c.execute(&ins, &(102i64, None::<&str>)).unwrap();
+    let q = format!("SELECT id, doc, JSON_SERIALIZE(doc RETURNING CLOB) FROM {t} ORDER BY id");
+    for _ in 0..2 {
+        let mut rows = c.query(&q, &()).unwrap();
+        assert_eq!(rows.columns()[1].type_name(), "JSON");
+        let mut n = 0;
+        while let Some(r) = rows.next().unwrap() {
+            n += 1;
+            let id: i64 = r.get(0).unwrap();
+            let ours: Option<&str> = r.get(1).unwrap();
+            let theirs: Option<String> = r.get(2).unwrap();
+            assert_eq!(ours, theirs.as_deref(), "document {id}");
+        }
+        assert_eq!(n, docs.len() + 3);
+    }
+    // Scalars of every type, through a query of its own.
+    let s: String = c
+        .query_scalar(
+            "SELECT JSON_OBJECT('d' VALUE DATE '2024-02-29', 't' VALUE TIMESTAMP '2024-02-29 13:14:15.25', \
+             'b' VALUE HEXTORAW('DEAD'), 'f' VALUE TO_BINARY_DOUBLE(1.5), 'g' VALUE TO_BINARY_FLOAT(2.5), \
+             'tz' VALUE TIMESTAMP '2024-02-29 13:14:15 +05:30', 'ym' VALUE INTERVAL '1-2' YEAR TO MONTH, \
+             'ds' VALUE INTERVAL '3 04:05:06.5' DAY TO SECOND RETURNING JSON) FROM dual",
+            &(),
+        )
+        .unwrap();
+    assert_eq!(
+        s,
+        r#"{"d":"2024-02-29T00:00:00","t":"2024-02-29T13:14:15.25","b":"DEAD","f":1.5,"g":2.5,"tz":"2024-02-29T13:14:15+05:30","ym":"P1Y2M","ds":"P3DT4H5M6.5S"}"#
+    );
+    // Through a REF CURSOR too.
+    let cur: dbio_oracle::RefCursor = c
+        .call(
+            &format!("BEGIN OPEN :1 FOR SELECT doc FROM {t} WHERE id = 0; END;"),
+            &(dbio_oracle::Out::<dbio_oracle::RefCursor>::new(),),
+        )
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let mut rows = c.cursor_rows(cur).unwrap();
+    assert_eq!(rows.next().unwrap().unwrap().get::<&str, _>(0).unwrap(), docs[0]);
+    drop(rows);
+    drop_table(&mut c, &t);
+}

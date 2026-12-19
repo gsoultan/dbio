@@ -319,7 +319,7 @@ impl<S: Connect> Core<S> {
     /// The data type negotiation, which settles the TTC version.
     pub(crate) async fn data_types(&mut self) -> Result<()> {
         let mut compile: [u8; 45] = [
-            6, 1, 0, 0, 106, 1, 1, 11, 1, 1, 1, 1, 1, 1, 0, 41, 144, 3, 7, 3, 0, 1, 0, 235, 1, 0, 5, 1, 0, 0, 0, 24, 0,
+            6, 1, 0, 0, 106, 1, 1, 16, 1, 1, 1, 1, 1, 1, 0, 41, 144, 3, 7, 3, 0, 1, 0, 235, 1, 0, 5, 1, 0, 0, 0, 24, 0,
             0, 7, 32, 2, 58, 0, 0, 5, 0, 0, 0, 8,
         ];
         let mut runtime: [u8; 7] = [2, 1, 0, 0, 0, 0, 0];
