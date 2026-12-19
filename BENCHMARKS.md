@@ -1,5 +1,9 @@
 # Benchmarks
 
+PostgreSQL, MySQL and SQL Server are measured here. Every other driver keeps
+its numbers in its own crate's README, and its benchmark in its crate:
+`cargo run --release -p dbio-<driver> --example bench`.
+
 ## PostgreSQL
 
 The workloads of caduceus's `benchmarks/driver_test.go`, the same SQL on one

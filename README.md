@@ -15,7 +15,10 @@ benchmarks.
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
 More drivers follow caduceus's: Redis, Oracle, ClickHouse, MongoDB,
-Cassandra and the rest. See [ROADMAP.md](ROADMAP.md).
+Cassandra and the rest, in the order of [ROADMAP.md](ROADMAP.md). Each is a
+crate of its own under [`crates/`](crates), and its README, beside its
+code, says what it supports, how it measures against caduceus and what is
+still to come.
 
 ```rust
 use dbio_postgres::Conn;
@@ -207,6 +210,25 @@ and replies: bit flips, truncation, forged lengths, junk, silence. Every
 case must end in an error, never a panic, within a bound. Connecting times
 out after 10 seconds by default, and every other wait can be bounded with
 an I/O timeout.
+
+## Adding a driver
+
+A driver touches nothing outside its own folder and its own CI workflow,
+so driver pull requests merge in any order without conflicts:
+
+- `crates/dbio-<name>/`: the crate (the workspace takes every crate under
+  `crates/`), its `README.md` (what it supports, its benchmark, what is
+  still to come), its tests (`live.rs`, `kinetio.rs`, `alloc.rs`,
+  `fuzz.rs`) and its benchmark, `examples/bench.rs`, on the shared timing
+  loop and counting allocator of `dbio-bench-harness` (`bench/harness`).
+  Run it with `cargo run --release -p dbio-<name> --example bench`.
+- `.github/workflows/<name>.yml`: its servers and its test runs, with the
+  blocking API alone (`--no-default-features`) and with all features.
+  `ci.yml` builds, lints and tests the whole workspace as well, where a
+  driver's live tests skip without its URL.
+
+`Cargo.lock`, the top-level documents and the `dbio` facade change in a
+pull request of their own, once a driver has landed.
 
 ## Licence
 

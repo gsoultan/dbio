@@ -8,4 +8,5 @@ publish = false
 dbio-postgres = { workspace = true, features = ["kinetio"] }
 dbio-mysql = { workspace = true, features = ["kinetio"] }
 dbio-mssql = { workspace = true, features = ["kinetio"] }
+dbio-bench-harness.workspace = true
 kinetio = { workspace = true, default-features = true }

@@ -4,18 +4,8 @@
 use crate::PG_ROWS_SQL;
 use dbio_mysql::DateTime;
 use dbio_postgres::types::Timestamp;
-use std::time::Duration;
 
-/// A one-core runtime. KINETIO_SPIN_US sets how long an idle core polls
-/// before it sleeps (kinetio's default is 50 µs: lower latency, more CPU);
-/// 0 sleeps at once.
-fn runtime() -> kinetio::Runtime {
-    let mut b = kinetio::Builder::new();
-    if let Some(us) = std::env::var("KINETIO_SPIN_US").ok().and_then(|v| v.parse().ok()) {
-        b = b.spin(Duration::from_micros(us));
-    }
-    b.build().expect("kinetio runtime")
-}
+use dbio_bench_harness::runtime;
 
 pub(crate) fn postgres(url: &str, want: &dyn Fn(&str) -> bool) {
     runtime().block_on(async {
