@@ -150,18 +150,26 @@ name = "dbio"
 version = "0.1.0"
 dependencies = [
  "dbio-core",
+ "dbio-mssql",
  "dbio-mysql",
  "dbio-postgres",
- "dbio-trino",
 ]
 
 [[package]]
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
+ "dbio-bench-harness",
+ "dbio-mssql",
  "dbio-mysql",
  "dbio-postgres",
- "dbio-trino",
+ "kinetio",
+]
+
+[[package]]
+name = "dbio-bench-harness"
+version = "0.0.0"
+dependencies = [
  "kinetio",
 ]
 
@@ -173,6 +181,15 @@ dependencies = [
  "kinetio",
  "rustls",
  "webpki-roots",
+]
+
+[[package]]
+name = "dbio-mssql"
+version = "0.1.0"
+dependencies = [
+ "dbio-core",
+ "kinetio",
+ "rustls",
 ]
 
 [[package]]
@@ -197,14 +214,6 @@ dependencies = [
  "kinetio",
  "md-5",
  "sha2",
-]
-
-[[package]]
-name = "dbio-trino"
-version = "0.1.0"
-dependencies = [
- "dbio-core",
- "kinetio",
 ]
 
 [[package]]

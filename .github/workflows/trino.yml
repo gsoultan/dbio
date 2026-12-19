@@ -1,0 +1,53 @@
+# dbio-trino: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-trino
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-trino/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/trino.yml
+  pull_request:
+    paths:
+    - crates/dbio-trino/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/trino.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      TRINO_URL: http://dbio@127.0.0.1:8080/memory/default
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start Trino
+      run: |
+        docker run -d --name trino -p 8080:8080 trinodb/trino:484
+        for i in $(seq 120); do
+          curl -sf http://127.0.0.1:8080/v1/info | grep -q '"starting":false' && exit 0
+          sleep 2
+        done
+        docker logs trino
+        exit 1
+    - run: cargo clippy -p dbio-trino --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-trino --all-features
+    - run: cargo clippy -p dbio-trino --all-targets -- -D warnings
+    - run: cargo test -p dbio-trino
+    - run: cargo clippy -p dbio-trino --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-trino --no-default-features
+    - run: cargo test -p dbio-trino --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

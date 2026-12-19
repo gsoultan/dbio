@@ -1,0 +1,9 @@
+[package]
+name = "dbio-bench-harness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The timing loop, CPU clock and counting allocator every dbio benchmark shares."
+
+[dependencies]
+kinetio = { workspace = true, default-features = true }

@@ -2,8 +2,11 @@
 //! BENCHMARKS.md: a `dbio_bench` table of 1000 `(id, name, amount)` rows,
 //! one read by id, all 1000 read, a scalar with no table, and a statement
 //! with no rows, on the blocking API and on kinetio's.
+//!
+//!     TRINO_URL=... cargo run --release -p dbio-trino --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_trino::{Conn, Row};
 
 const ONE: &str = "SELECT id, name, amount FROM dbio_bench WHERE id = ?";
@@ -69,7 +72,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_trino::kinetio::Conn::connect(url).await.unwrap();
         if want("TrinoScalar") {
             bench_async!("TrinoScalar/dbio-kinetio", |i| {
@@ -101,4 +104,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("TRINO_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set TRINO_URL to the server to measure"),
+    }
 }
