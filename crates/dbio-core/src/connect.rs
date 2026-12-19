@@ -43,6 +43,11 @@ pub trait Connect: Transport + Sized {
     /// unasked, found without waiting. Used before lending an idle connection.
     fn idle_ok(&mut self) -> bool;
 
+    /// Reads what has arrived, without waiting: `WouldBlock` if nothing
+    /// has, `Ok(0)` at the end of the stream. For messages a server sends
+    /// unasked, such as a cache's invalidations.
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+
     /// Closes the connection without waiting, sending TLS close_notify
     /// first where it can.
     fn shutdown(&mut self);
@@ -116,6 +121,10 @@ impl Connect for crate::stream::Stream {
 
     fn idle_ok(&mut self) -> bool {
         crate::stream::Stream::idle_ok(self)
+    }
+
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        crate::stream::Stream::try_read(self, buf)
     }
 
     fn shutdown(&mut self) {

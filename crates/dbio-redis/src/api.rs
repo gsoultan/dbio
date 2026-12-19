@@ -62,6 +62,39 @@ macro_rules! conn_api {
             $aw!(self.core.cmd(&("GET", ArgRef(&key))))
         }
 
+        /// Turns client-side caching on: the server tracks the keys this
+        /// connection reads (`CLIENT TRACKING ON`) and tells it when one
+        /// changes, and [`cached`](Self::cached) answers from up to
+        /// `entries` replies kept here, none over 1 MiB. RESP3 only.
+        ///
+        /// The server's invalidations come on this connection: a cached
+        /// command first reads those that have arrived, without waiting, so
+        /// a reply is never served after the connection was told its key
+        /// changed.
+        pub $($kw)? fn enable_cache(&mut self, entries: usize) -> Result<()> {
+            $aw!(self.core.enable_cache(entries, 1 << 20))
+        }
+
+        /// Turns client-side caching off and drops what it held.
+        pub $($kw)? fn disable_cache(&mut self) -> Result<()> {
+            $aw!(self.core.disable_cache())
+        }
+
+        /// Runs a read-only command on one key (`GET`, `HGETALL`,
+        /// `LRANGE`, `SMEMBERS`, ...) through the cache: from memory when
+        /// it holds the reply, else from the server, the reply then kept.
+        /// A hit costs no round trip and allocates nothing.
+        #[inline]
+        pub $($kw)? fn cached<'c, T: FromReply<'c>, A: Args + ?Sized>(&'c mut self, args: &A) -> Result<T> {
+            let body = $aw!(self.core.cached(args))?;
+            T::from_reply(Reply::new(body))
+        }
+
+        /// How the cache has done; `None` with caching off.
+        pub fn cache_stats(&self) -> Option<crate::CacheStats> {
+            self.core.cache.as_ref().map(|c| c.stats)
+        }
+
         /// `SET key value`.
         #[inline]
         pub $($kw)? fn set<K: ToArg, V: ToArg>(&mut self, key: K, value: V) -> Result<()> {
@@ -287,6 +320,94 @@ macro_rules! subscriber_api {
                 Some((s, e)) => Message::parse(self.conn.core.io.body(s, e)).map(Some),
                 None => Ok(None),
             }
+        }
+    };
+}
+
+macro_rules! cluster_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Connects to a cluster through any of its nodes, given as
+        /// `redis://node1:7000,node2:7000`, and learns which node serves
+        /// which slot.
+        pub $($kw)? fn connect(url: &str) -> Result<Cluster> {
+            let config: Config = url.parse()?;
+            Ok(Cluster { core: $aw!(ClusterCore::connect(&config))? })
+        }
+
+        /// Connects with a [`Config`], whose [`hosts`](Config::hosts) are
+        /// the nodes to start from.
+        pub $($kw)? fn connect_config(config: &Config) -> Result<Cluster> {
+            Ok(Cluster { core: $aw!(ClusterCore::connect(config))? })
+        }
+
+        /// Runs a command on the master of its key's slot, following
+        /// `MOVED` and `ASK` and waiting out `TRYAGAIN` and `CLUSTERDOWN`,
+        /// and converts the reply as [`Conn::cmd`] does. A command with no
+        /// key goes to any master. The keys of a command with several must
+        /// share a slot: give them a hash tag, `{user1}.name` and
+        /// `{user1}.mail`.
+        ///
+        /// A command is sent again only when nothing reached the server or
+        /// the server redirected it: one whose connection failed after it
+        /// went out returns the error, since it may have run.
+        #[inline]
+        pub $($kw)? fn cmd<'c, T: FromReply<'c>, A: Args + ?Sized>(&'c mut self, args: &A) -> Result<T> {
+            let (node, s, e) = $aw!(self.core.run(args))?;
+            T::from_reply(self.core.reply(node, s, e))
+        }
+
+        /// `GET key`: `None` if there is no such key.
+        #[inline]
+        pub $($kw)? fn get<'c, T: FromReply<'c>, K: ToArg>(&'c mut self, key: K) -> Result<Option<T>> {
+            let (node, s, e) = $aw!(self.core.run(&("GET", ArgRef(&key))))?;
+            Option::<T>::from_reply(self.core.reply(node, s, e))
+        }
+
+        /// `SET key value`.
+        #[inline]
+        pub $($kw)? fn set<K: ToArg, V: ToArg>(&mut self, key: K, value: V) -> Result<()> {
+            $aw!(self.core.run(&("SET", ArgRef(&key), ArgRef(&value)))).map(|_| ())
+        }
+
+        /// The connection to the master of `key`'s slot, for what needs one
+        /// connection: a pipeline or a transaction over keys of one slot,
+        /// a shard channel's subscriber. A redirection there is returned as
+        /// the error it is.
+        pub $($kw)? fn conn_for_key(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Conn> {
+            let node = $aw!(self.core.node_of_key(key.as_ref()))?;
+            $aw!(self.core.conn(node))
+        }
+
+        /// The connection to the node at `host:port`, as the map names it
+        /// (see [`masters`](Self::masters)), to run a command on each:
+        /// `SCAN`, `FLUSHALL`, `INFO`.
+        pub $($kw)? fn conn_to(&mut self, host: &str, port: u16) -> Result<&mut Conn> {
+            let node = match self.core.nodes.iter().position(|n| n.host == host && n.port == port) {
+                Some(n) => n,
+                None => return Err(Error::Usage("no such node in the cluster")),
+            };
+            $aw!(self.core.conn(node))
+        }
+
+        /// The masters, as `host:port`, from the last map.
+        pub fn masters(&self) -> Vec<(String, u16)> {
+            self.core.masters()
+        }
+
+        /// The slot of a key: what [`cmd`](Self::cmd) routes by.
+        pub fn slot(key: impl AsRef<[u8]>) -> u16 {
+            crate::cluster::slot_of(key.as_ref())
+        }
+
+        /// Asks for the slot map now, as a redirection makes the next
+        /// command do.
+        pub $($kw)? fn refresh(&mut self) -> Result<()> {
+            $aw!(self.core.refresh())
+        }
+
+        /// Closes every connection.
+        pub fn close(mut self) {
+            self.core.close();
         }
     };
 }

@@ -57,10 +57,10 @@ pub struct Encoder<'a, 'b> {
 
 /// From this size on, an argument of a single command is sent from where
 /// it lies rather than copied into the write buffer.
-const BIG_ARG: usize = 64 * 1024;
+pub(crate) const BIG_ARG: usize = 64 * 1024;
 /// How much of such an argument is copied all the same, to go out in one
 /// write with what precedes it: Redis reads a query 16 KiB at a time.
-const BIG_HEAD: usize = 16 * 1024;
+pub(crate) const BIG_HEAD: usize = 16 * 1024;
 
 impl<'a> Encoder<'a, '_> {
     #[inline]

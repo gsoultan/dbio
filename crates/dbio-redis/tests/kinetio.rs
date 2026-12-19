@@ -188,3 +188,83 @@ fn cdc_streams() {
         c.del(&(k,)).await.unwrap();
     });
 }
+
+#[test]
+fn shared_connection_pipelines_its_tasks() {
+    use dbio_redis::kinetio::SharedConn;
+    run(|u| async move {
+        let c = SharedConn::connect(&u).await.unwrap();
+        let k = format!("dbio:k:shared:{}", std::process::id());
+        c.cmd::<i64, _>(&("DEL", &k)).await.unwrap();
+        // Many tasks at once: each gets its own reply, in any order of
+        // completion, and every increment counts once.
+        let mut tasks = Vec::new();
+        for i in 0..500i64 {
+            let c = c.clone();
+            let k = k.clone();
+            tasks.push(kinetio::spawn(async move {
+                let n: i64 = c.cmd(&("INCR", &k)).await.unwrap();
+                let echo: String = c.cmd(&("ECHO", format!("task {i}"))).await.unwrap();
+                assert_eq!(echo, format!("task {i}"));
+                n
+            }));
+        }
+        let mut seen = Vec::new();
+        for t in tasks {
+            seen.push(t.await.unwrap());
+        }
+        seen.sort();
+        assert_eq!(seen, (1..=500).collect::<Vec<i64>>());
+        // A server error reaches its task alone.
+        let (a, b) = (c.clone(), c.clone());
+        let ka = k.clone();
+        let t1 = kinetio::spawn(async move { a.cmd::<i64, _>(&("LPUSH", &ka, 1)).await });
+        let t2 = kinetio::spawn(async move { b.cmd::<String, _>(&("PING",)).await });
+        assert_eq!(t1.await.unwrap().unwrap_err().kind(), Some("WRONGTYPE"));
+        assert_eq!(t2.await.unwrap().unwrap(), "PONG");
+        // Tasks dropped while they wait: their replies are skipped, and
+        // the others' come right.
+        let mut tasks = Vec::new();
+        for i in 0..50i64 {
+            let c = c.clone();
+            let k = k.clone();
+            tasks.push(kinetio::spawn(async move {
+                if i % 3 == 0 {
+                    let args = ("INCR", &k);
+                    let _ = kinetio::time::timeout(Duration::from_micros(1), c.cmd::<i64, _>(&args)).await;
+                    return None;
+                }
+                Some(c.cmd::<String, _>(&("ECHO", i.to_string())).await)
+            }));
+        }
+        for (i, t) in tasks.into_iter().enumerate() {
+            match t.await.unwrap() {
+                None => {}
+                Some(Ok(s)) => assert_eq!(s, i.to_string()),
+                // A task dropped while it read closes the connection.
+                Some(Err(e)) => assert!(e.is_fatal(), "{e}"),
+            }
+        }
+        let c = if c.is_closed() { SharedConn::connect(&u).await.unwrap() } else { c };
+        assert_eq!(c.cmd::<String, _>(&("ECHO", "after")).await.unwrap(), "after");
+        // The server closing the connection fails every waiting task, none
+        // hanging.
+        let mut killer = Conn::connect(&u).await.unwrap();
+        let id: i64 = c.cmd(&("CLIENT", "ID")).await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let c = c.clone();
+            tasks.push(kinetio::spawn(async move {
+                c.cmd::<Option<Vec<String>>, _>(&("BLPOP", "dbio:k:never", 0)).await.map(|_| ())
+            }));
+        }
+        kinetio::time::sleep(Duration::from_millis(100)).await;
+        killer.cmd::<i64, _>(&("CLIENT", "KILL", "ID", id)).await.unwrap();
+        for t in tasks {
+            assert!(t.await.unwrap().is_err());
+        }
+        assert!(c.is_closed());
+        assert!(c.cmd::<String, _>(&("PING",)).await.is_err());
+        killer.cmd::<i64, _>(&("DEL", &k)).await.unwrap();
+    });
+}

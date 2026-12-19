@@ -342,3 +342,58 @@ fn tls() {
         c.del(&"dbio:t:tls-k").await.unwrap();
     });
 }
+
+#[test]
+fn client_side_caching() {
+    let Some(mut c) = conn() else { return };
+    let Some(mut other) = conn() else { return };
+    let k = format!("dbio:t:cache:{}", std::process::id());
+    let h = format!("{k}:h");
+    c.del(&(&k, &h)).unwrap();
+    assert!(c.cached::<Option<i64>, _>(&("GET", &k)).is_err(), "caching off");
+    c.enable_cache(100).unwrap();
+    c.set(&k, 1).unwrap();
+    assert_eq!(c.cached::<Option<i64>, _>(&("GET", &k)).unwrap(), Some(1));
+    for _ in 0..10 {
+        assert_eq!(c.cached::<Option<i64>, _>(&("GET", &k)).unwrap(), Some(1));
+    }
+    let s = c.cache_stats().unwrap();
+    assert_eq!((s.hits, s.misses, s.entries), (10, 1, 1));
+    // A write on this connection: its invalidation comes before its reply.
+    c.set(&k, 2).unwrap();
+    assert_eq!(c.cached::<Option<i64>, _>(&("GET", &k)).unwrap(), Some(2));
+    // A write on another: the invalidation is read before the next hit.
+    other.set(&k, 3).unwrap();
+    let t = std::time::Instant::now();
+    while c.cached::<Option<i64>, _>(&("GET", &k)).unwrap() != Some(3) {
+        assert!(t.elapsed() < Duration::from_secs(2), "no invalidation");
+    }
+    // Several commands on one key, kept apart; a delete drops them all.
+    other.cmd::<i64, _>(&("HSET", &h, "a", 1, "b", 2)).unwrap();
+    let all: HashMap<String, i64> = c.cached(&("HGETALL", &h)).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(c.cached::<Option<i64>, _>(&("HGET", &h, "a")).unwrap(), Some(1));
+    assert_eq!(c.cached::<Option<i64>, _>(&("HGET", &h, "b")).unwrap(), Some(2));
+    let before = c.cache_stats().unwrap().hits;
+    assert_eq!(c.cached::<Option<i64>, _>(&("HGET", &h, "a")).unwrap(), Some(1));
+    assert_eq!(c.cache_stats().unwrap().hits, before + 1);
+    other.del(&h).unwrap();
+    let t = std::time::Instant::now();
+    while c.cached::<Option<i64>, _>(&("HGET", &h, "a")).unwrap().is_some() {
+        assert!(t.elapsed() < Duration::from_secs(2), "no invalidation");
+    }
+    assert!(c.cached::<HashMap<String, i64>, _>(&("HGETALL", &h)).unwrap().is_empty());
+    // Errors are not kept; commands with no key are refused.
+    c.set(&k, "text").unwrap();
+    assert!(c.cached::<Reply, _>(&("HGET", &k, "a")).is_err());
+    assert!(c.cached::<Reply, _>(&("PING",)).is_err());
+    // Plain commands go on as before, and the connection settles.
+    assert_eq!(c.get::<String, _>(&k).unwrap().as_deref(), Some("text"));
+    c.ping().unwrap();
+    c.disable_cache().unwrap();
+    assert!(c.cache_stats().is_none());
+    // RESP2 has no pushes on the same connection.
+    let Some(mut r2) = conn_with("protocol=2") else { return };
+    assert!(r2.enable_cache(10).is_err());
+    c.del(&(&k, &h)).unwrap();
+}

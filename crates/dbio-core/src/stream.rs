@@ -73,6 +73,32 @@ impl Stream {
         }
     }
 
+    /// Reads what has arrived without blocking: `WouldBlock` if nothing.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => {
+                s.set_nonblocking(true)?;
+                let r = s.read(buf);
+                s.set_nonblocking(false)?;
+                r
+            }
+            #[cfg(unix)]
+            Stream::Unix(s) => {
+                s.set_nonblocking(true)?;
+                let r = s.read(buf);
+                s.set_nonblocking(false)?;
+                r
+            }
+            #[cfg(feature = "tls")]
+            Stream::Tls(s) => {
+                s.sock.set_nonblocking(true)?;
+                let r = s.read(buf);
+                s.sock.set_nonblocking(false)?;
+                r
+            }
+        }
+    }
+
     /// Shuts the socket down, sending TLS close_notify first.
     pub fn shutdown(&mut self) {
         let _ = match self {

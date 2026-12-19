@@ -1,6 +1,7 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
 use crate::cdc::{EntryId, EntryOptions, EntryState, Event, KeyChange, KeyspaceOptions, Start};
+use crate::cluster::{ClusterCore, NodeConn};
 use crate::config::Config;
 use crate::conn::{Core, Message, RawReplies, SUB_CHANNELS, SUB_PATTERNS, SUB_SHARDS};
 use crate::error::{Error, Result};
@@ -31,6 +32,34 @@ impl Drop for Conn {
     fn drop(&mut self) {
         self.core.close_now();
     }
+}
+
+impl NodeConn for Conn {
+    type S = Stream;
+    fn core(&mut self) -> &mut Core<Stream> {
+        &mut self.core
+    }
+    fn wrap(core: Core<Stream>) -> Self {
+        Conn { core }
+    }
+}
+
+/// A Redis Cluster: each command goes to the master of its key's slot.
+///
+/// It holds a connection to each node it has sent a command to, opened
+/// the first time. Like [`Conn`] it is used by one caller at a time.
+pub struct Cluster {
+    core: ClusterCore<Conn>,
+}
+
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster").field("masters", &self.core.masters()).finish_non_exhaustive()
+    }
+}
+
+impl Cluster {
+    cluster_api!(; blocking);
 }
 
 /// Commands queued to go out in one write, built by [`Conn::pipeline`] or

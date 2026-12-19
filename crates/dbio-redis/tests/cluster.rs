@@ -1,0 +1,233 @@
+//! Redis Cluster, against a running one. Skipped unless REDIS_CLUSTER_URL
+//! names some of its nodes, e.g. `redis://10.0.0.2:7000,10.0.0.3:7000`;
+//! the tests reshard a slot and fail a master over, and leave the cluster
+//! as they found it.
+
+use dbio_redis::{Cluster, Config, Error, Reply};
+use std::time::{Duration, Instant};
+
+fn url() -> Option<String> {
+    std::env::var("REDIS_CLUSTER_URL").ok().filter(|u| !u.is_empty())
+}
+
+/// The tests reshard and fail over: one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cluster() -> Option<Cluster> {
+    let Some(u) = url() else {
+        eprintln!("REDIS_CLUSTER_URL not set; skipping");
+        return None;
+    };
+    Some(Cluster::connect(&u).unwrap())
+}
+
+/// The id of the node at host:port, and that of the master of `slot`.
+fn node_id(c: &mut Cluster, host: &str, port: u16) -> String {
+    c.conn_to(host, port).unwrap().cmd::<String, _>(&("CLUSTER", "MYID")).unwrap()
+}
+
+fn owner(c: &mut Cluster, slot: u16) -> (String, u16) {
+    let r: Reply = c.conn_to(&c.masters()[0].0.clone(), c.masters()[0].1).unwrap().cmd(&("CLUSTER", "SLOTS")).unwrap();
+    for range in r.iter() {
+        let (a, b) = (range.get(0).unwrap().as_i64().unwrap(), range.get(1).unwrap().as_i64().unwrap());
+        if (a..=b).contains(&(slot as i64)) {
+            let m = range.get(2).unwrap();
+            return (m.get(0).unwrap().as_str().unwrap().to_string(), m.get(1).unwrap().as_i64().unwrap() as u16);
+        }
+    }
+    panic!("slot {slot} has no owner");
+}
+
+#[test]
+fn routes_each_key_to_its_slot() {
+    let _serial = serial();
+    let Some(mut c) = cluster() else { return };
+    assert_eq!(c.masters().len(), 3, "{:?}", c.masters());
+    assert_eq!(Cluster::slot("foo"), 12182);
+    let pid = std::process::id();
+    for i in 0..300 {
+        c.set(format!("dbio:{pid}:{i}"), i).unwrap();
+    }
+    for i in 0..300 {
+        let v: Option<i64> = c.get(format!("dbio:{pid}:{i}")).unwrap();
+        assert_eq!(v, Some(i));
+    }
+    // Each key is on the master the map gives its slot, and only there.
+    for i in (0..300).step_by(37) {
+        let key = format!("dbio:{pid}:{i}");
+        let (h, p) = owner(&mut c, Cluster::slot(&key));
+        let n: i64 = c.conn_to(&h, p).unwrap().cmd(&("EXISTS", key.as_str())).unwrap();
+        assert_eq!(n, 1);
+    }
+    // Several keys of one slot, by a hash tag; and of several, refused.
+    let tag = format!("{{dbio{pid}}}");
+    c.cmd::<(), _>(&("MSET", format!("{tag}a"), 1, format!("{tag}b"), 2)).unwrap();
+    let v: Vec<i64> = c.cmd(&("MGET", format!("{tag}a"), format!("{tag}b"))).unwrap();
+    assert_eq!(v, [1, 2]);
+    let e = c.cmd::<(), _>(&("MSET", "dbio:x1", 1, "dbio:x2", 2)).unwrap_err();
+    assert_eq!(e.kind(), Some("CROSSSLOT"));
+    // A script by its key; keyless commands anywhere.
+    let v: i64 = c.cmd(&("EVAL", "return redis.call('INCR', KEYS[1])", 1, format!("{tag}n"))).unwrap();
+    assert_eq!(v, 1);
+    let pong: String = c.cmd(&("PING",)).unwrap();
+    assert_eq!(pong, "PONG");
+    let s: Reply = c.cmd(&("XADD", format!("{tag}s"), "*", "f", "v")).unwrap();
+    assert!(s.as_str().is_some());
+    let r: Reply = c.cmd(&("XREAD", "COUNT", 1, "STREAMS", format!("{tag}s"), "0")).unwrap();
+    assert_eq!(r.len(), 1);
+    // A pipeline on one slot's connection.
+    let conn = c.conn_for_key(&tag).unwrap();
+    let mut p = conn.pipeline().unwrap();
+    p.cmd(&("INCR", format!("{tag}n"))).cmd(&("INCR", format!("{tag}n")));
+    let mut replies = p.send().unwrap();
+    assert_eq!(replies.next::<i64>().unwrap(), 2);
+    assert_eq!(replies.next::<i64>().unwrap(), 3);
+    drop(replies);
+    for i in 0..300 {
+        c.cmd::<i64, _>(&("DEL", format!("dbio:{pid}:{i}"))).unwrap();
+    }
+    c.cmd::<i64, _>(&("DEL", format!("{tag}a"), format!("{tag}b"), format!("{tag}n"), format!("{tag}s"))).unwrap();
+}
+
+#[test]
+fn follows_a_slot_being_moved() {
+    let _serial = serial();
+    let Some(mut c) = cluster() else { return };
+    let Some(mut watcher) = cluster() else { return };
+    let pid = std::process::id();
+    let tag = format!("{{mig{pid}}}");
+    let slot = Cluster::slot(&tag);
+    let (from_h, from_p) = owner(&mut c, slot);
+    let (to_h, to_p) = c.masters().into_iter().find(|m| *m != (from_h.clone(), from_p)).unwrap();
+    let from_id = node_id(&mut c, &from_h, from_p);
+    let to_id = node_id(&mut c, &to_h, to_p);
+    for i in 0..20 {
+        c.set(format!("{tag}{i}"), i).unwrap();
+    }
+    // Mid-migration: half the keys moved, the rest still at home.
+    let admin = |c: &mut Cluster, h: &str, p: u16, args: &[&str]| {
+        c.conn_to(h, p).unwrap().cmd::<Reply, _>(args).map(|_| ()).unwrap();
+    };
+    admin(&mut c, &to_h, to_p, &["CLUSTER", "SETSLOT", &slot.to_string(), "IMPORTING", &from_id]);
+    admin(&mut c, &from_h, from_p, &["CLUSTER", "SETSLOT", &slot.to_string(), "MIGRATING", &to_id]);
+    let moved: Vec<String> = (0..10).map(|i| format!("{tag}{i}")).collect();
+    let mut migrate: Vec<String> =
+        vec![to_h.clone(), to_p.to_string(), String::new(), "0".into(), "5000".into(), "KEYS".into()];
+    migrate.extend(moved.iter().cloned());
+    c.conn_to(&from_h, from_p).unwrap().cmd::<(), _>(&("MIGRATE", &migrate[..])).unwrap();
+    // A moved key is found after an ASK; one not moved where it was.
+    for i in 0..20 {
+        let v: Option<i64> = watcher.get(format!("{tag}{i}")).unwrap();
+        assert_eq!(v, Some(i), "key {i}");
+    }
+    // A new key in a migrating slot goes where the ASK sends it.
+    watcher.set(format!("{tag}new"), 99).unwrap();
+    // Done: the slot is the other node's, and the next command is MOVED.
+    let mut rest: Vec<String> =
+        vec![to_h.clone(), to_p.to_string(), String::new(), "0".into(), "5000".into(), "KEYS".into()];
+    rest.extend((10..20).map(|i| format!("{tag}{i}")));
+    c.conn_to(&from_h, from_p).unwrap().cmd::<(), _>(&("MIGRATE", &rest[..])).unwrap();
+    for (h, p) in c.masters() {
+        admin(&mut c, &h, p, &["CLUSTER", "SETSLOT", &slot.to_string(), "NODE", &to_id]);
+    }
+    for i in 0..20 {
+        let v: Option<i64> = watcher.get(format!("{tag}{i}")).unwrap();
+        assert_eq!(v, Some(i));
+    }
+    assert_eq!(watcher.get::<i64, _>(format!("{tag}new")).unwrap(), Some(99));
+    assert_eq!(owner(&mut watcher, slot), (to_h.clone(), to_p));
+    // And back again, so the cluster is as it was.
+    let mut back: Vec<String> =
+        vec![from_h.clone(), from_p.to_string(), String::new(), "0".into(), "5000".into(), "KEYS".into()];
+    back.extend((0..20).map(|i| format!("{tag}{i}")));
+    back.push(format!("{tag}new"));
+    admin(&mut c, &from_h, from_p, &["CLUSTER", "SETSLOT", &slot.to_string(), "IMPORTING", &to_id]);
+    admin(&mut c, &to_h, to_p, &["CLUSTER", "SETSLOT", &slot.to_string(), "MIGRATING", &from_id]);
+    c.conn_to(&to_h, to_p).unwrap().cmd::<(), _>(&("MIGRATE", &back[..])).unwrap();
+    for (h, p) in c.masters() {
+        admin(&mut c, &h, p, &["CLUSTER", "SETSLOT", &slot.to_string(), "NODE", &from_id]);
+    }
+    assert_eq!(watcher.get::<i64, _>(format!("{tag}3")).unwrap(), Some(3));
+    let keys: Vec<String> = (0..20).map(|i| format!("{tag}{i}")).chain([format!("{tag}new")]).collect();
+    assert_eq!(watcher.cmd::<i64, _>(&("DEL", &keys[..])).unwrap(), 21);
+}
+
+#[test]
+fn follows_a_failover() {
+    let _serial = serial();
+    let Some(mut c) = cluster() else { return };
+    let pid = std::process::id();
+    let key = format!("fo:{pid}");
+    c.set(&key, 1).unwrap();
+    let (mh, mp) = owner(&mut c, Cluster::slot(&key));
+    // The master's replica takes over; the old master becomes its replica.
+    let replicas: Reply = c.conn_to(&mh, mp).unwrap().cmd(&("ROLE",)).unwrap();
+    let rep = replicas.get(2).unwrap().get(0).unwrap();
+    let (rh, rp) = (
+        rep.get(0).unwrap().as_str().unwrap().to_string(),
+        rep.get(1).unwrap().as_str().unwrap().parse::<u16>().unwrap(),
+    );
+    let mut admin = dbio_redis::Conn::connect(&format!("redis://{rh}:{rp}")).unwrap();
+    admin.cmd::<(), _>(&("CLUSTER", "FAILOVER")).unwrap();
+    let t = Instant::now();
+    loop {
+        let r: Reply = admin.cmd(&("ROLE",)).unwrap();
+        if r.get(0).unwrap().as_str() == Some("master") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "no failover");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The client's map still names the old master: MOVED, then the new one.
+    for i in 0..50 {
+        let v: i64 = c.cmd(&("INCR", key.as_str())).unwrap();
+        assert_eq!(v, i + 2);
+    }
+    assert_eq!(owner(&mut c, Cluster::slot(&key)), (rh.clone(), rp));
+    // Back as it was.
+    // The masters vote once for a shard in twice the node timeout: the
+    // way back is tried until an election wins.
+    let mut old = dbio_redis::Conn::connect(&format!("redis://{mh}:{mp}")).unwrap();
+    let t = Instant::now();
+    'back: loop {
+        assert!(t.elapsed() < Duration::from_secs(60), "no failover back");
+        if old.cmd::<(), _>(&("CLUSTER", "FAILOVER")).is_err() {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(6) {
+            if old.cmd::<Reply, _>(&("ROLE",)).unwrap().get(0).unwrap().as_str() == Some("master") {
+                break 'back;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    assert_eq!(c.cmd::<i64, _>(&("INCR", key.as_str())).unwrap(), 52);
+    c.cmd::<i64, _>(&("DEL", key.as_str())).unwrap();
+}
+
+#[test]
+fn seeds_that_do_not_answer_are_passed_over() {
+    let _serial = serial();
+    let Some(u) = url() else { return };
+    let first = u.trim_start_matches("redis://").split(',').next().unwrap().to_string();
+    let mut cfg: Config = format!("redis://127.0.0.1:1,{first}").parse().unwrap();
+    cfg.connect_timeout(Some(Duration::from_millis(500)));
+    let mut c = Cluster::connect_config(&cfg).unwrap();
+    assert_eq!(c.masters().len(), 3);
+    c.set("dbio:seed", 1).unwrap();
+    assert_eq!(c.cmd::<i64, _>(&("DEL", "dbio:seed")).unwrap(), 1);
+    // A plain server is not a cluster.
+    if let Ok(plain) = std::env::var("REDIS_URL") {
+        match Cluster::connect(&plain) {
+            Err(Error::Server(e)) => assert!(e.message.contains("cluster"), "{e}"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("a plain server taken for a cluster"),
+        }
+    }
+}

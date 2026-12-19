@@ -160,6 +160,35 @@ fn steady_state_allocates_nothing() {
         });
     }
 
+    // Client-side caching: a hit is no round trip and no allocation.
+    let mut c = Conn::connect(&url).unwrap();
+    let k = d.keys[5].as_str();
+    c.set(k, &d.small[..]).unwrap();
+    c.enable_cache(100).unwrap();
+    count!("cached hit", |_i| {
+        let v: Option<&[u8]> = c.cached(&("GET", k)).unwrap();
+        assert_eq!(v.map(<[u8]>::len), Some(64));
+    });
+    assert!(c.cache_stats().unwrap().hits >= 109);
+    c.del(&(k,)).unwrap();
+
+    // A cluster's command, routed by its key's slot.
+    if let Some(cu) = std::env::var("REDIS_CLUSTER_URL").ok().filter(|u| !u.is_empty()) {
+        let mut cl = dbio_redis::Cluster::connect(&cu).unwrap();
+        let keys: Vec<String> = (0..16).map(|i| format!("dbio:alloc:cl:{i}")).collect();
+        for key in &keys {
+            cl.set(key.as_str(), &d.small[..]).unwrap();
+        }
+        count!("cluster get", |i| {
+            let v: Option<&[u8]> = cl.get(keys[i as usize % 16].as_str()).unwrap();
+            assert_eq!(v.map(<[u8]>::len), Some(64));
+        });
+        count!("cluster set", |i| cl.set(keys[i as usize % 16].as_str(), &d.small[..]).unwrap());
+        for key in &keys {
+            cl.cmd::<i64, _>(&("DEL", key.as_str())).unwrap();
+        }
+    }
+
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url, &d);
 }
@@ -221,6 +250,12 @@ fn kinetio_steady_state(url: &str, d: &Data) {
         let mut s = c.subscriber().await.unwrap();
         s.subscribe(&(chan,)).await.unwrap();
         assert_eq!(s.recv().await.unwrap().kind, MessageKind::Subscribe);
+        let shared = dbio_redis::kinetio::SharedConn::connect(url).await.unwrap();
+        let n = d.keys[6].as_str();
+        count!("kinetio shared connection", |_i| {
+            let _: i64 = shared.cmd(&("INCR", n)).await.unwrap();
+        });
+        let _: i64 = shared.cmd(&("DEL", n)).await.unwrap();
         count!("kinetio pub/sub message", |_i| {
             assert_eq!(publisher.publish(chan, &d.small[..]).await.unwrap(), 1);
             let m = s.recv().await.unwrap();

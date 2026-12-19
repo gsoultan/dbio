@@ -6,7 +6,11 @@ Redis and Valkey, part of [dbio](../../README.md): written from the wire protoco
 
 | | |
 | :--- | :--- |
-| **Connect** | `redis://`, `rediss://` (TLS with the `tls` feature: verified, `tls=verify_ca` or `tls=insecure`, a CA file, client certificates) and `unix://` URLs; ACL user and password, database, client name, connect and I/O timeouts. RESP3 through `HELLO 3`, with the login and `SELECT` in one write; RESP2 on request or with a server older than Redis 6 |
+| **Connect** | `redis://`, `rediss://` (TLS with the `tls` feature: verified, `tls=verify_ca` or `tls=insecure`, a CA file, client certificates) and `unix://` URLs; ACL user and password, database, client name, connect and I/O timeouts. RESP3 through `HELLO 3`, with the login and `SELECT` in one write; RESP2 on request or with a server older than Redis 6. Several hosts (`redis://h1,h2`) tried in turn |
+| **Cluster** | `Cluster::connect("redis://node1:7000,node2:7000")`: the slot map from `CLUSTER SLOTS`, each command sent to the master of its key's slot (CRC16, hash tags; the key found for `EVAL`/`FCALL`, `XREAD`, `ZUNION` and the like), `MOVED` and `ASK` followed, `TRYAGAIN` and `CLUSTERDOWN` waited out, the map asked for again after a redirection. A connection per node, opened on first use. `conn_for_key` for a pipeline, a transaction or a shard channel on one slot; `conn_to` and `masters` to reach each master. A command is sent again only when it never reached a server or was redirected |
+| **Sentinel** | `redis+sentinel://s1:26379,s2:26379/mymaster`: the sentinels asked where the master is (or a replica, `sentinel_role=replica`), the server's `ROLE` checked, a few rounds through a failover; `sentinel_user` and `sentinel_password` for the sentinels |
+| **Client-side caching** | `enable_cache(n)`: `CLIENT TRACKING ON`, and `cached(...)` answers read-only commands on a key (`GET`, `HGETALL`, `HGET`, `LRANGE`, ...) from up to `n` replies kept on the client. The server's invalidations come on the same connection and are read, without waiting, before each hit: a hit costs no round trip and no allocation. `cache_stats()` |
+| **Auto-pipelining** | `kinetio::SharedConn`: one connection the tasks of a core share; the commands queued while a round trip is out go in one write, the replies read back in order. 10,000 tasks each running one `INCR` finish in 22 ms against 890 ms one after another on one connection |
 | **Commands** | `cmd` runs any command: arguments as tuples, slices or `Vec`s of strings, bytes and numbers, with no dynamic dispatch (`("MGET", &keys[..])` expands the keys in place); the reply converted to what you ask for, `&str`, `&[u8]` and `Reply` borrowed from the read buffer, `String`, `Vec<T>`, `HashMap`, tuples, numbers and `Option` owned. `get`, `set`, `set_ex`, `del`, `exists`, `incr`, `expire`, `publish`, `ping` for the common ones. A value of 64 KiB or more is sent from where it lies, not copied |
 | **Replies** | every RESP3 type (maps, sets, doubles, booleans, big numbers, verbatim strings, attributes, pushes) and RESP2's, read in place: `Reply` walks arrays and maps, `pairs()` reads RESP3 maps and RESP2's flat arrays alike |
 | **Pipelines** | `pipeline()`: any number of commands in one write and one round trip, replies read in order, an error reply failing only its own command. `transaction()`: the same between `MULTI` and `EXEC`, all or none (`TxAborted` on a refused command or a changed `WATCH`ed key) |
@@ -86,7 +90,9 @@ smaller.
 
 ## Still to come
 
-Client-side caching (`CLIENT TRACKING` and its invalidation pushes), Cluster
-(slot routing, `MOVED` and `ASK`), Sentinel, auto-pipelining of commands
-from many tasks on one connection, Redis Stack's search and vector commands as typed calls, and
-`CLIENT KILL`-style cancellation of a blocking command.
+- Reads from a cluster's replicas (`READONLY`), and a pipeline over a
+  cluster's keys split by node; today `conn_for_key` pipelines one slot.
+- Redis Stack's search and vector commands as typed calls; `cmd` runs them
+  with their replies read as `Reply`.
+- Auto-pipelining for the blocking API's threads: a thread there gets its
+  own connection from the `Pool`.
