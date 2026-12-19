@@ -1,6 +1,7 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
 use crate::batch::RawBatch;
+use crate::bulk::BulkOptions;
 use crate::cdc::{CdcOptions, CdcState, Event, Lsn};
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
@@ -106,6 +107,23 @@ impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if !self.done && blocking!(self.conn.core.rollback(self.depth)).is_err() {
             // Whatever state the session is in is unknown now: never reuse it.
+            self.conn.core.broken = true;
+        }
+    }
+}
+
+/// A bulk load under way, from [`Conn::bulk_insert`].
+pub struct BulkInsert<'c> {
+    conn: &'c mut Conn,
+}
+
+impl BulkInsert<'_> {
+    bulk_api!(; blocking);
+}
+
+impl Drop for BulkInsert<'_> {
+    fn drop(&mut self) {
+        if self.conn.core.bulk.open && blocking!(self.conn.core.bulk_abort()).is_err() {
             self.conn.core.broken = true;
         }
     }

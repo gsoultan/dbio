@@ -331,3 +331,26 @@ fn cdc_stream() {
         let _ = c.execute(&format!("DROP TABLE {t}"), &()).await;
     });
 }
+
+#[test]
+fn bulk_insert() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let name = table(&mut c, "id INT NOT NULL, name NVARCHAR(50)").await;
+        let mut b = c.bulk_insert(&name, &["id", "name"]).await.unwrap();
+        for i in 0..10_000i32 {
+            b.send(&(i, "row")).await.unwrap();
+        }
+        assert_eq!(b.finish().await.unwrap(), 10_000);
+        // Dropped part-way: abandoned before the next request, nothing kept.
+        {
+            let mut b = c.bulk_insert(&name, &["id", "name"]).await.unwrap();
+            for i in 0..10_000i32 {
+                b.send(&(i, "dropped")).await.unwrap();
+            }
+        }
+        let n: i32 = c.query_scalar(&format!("SELECT COUNT(*) FROM {name}"), &()).await.unwrap();
+        assert_eq!(n, 10_000);
+        c.execute(&format!("DROP TABLE {name}"), &()).await.unwrap();
+    });
+}

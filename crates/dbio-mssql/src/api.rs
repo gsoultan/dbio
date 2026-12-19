@@ -167,6 +167,23 @@ macro_rules! conn_api {
             Ok(Transaction { conn: self, depth, done: false })
         }
 
+        /// Starts a bulk load (`INSERT BULK`) into `table` of the columns
+        /// named: add rows with [`BulkInsert::send`], end with
+        /// [`BulkInsert::finish`]. `table` goes into the SQL as it is, so
+        /// quote it as SQL needs. Dropped unfinished, the load is abandoned
+        /// and no row of it kept.
+        pub $($kw)? fn bulk_insert(&mut self, table: &str, columns: &[&str]) -> Result<BulkInsert<'_>> {
+            $aw!(self.core.bulk_begin(table, columns, BulkOptions::default()))?;
+            Ok(BulkInsert { conn: self })
+        }
+
+        /// [`bulk_insert`](Self::bulk_insert) with options: a table lock,
+        /// constraints checked, triggers fired, NULLs kept.
+        pub $($kw)? fn bulk_insert_with(&mut self, table: &str, columns: &[&str], opts: BulkOptions) -> Result<BulkInsert<'_>> {
+            $aw!(self.core.bulk_begin(table, columns, opts))?;
+            Ok(BulkInsert { conn: self })
+        }
+
         /// Starts a batch: statements sent together in one request, each of
         /// which runs on its own.
         pub fn batch(&mut self) -> Batch<'_> {
@@ -300,6 +317,22 @@ macro_rules! batch_results_api {
         /// Reads every result left, returning the first error.
         pub $($kw)? fn finish(mut self) -> Result<()> {
             $aw!(self.raw.finish())
+        }
+    };
+}
+
+macro_rules! bulk_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Adds a row: its values in the order the columns were named. Rows
+        /// go out in whole packets as they fill.
+        #[inline]
+        pub $($kw)? fn send<P: Params + ?Sized>(&mut self, row: &P) -> Result<()> {
+            $aw!(self.conn.core.bulk_row(row))
+        }
+
+        /// Sends the rest and ends the load, returning the rows copied.
+        pub $($kw)? fn finish(self) -> Result<u64> {
+            $aw!(self.conn.core.bulk_finish())
         }
     };
 }

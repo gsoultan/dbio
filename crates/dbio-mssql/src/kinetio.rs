@@ -35,6 +35,7 @@
 //! is unknown.
 
 use crate::batch::RawBatch;
+use crate::bulk::BulkOptions;
 use crate::cdc::{CdcOptions, CdcState, Event, Lsn};
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
@@ -111,6 +112,24 @@ impl Drop for Transaction<'_> {
         if !self.done {
             self.conn.core.rollback_later(self.depth);
         }
+    }
+}
+
+/// A bulk load under way, from [`Conn::bulk_insert`]. Dropped unfinished,
+/// the load is abandoned before the connection's next request: `Drop`
+/// cannot wait to tell the server now.
+pub struct BulkInsert<'c> {
+    conn: &'c mut Conn,
+}
+
+impl BulkInsert<'_> {
+    bulk_api!(async; awaiting);
+}
+
+impl Drop for BulkInsert<'_> {
+    fn drop(&mut self) {
+        let bulk = &mut self.conn.core.bulk;
+        bulk.dropped = bulk.open;
     }
 }
 

@@ -2,8 +2,8 @@
 //! e.g. `sqlserver://sa:secret@127.0.0.1:1433?database=dbio_test&TrustServerCertificate=true`.
 
 use dbio_mssql::{
-    Config, Conn, Date, DateTime, DateTimeOffset, Decimal, Encrypt, Error, Guid, IsolationLevel, PoolConfig, Time,
-    ToSql, TxOptions,
+    BulkOptions, Config, Conn, Date, DateTime, DateTimeOffset, Decimal, Encrypt, Error, Guid, IsolationLevel,
+    PoolConfig, Time, ToSql, TxOptions,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -583,4 +583,155 @@ fn io_timeout_cancels_the_statement() {
     assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
     assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 1);
     c.execute(&format!("DROP TABLE {name}"), &()).unwrap();
+}
+
+/// Bulk copy: rows of every common type, strings longer than a packet,
+/// NULLs, decimals at fewer places, the server converting to the table's
+/// types; a load dropped part-way keeps nothing; a mismatch is refused.
+#[test]
+fn bulk_insert() {
+    let mut c = conn!();
+    let name = table(
+        &mut c,
+        "id INT NOT NULL, big BIGINT, name NVARCHAR(MAX), code VARCHAR(20), price DECIMAL(12,3), \
+         at DATETIME2(3), d DATE, ok BIT, f FLOAT, raw VARBINARY(MAX), g UNIQUEIDENTIFIER, small SMALLINT",
+    );
+    let cols = ["id", "big", "name", "code", "price", "at", "d", "ok", "f", "raw", "g", "small"];
+    let long = "é".repeat(10_000);
+    let at = DateTime {
+        date: Date { year: 2024, month: 2, day: 29 },
+        time: Time { hour: 13, minute: 14, second: 15, nanos: 123_000_000 },
+    };
+    let mut b = c.bulk_insert(&name, &cols).unwrap();
+    for i in 0..5000i32 {
+        let price: Decimal = if i % 2 == 0 { "12.5".parse().unwrap() } else { "7.125".parse().unwrap() };
+        let text: &str = if i == 7 { &long } else { "short" };
+        let raw: Option<Vec<u8>> = if i % 3 == 0 { None } else { Some(vec![i as u8; (i % 50) as usize]) };
+        b.send(&(
+            i,
+            if i % 5 == 0 { None } else { Some(i64::from(i) * 1_000_000_007) },
+            text,
+            format!("c{i}"),
+            price,
+            at,
+            at.date,
+            i % 2 == 0,
+            f64::from(i) / 4.0,
+            raw,
+            Guid([i as u8; 16]),
+            42i64,
+        ))
+        .unwrap();
+    }
+    assert_eq!(b.finish().unwrap(), 5000);
+    let n: i32 = c.query_scalar(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap();
+    assert_eq!(n, 5000);
+    let (big, text, code, price, ok, f, small): (Option<i64>, String, String, Decimal, bool, f64, i16) =
+        c.query_one(&format!("SELECT big, name, code, price, ok, f, small FROM {name} WHERE id = 7"), &()).unwrap();
+    assert_eq!(big, Some(7_000_000_049));
+    assert_eq!(text, long);
+    assert_eq!(code, "c7");
+    assert_eq!(price.to_string(), "7.125");
+    assert!(!ok);
+    assert_eq!(f, 1.75);
+    assert_eq!(small, 42);
+    let (big, raw, got_at): (Option<i64>, Option<Vec<u8>>, DateTime) =
+        c.query_one(&format!("SELECT big, raw, at FROM {name} WHERE id = 0"), &()).unwrap();
+    assert_eq!((big, raw), (None, None));
+    assert_eq!(got_at, at);
+    let raw: Vec<u8> = c.query_scalar(&format!("SELECT raw FROM {name} WHERE id = 49"), &()).unwrap();
+    assert_eq!(raw, vec![49u8; 49]);
+
+    // Dropped part-way, past several packets: nothing kept, and the
+    // connection goes on.
+    {
+        let mut b = c.bulk_insert(&name, &["id", "name"]).unwrap();
+        for i in 0..20_000i32 {
+            b.send(&(100_000 + i, "dropped")).unwrap();
+        }
+    }
+    let n: i32 = c.query_scalar(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap();
+    assert_eq!(n, 5000);
+
+    // Another type in a later row is refused, the row left out; the load
+    // goes on.
+    let mut b =
+        c.bulk_insert_with(&name, &["id", "name"], BulkOptions { table_lock: true, ..Default::default() }).unwrap();
+    b.send(&(1, "a")).unwrap();
+    assert!(matches!(b.send(&("x", "b")), Err(Error::Conversion(_))));
+    assert!(b.send(&(1,)).is_err());
+    b.send(&(2, "b")).unwrap();
+    assert_eq!(b.finish().unwrap(), 2);
+    // No rows: nothing sent at all.
+    assert_eq!(c.bulk_insert(&name, &["id"]).unwrap().finish().unwrap(), 0);
+    // A NULL in a NOT NULL column, a string too long, a number out of range.
+    let mut b = c.bulk_insert(&name, &["id", "code", "small"]).unwrap();
+    assert!(matches!(b.send(&(None::<i32>, "x", 1)), Err(Error::Conversion(_))));
+    assert!(matches!(b.send(&(1, "x".repeat(21), 1)), Err(Error::Conversion(_))));
+    assert!(matches!(b.send(&(1, "x", 40_000)), Err(Error::Conversion(_))));
+    assert_eq!(b.finish().unwrap(), 0);
+    // The server's own refusal: a column the table has not.
+    let mut b = c.bulk_insert(&name, &["nope"]).unwrap();
+    assert!(matches!(b.send(&(1,)), Err(Error::Db(_))));
+    assert!(b.finish().is_err());
+    // Dropped after the first row, with the rows not yet sent.
+    {
+        let mut b = c.bulk_insert(&name, &["id"]).unwrap();
+        b.send(&(77,)).unwrap();
+    }
+    // In a transaction rolled back, the rows go with it.
+    {
+        let mut tx = c.transaction().unwrap();
+        let mut b = tx.bulk_insert(&name, &["id"]).unwrap();
+        b.send(&(9_999_999,)).unwrap();
+        assert_eq!(b.finish().unwrap(), 1);
+        tx.rollback().unwrap();
+    }
+    let n: i32 = c.query_scalar(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap();
+    assert_eq!(n, 5002);
+    // Text into code pages, decimals rounded, dates at other precisions.
+    let other = table(
+        &mut c,
+        "a VARCHAR(10) COLLATE Latin1_General_CI_AS, b CHAR(4) COLLATE Cyrillic_General_CI_AS,          c VARCHAR(MAX) COLLATE Latin1_General_100_CI_AS_SC_UTF8, n NCHAR(3), m MONEY, sm SMALLMONEY,          dt DATETIME, sdt SMALLDATETIME, t TIME(0), dto DATETIMEOFFSET(2), r REAL, tiny TINYINT, bin BINARY(3)",
+    );
+    let cols = ["a", "b", "c", "n", "m", "sm", "dt", "sdt", "t", "dto", "r", "tiny", "bin"];
+    let at = DateTime {
+        date: Date { year: 2023, month: 12, day: 31 },
+        time: Time { hour: 23, minute: 59, second: 59, nanos: 999_999_900 },
+    };
+    let dto = DateTimeOffset { local: at, offset_minutes: 120 };
+    let mut b = c.bulk_insert(&other, &cols).unwrap();
+    b.send(&(
+        "€uro",
+        "Жук",
+        "日本€",
+        "é",
+        "12.34567".parse::<Decimal>().unwrap(),
+        3i32,
+        at,
+        at,
+        at.time,
+        dto,
+        1.5f64,
+        200i32,
+        vec![1u8],
+    ))
+    .unwrap();
+    b.send(&("", "", "", "", 0i64, 0i64, at.date, at.date, at.time, dto, 0i32, 0i32, Vec::<u8>::new())).unwrap();
+    assert_eq!(b.finish().unwrap(), 2);
+    let w = format!("FROM {other} WHERE a <> ''");
+    let text: (String, String, String, String, Decimal, Decimal, f32, u8, Vec<u8>) =
+        c.query_one(&format!("SELECT a, b, c, n, m, sm, r, tiny, bin {w}"), &()).unwrap();
+    assert_eq!((text.0.as_str(), text.1.as_str(), text.2.as_str(), text.3.as_str()), ("€uro", "Жук ", "日本€", "é  "));
+    assert_eq!((text.4.to_string(), text.5.to_string()), ("12.3457".to_string(), "3.0000".to_string()));
+    assert_eq!((text.6, text.7, text.8), (1.5, 200, vec![1, 0, 0]));
+    let times: (DateTime, DateTime, Time, DateTimeOffset) =
+        c.query_one(&format!("SELECT dt, sdt, t, dto {w}"), &()).unwrap();
+    let next = Date { year: 2024, month: 1, day: 1 };
+    let midnight = Time { hour: 0, minute: 0, second: 0, nanos: 0 };
+    assert_eq!(times.0, DateTime { date: next, time: midnight });
+    assert_eq!(times.1, DateTime { date: next, time: midnight });
+    assert_eq!(times.2, midnight);
+    assert_eq!(times.3.local, DateTime { date: next, time: midnight });
+    c.execute(&format!("DROP TABLE {name}; DROP TABLE {other}"), &()).unwrap();
 }

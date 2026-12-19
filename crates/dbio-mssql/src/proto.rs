@@ -5,11 +5,14 @@ pub(crate) const PKT_SQL_BATCH: u8 = 0x01;
 pub(crate) const PKT_RPC: u8 = 0x03;
 pub(crate) const PKT_REPLY: u8 = 0x04;
 pub(crate) const PKT_ATTENTION: u8 = 0x06;
+pub(crate) const PKT_BULK_LOAD: u8 = 0x07;
 pub(crate) const PKT_LOGIN7: u8 = 0x10;
 pub(crate) const PKT_PRELOGIN: u8 = 0x12;
 
 /// The last packet of a message.
 pub(crate) const STATUS_EOM: u8 = 0x01;
+/// With EOM: the server drops the whole message unread.
+pub(crate) const STATUS_IGNORE: u8 = 0x02;
 /// On a request's first packet: reset the session before running it.
 pub(crate) const STATUS_RESET: u8 = 0x08;
 

@@ -130,6 +130,8 @@ pub(crate) struct Core<S> {
     pub(crate) owed_rollback: Option<u32>,
 
     pub(crate) batch: crate::batch::BatchState,
+    /// A bulk load's state and its reused buffers.
+    pub(crate) bulk: crate::bulk::Bulk,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -271,6 +273,7 @@ impl<S: Connect> Core<S> {
             owed_replies: 0,
             owed_rollback: None,
             batch: Default::default(),
+            bulk: Default::default(),
         };
         if let Err(e) = conn.login(config).await {
             conn.broken = true;
@@ -469,6 +472,10 @@ impl<S: Connect> Core<S> {
         if self.io.cancelled {
             self.after_cancel().await?;
         }
+        if self.bulk.dropped {
+            // A bulk load dropped unfinished.
+            self.bulk_abort().await?;
+        }
         if self.owed_rest || self.owed_replies > 0 || self.owed_rollback.is_some() {
             self.settle().await?;
         }
@@ -564,6 +571,7 @@ impl<S: Connect> Core<S> {
             && !self.owed_rest
             && self.owed_replies == 0
             && self.owed_rollback.is_none()
+            && !self.bulk.open
     }
 
     pub(crate) fn in_transaction(&self) -> bool {
@@ -1103,7 +1111,7 @@ impl<S: Connect> Core<S> {
     }
 
     /// Runs a SQL batch to its end, with nothing checked first.
-    async fn batch_sql(&mut self, sql: &str) -> Result<u64> {
+    pub(crate) async fn batch_sql(&mut self, sql: &str) -> Result<u64> {
         self.write_batch(sql);
         self.send_req(PKT_SQL_BATCH).await?;
         self.drain().await?;

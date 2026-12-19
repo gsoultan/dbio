@@ -180,6 +180,39 @@ pub(crate) fn char_to_utf8(b: &[u8], coll: Collation, out: &mut Vec<u8>) -> std:
     }
 }
 
+/// Converts UTF-16 (little-endian, as a parameter carries it) to `varchar`
+/// bytes in the collation's code page, into `out`; a character the code
+/// page has not is `?`, as SQL Server converts it. `Err` is a code page the
+/// driver does not write.
+pub(crate) fn utf16_to_char(src: &[u8], coll: Collation, out: &mut Vec<u8>) -> std::result::Result<(), ()> {
+    let cp = coll.code_page();
+    let table = match cp {
+        65001 | 1252 => None,
+        cp => Some(crate::codepage::high_table(cp).ok_or(())?),
+    };
+    let units = src.chunks_exact(2).filter_map(|u| u.first_chunk::<2>().map(|&b| u16::from_le_bytes(b)));
+    let mut tmp = [0u8; 4];
+    for ch in char::decode_utf16(units) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if ch.is_ascii() {
+            out.push(ch as u8);
+            continue;
+        }
+        if cp == 65001 {
+            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            continue;
+        }
+        let c = u32::from(ch);
+        let high = match table {
+            None if (0xa0..=0xff).contains(&c) => Some(c as u8),
+            None => CP1252_HIGH.iter().position(|&h| u32::from(h) == c).map(|i| 0x80 + i as u8),
+            Some(t) => t.iter().position(|&h| u32::from(h) == c).map(|i| 0x80 + i as u8),
+        };
+        out.push(high.unwrap_or(b'?'));
+    }
+    Ok(())
+}
+
 /// A column's or a value's type, as TYPE_INFO describes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypeInfo {

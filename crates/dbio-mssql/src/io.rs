@@ -163,6 +163,9 @@ pub(crate) struct Io<S> {
     /// What the replies dropped by a cancel said of the transaction: the
     /// descriptor of one begun, or zeros for one ended.
     pub(crate) cancel_tx: Option<[u8; 8]>,
+    /// The id of the next packet of a message sent in parts; 0 when none
+    /// is under way.
+    part_id: u8,
 }
 
 impl<S: Transport> Io<S> {
@@ -186,6 +189,7 @@ impl<S: Transport> Io<S> {
             cancel_on_timeout: false,
             cancelled: false,
             cancel_tx: None,
+            part_id: 0,
         }
     }
 
@@ -236,6 +240,60 @@ impl<S: Transport> Io<S> {
         }
         r.map_err(Error::Io)?;
         self.awaiting = true;
+        Ok(())
+    }
+
+    /// Sends a message that is too long to hold whole in parts: the whole
+    /// packets `wbuf` holds go out and the rest stays, behind the header
+    /// room, for more to be added. `last` sends it all, the final packet
+    /// marked as the end of the message, and `ignore` with it has the
+    /// server drop the message.
+    pub(crate) async fn send_part(&mut self, typ: u8, last: bool, ignore: bool) -> Result<()> {
+        let max = self.packet_size.saturating_sub(HEADER).max(1);
+        let body_len = self.wbuf.len().saturating_sub(HEADER);
+        let whole = if last { body_len } else { body_len / max * max };
+        if whole == 0 && !last {
+            return Ok(());
+        }
+        if self.part_id == 0 {
+            self.part_id = 1;
+            self.awaiting = false;
+        }
+        self.out.clear();
+        let body = self.wbuf.get(HEADER..HEADER + whole).unwrap_or_default();
+        let n = body.chunks(max).len().max(usize::from(last));
+        let mut chunks = body.chunks(max);
+        for i in 0..n {
+            let chunk = chunks.next().unwrap_or_default();
+            let mut status = if last && i + 1 == n { STATUS_EOM } else { 0 };
+            if status != 0 && ignore {
+                status |= STATUS_IGNORE;
+            }
+            if self.part_id == 1 && std::mem::take(&mut self.reset) {
+                status |= STATUS_RESET;
+            }
+            self.out.extend_from_slice(&header(typ, status, chunk.len() + HEADER, self.part_id));
+            self.out.extend_from_slice(chunk);
+            self.part_id = self.part_id.wrapping_add(1).max(1);
+        }
+        self.interrupted = true;
+        let r = transport::write_all(&mut self.stream, &self.out).await;
+        self.interrupted = false;
+        self.out.clear();
+        if self.out.capacity() > BUF_KEEP {
+            self.out.shrink_to(0);
+        }
+        // What did not fill a packet moves up behind the header room.
+        self.wbuf.copy_within(HEADER + whole.., HEADER);
+        self.wbuf.truncate(self.wbuf.len() - whole);
+        r.map_err(Error::Io)?;
+        if last {
+            self.part_id = 0;
+            self.awaiting = true;
+            if self.wbuf.capacity() > BUF_KEEP {
+                self.wbuf.shrink_to(8 * 1024);
+            }
+        }
         Ok(())
     }
 

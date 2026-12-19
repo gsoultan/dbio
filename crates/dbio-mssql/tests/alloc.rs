@@ -180,6 +180,24 @@ fn steady_state_allocates_nothing() {
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
 
+    // A whole bulk load: the columns read, INSERT BULK, rows over several
+    // packets, the end.
+    let bulk = format!("{table}_bulk");
+    c.execute(
+        &format!("DROP TABLE IF EXISTS {bulk}; CREATE TABLE {bulk} (id int, name nvarchar(64), amount decimal(12,2))"),
+        &(),
+    )
+    .unwrap();
+    let n = allocs(|i| {
+        let mut b = c.bulk_insert(&bulk, &["id", "name", "amount"]).unwrap();
+        for k in 0..1000 {
+            b.send(&(i * 1000 + k, "customer", f64::from(k) * 1.5)).unwrap();
+        }
+        assert_eq!(b.finish().unwrap(), 1000);
+    });
+    assert_eq!(n, 0, "bulk load");
+    c.execute(&format!("DROP TABLE {bulk}"), &()).unwrap();
+
     c.execute(&format!("DROP TABLE {table}"), &()).unwrap();
 
     #[cfg(feature = "kinetio")]
@@ -227,6 +245,18 @@ fn kinetio_steady_state(cfg: &dbio_mssql::Config) {
             tx.execute("SELECT @p1", &(i,)).await.unwrap();
             tx.commit().await.unwrap();
         });
+        let bulk = format!("dbio_alloc_kbulk_{}", std::process::id());
+        c.execute(&format!("DROP TABLE IF EXISTS {bulk}; CREATE TABLE {bulk} (id int, name nvarchar(64))"), &())
+            .await
+            .unwrap();
+        count!("kinetio bulk load", |i| {
+            let mut b = c.bulk_insert(&bulk, &["id", "name"]).await.unwrap();
+            for k in 0..1000 {
+                b.send(&(i * 1000 + k, "customer")).await.unwrap();
+            }
+            assert_eq!(b.finish().await.unwrap(), 1000);
+        });
+        c.execute(&format!("DROP TABLE {bulk}"), &()).await.unwrap();
         count!("kinetio batch", |_i| {
             let mut b = c.batch();
             for i in 0..10i32 {

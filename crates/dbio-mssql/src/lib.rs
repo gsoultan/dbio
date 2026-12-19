@@ -82,6 +82,7 @@ mod api;
 mod batch;
 mod blocking;
 mod browser;
+mod bulk;
 mod cache;
 pub mod cdc;
 mod codepage;
@@ -99,7 +100,8 @@ mod tls;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, CdcStream, Conn, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, BulkInsert, CdcStream, Conn, Rows, Transaction};
+pub use bulk::BulkOptions;
 pub use config::{Config, DEFAULT_STATEMENT_CACHE, Encrypt};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, number};
