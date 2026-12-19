@@ -2,8 +2,11 @@
 //! BENCHMARKS.md: 1000 `:Bench` nodes of `{id, name, amount, tags}` with an
 //! index on `id`, read by key and all at once, updated one by one and two
 //! in a transaction, on the blocking API and on kinetio's.
+//!
+//!     NEO4J_URL=... cargo run --release -p dbio-neo4j --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_neo4j::{Conn, List, Row};
 
 const ONE: &str = "MATCH (n:Bench {id: $id}) RETURN n.id, n.name, n.amount, n.tags";
@@ -71,7 +74,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_neo4j::kinetio::Conn::connect(url).await.unwrap();
         if want("Neo4jQueryOne") {
             bench_async!("Neo4jQueryOne/dbio-kinetio", |i| {
@@ -105,4 +108,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("NEO4J_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set NEO4J_URL to the server to measure"),
+    }
 }
