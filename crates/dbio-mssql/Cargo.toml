@@ -1,0 +1,29 @@
+[package]
+name = "dbio-mssql"
+description = "A SQL Server and Azure SQL driver written from the protocol up (TDS 7.4): zero allocations per statement once warm, prepared statements cached by handle, pipelined transactions and batches, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["mssql", "sqlserver", "tds", "database", "driver"]
+categories = ["database"]
+
+[features]
+default = ["tls", "kinetio"]
+# TLS through rustls. SQL Server encrypts at least the login unless told not
+# to (encrypt=disable), so this is on by default.
+tls = ["dbio-core/tls", "dep:rustls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows), on by
+# default. `default-features = false` builds the blocking API alone.
+kinetio = ["dbio-core/kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+# Only TLS beyond dbio itself: the handshake runs inside TDS's PRELOGIN
+# packets, so the driver drives rustls's state machine itself.
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+
+[dev-dependencies]
+# The kinetio runtime, for the async tests.
+kinetio = { workspace = true, default-features = true }

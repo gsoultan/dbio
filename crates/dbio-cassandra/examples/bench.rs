@@ -2,8 +2,11 @@
 //! of `(p int, c int, name text, amount double, tags list<text>)`, rows read
 //! by key and by partition, single inserts and unlogged batches, on the
 //! blocking API and on kinetio's.
+//!
+//!     CASSANDRA_URL=... cargo run --release -p dbio-cassandra --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_cassandra::{BatchKind, Conn, List, Row};
 
 const ONE: &str = "SELECT c, name, amount, tags FROM bench WHERE p = ? AND c = ?";
@@ -74,7 +77,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_cassandra::kinetio::Conn::connect(url).await.unwrap();
         if want("CassQueryRow") {
             bench_async!("CassQueryRow/dbio-kinetio", |i| {
@@ -109,4 +112,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("CASSANDRA_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set CASSANDRA_URL to the server to measure"),
+    }
 }
