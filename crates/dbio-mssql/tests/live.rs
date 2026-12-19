@@ -7,6 +7,16 @@ use dbio_mssql::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Ten thousand rows from constants. Reading the system catalog
+/// (`sys.all_objects`) for rows instead deadlocks with the tests that create
+/// and drop tables at the same time, and the reader is the victim.
+macro_rules! tally {
+    () => {
+        "(VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) a(x) CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) b(x) \
+         CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) c(x) CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) d(x)"
+    };
+}
+
 fn url() -> Option<String> {
     std::env::var("MSSQL_URL").ok().filter(|u| !u.is_empty())
 }
@@ -193,11 +203,18 @@ fn system_time_and_duration() {
 fn many_rows_and_results() {
     let mut c = conn!();
     let n = c
-        .for_each("SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n, REPLICATE(N'é', 100) FROM sys.all_objects a CROSS JOIN sys.all_objects b", &(), |row| {
-            let s: &str = row.get(1)?;
-            assert_eq!(s.chars().count(), 100);
-            Ok(())
-        })
+        .for_each(
+            concat!(
+                "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n, REPLICATE(N'é', 100) FROM ",
+                tally!()
+            ),
+            &(),
+            |row| {
+                let s: &str = row.get(1)?;
+                assert_eq!(s.chars().count(), 100);
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(n, 5000);
     let mut rows = c.query("SELECT 1 AS a; SELECT 'x' AS b, 2 AS c; SELECT 3", &()).unwrap();
@@ -212,7 +229,7 @@ fn many_rows_and_results() {
     assert!(!rows.next_result().unwrap());
     drop(rows);
     // Dropped part-way: the rest is read.
-    let mut rows = c.query("SELECT TOP (3000) 1 FROM sys.all_objects a CROSS JOIN sys.all_objects b", &()).unwrap();
+    let mut rows = c.query(concat!("SELECT TOP (3000) 1 FROM ", tally!()), &()).unwrap();
     rows.next().unwrap().unwrap();
     drop(rows);
     assert_eq!(c.query_scalar::<i32, _>("SELECT 9", &()).unwrap(), 9);
