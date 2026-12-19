@@ -255,7 +255,7 @@ fn kinetio_steady_state(url: &str) {
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
 
         let mut ms = dbio_elastic::MultiSearch::with_capacity(4096);
-        for i in 0..30 {
+        for (i, id) in f.ids.iter().take(30).enumerate() {
             if i == 5 {
                 ALLOCS.store(0, Ordering::SeqCst);
                 ON.store(true, Ordering::SeqCst);
@@ -266,7 +266,7 @@ fn kinetio_steady_state(url: &str) {
                 seen += page.len();
             }
             assert_eq!(seen, 100);
-            let r = c.mget(ix, &[f.ids[i].as_str(), "missing"]).await.unwrap();
+            let r = c.mget(ix, &[id.as_str(), "missing"]).await.unwrap();
             assert!(r.doc(0).unwrap().found && !r.doc(1).unwrap().found);
             ms.add(ix, r#"{"size":5}"#).add(ix, r#"{"size":0}"#);
             let mut r = c.msearch(&mut ms).await.unwrap();
