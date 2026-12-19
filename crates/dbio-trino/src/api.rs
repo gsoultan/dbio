@@ -93,6 +93,23 @@ macro_rules! conn_api {
             $aw!(self.core.query_all(sql, params))
         }
 
+        /// Runs a statement to its end, as [`Conn::execute`] does, calling
+        /// `progress` with the query's stats as each page comes: its state,
+        /// its progress, its splits, the rows it has read.
+        pub $($kw)? fn execute_with<P: Params + ?Sized, F: FnMut(&QueryStats)>(
+            &mut self,
+            sql: &str,
+            params: &P,
+            progress: F,
+        ) -> Result<Option<u64>> {
+            $aw!(self.core.execute_with(sql, params, progress))
+        }
+
+        /// The stats of the last query's last page read.
+        pub fn stats(&self) -> &QueryStats {
+            self.core.stats()
+        }
+
         /// Asks the coordinator whether it is up and has finished starting.
         pub $($kw)? fn ping(&mut self) -> Result<()> {
             $aw!(self.core.ping())
@@ -172,6 +189,11 @@ macro_rules! rows_api {
         /// The coordinator's id for the query.
         pub fn query_id(&self) -> &str {
             self.raw.query_id()
+        }
+
+        /// The query's stats, from the last page read.
+        pub fn stats(&self) -> &QueryStats {
+            self.raw.stats()
         }
 
         /// The number of rows the statement changed, once the rows are

@@ -34,6 +34,115 @@ pub(crate) trait Pause {
     fn pause(d: Duration) -> impl Future<Output = ()>;
 }
 
+/// A query's state, as its last page gave it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QueryState {
+    /// Waiting for resources.
+    Queued,
+    /// Being planned.
+    Planning,
+    /// Its tasks starting.
+    Starting,
+    /// Running.
+    Running,
+    /// Its output being written.
+    Finishing,
+    /// Done.
+    Finished,
+    /// Failed.
+    Failed,
+    /// No page read yet, or a state this client does not know.
+    #[default]
+    Unknown,
+}
+
+/// A query's progress, from the stats of the last page read: what Trino's
+/// own CLI shows as it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct QueryStats {
+    /// The state.
+    pub state: QueryState,
+    /// Whether it waits in a resource group's queue.
+    pub queued: bool,
+    /// Whether its tasks are scheduled.
+    pub scheduled: bool,
+    /// How far along it is, from 0 to 1, once the coordinator can tell.
+    pub progress: Option<f64>,
+    /// The nodes it runs on.
+    pub nodes: u64,
+    /// Its splits, all of them.
+    pub total_splits: u64,
+    /// Its splits queued.
+    pub queued_splits: u64,
+    /// Its splits running.
+    pub running_splits: u64,
+    /// Its splits done.
+    pub completed_splits: u64,
+    /// The CPU time it took, in milliseconds.
+    pub cpu_time_ms: u64,
+    /// The wall time its tasks took, in milliseconds.
+    pub wall_time_ms: u64,
+    /// The time it waited in the queue, in milliseconds.
+    pub queued_time_ms: u64,
+    /// The time since it was submitted, in milliseconds.
+    pub elapsed_time_ms: u64,
+    /// The rows it has read.
+    pub processed_rows: u64,
+    /// The bytes it has read.
+    pub processed_bytes: u64,
+    /// The bytes it read from storage.
+    pub physical_input_bytes: u64,
+    /// The most memory it held, in bytes.
+    pub peak_memory_bytes: u64,
+    /// The bytes it spilled to disk.
+    pub spilled_bytes: u64,
+}
+
+/// Reads a page's `stats` object, at `s`.
+fn read_stats(b: &[u8], s: usize, st: &mut QueryStats) -> Result<()> {
+    json::object(b, s, |k, s, e| {
+        let v = b.get(s..e).unwrap_or_default();
+        let n = || json::int(v).and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+        match k {
+            b"state" => {
+                st.state = match v {
+                    b"\"QUEUED\"" | b"\"WAITING_FOR_RESOURCES\"" | b"\"DISPATCHING\"" => QueryState::Queued,
+                    b"\"PLANNING\"" => QueryState::Planning,
+                    b"\"STARTING\"" => QueryState::Starting,
+                    b"\"RUNNING\"" => QueryState::Running,
+                    b"\"FINISHING\"" => QueryState::Finishing,
+                    b"\"FINISHED\"" => QueryState::Finished,
+                    b"\"FAILED\"" => QueryState::Failed,
+                    _ => QueryState::Unknown,
+                }
+            }
+            b"queued" => st.queued = v == b"true",
+            b"scheduled" => st.scheduled = v == b"true",
+            b"progressPercentage" => {
+                st.progress = json::float(v).filter(|p| p.is_finite()).map(|p| (p / 100.0).clamp(0.0, 1.0));
+            }
+            b"nodes" => st.nodes = n(),
+            b"totalSplits" => st.total_splits = n(),
+            b"queuedSplits" => st.queued_splits = n(),
+            b"runningSplits" => st.running_splits = n(),
+            b"completedSplits" => st.completed_splits = n(),
+            b"cpuTimeMillis" => st.cpu_time_ms = n(),
+            b"wallTimeMillis" => st.wall_time_ms = n(),
+            b"queuedTimeMillis" => st.queued_time_ms = n(),
+            b"elapsedTimeMillis" => st.elapsed_time_ms = n(),
+            b"processedRows" => st.processed_rows = n(),
+            b"processedBytes" => st.processed_bytes = n(),
+            b"physicalInputBytes" => st.physical_input_bytes = n(),
+            b"peakMemoryBytes" => st.peak_memory_bytes = n(),
+            b"spilledBytes" => st.spilled_bytes = n(),
+            _ => {}
+        }
+        Ok(())
+    })
+    .map(drop)
+}
+
 /// What the session is: set by the configuration, changed by what queries
 /// send back.
 #[derive(Debug, Default)]
@@ -145,6 +254,7 @@ pub(crate) struct Core<S> {
     scratch: Vec<u8>,
     update_type: String,
     update_count: Option<u64>,
+    stats: QueryStats,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -228,6 +338,7 @@ impl<S: Connect + Pause> Core<S> {
             scratch: Vec::new(),
             update_type: String::new(),
             update_count: None,
+            stats: QueryStats::default(),
         })
     }
 
@@ -476,6 +587,15 @@ impl<S: Connect + Pause> Core<S> {
 
     /// Posts a statement and reads pages until its columns, or its end.
     async fn start<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<()> {
+        self.submit(sql, params).await?;
+        while !self.has_cols && !self.next.is_empty() && self.pos == self.end {
+            self.fetch().await?;
+        }
+        Ok(())
+    }
+
+    /// Sends a statement and reads its first page only.
+    async fn submit<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<()> {
         self.check()?;
         self.settle().await;
         self.next.clear();
@@ -486,14 +606,11 @@ impl<S: Connect + Pause> Core<S> {
         self.end = 0;
         self.update_type.clear();
         self.update_count = None;
+        self.stats = QueryStats::default();
         self.write_statement(sql, params)?;
         let deadline = self.deadline();
         self.round(deadline).await?;
-        self.page()?;
-        while !self.has_cols && !self.next.is_empty() && self.pos == self.end {
-            self.fetch().await?;
-        }
-        Ok(())
+        self.page()
     }
 
     /// Fetches the next page.
@@ -507,7 +624,7 @@ impl<S: Connect + Pause> Core<S> {
     /// Reads a page of results: where its rows are, its columns the first
     /// time, the next page's path, and its error.
     fn page(&mut self) -> Result<()> {
-        let Core { io, next, query_id, cols, ncols, has_cols, pos, end, update_type, update_count, .. } = self;
+        let Core { io, next, query_id, cols, ncols, has_cols, pos, end, update_type, update_count, stats, .. } = self;
         let b = io.as_ref().map(|io| io.body()).unwrap_or_default();
         let (mut data, mut columns, mut error, mut next_at) = (None, None, None, None);
         let start = json::ws(b, 0);
@@ -520,6 +637,7 @@ impl<S: Connect + Pause> Core<S> {
                 b"error" if b.get(s) == Some(&b'{') => error = Some(s),
                 b"updateType" if b.get(s) == Some(&b'"') => json::set_str(b, s, e, update_type)?,
                 b"updateCount" => *update_count = b.get(s..e).and_then(json::int).and_then(|n| u64::try_from(n).ok()),
+                b"stats" if b.get(s) == Some(&b'{') => read_stats(b, s, stats)?,
                 _ => {}
             }
             Ok(())
@@ -589,12 +707,29 @@ impl<S: Connect + Pause> Core<S> {
     }
 
     pub(crate) async fn execute<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Option<u64>> {
-        self.start(sql, params).await?;
+        self.execute_with(sql, params, |_| {}).await
+    }
+
+    /// Runs a statement to its end, calling `progress` with the stats of
+    /// each page.
+    pub(crate) async fn execute_with<P: Params + ?Sized, F: FnMut(&QueryStats)>(
+        &mut self,
+        sql: &str,
+        params: &P,
+        mut progress: F,
+    ) -> Result<Option<u64>> {
+        self.submit(sql, params).await?;
+        progress(&self.stats);
         while !self.next.is_empty() {
             self.fetch().await?;
+            progress(&self.stats);
         }
         self.pos = self.end;
         Ok(self.update_count)
+    }
+
+    pub(crate) fn stats(&self) -> &QueryStats {
+        &self.stats
     }
 
     #[inline]
@@ -846,6 +981,10 @@ impl<S: Connect + Pause> RawRows<'_, S> {
 
     pub(crate) fn query_id(&self) -> &str {
         &self.core.query_id
+    }
+
+    pub(crate) fn stats(&self) -> &QueryStats {
+        &self.core.stats
     }
 
     pub(crate) async fn finish(&mut self) -> Result<u64> {

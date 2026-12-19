@@ -57,7 +57,7 @@ pub trait FromValue<'a>: Sized {
     fn from_value(v: Value<'a>) -> Result<Self>;
 }
 
-fn mismatch<T>(v: &Value<'_>, rust: &'static str) -> Result<T> {
+pub(crate) fn mismatch<T>(v: &Value<'_>, rust: &'static str) -> Result<T> {
     if v.is_null() {
         return Err(Error::conversion("NULL", rust, "the value is NULL; take an Option"));
     }

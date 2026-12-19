@@ -1,7 +1,7 @@
 //! Tests against a running Trino. They are skipped unless TRINO_URL is set,
 //! e.g. `http://dbio@127.0.0.1:8080/memory/default`.
 
-use dbio_trino::{Config, Conn, Date, Decimal, Error, PoolConfig, Timestamp, TimestampTz, ToSql, Value};
+use dbio_trino::{Config, Conn, Date, Decimal, Error, Json, PoolConfig, QueryState, Timestamp, TimestampTz, ToSql, Value};
 
 fn url() -> Option<String> {
     std::env::var("TRINO_URL").ok().filter(|u| !u.is_empty())
@@ -221,4 +221,60 @@ fn closed_clients_say_so() {
     let mut config: Config = u.parse().unwrap();
     config.host("127.0.0.1", 1).connect_timeout(Some(std::time::Duration::from_secs(2)));
     assert!(Conn::connect_config(&config).is_err());
+}
+
+#[test]
+fn reports_progress_and_stats() {
+    let Some(mut c) = conn() else { return };
+    let mut seen = 0;
+    let mut last = QueryState::Queued;
+    c.execute_with("SELECT count(*) FROM UNNEST(sequence(1, 9000))", &(), |s| {
+        seen += 1;
+        last = s.state;
+    })
+    .unwrap();
+    assert!(seen >= 1);
+    assert_eq!(last, QueryState::Finished);
+    let s = c.stats();
+    assert_eq!(s.state, QueryState::Finished);
+    assert!(s.elapsed_time_ms > 0 || s.wall_time_ms > 0 || s.completed_splits > 0, "{s:?}");
+    assert!(s.completed_splits <= s.total_splits, "{s:?}");
+
+    let mut rows = c.query("SELECT x FROM UNNEST(sequence(1, 3)) AS t(x)", &()).unwrap();
+    let mut n = 0;
+    while rows.next().unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 3);
+    assert_eq!(rows.stats().state, QueryState::Finished);
+    assert!(rows.stats().processed_rows >= 3 || rows.stats().completed_splits > 0, "{:?}", rows.stats());
+}
+
+#[test]
+fn reads_arrays_maps_and_rows_as_json() {
+    let Some(mut c) = conn() else { return };
+    let mut rows = c
+        .query(
+            "SELECT ARRAY[1, 2], MAP(ARRAY['a'], ARRAY[1.5]), CAST(ROW(1, 'x') AS ROW(a INTEGER, b VARCHAR)), \
+             ARRAY[ARRAY['p\"q'], NULL], 7",
+            &(),
+        )
+        .unwrap();
+    let r = rows.next().unwrap().unwrap();
+    let a: Json = r.get(0).unwrap();
+    assert!(a.is_array());
+    let xs: Vec<i64> = a.iter().filter_map(|v| v.as_i64()).collect();
+    assert_eq!(xs, [1, 2]);
+    let m: Json = r.get(1).unwrap();
+    assert!(m.is_object());
+    let v = m.get("a").unwrap();
+    // A decimal comes as a string.
+    assert!(v.as_str().as_deref() == Some("1.5") || v.as_f64() == Some(1.5), "{}", v.raw());
+    let row: Json = r.get(2).unwrap();
+    assert_eq!(row.at(0).and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(row.at(1).and_then(|v| v.as_str()).as_deref(), Some("x"));
+    let nested: Json = r.get(3).unwrap();
+    assert_eq!(nested.at(0).and_then(|v| v.at(0)).and_then(|v| v.as_str()).as_deref(), Some("p\"q"));
+    assert!(nested.at(1).unwrap().is_null());
+    assert!(r.get::<Json, _>(4).is_err());
 }

@@ -89,9 +89,16 @@ fn run(script: Vec<Vec<u8>>) {
             let _ = r.get::<Value<'_>, _>(i);
             let _ = r.get::<i64, _>(i);
             let _ = r.get::<&str, _>(i);
+            if let Ok(j) = r.get::<dbio_trino::Json<'_>, _>(i) {
+                let _ = j.iter().count();
+                let _ = j.entries().count();
+                let _ = j.at(0).and_then(|v| v.as_str());
+                let _ = j.path("a.b");
+            }
         }
         let _ = format!("{r:?}");
     }
+    let _ = format!("{:?}", rows.stats());
 }
 
 #[test]
@@ -199,4 +206,55 @@ fn a_silent_coordinator_times_out() {
     let start = std::time::Instant::now();
     assert!(c.query("SELECT 1", &()).is_err());
     assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn stats_read_whatever_comes() {
+    let page = br#"{"id":"q1","nextUri":"http://h:1/v1/statement/q1/2","stats":{"state":"PLANNING","queued":true,"scheduled":false,"progressPercentage":42.5,"nodes":3,"totalSplits":10,"queuedSplits":2,"runningSplits":3,"completedSplits":5,"cpuTimeMillis":7,"wallTimeMillis":8,"queuedTimeMillis":9,"elapsedTimeMillis":10,"processedRows":11,"processedBytes":12,"physicalInputBytes":13,"peakMemoryBytes":14,"spilledBytes":15,"rootStage":{"stageId":"0","subStages":[]}}}"#;
+    let last = br#"{"id":"q1","stats":{"state":"FINISHED","progressPercentage":"x","nodes":-1,"totalSplits":1e400,"completedSplits":99999999999999999999999,"queued":"yes"},"updateCount":1}"#;
+    let port = serve(vec![ok(INFO), ok(page), ok(last)]);
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1", port).poll_timeout(Duration::from_secs(1));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let mut seen = Vec::new();
+    c.execute_with("SELECT 1", &(), |s| seen.push(*s)).unwrap();
+    assert_eq!(seen.len(), 2);
+    let first = seen[0];
+    assert_eq!(first.state, dbio_trino::QueryState::Planning);
+    assert!(first.queued && !first.scheduled);
+    assert_eq!(first.progress, Some(0.425));
+    assert_eq!(
+        (first.nodes, first.total_splits, first.queued_splits, first.running_splits, first.completed_splits),
+        (3, 10, 2, 3, 5)
+    );
+    assert_eq!((first.cpu_time_ms, first.wall_time_ms, first.queued_time_ms, first.elapsed_time_ms), (7, 8, 9, 10));
+    assert_eq!(
+        (first.processed_rows, first.processed_bytes, first.physical_input_bytes, first.peak_memory_bytes, first.spilled_bytes),
+        (11, 12, 13, 14, 15)
+    );
+    // Values of the wrong kind or out of range read as nothing.
+    let s = c.stats();
+    assert_eq!(s.state, dbio_trino::QueryState::Finished);
+    assert_eq!((s.progress, s.nodes, s.total_splits, s.completed_splits, s.queued), (None, 0, 0, 0, false));
+}
+
+#[test]
+fn broken_stats_are_refused_or_read() {
+    let bodies: [&[u8]; 6] = [
+        br#"{"id":"q1","stats":{"state":}}"#,
+        br#"{"id":"q1","stats":[1,2]}"#,
+        br#"{"id":"q1","stats":"RUNNING"}"#,
+        br#"{"id":"q1","stats":{"state":"RUNNING""#,
+        br#"{"id":"q1","stats":{"state":"\u0000","nodes":[{"a":1}]}}"#,
+        br#"{"id":"q1","stats":null}"#,
+    ];
+    for b in bodies {
+        let port = serve(vec![ok(INFO), ok(b)]);
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1", port).poll_timeout(Duration::from_secs(1));
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        let _ = c.execute_with("SELECT 1", &(), |s| {
+            let _ = format!("{s:?}");
+        });
+    }
 }

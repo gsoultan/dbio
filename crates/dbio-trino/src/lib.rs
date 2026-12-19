@@ -72,6 +72,7 @@ mod api;
 mod blocking;
 mod config;
 mod conn;
+mod doc;
 mod error;
 mod http;
 mod json;
@@ -82,6 +83,8 @@ mod row;
 mod value;
 
 pub use blocking::{Conn, Rows};
+pub use conn::{QueryState, QueryStats};
+pub use doc::Json;
 pub use config::{Config, MAX_RESPONSE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};

@@ -107,6 +107,26 @@ fn steady_state(url: &str) {
     assert_eq!(n, 0, "a session change");
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
+    let n = allocs(|_| {
+        let mut pages = 0;
+        c.execute_with("SELECT count(*) FROM UNNEST(sequence(1, 9000))", &(), |s| {
+            pages += 1;
+            assert!(s.completed_splits <= s.total_splits);
+        })
+        .unwrap();
+        assert!(pages >= 1);
+        assert_eq!(c.stats().state, dbio_trino::QueryState::Finished);
+    });
+    assert_eq!(n, 0, "execute_with progress");
+    let n = allocs(|_| {
+        let mut rows = c.query("SELECT ARRAY[1, 2], MAP(ARRAY['a'], ARRAY[1])", &()).unwrap();
+        let r = rows.next().unwrap().unwrap();
+        let a: dbio_trino::Json = r.get(0).unwrap();
+        assert_eq!(a.iter().filter_map(|v| v.as_i64()).sum::<i64>(), 3);
+        let m: dbio_trino::Json = r.get(1).unwrap();
+        assert_eq!(m.get("a").and_then(|v| v.as_i64()), Some(1));
+    });
+    assert_eq!(n, 0, "arrays and maps as JSON");
 }
 
 #[cfg(feature = "kinetio")]
@@ -132,6 +152,8 @@ fn kinetio_steady_state(url: &str) {
                 c.execute("SELECT 1", &()).await.unwrap();
                 c.execute("SET SESSION query_max_run_time = '1h'", &()).await.unwrap();
                 c.ping().await.unwrap();
+                c.execute_with("SELECT 1", &(), |_| {}).await.unwrap();
+                assert_eq!(c.stats().state, dbio_trino::QueryState::Finished);
             }
             ON.store(false, Ordering::SeqCst);
         }
