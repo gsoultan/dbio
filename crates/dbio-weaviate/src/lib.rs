@@ -78,6 +78,8 @@
 )]
 #![warn(missing_docs)]
 
+mod admin;
+mod aggregate;
 #[macro_use]
 mod api;
 mod blocking;
@@ -95,6 +97,8 @@ mod row;
 mod search;
 mod value;
 
+pub use admin::{BackupState, BackupStatus, RefProperty, Reference};
+pub use aggregate::{Aggregate, Group, Groups, Metrics};
 pub use blocking::Conn;
 pub use config::{Config, MAX_RESPONSE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
@@ -103,5 +107,5 @@ pub use filter::{FilterValue, Op, Where};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use result::{Batch, BatchItem, BatchResult, Meta, Object, Stored, Vector};
 pub use row::{ColumnIndex, FromRow, Row};
-pub use search::{Bm25, GetRequest, Hit, Hits, Hybrid, NearObject, NearVector};
+pub use search::{Bm25, Generate, GetRequest, Hit, Hits, Hybrid, NearObject, NearVector, Rerank};
 pub use value::{FromValue, Value};

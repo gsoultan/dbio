@@ -3,7 +3,9 @@
 #![cfg(feature = "kinetio")]
 
 use dbio_weaviate::kinetio::{Conn, pool};
-use dbio_weaviate::{Batch, Config, Error, GetRequest, NearVector, Object, PoolConfig, Where};
+use dbio_weaviate::{
+    Aggregate, BackupState, Batch, Config, Error, GetRequest, Metrics, NearVector, Object, PoolConfig, Where,
+};
 use std::time::Duration;
 
 /// Runs `f` on a single-core kinetio runtime, if a server is configured.
@@ -56,6 +58,20 @@ fn objects_and_search() {
             sum += h.get::<i64, _>("n").unwrap();
         }
         assert_eq!(sum, 15);
+        // An aggregation, and a backup when the server has the module.
+        let fields = [Metrics { property: "n", metrics: &["sum", "maximum"] }];
+        let mut gs = c
+            .aggregate(&Aggregate { class: &class, fields: &fields, filter: Some(&f), ..Default::default() })
+            .await
+            .unwrap();
+        let mut g = gs.next().unwrap().unwrap();
+        assert_eq!((g.count().unwrap(), g.number("n", "sum").unwrap()), (10, Some(55.0)));
+        if c.meta().await.unwrap().modules.contains("backup-filesystem") {
+            let id = format!("dbio-k-{}", class.to_lowercase());
+            c.create_backup("filesystem", &id, &[&class], &[]).await.unwrap();
+            let st = c.wait_backup("filesystem", &id, false, Duration::from_secs(60)).await.unwrap();
+            assert_eq!(st.state, BackupState::Success);
+        }
         c.delete_class(&class).await.unwrap();
         c.close().unwrap();
     });

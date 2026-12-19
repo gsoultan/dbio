@@ -27,6 +27,8 @@
 //! cancels, leaves the connection closed, where its exchange stood being
 //! unknown; the client's next request opens another.
 
+use crate::admin::{BackupStatus, Reference};
+use crate::aggregate::{Aggregate, Groups};
 use crate::config::Config;
 use crate::conn::Core;
 use crate::error::{Error, Result};
@@ -94,4 +96,10 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+impl crate::conn::Pause for KStream {
+    async fn pause(d: std::time::Duration) {
+        ::kinetio::time::sleep(d).await;
+    }
 }

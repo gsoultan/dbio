@@ -1,7 +1,9 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless WEAVIATE_URL is set.
 
-use dbio_weaviate::{Batch, Conn, GetRequest, NearVector, Object, Where};
+use dbio_weaviate::{
+    Aggregate, Batch, Conn, GetRequest, Metrics, NearVector, Object, RefProperty, Reference, Value, Where,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -153,6 +155,48 @@ fn steady_state(url: &str) {
     assert_eq!(n, 0, "batch");
     let n = allocs(|_| assert_eq!(c.batch_delete(class, &Where::eq(&["n"], 1000), "", true).unwrap(), (0, 0)));
     assert_eq!(n, 0, "batch delete");
+    // Aggregations, references, and a role read.
+    let refs = format!("{class}Ref");
+    c.create_class(&format!(
+        r#"{{"class":"{refs}","vectorizer":"none","properties":[{{"name":"to","dataType":["{class}"]}}]}}"#
+    ))
+    .unwrap();
+    c.create(&Object { class: &refs, id: &f.ids[0], properties: "{}", ..Default::default() }).unwrap();
+    let rbac = c.own_info().is_ok();
+    let fields = [
+        Metrics { property: "n", metrics: &["mean", "maximum"] },
+        Metrics { property: "name", metrics: &["topOccurrences"] },
+    ];
+    let rp = [RefProperty { property: "to", class, properties: &["n"] }];
+    let extra = |c: &mut Conn, i: usize| {
+        let a = Aggregate { class, fields: &fields, filter: Some(&filter), ..Default::default() };
+        let mut gs = c.aggregate(&a).unwrap();
+        let mut g = gs.next().unwrap().unwrap();
+        assert!(g.count().unwrap() >= 50);
+        assert!(g.number("n", "maximum").unwrap().unwrap() <= 49.0);
+        let mut k = 0;
+        g.top_occurrences("name", |v, n| {
+            assert!(matches!(v, Value::Str(_)));
+            k += n;
+        })
+        .unwrap();
+        assert!(k > 0);
+        let r =
+            Reference { class: &refs, id: &f.ids[0], property: "to", to_class: class, to_id: &f.ids[i], tenant: "" };
+        c.add_reference(&r).unwrap();
+        let req = GetRequest { class: &refs, references: &rp, ..Default::default() };
+        let mut n = 0;
+        c.search(&req).unwrap().next().unwrap().unwrap().references("to", |id, _| n += id.len()).unwrap();
+        assert!(n >= 36);
+        c.delete_reference(&r).unwrap();
+        if rbac {
+            assert!(c.role("admin").unwrap().is_some());
+        }
+    };
+    extra(&mut c, 3);
+    let n = allocs(|i| extra(&mut c, i));
+    assert_eq!(n, 0, "aggregate, references, role");
+    c.delete_class(&refs).unwrap();
     c.delete_class(class).unwrap();
 }
 
@@ -190,6 +234,12 @@ fn kinetio_steady_state(url: &str) {
                 assert!(h.get::<i64, _>("n").unwrap() < 50);
             }
             assert!(c.count(class, None, "").await.unwrap() >= 100);
+            let fields = [Metrics { property: "n", metrics: &["sum"] }];
+            let a = Aggregate { class, fields: &fields, group_by: &["n"], limit: 5, ..Default::default() };
+            let mut gs = c.aggregate(&a).await.unwrap();
+            while let Some(mut g) = gs.next().unwrap() {
+                assert!(g.number("n", "sum").unwrap().is_some());
+            }
             for j in 0..10 {
                 batch.add(&Object { class, id: &f.ids[j], properties: &f.props[j], ..Default::default() }).unwrap();
             }

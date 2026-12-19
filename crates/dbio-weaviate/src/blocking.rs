@@ -1,5 +1,7 @@
 //! The blocking API: [`Conn`], over std sockets.
 
+use crate::admin::{BackupStatus, Reference};
+use crate::aggregate::{Aggregate, Groups};
 use crate::config::Config;
 use crate::conn::Core;
 use crate::error::Result;
@@ -21,5 +23,11 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         self.core.drop_close();
+    }
+}
+
+impl crate::conn::Pause for Stream {
+    async fn pause(d: std::time::Duration) {
+        std::thread::sleep(d);
     }
 }

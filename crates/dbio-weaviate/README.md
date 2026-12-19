@@ -213,8 +213,35 @@ func BenchmarkZZWeaviate(b *testing.B) {
 }
 ```
 
+## Aggregations, references, modules, backups and RBAC
+
+| | |
+| :--- | :--- |
+| **Aggregations** | `aggregate` from an `Aggregate`: the object count and any metrics of any properties (`mean`, `sum`, `minimum`, `maximum`, `median`, `mode`, `topOccurrences`, `totalTrue`, ...), of all objects or grouped by a property, filtered, near a vector with an object limit, per tenant. Each group's count, grouped value, metrics and top occurrences read in place |
+| **References** | `add_reference`, `delete_reference`, `replace_references`, `batch_references`; a search returns cross-referenced objects with `GetRequest::references`, read with `Hit::references` |
+| **Modules** | `GetRequest::generate` (a prompt per hit, a task over all) and `GetRequest::rerank`: `Hit::generated`, `Hit::grouped`, `Hit::rerank_score` |
+| **Backups** | `create_backup`, `backup_status`, `cancel_backup`, `restore_backup`, `restore_status`, and `wait_backup` with a bound |
+| **Users and roles** | `create_role` with permissions, `delete_role`, `roles`, `role`, `add_permissions`, `remove_permissions`; database users: `create_user` (returns its API key), `rotate_user_key`, `set_user_active`, `delete_user`, `users`, `assign_roles`, `revoke_roles`, `user_roles`, `own_info` |
+
+```rust
+use dbio_weaviate::{Aggregate, Conn, Metrics, Value};
+
+let mut conn = Conn::connect("weaviate://api-key@localhost:8080")?;
+let fields = [Metrics { property: "price", metrics: &["mean", "maximum"] }];
+let mut groups = conn.aggregate(&Aggregate { class: "Book", fields: &fields, group_by: &["city"], ..Default::default() })?;
+while let Some(mut g) = groups.next()? {
+    let n = g.count()?;
+    let mean = g.number("price", "mean")?;
+    if let Value::Str(city) = g.grouped_by()? {
+        println!("{city}: {n} books, {mean:?} on average");
+    }
+}
+```
+
+Tested against Weaviate 1.32 with the `backup-filesystem`,
+`generative-dummy` and `reranker-dummy` modules and RBAC on.
+
 ## Still to come
 
-The gRPC API (faster searches and batches), aggregations beyond count,
-references and cross-references in searches, generative and reranker
-modules, backups, and RBAC users and roles.
+The gRPC API: a faster transport for the same searches and batches, which
+the REST and GraphQL API here already cover.

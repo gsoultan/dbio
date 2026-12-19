@@ -1,7 +1,10 @@
 //! Against a live server: WEAVIATE_URL, such as
 //! `weaviate://api-key@127.0.0.1:8080`. Skipped when it is not set.
 
-use dbio_weaviate::{Batch, Bm25, Config, Conn, GetRequest, Hybrid, NearObject, NearVector, Object, Where};
+use dbio_weaviate::{
+    Aggregate, BackupState, Batch, Bm25, Config, Conn, Generate, GetRequest, Hybrid, Metrics, NearObject, NearVector,
+    Object, RefProperty, Reference, Rerank, Value, Where,
+};
 use std::time::Duration;
 
 fn url() -> Option<String> {
@@ -159,7 +162,9 @@ fn batches_and_search() {
         class: &class,
         properties: &["title"],
         additional: &["score"],
-        bm25: Some(Bm25 { query: "book 7", properties: &["title"] }),
+        // One term: from 1.30, BlockMax WAND may rank "book 7" below other
+        // books on a fresh index.
+        bm25: Some(Bm25 { query: "7", properties: &["title"] }),
         limit: 1,
         ..Default::default()
     };
@@ -255,4 +260,277 @@ fn connections() {
     }
     c.ping().unwrap();
     c.close().unwrap();
+}
+
+fn nanos() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+}
+
+/// A class `Author` and a class `Book` whose `writtenBy` refers to it, with
+/// three authors and six books; returns (authors, books).
+fn library(c: &mut Conn) -> (String, String) {
+    let n = nanos();
+    let authors = format!("DbioAuthor{n}");
+    let books = format!("DbioBook{n}");
+    c.create_class(&format!(
+        r#"{{"class":"{authors}","vectorizer":"none","properties":[{{"name":"name","dataType":["text"]}}]}}"#
+    ))
+    .unwrap();
+    c.create_class(&format!(
+        r#"{{"class":"{books}","vectorizer":"none","moduleConfig":{{"generative-dummy":{{}},"reranker-dummy":{{}}}},"properties":[{{"name":"title","dataType":["text"]}},{{"name":"city","dataType":["text"],"tokenization":"field"}},{{"name":"price","dataType":["number"]}},{{"name":"writtenBy","dataType":["{authors}"]}}]}}"#
+    ))
+    .unwrap();
+    let mut batch = Batch::new();
+    for (i, name) in [r#"Ann \"A\""#, "Bob", "Cy"].iter().enumerate() {
+        let props = format!(r#"{{"name":"{name}"}}"#);
+        batch
+            .add(&Object { class: &authors, id: &id(100 + i as u32), properties: &props, ..Default::default() })
+            .unwrap();
+    }
+    for i in 0..6u32 {
+        let city = ["London", "Paris"][i as usize % 2];
+        let props = format!(r#"{{"title":"book {i}","city":"{city}","price":{}.5}}"#, i + 1);
+        let v = [1.0, i as f32, 0.0];
+        batch
+            .add(&Object { class: &books, id: &id(i + 1), properties: &props, vector: &v, ..Default::default() })
+            .unwrap();
+    }
+    assert_eq!(c.batch_create(&mut batch).unwrap().failed(), 0);
+    (authors, books)
+}
+
+#[test]
+fn aggregations() {
+    let Some(url) = url() else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let (authors, books) = library(&mut c);
+    let fields = [
+        Metrics { property: "price", metrics: &["count", "mean", "sum", "minimum", "maximum", "median"] },
+        Metrics { property: "city", metrics: &["count", "topOccurrences"] },
+    ];
+    {
+        let mut all = c.aggregate(&Aggregate { class: &books, fields: &fields, ..Default::default() }).unwrap();
+        assert_eq!(all.len(), 1);
+        let mut g = all.next().unwrap().unwrap();
+        assert_eq!(g.count().unwrap(), 6);
+        assert_eq!(g.number("price", "sum").unwrap(), Some(24.0));
+        assert_eq!(g.number("price", "mean").unwrap(), Some(4.0));
+        assert_eq!(g.number("price", "minimum").unwrap(), Some(1.5));
+        assert_eq!(g.number("price", "maximum").unwrap(), Some(6.5));
+        assert_eq!(g.grouped_by().unwrap(), Value::Null);
+        let mut top = Vec::new();
+        g.top_occurrences("city", |v, n| {
+            let Value::Str(s) = v else { panic!("{v:?}") };
+            top.push((s.to_string(), n));
+        })
+        .unwrap();
+        top.sort();
+        assert_eq!(top, [("London".to_string(), 3), ("Paris".to_string(), 3)]);
+        assert!(all.next().unwrap().is_none());
+    }
+    // Grouped, filtered, near a vector.
+    {
+        let cheap = Where::lt(&["price"], 5.0);
+        let a = Aggregate {
+            class: &books,
+            fields: &fields,
+            group_by: &["city"],
+            filter: Some(&cheap),
+            ..Default::default()
+        };
+        let mut gs = c.aggregate(&a).unwrap();
+        let mut got = Vec::new();
+        while let Some(mut g) = gs.next().unwrap() {
+            let n = g.count().unwrap();
+            let Value::Str(city) = g.grouped_by().unwrap() else { panic!() };
+            let city = city.to_string();
+            got.push((city, n, g.number("price", "sum").unwrap()));
+        }
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(got, [("London".to_string(), 2, Some(5.0)), ("Paris".to_string(), 2, Some(7.0))]);
+    }
+    {
+        let near = NearVector { vector: &[1.0, 0.0, 0.0], ..Default::default() };
+        let a = Aggregate { class: &books, near_vector: Some(near), object_limit: 2, ..Default::default() };
+        assert!(c.aggregate(&a).unwrap().next().unwrap().unwrap().count().unwrap() >= 2);
+    }
+    // A refused query is an error; the client goes on.
+    let bad = [Metrics { property: "nope", metrics: &["mean"] }];
+    assert!(c.aggregate(&Aggregate { class: &books, fields: &bad, ..Default::default() }).is_err());
+    assert_eq!(c.count(&books, None, "").unwrap(), 6);
+    c.delete_class(&books).unwrap();
+    c.delete_class(&authors).unwrap();
+}
+
+#[test]
+fn references_generate_and_rerank() {
+    let Some(url) = url() else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let (authors, books) = library(&mut c);
+    let (b1, b2, b3) = (id(1), id(2), id(3));
+    let (ann, bob, cy) = (id(100), id(101), id(102));
+    let r = Reference { class: &books, id: &b1, property: "writtenBy", to_class: &authors, to_id: &ann, tenant: "" };
+    c.add_reference(&r).unwrap();
+    c.add_reference(&Reference { to_id: &bob, ..r }).unwrap();
+    let batch = [
+        Reference { id: &b2, to_id: &cy, ..r },
+        Reference { id: &b3, to_id: &cy, ..r },
+        // To no such author: accepted or failed, not an error of the call.
+        Reference { id: &b3, to_id: &id(999), ..r },
+    ];
+    let failed = c.batch_references(&batch).unwrap();
+    assert!(failed <= 1);
+    assert!(c.add_reference(&Reference { to_id: "nope", ..r }).is_err());
+
+    let refs = [RefProperty { property: "writtenBy", class: &authors, properties: &["name"] }];
+    let req = GetRequest {
+        class: &books,
+        properties: &["title"],
+        references: &refs,
+        filter: Some(&Where::eq(&["title"], "book 0")),
+        ..Default::default()
+    };
+    {
+        let mut hits = c.search(&req).unwrap();
+        let h = hits.next().unwrap().unwrap();
+        let mut got = Vec::new();
+        h.references("writtenBy", |id, json| got.push((id.to_string(), json.contains("Ann") || json.contains("Bob"))))
+            .unwrap();
+        got.sort();
+        assert_eq!(got, [(ann.clone(), true), (bob.clone(), true)]);
+        // A property with no references, and one not asked for.
+        h.references("title", |_, _| panic!()).unwrap_or(());
+        h.references("missing", |_, _| panic!()).unwrap();
+    }
+    // Replace, then delete.
+    c.replace_references(&r, &[(&authors, &cy)]).unwrap();
+    {
+        let mut hits = c.search(&req).unwrap();
+        let mut ids = Vec::new();
+        hits.next().unwrap().unwrap().references("writtenBy", |id, _| ids.push(id.to_string())).unwrap();
+        assert_eq!(ids, std::slice::from_ref(&cy));
+    }
+    c.delete_reference(&Reference { to_id: &cy, ..r }).unwrap();
+    {
+        let mut hits = c.search(&req).unwrap();
+        let mut n = 0;
+        hits.next().unwrap().unwrap().references("writtenBy", |_, _| n += 1).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    // The dummy generative and reranker modules.
+    let req = GetRequest {
+        class: &books,
+        properties: &["title"],
+        near_vector: Some(NearVector { vector: &[1.0, 0.0, 0.0], ..Default::default() }),
+        generate: Some(Generate {
+            single_prompt: "say {title}",
+            grouped_task: "sum up",
+            grouped_properties: &["title"],
+        }),
+        rerank: Some(Rerank { property: "title", query: "book 1" }),
+        limit: 2,
+        ..Default::default()
+    };
+    let mut hits = c.search(&req).unwrap();
+    let h = hits.next().unwrap().unwrap();
+    let title: &str = h.get("title").unwrap();
+    assert!(h.generated.contains(&format!("say {title}")), "{}", h.generated);
+    assert!(h.grouped.contains("sum up"), "{}", h.grouped);
+    assert!(h.generate_error.is_empty());
+    assert!(h.rerank_score.is_some());
+    let h = hits.next().unwrap().unwrap();
+    assert!(h.grouped.is_empty() && !h.generated.is_empty());
+    let none = GetRequest { class: &books, generate: Some(Generate::default()), ..Default::default() };
+    assert!(c.search(&none).is_err());
+    c.delete_class(&books).unwrap();
+    c.delete_class(&authors).unwrap();
+}
+
+#[test]
+fn backups() {
+    let Some(url) = url() else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    if !c.meta().unwrap().modules.contains("backup-filesystem") {
+        return;
+    }
+    let class = fresh(&mut c, "Backup");
+    let mut batch = Batch::new();
+    for i in 0..5 {
+        let p = format!(r#"{{"title":"t{i}"}}"#);
+        batch.add(&Object { class: &class, id: &id(i + 1), properties: &p, ..Default::default() }).unwrap();
+    }
+    c.batch_create(&mut batch).unwrap();
+    let backup = format!("dbio-{}", nanos());
+    let st = c.create_backup("filesystem", &backup, &[&class], &[]).unwrap();
+    assert_eq!(st.id, backup);
+    assert!(!st.state.is_done() || st.state == BackupState::Success);
+    let st = c.wait_backup("filesystem", &backup, false, Duration::from_secs(60)).unwrap();
+    assert_eq!(st.state, BackupState::Success, "{}", st.error);
+    assert_eq!(c.backup_status("filesystem", &backup).unwrap().state, BackupState::Success);
+    c.delete_class(&class).unwrap();
+    c.restore_backup("filesystem", &backup, &[&class], &[]).unwrap();
+    let st = c.wait_backup("filesystem", &backup, true, Duration::from_secs(60)).unwrap();
+    assert_eq!(st.state, BackupState::Success, "{}", st.error);
+    assert_eq!(c.restore_status("filesystem", &backup).unwrap().state, BackupState::Success);
+    assert_eq!(c.count(&class, None, "").unwrap(), 5);
+    // Refused: a missing backup, a bad backend, include and exclude both.
+    assert!(c.backup_status("filesystem", "dbio-none").is_err());
+    assert!(c.create_backup("no/such", "x", &[], &[]).is_err());
+    assert!(c.create_backup("filesystem", "x", &[&class], &[&class]).is_err());
+    c.delete_class(&class).unwrap();
+}
+
+#[test]
+fn users_and_roles() {
+    let Some(url) = url() else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    if c.own_info().is_err() {
+        return; // RBAC is off.
+    }
+    let class = fresh(&mut c, "Rbac");
+    let role = format!("dbio-role-{}", nanos());
+    let user = format!("dbio-user-{}", nanos());
+    c.create(&Object { class: &class, id: &id(1), properties: r#"{"title":"x"}"#, ..Default::default() }).unwrap();
+    let perms = format!(r#"[{{"action":"read_data","data":{{"collection":"{class}"}}}}]"#);
+    c.create_role(&role, &perms).unwrap();
+    assert!(c.roles().unwrap().contains(&role));
+    assert!(c.role(&role).unwrap().unwrap().contains("read_data"));
+    assert!(c.role("dbio-no-such-role").unwrap().is_none());
+    c.add_permissions(&role, &format!(r#"[{{"action":"read_collections","collections":{{"collection":"{class}"}}}}]"#))
+        .unwrap();
+    assert!(c.role(&role).unwrap().unwrap().contains("read_collections"));
+    c.remove_permissions(
+        &role,
+        &format!(r#"[{{"action":"read_collections","collections":{{"collection":"{class}"}}}}]"#),
+    )
+    .unwrap();
+    assert!(!c.role(&role).unwrap().unwrap().contains("read_collections"));
+    assert!(c.create_role(&role, "{}").is_err());
+
+    let key = c.create_user(&user).unwrap().to_string();
+    assert!(!key.is_empty());
+    assert!(c.users().unwrap().contains(&user));
+    c.assign_roles(&user, &[&role]).unwrap();
+    assert!(c.user_roles(&user).unwrap().contains(&role));
+    // The user logs in with its key and reads what the role allows.
+    let mut cfg: Config = url.parse().unwrap();
+    cfg.api_key(&key);
+    let mut u = Conn::connect_config(&cfg).unwrap();
+    assert!(u.own_info().unwrap().contains(&user));
+    assert!(u.get(&class, &id(1), "", false).unwrap().is_some());
+    // Writing is not allowed.
+    assert_eq!(u.delete(&class, &id(1), "").unwrap_err().status(), Some(403));
+    let new_key = c.rotate_user_key(&user).unwrap().to_string();
+    assert_ne!(new_key, key);
+    c.set_user_active(&user, false).unwrap();
+    c.set_user_active(&user, true).unwrap();
+    c.revoke_roles(&user, &[&role]).unwrap();
+    assert!(!c.user_roles(&user).unwrap().contains(&role));
+    c.delete_user(&user).unwrap();
+    assert!(!c.users().unwrap().contains(&user));
+    c.delete_role(&role).unwrap();
+    assert!(c.role(&role).unwrap().is_none());
+    assert!(c.delete_user("bad/name").is_err());
+    c.delete_class(&class).unwrap();
 }

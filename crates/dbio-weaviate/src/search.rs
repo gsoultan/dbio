@@ -1,6 +1,7 @@
 //! Searches: a `Get` query written as GraphQL from a [`GetRequest`], with
 //! names checked and values quoted, and its hits read in place.
 
+use crate::admin::RefProperty;
 use crate::error::{Error, Result};
 use crate::filter::{Where, check_name, check_uuid};
 use crate::json;
@@ -61,6 +62,27 @@ pub struct Hybrid<'a> {
     pub fusion_type: &'a str,
 }
 
+/// Asks a generative module to write text from the hits.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Generate<'a> {
+    /// A prompt run for each hit; `{property}` puts in a property's value.
+    /// Empty for none.
+    pub single_prompt: &'a str,
+    /// A task run once over all the hits. Empty for none.
+    pub grouped_task: &'a str,
+    /// The properties the grouped task sees; empty for all.
+    pub grouped_properties: &'a [&'a str],
+}
+
+/// Asks a reranker module to score the hits again.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rerank<'a> {
+    /// The property reranked.
+    pub property: &'a str,
+    /// The query; empty for the search's own.
+    pub query: &'a str,
+}
+
 /// A search of one class: what to find, and what of each hit to return.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GetRequest<'a> {
@@ -91,6 +113,14 @@ pub struct GetRequest<'a> {
     pub autocut: u32,
     /// The tenant; empty for none.
     pub tenant: &'a str,
+    /// Cross-references to return, with properties of the objects they
+    /// refer to: read with [`Hit::references`].
+    pub references: &'a [RefProperty<'a>],
+    /// Text written by a generative module: [`Hit::generated`] and
+    /// [`Hit::grouped`].
+    pub generate: Option<Generate<'a>>,
+    /// Scores from a reranker module: [`Hit::rerank_score`].
+    pub rerank: Option<Rerank<'a>>,
 }
 
 fn strings(q: &mut Vec<u8>, key: &str, v: &[&str]) {
@@ -218,6 +248,20 @@ impl GetRequest<'_> {
             q.extend_from_slice(p.as_bytes());
             q.push(b' ');
         }
+        for r in self.references {
+            check_name(r.property)?;
+            check_name(r.class)?;
+            q.extend_from_slice(r.property.as_bytes());
+            q.extend_from_slice(b"{... on ");
+            q.extend_from_slice(r.class.as_bytes());
+            q.push(b'{');
+            for p in r.properties {
+                check_name(p)?;
+                q.extend_from_slice(p.as_bytes());
+                q.push(b' ');
+            }
+            q.extend_from_slice(b"_additional{id}}} ");
+        }
         q.extend_from_slice(b"_additional{id");
         for a in self.additional {
             check_name(a)?;
@@ -225,6 +269,43 @@ impl GetRequest<'_> {
                 q.push(b' ');
                 q.extend_from_slice(a.as_bytes());
             }
+        }
+        if let Some(g) = &self.generate {
+            if g.single_prompt.is_empty() && g.grouped_task.is_empty() {
+                return Err(Error::Usage("a generate with neither a prompt nor a task"));
+            }
+            q.extend_from_slice(b" generate(");
+            if !g.single_prompt.is_empty() {
+                q.extend_from_slice(b"singleResult:{prompt:");
+                json_string(q, g.single_prompt);
+                q.extend_from_slice(b"} ");
+            }
+            if !g.grouped_task.is_empty() {
+                q.extend_from_slice(b"groupedResult:{task:");
+                json_string(q, g.grouped_task);
+                q.push(b' ');
+                strings(q, "properties", g.grouped_properties);
+                q.extend_from_slice(b"} ");
+            }
+            q.pop();
+            q.extend_from_slice(b"){");
+            if !g.single_prompt.is_empty() {
+                q.extend_from_slice(b"singleResult ");
+            }
+            if !g.grouped_task.is_empty() {
+                q.extend_from_slice(b"groupedResult ");
+            }
+            q.extend_from_slice(b"error}");
+        }
+        if let Some(r) = &self.rerank {
+            check_name(r.property)?;
+            q.extend_from_slice(b" rerank(property:");
+            json_string(q, r.property);
+            if !r.query.is_empty() {
+                q.extend_from_slice(b" query:");
+                json_string(q, r.query);
+            }
+            q.extend_from_slice(b"){score}");
         }
         q.extend_from_slice(b"}}}}");
         Ok(())
@@ -258,6 +339,15 @@ pub struct Hit<'h> {
     pub score: Option<f64>,
     /// Its vector, if asked for.
     pub vector: Vector<'h>,
+    /// Its score from a reranker, if asked for.
+    pub rerank_score: Option<f64>,
+    /// The text a generative module wrote for it; empty if none.
+    pub generated: &'h str,
+    /// The text a generative module wrote for all the hits, on the first
+    /// hit; empty on the others.
+    pub grouped: &'h str,
+    /// Why the generative module failed, if it did.
+    pub generate_error: &'h str,
     /// The hit as Weaviate sent it, the properties asked for and
     /// `_additional`: [`Row::get`] reads a property by name.
     pub row: Row<'h>,
@@ -268,6 +358,41 @@ impl<'h> Hit<'h> {
     #[inline]
     pub fn get<T: crate::FromValue<'h>, I: crate::ColumnIndex>(&self, idx: I) -> Result<T> {
         self.row.get(idx)
+    }
+
+    /// The objects a reference property refers to, asked for with
+    /// [`GetRequest::references`]: calls `each` with each one's id and its
+    /// properties as JSON.
+    pub fn references(&self, property: &str, mut each: impl FnMut(&'h str, &'h str)) -> Result<()> {
+        let json = match self.row.value(property) {
+            Ok(crate::Value::Json(j)) => j,
+            Ok(_) | Err(Error::ColumnNotFound) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let b = json.as_bytes();
+        if b.first() != Some(&b'[') {
+            return Err(BAD);
+        }
+        json::array(b, 0, |s, e| {
+            let mut id = "";
+            if b.get(s) == Some(&b'{') {
+                json::object(b, s, |k, s, _| {
+                    if k == b"_additional" && b.get(s) == Some(&b'{') {
+                        json::object(b, s, |k, s, e| {
+                            if k == b"id" && b.get(s) == Some(&b'"') {
+                                // An id is a UUID: no escapes.
+                                id = json.get(s + 1..e.saturating_sub(1)).unwrap_or_default();
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            }
+            each(id, json.get(s..e).unwrap_or_default());
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
@@ -302,7 +427,8 @@ impl Hits<'_> {
         let b = self.page;
         split(b, s as usize, e as usize, self.cells, self.keys, self.scratch)?;
         let mut id = Span::default();
-        let (mut distance, mut certainty, mut sc) = (None, None, None);
+        let (mut distance, mut certainty, mut sc, mut rerank) = (None, None, None, None);
+        let (mut generated, mut grouped, mut gen_error) = (Span::default(), Span::default(), Span::default());
         let mut vector = (0, 0);
         let add = self.keys.iter().position(|&(ks, ke)| b.get(ks as usize..ke as usize) == Some(b"_additional"));
         if let Some(c) = add.and_then(|i| self.cells.get(i)) {
@@ -315,6 +441,30 @@ impl Hits<'_> {
                         b"distance" => distance = score(b, s, e),
                         b"certainty" => certainty = score(b, s, e),
                         b"score" => sc = score(b, s, e),
+                        b"rerank" if b.get(s) == Some(&b'[') => {
+                            json::array(b, s, |s, _| {
+                                if rerank.is_none() && b.get(s) == Some(&b'{') {
+                                    json::object(b, s, |k, s, e| {
+                                        if k == b"score" {
+                                            rerank = score(b, s, e);
+                                        }
+                                        Ok(())
+                                    })?;
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        b"generate" if b.get(s) == Some(&b'{') => {
+                            json::object(b, s, |k, s, e| {
+                                match k {
+                                    b"singleResult" => generated = Span::of(b, s, e, scratch)?,
+                                    b"groupedResult" => grouped = Span::of(b, s, e, scratch)?,
+                                    b"error" => gen_error = Span::of(b, s, e, scratch)?,
+                                    _ => {}
+                                }
+                                Ok(())
+                            })?;
+                        }
                         b"vector" if b.get(s) == Some(&b'[') => {
                             json::array(b, s, |s, e| {
                                 if json::float(b.get(s..e).unwrap_or_default()).is_none() {
@@ -338,6 +488,10 @@ impl Hits<'_> {
             certainty,
             score: sc,
             vector: Vector::from_raw(text(vector.0, vector.1)),
+            rerank_score: rerank,
+            generated: generated.get(b, scratch),
+            grouped: grouped.get(b, scratch),
+            generate_error: gen_error.get(b, scratch),
             row: Row { page: b, scratch, cells: self.cells, keys: self.keys, whole: (s, e) },
         }))
     }
