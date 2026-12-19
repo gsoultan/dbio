@@ -94,6 +94,45 @@ macro_rules! conn_api {
             Ok(Insert { conn: self, done: false })
         }
 
+        /// How far the last query got, as the server reported it: rows and
+        /// bytes read and written, and the time it took.
+        pub fn progress(&self) -> Progress {
+            self.core.progress_now()
+        }
+
+        /// The server's log lines for the last query, sent when the
+        /// `send_logs_level` setting asks for them; at most 10,000 are
+        /// kept, and [`server_logs_dropped`](Self::server_logs_dropped)
+        /// counts the rest.
+        pub fn server_logs(&self) -> &[ServerLog] {
+            self.core.server_logs().0
+        }
+
+        /// The log lines of the last query past the 10,000 kept.
+        pub fn server_logs_dropped(&self) -> u64 {
+            self.core.server_logs().1
+        }
+
+        /// Sends the next statement with this id rather than one the server
+        /// makes, so that it can be found in `system.processes` and
+        /// `system.query_log`, or stopped with
+        /// [`kill_query`](Self::kill_query) from another connection.
+        pub fn set_query_id(&mut self, id: &str) {
+            self.core.set_query_id(id)
+        }
+
+        /// Sends `table` with the next statement, which reads it by its name
+        /// as a temporary table. Several can be sent, under different names.
+        pub fn external_table(&mut self, table: &ExternalTable) -> Result<()> {
+            self.core.external_table(table)
+        }
+
+        /// Stops the query of id `id`, running on another connection
+        /// (`KILL QUERY ... SYNC`): whether one was found.
+        pub $($kw)? fn kill_query(&mut self, id: &str) -> Result<bool> {
+            $aw!(self.core.kill_query(id))
+        }
+
         /// The rows the last statement or insert wrote.
         pub fn affected_rows(&self) -> u64 {
             self.core.affected_rows()
@@ -153,6 +192,11 @@ macro_rules! rows_api {
         /// The result's columns.
         pub fn columns(&self) -> &[Column] {
             self.raw.columns()
+        }
+
+        /// How far the query has got, as the server has reported it so far.
+        pub fn progress(&self) -> Progress {
+            self.raw.conn.progress_now()
         }
 
         /// Reads to the end and returns how many rows the result had.

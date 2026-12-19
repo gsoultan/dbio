@@ -185,3 +185,45 @@ fn poll_stream() {
         c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
     });
 }
+
+#[test]
+fn variants_tables_progress_and_kill() {
+    run(|u| async move {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.setting("send_logs_level", "debug");
+        let mut c = Conn::connect_config(&cfg).await.unwrap();
+        let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64")]).unwrap();
+        for i in 0..10u64 {
+            ids.append(&(i * 10,)).unwrap();
+        }
+        c.external_table(&ids).unwrap();
+        c.set_query_id("dbio-kinetio-qid");
+        let mut rows = c
+            .query(
+                "SELECT if(number IN ids, number::Variant(String, UInt64), 'no'::Variant(String, UInt64)) FROM numbers(100)",
+                &(),
+            )
+            .await
+            .unwrap();
+        let (mut hits, mut misses) = (0, 0);
+        while let Some(r) = rows.next().await.unwrap() {
+            match r.value(0).unwrap().variant() {
+                Some((0, s)) => {
+                    assert_eq!(s.get::<&str>().unwrap(), "no");
+                    misses += 1;
+                }
+                Some((1, n)) => {
+                    assert_eq!(n.get::<u64>().unwrap() % 10, 0);
+                    hits += 1;
+                }
+                o => panic!("{o:?}"),
+            }
+        }
+        assert!(rows.progress().read_rows >= 100);
+        drop(rows);
+        assert_eq!((hits, misses), (10, 90));
+        assert!(c.server_logs().iter().any(|l| l.query_id == "dbio-kinetio-qid"));
+        // Nothing to kill.
+        assert!(!c.kill_query("dbio-no-such-query").await.unwrap());
+    });
+}

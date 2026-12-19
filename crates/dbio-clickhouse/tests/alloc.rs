@@ -178,6 +178,40 @@ fn steady_state(cfg: &Config) {
     assert_eq!(n, 0, "ping");
 
     let n = allocs(|_| {
+        let mut k = 0u64;
+        c.for_each(
+            "SELECT if(number % 2 = 0, number::Variant(String, UInt64), concat('s', toString(number))::Variant(String, UInt64)) FROM numbers(10000)",
+            &(),
+            |r| {
+                match r.value(0)?.variant() {
+                    Some((0, v)) => k += v.get::<&str>()?.len() as u64,
+                    Some((_, v)) => k += v.get::<u64>()?,
+                    None => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(k > 0);
+    });
+    assert_eq!(n, 0, "Variant rows");
+
+    let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64"), ("name", "String")]).unwrap();
+    let n = allocs(|i| {
+        ids.clear();
+        for k in 0..100u64 {
+            ids.append(&(k * 2, "name")).unwrap();
+        }
+        c.external_table(&ids).unwrap();
+        c.set_query_id("dbio-alloc-query");
+        let v: u64 =
+            c.query_scalar("SELECT count() FROM numbers(?) WHERE number IN (SELECT id FROM ids)", &(200 + i,)).unwrap();
+        assert_eq!(v, 100);
+        assert!(c.progress().read_rows >= 200);
+    });
+    assert_eq!(n, 0, "external table and query id");
+
+    let n = allocs(|_| {
         let e = c.execute("SELECT * FROM no_such_table_dbio", &()).unwrap_err();
         assert!(e.as_db().is_some());
     });
@@ -240,6 +274,17 @@ fn kinetio_steady_state(cfg: &Config) {
             ins.end().await.unwrap();
         });
         count!("kinetio ping", |_i| c.ping().await.unwrap());
+        let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64")]).unwrap();
+        count!("kinetio external table", |i| {
+            ids.clear();
+            for k in 0..100u64 {
+                ids.append(&(k,)).unwrap();
+            }
+            c.external_table(&ids).unwrap();
+            let v: u64 =
+                c.query_scalar("SELECT count() FROM numbers(?) WHERE number IN ids", &(100 + i as u64,)).await.unwrap();
+            assert_eq!(v, 100);
+        });
         c.execute(&format!("DROP TABLE {sink}"), &()).await.unwrap();
     });
 }

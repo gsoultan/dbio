@@ -63,6 +63,9 @@ pub(crate) enum Ty {
     /// index in it (the subtree's last node, `LcIdx`).
     LowCard,
     LcIdx,
+    /// One of several types per row: a discriminator per row (255 for
+    /// NULL), then each type's values for the rows of that type.
+    Variant,
 }
 
 impl Ty {
@@ -111,6 +114,7 @@ impl Ty {
             Tuple => "Tuple",
             LowCard => "LowCardinality",
             LcIdx => "LowCardinality",
+            Variant => "Variant",
         }
     }
 
@@ -192,6 +196,9 @@ pub struct Column {
     /// An enum's values and where their names lie in `enum_names`.
     pub(crate) enums: Vec<(i16, u32, u32)>,
     pub(crate) enum_names: String,
+    /// For each row of each `Variant` node, its place among the rows of
+    /// its type; a node's start here is its `aux`.
+    vidx: Vec<u32>,
     /// The next node to read, and whether its prefix has been read.
     cur: usize,
     prefixed: bool,
@@ -236,6 +243,7 @@ impl Column {
     /// Readies the column for a new block.
     pub(crate) fn begin(&mut self) {
         self.strs.clear();
+        self.vidx.clear();
         self.cur = 0;
         self.prefixed = false;
         if let Some(n) = self.nodes.first_mut() {
@@ -252,15 +260,17 @@ impl Column {
             return Ok(0);
         }
         if !self.prefixed {
-            // Every LowCardinality and JSON node's serialization version.
+            // Every LowCardinality and JSON node's serialization version,
+            // and every Variant's discriminators mode.
             while let Some(n) = self.nodes.get(self.cur) {
-                if matches!(n.ty, Ty::LowCard | Ty::Json) {
+                if matches!(n.ty, Ty::LowCard | Ty::Json | Ty::Variant) {
                     let Some(b) = data.get(*pos..*pos + 8) else {
                         return Ok(*pos + 8 - data.len());
                     };
-                    if u64_le(b) != 1 {
+                    let want = if n.ty == Ty::Variant { 0 } else { 1 };
+                    if u64_le(b) != want {
                         return Err(Error::Protocol(
-                            "a LowCardinality or JSON column in a serialization the driver does not read",
+                            "a LowCardinality, JSON or Variant column in a serialization the driver does not read",
                         ));
                     }
                     *pos += 8;
@@ -295,6 +305,8 @@ impl Column {
                 Ty::Array | Ty::Map => p.aux,
                 Ty::LowCard if n.ty == Ty::LcIdx => p.count,
                 Ty::LowCard => p.aux,
+                // Set as the discriminators were read.
+                Ty::Variant => n.count,
                 _ => return Err(Error::Protocol("a malformed column type")),
             },
         };
@@ -423,6 +435,38 @@ impl Column {
                     idx.width = width;
                 }
             }
+            Ty::Variant => {
+                let off = match fixed(pos, 1)? {
+                    Ok(off) => off,
+                    Err(need) => return Ok(need),
+                };
+                // The rows of each type, and each row's place among them.
+                let mut counts = [0u32; 255];
+                let types = self.children(k);
+                let start = self.vidx.len();
+                self.vidx.reserve(n.count);
+                for &d in data.get(off..off + n.count).unwrap_or_default() {
+                    let at = match counts.get_mut(d as usize) {
+                        Some(c) if (d as usize) < types => {
+                            *c += 1;
+                            *c - 1
+                        }
+                        _ if d == 255 => 0,
+                        _ => return Err(Error::Protocol("a Variant discriminator outside its types")),
+                    };
+                    self.vidx.push(at);
+                }
+                if let Some(m) = self.nodes.get_mut(k) {
+                    m.off = off;
+                    m.aux = start;
+                }
+                let mut c = k + 1;
+                for &count in counts.iter().take(types) {
+                    let Some(child) = self.nodes.get_mut(c) else { break };
+                    child.count = count as usize;
+                    c = child.end;
+                }
+            }
             Ty::LcIdx => {
                 if n.count == 0 {
                     self.set_off(k, *pos);
@@ -480,6 +524,7 @@ impl Column {
                 Ty::Nullable => data.get(n.off + row).is_none_or(|&b| b != 0),
                 Ty::LowCard => n.nullable && self.lc_index(data, n, row) == 0,
                 Ty::Nothing => true,
+                Ty::Variant => data.get(n.off + row).is_none_or(|&d| d == 255),
                 _ => false,
             },
             None => true,
@@ -508,9 +553,42 @@ impl Column {
                     row = i;
                 }
                 Ty::Nothing => return None,
+                Ty::Variant => {
+                    let (_, child, at) = self.variant(data, k, row)?;
+                    k = child;
+                    row = at;
+                }
                 _ => return Some((k, row)),
             }
         }
+    }
+
+    /// Value `row` of `Variant` node `k`: which of its types it is, that
+    /// type's node, and its row there; `None` for NULL.
+    pub(crate) fn variant(&self, data: &[u8], k: usize, row: usize) -> Option<(usize, usize, usize)> {
+        let n = self.nodes.get(k)?;
+        let d = *data.get(n.off + row)? as usize;
+        if d == 255 {
+            return None;
+        }
+        let mut c = k + 1;
+        for _ in 0..d {
+            c = self.nodes.get(c)?.end;
+        }
+        (c < n.end).then_some(())?;
+        Some((d, c, *self.vidx.get(n.aux + row)? as usize))
+    }
+
+    /// How many types a node's direct children are.
+    fn children(&self, k: usize) -> usize {
+        let Some(n) = self.nodes.get(k) else { return 0 };
+        let mut c = k + 1;
+        let mut i = 0;
+        while c < n.end {
+            i += 1;
+            c = self.nodes.get(c).map_or(usize::MAX, |x| x.end);
+        }
+        i
     }
 
     fn lc_index(&self, data: &[u8], n: &Node, row: usize) -> usize {
@@ -820,7 +898,19 @@ impl Parser<'_> {
                 }
                 self.close(k);
             }
-            "Variant" => return Err(Error::Unsupported("Variant columns; cast them in the query")),
+            "Variant" if !self.insert => {
+                let k = self.add(Ty::Variant, parent)?;
+                let mut n = 0;
+                for a in Args::new(args) {
+                    self.push(a, k, depth + 1)?;
+                    n += 1;
+                }
+                if n == 0 || n > 254 {
+                    return Err(MALFORMED);
+                }
+                self.close(k);
+            }
+            "Variant" => return Err(Error::Unsupported("inserts into Variant columns; insert into the type itself")),
             "Dynamic" => return Err(Error::Unsupported("Dynamic columns; cast them in the query")),
             "Object" => return Err(Error::Unsupported("Object columns; cast them in the query")),
             "AggregateFunction" => {
@@ -976,10 +1066,51 @@ mod tests {
         let mut c = Column::default();
         c.set_type("LowCardinality(Nullable(String))", true).unwrap();
         assert_eq!(c.nodes.iter().map(|n| n.ty).collect::<Vec<_>>(), [Nullable, String]);
-        for bad in ["Array(", "Nullable(String, String)", "Map(String)", "Variant(String)", "Wat", "FixedString(0)"] {
+        for bad in ["Array(", "Nullable(String, String)", "Map(String)", "Variant()", "Wat", "FixedString(0)"] {
             assert!(Column::default().set_type(bad, false).is_err(), "{bad}");
         }
         let deep = "Array(".repeat(40) + "Int8" + &")".repeat(40);
         assert!(Column::default().set_type(&deep, false).is_err());
+    }
+
+    #[test]
+    fn variants() {
+        use Ty::*;
+        assert_eq!(tys("Variant(String, UInt64)"), [Variant, String, UInt64]);
+        assert_eq!(tys("Array(Variant(Array(UInt8), String))"), [Array, Variant, Array, UInt8, String]);
+        assert!(Column::default().set_type("Variant(String)", true).is_err());
+
+        let mut c = Column::default();
+        c.set_type("Variant(String, UInt64)", false).unwrap();
+        let mut data = vec![0u8; 8];
+        data.extend_from_slice(&[0, 1, 255, 0]);
+        data.extend_from_slice(&[1, b'a', 2, b'b', b'c']);
+        data.extend_from_slice(&7u64.to_le_bytes());
+        // Every truncation asks for more; the whole reads.
+        for cut in 0..data.len() {
+            c.begin();
+            let mut pos = 0;
+            assert!(c.read(&data[..cut], &mut pos, 4, 1 << 20).unwrap() > 0, "{cut}");
+        }
+        c.begin();
+        let mut pos = 0;
+        assert_eq!(c.read(&data, &mut pos, 4, 1 << 20).unwrap(), 0);
+        assert_eq!(pos, data.len());
+        assert_eq!(c.variant(&data, 0, 0).map(|v| (v.0, v.2)), Some((0, 0)));
+        assert_eq!(c.variant(&data, 0, 1).map(|v| (v.0, v.2)), Some((1, 0)));
+        assert_eq!(c.variant(&data, 0, 2), None);
+        assert!(c.is_null(&data, 0, 2));
+        assert_eq!(c.variant(&data, 0, 3).map(|v| (v.0, v.2)), Some((0, 1)));
+        let (k, row) = c.leaf(&data, 0, 3).unwrap();
+        assert_eq!(c.string(&data, &c.nodes[k], row), b"bc");
+        // A discriminator past the types, and a mode the driver does not read.
+        let mut bad = data.clone();
+        bad[9] = 2;
+        c.begin();
+        assert!(c.read(&bad, &mut 0, 4, 1 << 20).is_err());
+        let mut bad = data.clone();
+        bad[0] = 1;
+        c.begin();
+        assert!(c.read(&bad, &mut 0, 4, 1 << 20).is_err());
     }
 }

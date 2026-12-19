@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::conn::{Core, RawRows};
 use crate::error::{Error, Result};
 use crate::io::Stream;
+use crate::query::{ExternalTable, Progress, ServerLog};
 use crate::row::{FromRow, InsertRow, Params, Row};
 use crate::types::FromSql;
 use std::time::{Duration, Instant};

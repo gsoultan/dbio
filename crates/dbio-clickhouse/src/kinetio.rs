@@ -38,6 +38,7 @@ use crate::column::Column;
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
 use crate::error::{Error, Result};
+use crate::query::{ExternalTable, Progress, ServerLog};
 use crate::row::{FromRow, InsertRow, Params, Row};
 use crate::types::FromSql;
 use dbio_core::kinetio::KStream;

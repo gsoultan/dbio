@@ -5,6 +5,7 @@ use crate::config::{Config, Tls};
 use crate::error::{DbError, Error, Result};
 use crate::io::{BUF_KEEP, Io};
 use crate::proto::*;
+use crate::query::{ExternalTable, MAX_LOGS, Progress, ServerLog};
 use crate::row::{Binder, FromRow, InsertRow, Params, Row, RowWriter};
 use crate::types::{EncCol, ParamOut};
 use dbio_core::connect::Connect;
@@ -80,6 +81,19 @@ pub(crate) struct Core<S> {
     written: u64,
     inserted: u64,
     affected: u64,
+    /// The running query's progress, added up.
+    progress: Progress,
+    /// The id the next query is sent with; empty for one of the server's.
+    query_id: String,
+    /// The query's log lines: the first `logs_n` are this query's, the
+    /// rest kept for their buffers.
+    logs: Vec<ServerLog>,
+    logs_n: usize,
+    logs_dropped: u64,
+    /// External tables for the next query: names and blocks one after
+    /// another, and where each ends.
+    ext: Vec<u8>,
+    ext_parts: Vec<(usize, usize)>,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -190,6 +204,13 @@ impl<S: Connect> Core<S> {
             owed_rest: false,
             table_columns: false,
             written: 0,
+            progress: Progress::default(),
+            query_id: String::new(),
+            logs: Vec::new(),
+            logs_n: 0,
+            logs_dropped: 0,
+            ext: Vec::new(),
+            ext_parts: Vec::new(),
             inserted: 0,
             affected: 0,
         }
@@ -405,7 +426,8 @@ impl<S: Connect> Core<S> {
         let w = &mut self.io.wbuf;
         w.clear();
         w.push(C_QUERY);
-        put_str(w, b""); // query id: the server makes one
+        put_str(w, self.query_id.as_bytes()); // empty: the server makes one
+        self.query_id.clear();
         w.extend_from_slice(&self.client_info);
         w.extend_from_slice(if insert { &self.insert_settings } else { &self.settings });
         w.extend_from_slice(&self.postamble);
@@ -418,13 +440,33 @@ impl<S: Connect> Core<S> {
         if self.revision >= REV_PARAMETERS {
             put_str(w, b""); // the end of the parameters
         }
-        w.extend_from_slice(&self.empty_block);
+        let mut at = 0;
+        for &(name_end, block_end) in &self.ext_parts {
+            let w = &mut self.io.wbuf;
+            w.push(C_DATA);
+            put_str(w, self.ext.get(at..name_end).unwrap_or_default());
+            let from = w.len();
+            w.extend_from_slice(self.ext.get(name_end..block_end).unwrap_or_default());
+            if self.compress {
+                self.io.compress_from(from);
+            }
+            at = block_end;
+        }
+        self.ext.clear();
+        self.ext_parts.clear();
+        if self.ext.capacity() > BUF_KEEP {
+            self.ext = Vec::new();
+        }
+        self.io.wbuf.extend_from_slice(&self.empty_block);
         if self.sql.capacity() > BUF_KEEP || self.params.capacity() > BUF_KEEP {
             self.sql = Vec::new();
             self.params = Vec::new();
         }
         self.written = 0;
         self.inserted = 0;
+        self.progress = Progress::default();
+        self.logs_n = 0;
+        self.logs_dropped = 0;
         self.table_columns = false;
         self.result.rows = 0;
         self.io.start_reply();
@@ -491,6 +533,7 @@ impl<S: Connect> Core<S> {
                 S_LOG => {
                     self.io.skip_string().await?;
                     read_data(&mut self.io, &mut self.aside, rev, max, false).await?;
+                    self.take_logs();
                 }
                 S_TABLE_COLUMNS => {
                     self.io.skip_string().await?;
@@ -538,13 +581,110 @@ impl<S: Connect> Core<S> {
         } else {
             3
         };
+        let p = &mut self.progress;
         for i in 0..n {
             let v = self.io.uvarint().await?;
-            if i == 3 {
-                self.written = self.written.saturating_add(v);
+            let f = match i {
+                0 => &mut p.read_rows,
+                1 => &mut p.read_bytes,
+                2 => &mut p.total_rows_to_read,
+                3 => &mut p.written_rows,
+                4 => &mut p.written_bytes,
+                _ => &mut p.elapsed_ns,
+            };
+            *f = f.saturating_add(v);
+        }
+        self.written = p.written_rows;
+        Ok(())
+    }
+
+    /// Keeps the lines of a block of the server's log.
+    fn take_logs(&mut self) {
+        let b = &self.aside;
+        let cols = b.columns();
+        let at = |n: &str| cols.iter().position(|c| c.name == n);
+        let (time, micros, host, query, thread, priority, source, text) = (
+            at("event_time"),
+            at("event_time_microseconds"),
+            at("host_name"),
+            at("query_id"),
+            at("thread_id"),
+            at("priority"),
+            at("source"),
+            at("text"),
+        );
+        let data = self.io.buf.get(b.start..b.start + b.len).unwrap_or_default();
+        for row in 0..b.rows {
+            if self.logs_n >= MAX_LOGS {
+                self.logs_dropped += (b.rows - row) as u64;
+                return;
+            }
+            let r = Row { data, cols, row };
+            if self.logs.len() <= self.logs_n {
+                self.logs.push(ServerLog::default());
+            }
+            let Some(l) = self.logs.get_mut(self.logs_n) else { return };
+            self.logs_n += 1;
+            let int = |i: Option<usize>| i.and_then(|i| r.get::<i64, usize>(i).ok()).unwrap_or(0);
+            l.set_time(int(time) as u32, int(micros) as u32);
+            l.thread_id = int(thread) as u64;
+            l.priority = int(priority) as i8;
+            for (out, i) in
+                [(&mut l.host, host), (&mut l.query_id, query), (&mut l.source, source), (&mut l.text, text)]
+            {
+                out.clear();
+                if let Some(v) = i.and_then(|i| r.get::<&[u8], usize>(i).ok()) {
+                    out.push_str(&String::from_utf8_lossy(v));
+                }
             }
         }
+    }
+
+    // ---- what a query reports, and what it is sent with -----------------------
+
+    pub(crate) fn progress_now(&self) -> Progress {
+        self.progress
+    }
+
+    pub(crate) fn server_logs(&self) -> (&[ServerLog], u64) {
+        (self.logs.get(..self.logs_n).unwrap_or_default(), self.logs_dropped)
+    }
+
+    pub(crate) fn set_query_id(&mut self, id: &str) {
+        self.query_id.clear();
+        self.query_id.push_str(id);
+    }
+
+    pub(crate) fn external_table(&mut self, t: &ExternalTable) -> Result<()> {
+        let mut at = 0;
+        for &(name_end, block_end) in &self.ext_parts {
+            if self.ext.get(at..name_end) == Some(t.name.as_bytes()) {
+                return Err(Error::Usage("two external tables of the same name"));
+            }
+            at = block_end;
+        }
+        self.ext.extend_from_slice(t.name.as_bytes());
+        let name_end = self.ext.len();
+        t.encode(&mut self.ext, self.revision);
+        self.ext_parts.push((name_end, self.ext.len()));
         Ok(())
+    }
+
+    /// Stops a query by its id, as `KILL QUERY ... SYNC`: from another
+    /// connection, since this one waits on nothing else while a query
+    /// runs. Whether a query of that id was found.
+    pub(crate) async fn kill_query(&mut self, id: &str) -> Result<bool> {
+        let mut sql = String::with_capacity(48 + id.len());
+        sql.push_str("KILL QUERY WHERE query_id = '");
+        for c in id.chars() {
+            if c == '\\' || c == '\'' {
+                sql.push('\\');
+            }
+            sql.push(c);
+        }
+        sql.push_str("' SYNC");
+        let n = self.for_each(&sql, &(), |_| Ok(())).await?;
+        Ok(n > 0)
     }
 
     /// Adds up the InsertedRows of a block of profile events: what an
@@ -780,29 +920,7 @@ impl<S: Connect> Core<S> {
     /// full. A row that fails leaves the block as it was.
     pub(crate) async fn insert_row<R: InsertRow + ?Sized>(&mut self, row: &R) -> Result<()> {
         let n = self.enc_n;
-        let cols = self.enc.get_mut(..n).unwrap_or_default();
-        self.snap.clear();
-        for c in cols.iter() {
-            for (b, &k) in c.bufs.iter().zip(&c.counts) {
-                self.snap.push((b.len(), k));
-            }
-        }
-        let mut w = RowWriter { cols, i: 0 };
-        let r = row.write_row(&mut w).and_then(|()| {
-            if w.i == n { Ok(()) } else { Err(Error::Usage("fewer values in the row than the insert's columns")) }
-        });
-        if let Err(e) = r {
-            let mut s = self.snap.iter();
-            for c in self.enc.iter_mut().take(n) {
-                for (b, k) in c.bufs.iter_mut().zip(c.counts.iter_mut()) {
-                    if let Some(&(len, count)) = s.next() {
-                        b.truncate(len);
-                        *k = count;
-                    }
-                }
-            }
-            return Err(e);
-        }
+        append_row(self.enc.get_mut(..n).unwrap_or_default(), &mut self.snap, row)?;
         self.insert_rows += 1;
         if self.insert_rows >= self.insert_block_rows {
             self.flush_insert().await?;
@@ -818,19 +936,7 @@ impl<S: Connect> Core<S> {
         w.push(C_DATA);
         put_str(w, b"");
         let from = w.len();
-        put_block_info(w);
-        put_uvarint(w, n as u64);
-        put_uvarint(w, self.insert_rows as u64);
-        for c in self.enc.iter().take(n) {
-            put_str(w, c.col.name.as_bytes());
-            put_str(w, c.send_type.as_bytes());
-            if self.revision >= REV_CUSTOM_SERIALIZATION {
-                w.push(0);
-            }
-            for b in &c.bufs {
-                w.extend_from_slice(b);
-            }
-        }
+        put_block(w, self.enc.get(..n).unwrap_or_default(), self.insert_rows, self.revision);
         if self.compress {
             self.io.compress_from(from);
         }
@@ -865,6 +971,55 @@ impl<S: Connect> Core<S> {
     /// The insert's columns.
     pub(crate) fn insert_columns(&self) -> &[Column] {
         self.result.columns()
+    }
+}
+
+/// Appends a row's values to their columns; a row that fails leaves the
+/// columns as they were.
+pub(crate) fn append_row<R: InsertRow + ?Sized>(
+    cols: &mut [EncCol],
+    snap: &mut Vec<(usize, usize)>,
+    row: &R,
+) -> Result<()> {
+    let n = cols.len();
+    snap.clear();
+    for c in cols.iter() {
+        for (b, &k) in c.bufs.iter().zip(&c.counts) {
+            snap.push((b.len(), k));
+        }
+    }
+    let mut w = RowWriter { cols: &mut *cols, i: 0 };
+    let r = row
+        .write_row(&mut w)
+        .and_then(|()| if w.i == n { Ok(()) } else { Err(Error::Usage("fewer values in the row than the columns")) });
+    if r.is_err() {
+        let mut s = snap.iter();
+        for c in cols.iter_mut() {
+            for (b, k) in c.bufs.iter_mut().zip(c.counts.iter_mut()) {
+                if let Some(&(len, count)) = s.next() {
+                    b.truncate(len);
+                    *k = count;
+                }
+            }
+        }
+    }
+    r
+}
+
+/// Encodes a block of `rows` rows of the columns' values.
+pub(crate) fn put_block(w: &mut Vec<u8>, cols: &[EncCol], rows: usize, rev: u64) {
+    put_block_info(w);
+    put_uvarint(w, cols.len() as u64);
+    put_uvarint(w, rows as u64);
+    for c in cols {
+        put_str(w, c.col.name.as_bytes());
+        put_str(w, c.send_type.as_bytes());
+        if rev >= REV_CUSTOM_SERIALIZATION {
+            w.push(0);
+        }
+        for b in &c.bufs {
+            w.extend_from_slice(b);
+        }
     }
 }
 
