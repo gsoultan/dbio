@@ -1,5 +1,9 @@
 # Benchmarks
 
+PostgreSQL, MySQL and SQL Server are measured here. Every other driver keeps
+its numbers in its own crate's README, and its benchmark in its crate:
+`cargo run --release -p dbio-<driver> --example bench`.
+
 ## PostgreSQL
 
 The workloads of caduceus's `benchmarks/driver_test.go`, the same SQL on one
@@ -132,155 +136,56 @@ the write, `COMMIT`); its wall time is mostly the server's.
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
 
-## Gremlin
+## SQL Server
 
-Gremlin Server 3.7.3 (Apache TinkerPop's distribution, its default
-`conf/gremlin-server.yaml`: an empty TinkerGraph bound to `g`, GraphSON 3)
-on the same 4-core Linux machine, over 127.0.0.1 without TLS. caduceus
-e297ee3 on Go 1.27.5; dbio-gremlin from this repository, one connection,
-blocking and on kinetio (`KINETIO_SPIN_US=0`). In turn, three rounds; each
-cell is the median. The graph has 1000 `bench` vertices of
-`(bid, name, amount)`. dbio reads `name` as `&str`, borrowed from the reply;
-caduceus decodes every value into Go values.
+The workloads of caduceus's `benchmarks/mssql_test.go`, on its fixture: a
+table of `(id int PRIMARY KEY, name nvarchar(64), created datetime2(6),
+amount float)`, 1000 rows (10 for Rows10).
+
+| workload | what |
+| :--- | :--- |
+| QueryRow | one row by primary key, every column decoded, `name` into a `String` as Go's `Scan` does |
+| Rows10 | `WHERE id > @p1` over 10 rows: prepared, `sp_execute` |
+| Rows1000RPC | `WHERE id > @p1` over 1000 rows: prepared, `sp_execute` |
+| Rows1000Batch | the same 1000 rows with no parameter: a SQL batch |
+| Exec | `UPDATE … SET amount = @p1 WHERE id = @p2` |
+| Transaction | `BEGIN TRANSACTION`, a read, a write, `COMMIT` |
+
+SQL Server 2022 (16.0.4335.5, the `mcr.microsoft.com/mssql/server:2022-latest`
+image) on the same 4-core Linux machine, over 127.0.0.1 with the login
+encrypted and the rest in the clear (`encrypt=false` for both). caduceus
+v0.3's native `mssql.Conn` on Go 1.27.5; dbio-mssql from this repository,
+blocking and on kinetio (`KINETIO_SPIN_US=0`). The two ran alternately, three
+rounds of three seconds a workload; each cell is the median. The row
+workloads read `name` as `&str`: TDS sends it as UTF-16, and dbio converts it
+into a buffer the connection reuses.
 
 | workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| QueryOne | 340 µs | 294 µs | **284 µs** | 129 µs | **33.8 µs** (−74%) | 34.9 µs | 111 / **0** |
-| Rows1000 | 10.17 ms | **2.10 ms** | 2.15 ms | 10.69 ms | **1.11 ms** (−90%) | 1.17 ms | 47527 / **0** |
-| Vertices100 | 4.26 ms | **1.24 ms** | 1.25 ms | 3.92 ms | **367 µs** (−91%) | 374 µs | 15442 / **0** |
-| Write | 283 µs | 275 µs | **266 µs** | 90.0 µs | **29.8 µs** (−67%) | 32.2 µs | 45 / **0** |
+| QueryRow | 162.9 µs | **147.0 µs** | 152.0 µs | 38.6 µs | **16.3 µs** (−58%) | 17.6 µs | 2 / **1** (the caller's `String`) |
+| Rows10 | 148.5 µs | 149.0 µs | 149.2 µs | 35.4 µs | **17.2 µs** (−51%) | 18.4 µs | 11 / **0** |
+| Rows1000Batch | 517.4 µs | **395.7 µs** | 408.4 µs | 155.5 µs | **117.1 µs** (−25%) | 117.8 µs | 1001 / **0** |
+| Rows1000RPC | 714.4 µs | **387.0 µs** | 398.5 µs | 183.9 µs | **117.2 µs** (−36%) | 119.6 µs | 1001 / **0** |
+| Exec | 380.1 µs | 382.4 µs | **330.9 µs** | 41.7 µs | 18.0 µs | **17.5 µs** (−58%) | 2 / **0** |
+| Transaction | 1035.2 µs | 859.3 µs | **785.2 µs** | 170.2 µs | 66.7 µs | **65.2 µs** (−62%) | 6 / **0** |
 
-QueryOne reads one vertex, by its id (a binding), projected to a map of its
-three properties; Rows1000 reads 1000 maps of three entries that the script
-makes up, which the server sends in 16 messages of 64; Vertices100 reads 100
-vertices whole, by a list of ids (a binding), and their properties; Write
-sets a property, the value a binding. Gremlin Server compiles each script
-once and caches it, so the wall time is mostly the server's running it.
+SQL Server's own time is most of every round trip here, and it moved by
+±15% from round to round for both drivers; the client's CPU did not. For
+reference, microsoft/go-mssqldb in the same runs took 270 µs wall and 108 µs
+CPU for Rows10, 1.04 ms and 1.08 ms for Rows1000RPC (prepared), and 1.10 ms
+and 345 µs for Transaction, with 161 to 7837 allocations an operation.
+
+A transaction is four round trips for both drivers: SQL Server takes one
+request at a time and an RPC cannot carry `BEGIN TRANSACTION`, so it goes
+alone before a first statement that has parameters, then the read, the
+write and `COMMIT`.
 
 ### Running it
 
-    # dbio: makes the vertices
-    GREMLIN_URL='gremlin://127.0.0.1:8182/gremlin' KINETIO_SPIN_US=0 \
-        cargo run --release -p dbio-bench Gremlin
+    # dbio
+    MSSQL_URL='sqlserver://sa:pass@127.0.0.1:1433?database=db&TrustServerCertificate=true' \
+        cargo run --release -p dbio-bench MSSQL
 
-    # caduceus: save the file below as gremlin/zz_bench_test.go in its
-    # repository, then
-    cd gremlin && GREMLIN_URL='gremlin://127.0.0.1:8182/gremlin' \
-        go test -run x -bench ZZGremlin -benchtime 2s .
-
-```go
-package gremlin
-
-import (
-	"os"
-	"syscall"
-	"testing"
-)
-
-func zzCPU() int64 {
-	var u syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
-	return u.Utime.Nano() + u.Stime.Nano()
-}
-
-func zzRun(b *testing.B, f func(i int)) {
-	b.ReportAllocs()
-	for i := 0; i < 200; i++ {
-		f(i)
-	}
-	b.ResetTimer()
-	c0 := zzCPU()
-	for i := 0; i < b.N; i++ {
-		f(i)
-	}
-	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
-}
-
-func BenchmarkZZGremlin(b *testing.B) {
-	ctx := b.Context()
-	cfg, err := ParseConfig(os.Getenv("GREMLIN_URL"))
-	if err != nil {
-		b.Fatal(err)
-	}
-	c, err := Connect(ctx, cfg)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer c.Close(ctx)
-	const fixture = "g.V().hasLabel('bench').drop().iterate(); " +
-		"(0..999).collect { g.addV('bench').property('bid', it).property('name', 'customer').property('amount', 1.5d).next().id() }"
-	raw, err := c.Submit(ctx, fixture, nil)
-	if err != nil || len(raw) != 1000 {
-		b.Fatal(err, len(raw))
-	}
-	ids := make([]int64, 1000)
-	for i, v := range raw {
-		ids[i] = v.(int64)
-	}
-	first := make([]any, 100)
-	for i := range first {
-		first[i] = ids[i]
-	}
-	const one = "g.V(vid).project('bid', 'name', 'amount').by('bid').by('name').by('amount')"
-	const rows = "(0..999).collect { [i: it, name: 'customer', amount: it * 1.5d] }"
-	const vertices = "g.V(vids)"
-	const set = "g.V(vid).property('amount', a).iterate()"
-	b.Run("QueryOne", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			r, err := c.Submit(ctx, one, map[string]any{"vid": ids[i%1000]})
-			if err != nil || len(r) != 1 {
-				b.Fatal(err)
-			}
-			m := r[0].(map[any]any)
-			if m["bid"].(int32) != int32(i%1000) {
-				b.Fatal(m)
-			}
-			_ = m["name"].(string)
-			_ = m["amount"].(float64)
-		})
-	})
-	b.Run("Rows1000", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			r, err := c.Submit(ctx, rows, nil)
-			if err != nil {
-				b.Fatal(err)
-			}
-			n := 0
-			for _, x := range r {
-				m := x.(map[any]any)
-				_ = m["i"].(int32)
-				n += len(m["name"].(string))
-				_ = m["amount"].(float64)
-			}
-			if n != 8000 {
-				b.Fatal(n)
-			}
-		})
-	})
-	b.Run("Vertices100", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			r, err := c.Submit(ctx, vertices, map[string]any{"vids": first})
-			if err != nil {
-				b.Fatal(err)
-			}
-			n := 0
-			for _, x := range r {
-				v := x.(Vertex)
-				_ = v.Properties["bid"][0].Value.(int32)
-				n += len(v.Properties["name"][0].Value.(string))
-				_ = v.Properties["amount"][0].Value.(float64)
-			}
-			if n != 800 {
-				b.Fatal(n)
-			}
-		})
-	})
-	b.Run("Write", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			if _, err := c.Submit(ctx, set, map[string]any{"vid": ids[1], "a": 2.5}); err != nil {
-				b.Fatal(err)
-			}
-		})
-	})
-}
-```
+    # caduceus, from its repository
+    cd benchmarks && MSSQL_DSN='sqlserver://sa:pass@127.0.0.1:1433?database=db&encrypt=false&TrustServerCertificate=true' \
+        go test -run x -bench 'MSSQL(QueryRow|Rows|Exec|Transaction)/caduceus$' -benchtime 3s .

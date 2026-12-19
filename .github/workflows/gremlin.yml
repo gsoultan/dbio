@@ -1,0 +1,53 @@
+# dbio-gremlin: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-gremlin
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-gremlin/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/gremlin.yml
+  pull_request:
+    paths:
+    - crates/dbio-gremlin/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/gremlin.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      GREMLIN_URL: gremlin://127.0.0.1:8182/gremlin
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start Gremlin Server
+      run: |
+        docker run -d --name gremlin -p 8182:8182 tinkerpop/gremlin-server:3.7.3
+        for i in $(seq 90); do
+          (exec 3<>/dev/tcp/127.0.0.1/8182) 2>/dev/null && exit 0
+          sleep 2
+        done
+        docker logs gremlin
+        exit 1
+    - run: cargo clippy -p dbio-gremlin --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-gremlin --all-features
+    - run: cargo clippy -p dbio-gremlin --all-targets -- -D warnings
+    - run: cargo test -p dbio-gremlin
+    - run: cargo clippy -p dbio-gremlin --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-gremlin --no-default-features
+    - run: cargo test -p dbio-gremlin --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

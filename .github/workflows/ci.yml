@@ -1,5 +1,10 @@
 name: CI
 
+# The whole workspace, and the PostgreSQL, MySQL and SQL Server servers.
+# Every other driver has a workflow of its own, .github/workflows/<driver>.yml,
+# with its servers, so a driver's pull request touches no shared file. Here
+# its live tests skip, without its URL.
+
 on:
   push:
     branches: [main]
@@ -44,10 +49,20 @@ jobs:
         ports: ["3307:3306"]
         options: >-
           --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot" --health-interval 2s --health-timeout 5s --health-retries 30
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Dbio_test1!
+        ports: ["1433:1433"]
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Dbio_test1!' -Q 'SELECT 1'" --health-interval 3s --health-timeout 5s --health-retries 40
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
       MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
-      GREMLIN_URL: gremlin://127.0.0.1:8182/gremlin
+      # The login alone is encrypted (encrypt=false); the server's own
+      # certificate is self-signed.
+      MSSQL_URL: sqlserver://sa:Dbio_test1!@127.0.0.1:1433?database=dbio_test&TrustServerCertificate=true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -59,27 +74,24 @@ jobs:
           for port in 3306 3307; do
             mysql -h 127.0.0.1 -P $port -uroot -proot -e "SET GLOBAL max_allowed_packet = 67108864"
           done
-      # Gremlin Server with its default TinkerGraph bound to g.
-      - name: Start Gremlin Server
+      - name: Create the SQL Server test database
         run: |
-          docker run -d --name gremlin -p 8182:8182 tinkerpop/gremlin-server:3.7.3
-          for i in $(seq 90); do
-            (exec 3<>/dev/tcp/127.0.0.1/8182) 2>/dev/null && exit 0
-            sleep 2
-          done
-          docker logs gremlin
-          exit 1
+          docker exec "$(docker ps -qf ancestor=mcr.microsoft.com/mssql/server:2022-latest)" \
+            /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Dbio_test1!' -Q "CREATE DATABASE dbio_test"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       # Each driver on its own, so no other crate's features reach it.
-      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-gremlin --all-targets -- -D warnings
-      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-gremlin
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-mssql --all-targets -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-mssql
       # The blocking API alone, without the kinetio runtime.
-      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-gremlin --all-targets --no-default-features -- -D warnings
-      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-gremlin --no-default-features
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-mssql --all-targets --no-default-features -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-mssql --no-default-features
+        env:
+          # Without the tls feature the login goes in the clear.
+          MSSQL_URL: sqlserver://sa:Dbio_test1!@127.0.0.1:1433?database=dbio_test&encrypt=disable
       # The kinetio API on epoll too, for kernels that refuse io_uring.
-      - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-gremlin --all-features --test kinetio
+      - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-mssql --all-features --test kinetio
         env:
           KINETIO_DRIVER: epoll
       # MySQL 8.4: caching_sha2_password's full login over TLS, then without
@@ -92,8 +104,8 @@ jobs:
           MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3307/dbio_test?allow-public-key-retrieval=true
 
   # The blocking and kinetio APIs on macOS (kqueue) and Windows (I/O
-  # completion ports), against a local PostgreSQL. The MySQL tests skip
-  # here: no MYSQL_URL.
+  # completion ports), against a local PostgreSQL. The MySQL and SQL Server
+  # tests skip here: no MYSQL_URL or MSSQL_URL.
   other-os:
     strategy:
       fail-fast: false

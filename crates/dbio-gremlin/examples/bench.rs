@@ -2,8 +2,11 @@
 //! BENCHMARKS.md: 1000 `bench` vertices of `(bid, name, amount)`, one read
 //! by id as a projected map, 100 at once as vertices, 1000 maps the server
 //! makes up, and an update, on the blocking API and on kinetio's.
+//!
+//!     GREMLIN_URL=... cargo run --release -p dbio-gremlin --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_gremlin::{Conn, Map, Vertex};
 
 const FIXTURE: &str = "g.V().hasLabel('bench').drop().iterate(); \
@@ -67,7 +70,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, ids: &[i64], first: &Vec<i64>) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_gremlin::kinetio::Conn::connect(url).await.unwrap();
         if want("GremlinQueryOne") {
             bench_async!("GremlinQueryOne/dbio-kinetio", |i| {
@@ -102,4 +105,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, ids: &[i64], first: &Vec<i64>
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("GREMLIN_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set GREMLIN_URL to the server to measure"),
+    }
 }
