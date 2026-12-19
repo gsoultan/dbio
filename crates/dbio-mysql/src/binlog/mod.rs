@@ -1396,8 +1396,8 @@ impl<S: Connect> Core<S> {
                    LEFT JOIN information_schema.COLLATIONS cd \
                      ON cd.CHARACTER_SET_NAME = c.CHARACTER_SET_NAME AND cd.IS_DEFAULT = 'Yes' \
                    WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION";
-        let rows: Vec<(String, String, String, Option<String>, Option<u64>)> =
-            self.query_all(crate::conn::StatementRef::Sql(sql), &(schema, table)).await?;
+        type Row = (String, String, String, Option<String>, Option<u64>);
+        let rows: Vec<Row> = self.query_all(crate::conn::StatementRef::Sql(sql), &(schema, table)).await?;
         Ok(rows
             .into_iter()
             .map(|(name, k, column_type, charset, id)| LookedUp {
