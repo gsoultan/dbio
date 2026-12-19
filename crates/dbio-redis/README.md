@@ -1,0 +1,92 @@
+# dbio-redis
+
+Redis and Valkey, part of [dbio](../../README.md): written from the wire protocol up, on the blocking API and on [kinetio](https://github.com/gsoultan/kinetio)'s, from one protocol implementation.
+
+## What it does
+
+| | |
+| :--- | :--- |
+| **Connect** | `redis://`, `rediss://` (TLS with the `tls` feature: verified, `tls=verify_ca` or `tls=insecure`, a CA file, client certificates) and `unix://` URLs; ACL user and password, database, client name, connect and I/O timeouts. RESP3 through `HELLO 3`, with the login and `SELECT` in one write; RESP2 on request or with a server older than Redis 6 |
+| **Commands** | `cmd` runs any command: arguments as tuples, slices or `Vec`s of strings, bytes and numbers, with no dynamic dispatch (`("MGET", &keys[..])` expands the keys in place); the reply converted to what you ask for, `&str`, `&[u8]` and `Reply` borrowed from the read buffer, `String`, `Vec<T>`, `HashMap`, tuples, numbers and `Option` owned. `get`, `set`, `set_ex`, `del`, `exists`, `incr`, `expire`, `publish`, `ping` for the common ones. A value of 64 KiB or more is sent from where it lies, not copied |
+| **Replies** | every RESP3 type (maps, sets, doubles, booleans, big numbers, verbatim strings, attributes, pushes) and RESP2's, read in place: `Reply` walks arrays and maps, `pairs()` reads RESP3 maps and RESP2's flat arrays alike |
+| **Pipelines** | `pipeline()`: any number of commands in one write and one round trip, replies read in order, an error reply failing only its own command. `transaction()`: the same between `MULTI` and `EXEC`, all or none (`TxAborted` on a refused command or a changed `WATCH`ed key) |
+| **Pub/sub** | `subscriber()`: `SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE` and their opposites, messages read in place, `recv_timeout` that leaves the connection as it was; dropped, it unsubscribes (RESP3) |
+| **More** | `check_conn` (no round trip), a pool (`Pool`, and one per core on kinetio) that settles replies or a subscriber dropped half-way before lending a connection again |
+
+### Performance
+
+On the workloads of caduceus's `benchmarks/redis_test.go`, one connection,
+one caller, RESP3, Redis 8.12 on the same 4-core machine. Medians of three
+rounds, run alternately with caduceus; details in [BENCHMARKS.md](#benchmarks).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Get | 74.9 µs | **68.0 µs** | 71.4 µs | 31.4 µs | **14.2 µs** (−55%) | 15.5 µs | 1 / **0** |
+| Set | 82.2 µs | **68.1 µs** | 74.1 µs | 34.8 µs | **14.2 µs** (−59%) | 16.1 µs | 0 / **0** |
+| Get16K | 78.3 µs | **66.2 µs** | 76.5 µs | 38.8 µs | **14.3 µs** (−63%) | 17.0 µs | 1 / **0** |
+| Get256K | 211.1 µs | **172.1 µs** | 186.1 µs | 204.6 µs | **45.2 µs** (−78%) | 61.4 µs | 1 / **0** |
+| Get1M | 684.7 µs | **533.9 µs** | 537.9 µs | 721.4 µs | **171.6 µs** (−76%) | 218.3 µs | 1 / **0** |
+| Set256K | 177.9 µs | **130.4 µs** | 132.3 µs | 76.8 µs | **45.3 µs** (−41%) | 55.7 µs | 0 / **0** |
+| Set1M | 566.4 µs | **520.7 µs** | 563.8 µs | 212.6 µs | **137.4 µs** (−35%) | 181.8 µs | 0 / **0** |
+| Pipeline100 | 145.6 µs | **125.3 µs** | 135.6 µs | 53.7 µs | **22.4 µs** (−58%) | 25.7 µs | 1 / **0** |
+| MGet100 | 119.5 µs | **88.8 µs** | 97.1 µs | 59.5 µs | **18.2 µs** (−69%) | 20.6 µs | 2 / **0** |
+| HGetAll50 | 90.0 µs | 77.2 µs | **75.5 µs** | 45.7 µs | **17.4 µs** (−62%) | 17.7 µs | 5 / **0** |
+
+## Benchmarks
+
+The workloads of caduceus's `benchmarks/redis_test.go`, one connection and
+one caller, RESP3, no client-side caching:
+
+| workload | what |
+| :--- | :--- |
+| Get, Set | a 64-byte value |
+| Get16K, Get256K, Get1M | a value of that size, read whole |
+| Set256K, Set1M | a value of that size, written |
+| Pipeline100 | a hundred `SET`s of 64 bytes in one round trip |
+| MGet100 | `MGET` of a hundred 64-byte values |
+| HGetAll50 | `HGETALL` of a hash of fifty 32-byte fields |
+
+Redis 8.12.2 (the `redis:8` image) on the same 4-core Linux machine, over
+127.0.0.1 without TLS. caduceus v0.3's `redis.Client` on Go 1.27.5 (its
+client-ns/op is the process's CPU, as dbio's is); dbio-redis from this
+repository, blocking and on kinetio (`KINETIO_SPIN_US=0`). The two ran
+alternately, three rounds of two seconds a workload; each cell is the
+median. dbio reads values as `&[u8]`, borrowed from the read buffer;
+caduceus returns Go strings, one allocation a value.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Get | 74.9 µs | **68.0 µs** | 71.4 µs | 31.4 µs | **14.2 µs** (−55%) | 15.5 µs | 1 / **0** |
+| Set | 82.2 µs | **68.1 µs** | 74.1 µs | 34.8 µs | **14.2 µs** (−59%) | 16.1 µs | 0 / **0** |
+| Get16K | 78.3 µs | **66.2 µs** | 76.5 µs | 38.8 µs | **14.3 µs** (−63%) | 17.0 µs | 1 / **0** |
+| Get256K | 211.1 µs | **172.1 µs** | 186.1 µs | 204.6 µs | **45.2 µs** (−78%) | 61.4 µs | 1 / **0** |
+| Get1M | 684.7 µs | **533.9 µs** | 537.9 µs | 721.4 µs | **171.6 µs** (−76%) | 218.3 µs | 1 / **0** |
+| Set256K | 177.9 µs | **130.4 µs** | 132.3 µs | 76.8 µs | **45.3 µs** (−41%) | 55.7 µs | 0 / **0** |
+| Set1M | 566.4 µs | **520.7 µs** | 563.8 µs | 212.6 µs | **137.4 µs** (−35%) | 181.8 µs | 0 / **0** |
+| Pipeline100 | 145.6 µs | **125.3 µs** | 135.6 µs | 53.7 µs | **22.4 µs** (−58%) | 25.7 µs | 1 / **0** |
+| MGet100 | 119.5 µs | **88.8 µs** | 97.1 µs | 59.5 µs | **18.2 µs** (−69%) | 20.6 µs | 2 / **0** |
+| HGetAll50 | 90.0 µs | 77.2 µs | **75.5 µs** | 45.7 µs | **17.4 µs** (−62%) | 17.7 µs | 5 / **0** |
+
+A large value is read straight into the connection's buffer, which grows
+for it once and is given back after a run of small replies, and a large
+argument is written from where it lies after its first 16 KiB; neither is
+copied. caduceus's Set256K and Set1M do the same, so there the gap is
+smaller.
+
+### Running it
+
+    # dbio
+    REDIS_URL=redis://127.0.0.1:6379 cargo run --release -p dbio-redis --example bench Redis
+
+    # caduceus, from its repository
+    cd benchmarks && REDIS_URL=redis://127.0.0.1:6379 go test -run x \
+        -bench 'Redis(Get|Set|Set256K|Set1M|Get16K|Get256K|Get1M|Pipeline100|MGet100|HGetAll50)$/caduceus$' \
+        -benchtime 2s -benchmem .
+
+## Still to come
+
+Client-side caching (`CLIENT TRACKING` and its invalidation pushes), Cluster
+(slot routing, `MOVED` and `ASK`), Sentinel, auto-pipelining of commands
+from many tasks on one connection, streams and keyspace notifications as a
+CDC source, Redis Stack's search and vector commands as typed calls, and
+`CLIENT KILL`-style cancellation of a blocking command.

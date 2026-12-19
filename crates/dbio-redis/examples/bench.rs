@@ -1,8 +1,9 @@
 //! dbio-redis on caduceus/benchmarks/redis_test.go's workloads, on the
 //! blocking API and on kinetio's: one connection, one caller, RESP3.
+//!
+//!     REDIS_URL=... cargo run --release -p dbio-redis --example bench [filter]
 
-use crate::bench;
-use crate::kinetio_bench::runtime;
+use dbio_bench_harness::{bench, bench_async, runtime};
 
 const KEY: &str = "caduceus:bench:get";
 const HASH: &str = "caduceus:bench:hash";
@@ -172,4 +173,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("REDIS_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set REDIS_URL to the server to measure"),
+    }
 }

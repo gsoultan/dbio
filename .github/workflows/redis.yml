@@ -1,0 +1,50 @@
+# dbio-redis: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-redis
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-redis/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/redis.yml
+  pull_request:
+    paths:
+    - crates/dbio-redis/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/redis.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:8
+        ports:
+        - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - run: cargo clippy -p dbio-redis --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-redis --all-features
+    - run: cargo clippy -p dbio-redis --all-targets -- -D warnings
+    - run: cargo test -p dbio-redis
+    - run: cargo clippy -p dbio-redis --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-redis --no-default-features
+    - run: cargo test -p dbio-redis --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

@@ -2,20 +2,21 @@
 
 dbio ports caduceus driver by driver, most used first. Each one lands with
 live tests, an allocation test, and a benchmark against caduceus and the
-leading Rust driver for that database.
+leading Rust driver for that database. What a driver supports, and what
+is still to come for it, is in its crate's README.
 
 | | driver | status |
 | :--- | :--- | :--- |
 | 1 | PostgreSQL: core protocol, statement cache, transactions, batch, COPY, LISTEN/NOTIFY, cancel, pool, TLS | done |
 | 2 | MySQL and MariaDB: text and binary protocols, caching_sha2 and native auth, statement cache, transactions, batch, pool, TLS | done |
 | 3 | PostgreSQL and MySQL: async front ends on kinetio over the same protocol code, per-core pools; no third-party crates but cryptography and TLS | done |
-| 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | next |
+| 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | |
 | 5 | MySQL binlog and CDC | |
-| 6 | SQL Server (TDS) | |
-| 7 | Redis and Valkey: RESP3 and RESP2, replies read in place, pipelines, MULTI/EXEC, pub/sub, pool, TLS, blocking and kinetio | done |
+| 6 | SQL Server (TDS 7.4): SQL login, TLS, statement cache on `sp_prepexec`/`sp_execute`, transactions, batch, multiple results, pool, blocking and kinetio | done |
+| 7 | Redis (RESP3, client-side caching) | next |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
-| 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
+| 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases | |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
@@ -30,9 +31,13 @@ column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
 
-Still to come for Redis: client-side caching (`CLIENT TRACKING` and its
-invalidation pushes), Cluster (slot routing, `MOVED` and `ASK`), Sentinel,
-auto-pipelining of commands from many tasks on one connection, streams and
-keyspace notifications as a CDC source, Redis Stack's search and vector
-commands as typed calls, and `CLIENT KILL`-style cancellation of a blocking
-command.
+Still to come for SQL Server: cancelling a running statement (an ATTENTION
+packet), named instances through the browser service, Azure SQL's gateway
+redirection, Entra ID (Azure AD) and Windows logins, Always Encrypted,
+table-valued parameters, bulk copy (`INSERT BULK`), MARS, `varchar` in code
+pages other than ASCII, UTF-8 and Windows-1252, `geography`, `geometry`,
+`hierarchyid` and CLR types as more than bytes, and change tracking / CDC.
+
+Not planned: Pebble. caduceus's Pebble driver wraps CockroachDB's embedded
+Go key-value store in-process; there is no wire protocol to port, and a
+Rust port would mean rewriting the storage engine, which is not a driver.
