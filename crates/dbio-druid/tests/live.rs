@@ -1,0 +1,186 @@
+//! Against a live Druid: DRUID_URL, such as `druid://127.0.0.1:8888`.
+//! Skipped without it.
+
+use dbio_druid::{Conn, Error, Timestamp, Value};
+use std::time::Duration;
+
+fn url() -> Option<String> {
+    std::env::var("DRUID_URL").ok()
+}
+
+fn conn() -> Option<Conn> {
+    Some(Conn::connect(&url()?).unwrap())
+}
+
+/// Loads a small datasource with SQL-based ingestion and waits until it can
+/// be queried.
+fn ingest(c: &mut Conn) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let ds = format!("dbio_{nanos}");
+    let rows = [
+        r#"{"ts":"2026-01-01T00:00:00Z","name":"alpha","n":1,"score":1.5,"tags":["a","b"]}"#,
+        r#"{"ts":"2026-01-01T01:00:00Z","name":"beta","n":2,"score":2.5,"tags":["b"]}"#,
+        r#"{"ts":"2026-01-02T00:00:00Z","name":"o'neil \"q\"","n":3,"score":-1,"tags":[]}"#,
+    ];
+    let data = rows.join("\n").replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let input = format!(r#"{{"type":"inline","data":"{data}"}}"#);
+    let sql = format!(
+        r#"REPLACE INTO "{ds}" OVERWRITE ALL
+SELECT TIME_PARSE("ts") AS __time, "name", "n", "score", "tags"
+FROM TABLE(EXTERN(?, '{{"type":"json"}}', '[{{"name":"ts","type":"string"}},{{"name":"name","type":"string"}},{{"name":"n","type":"long"}},{{"name":"score","type":"double"}},{{"name":"tags","type":"ARRAY<STRING>"}}]'))
+PARTITIONED BY DAY"#
+    );
+    let id = c.submit_sql_task(&sql, &(input.as_str(),)).unwrap();
+    let task = c.wait_task(&id, Duration::from_secs(240)).unwrap();
+    assert_eq!(task.status, "SUCCESS");
+    for _ in 0..240 {
+        if let Ok(3) = c.query_scalar::<i64, _>(&format!(r#"SELECT COUNT(*) FROM "{ds}""#), &()) {
+            return ds;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    panic!("the datasource never loaded");
+}
+
+#[test]
+fn query_and_ingest() {
+    let Some(mut c) = conn() else { return };
+    let ds = ingest(&mut c);
+    let sql = format!(
+        r#"SELECT __time, name, n, score, tags, n > 1, CAST(NULL AS VARCHAR), TIME_FLOOR(__time, 'P1D')
+        FROM "{ds}" WHERE name <> ? AND n >= ? ORDER BY __time"#
+    );
+    let mut rows = c.query(&sql, &("nobody", 1)).unwrap();
+    let cols: Vec<_> = rows.columns().iter().map(|c| (c.name().to_owned(), c.sql_type().to_owned())).collect();
+    assert_eq!(cols[0], ("__time".into(), "TIMESTAMP".into()));
+    assert_eq!(cols[2].1, "BIGINT");
+    assert_eq!(rows.columns()[4].type_name(), "ARRAY<STRING>");
+    let mut n = 0;
+    while let Some(r) = rows.next().unwrap() {
+        if n == 0 {
+            let t: Timestamp = r.get(0).unwrap();
+            assert_eq!(t.to_string(), "2026-01-01T00:00:00.000Z");
+            assert_eq!(r.get::<&str, _>("name").unwrap(), "alpha");
+            assert_eq!(r.get::<i64, _>(2).unwrap(), 1);
+            assert_eq!(r.get::<f64, _>(3).unwrap(), 1.5);
+            assert_eq!(r.value(4).unwrap(), Value::Json(r#"["a","b"]"#));
+            assert!(!r.get::<bool, _>(5).unwrap());
+            assert_eq!(r.get::<Option<&str>, _>(6).unwrap(), None);
+            assert_eq!(r.get::<Timestamp, _>(7).unwrap(), t);
+        }
+        if n == 2 {
+            assert_eq!(r.get::<&str, _>(1).unwrap(), "o'neil \"q\"");
+            assert_eq!(r.get::<f64, _>(3).unwrap(), -1.0);
+            assert!(r.get::<bool, _>(5).unwrap());
+        }
+        n += 1;
+    }
+    assert_eq!(n, 3);
+
+    let at = Timestamp::from_utc(2026, 1, 1, 1, 0, 0, 0).unwrap();
+    let (name, n, when): (String, i32, Timestamp) =
+        c.query_one(&format!(r#"SELECT name, n, __time FROM "{ds}" WHERE __time = ?"#), &(at,)).unwrap();
+    assert_eq!((name.as_str(), n, when), ("beta", 2, at));
+    let total: i64 =
+        c.query_scalar(&format!(r#"SELECT SUM(n) FROM "{ds}" WHERE ARRAY_CONTAINS(tags, ?)"#), &("b",)).unwrap();
+    assert_eq!(total, 3);
+
+    let native = format!(
+        r#"{{"queryType":"timeseries","dataSource":"{ds}","granularity":"day","intervals":["2026-01-01/2026-01-03"],"aggregations":[{{"type":"longSum","name":"total","fieldName":"n"}}]}}"#
+    );
+    let res = c.native(&native).unwrap();
+    assert!(res.contains(r#""total":3"#), "{res}");
+    assert!(c.datasources().unwrap().contains(&ds));
+    c.drop_datasource(&ds).unwrap();
+}
+
+#[test]
+fn errors() {
+    let Some(mut c) = conn() else { return };
+    let e = c.query("SELEC 1", &()).err().unwrap();
+    let d = e.as_db().unwrap();
+    assert_eq!(d.status, 400);
+    assert!(!d.message.is_empty(), "{e}");
+    let e = c.query("SELECT * FROM dbio_no_such_table", &()).err().unwrap();
+    assert!(e.to_string().contains("dbio_no_such_table"), "{e}");
+    assert!(matches!(c.submit_sql_task("INSERT INTO nowhere SELEC 1", &()), Err(Error::Db(_))));
+    assert!(matches!(c.query_scalar::<i64, _>("SELECT 1", &(f64::NAN,)), Err(Error::Conversion(_))));
+    assert!(matches!(c.query_scalar::<i64, _>("SELECT 'x'", &()), Err(Error::Conversion(_))));
+    // The client goes on working.
+    assert_eq!(c.query_scalar::<i64, _>("SELECT ? + 1", &(41,)).unwrap(), 42);
+    assert!(matches!(c.task_status("dbio_no_such_task"), Err(Error::Db(_)) | Ok(_)));
+}
+
+#[test]
+fn system_tables_and_cancel() {
+    let Some(mut c) = conn() else { return };
+    let mut rows = c.query("SELECT server, server_type, max_size FROM sys.servers", &()).unwrap();
+    let mut n = 0;
+    while let Some(r) = rows.next().unwrap() {
+        let (_server, _ty, _size): (&str, &str, i64) = (r.get(0).unwrap(), r.get(1).unwrap(), r.get(2).unwrap());
+        n += 1;
+    }
+    assert!(n > 0);
+    // Rows dropped early: the query is cancelled, the client goes on.
+    let mut rows = c.query("SELECT * FROM sys.servers CROSS JOIN sys.servers s2", &()).unwrap();
+    rows.next().unwrap();
+    let v = c.server_version().unwrap();
+    assert!(!v.is_empty());
+    c.ping().unwrap();
+    // Types and parameters.
+    let (b, f, s, t, d): (bool, f64, String, Timestamp, Timestamp) = c
+        .query_one(
+            "SELECT ?, ? * 2, ? || 'b', ?, TIME_FLOOR(TIMESTAMP '2026-03-04 05:06:07', 'P1D')",
+            &(true, 1.25, "a\"\n", Timestamp::from_millis(1_700_000_000_123)),
+        )
+        .unwrap();
+    assert_eq!((b, f, s.as_str(), t.millis), (true, 2.5, "a\"\nb", 1_700_000_000_123));
+    assert_eq!(d.to_string(), "2026-03-04T00:00:00.000Z");
+    let arr: String = c.query_scalar("SELECT ARRAY_TO_STRING(?, '-')", &(["x", "y"],)).unwrap();
+    assert_eq!(arr, "x-y");
+    let none: Option<String> = c.query_scalar("SELECT ?", &(None::<&str>,)).unwrap();
+    assert_eq!(none, None);
+    assert_eq!(c.execute("SELECT 1 UNION ALL SELECT 2", &()).unwrap(), 2);
+    c.close().unwrap();
+}
+
+#[test]
+fn many_rows() {
+    let Some(mut c) = conn() else { return };
+    // Large enough to come chunked, across many reads.
+    let list = |n: i64| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT a.x * 200 + b.y, 'row ' || CAST(a.x AS VARCHAR) FROM UNNEST(ARRAY[{}]) AS a(x) \
+         CROSS JOIN UNNEST(ARRAY[{}]) AS b(y)",
+        list(1000),
+        list(200)
+    );
+    let mut sum = 0i64;
+    let n = c
+        .for_each(&sql, &(), |r| {
+            sum += r.get::<i64, _>(0)?;
+            let _: &str = r.get(1)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(n, 200_000);
+    assert_eq!(sum, (0..200_000i64).sum::<i64>());
+    // Dropped early with far more to come: the connection is closed and
+    // the query cancelled; the client goes on.
+    let mut rows = c.query(&sql, &()).unwrap();
+    rows.next().unwrap().unwrap();
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 5", &()).unwrap(), 5);
+    let mut rows = c.query(&sql, &()).unwrap();
+    rows.next().unwrap().unwrap();
+    c.close().unwrap();
+}
+
+#[test]
+fn pool() {
+    let Some(url) = url() else { return };
+    let pool = dbio_druid::pool(&url, dbio_druid::PoolConfig::default()).unwrap();
+    for _ in 0..3 {
+        let mut c = pool.get().unwrap();
+        assert_eq!(c.query_scalar::<i64, _>("SELECT 7", &()).unwrap(), 7);
+    }
+}
