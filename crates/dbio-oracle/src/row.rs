@@ -188,6 +188,8 @@ from_row_tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11);
 /// The buffers parameters are written into.
 pub struct Binds<'a> {
     pub(crate) meta: &'a mut Vec<u8>,
+    /// Each bind's type and character set form, for reading OUT binds back.
+    pub(crate) kinds: &'a mut Vec<(u8, u8)>,
     pub(crate) vals: &'a mut Vec<u8>,
     pub(crate) longs: &'a mut Vec<u8>,
     pub(crate) ctx: BindCtx,
@@ -197,7 +199,7 @@ impl Binds<'_> {
     /// Writes one parameter.
     #[inline(always)]
     pub fn bind<T: ToSql + ?Sized>(&mut self, v: &T) -> Result<()> {
-        v.to_sql(&mut Param { meta: self.meta, vals: self.vals, longs: self.longs, ctx: self.ctx })
+        v.to_sql(&mut Param { meta: self.meta, kinds: self.kinds, vals: self.vals, longs: self.longs, ctx: self.ctx })
     }
 }
 

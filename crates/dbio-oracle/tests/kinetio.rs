@@ -203,3 +203,21 @@ fn logminer_stream() {
         }
     });
 }
+
+#[test]
+fn out_binds() {
+    run(|u| async move {
+        use dbio_oracle::Out;
+        let mut c = Conn::connect(&u).await.unwrap();
+        for i in 0..3i64 {
+            let row = c
+                .call("BEGIN :1 := UPPER(:2); :3 := :3 + :4; END;", &(Out::<String>::new(), "kin", i, 10i64))
+                .await
+                .unwrap();
+            assert_eq!(row.get::<&str, _>(0).unwrap(), "KIN");
+            assert_eq!(row.get::<i64, _>(1).unwrap(), i + 10);
+        }
+        assert!(matches!(c.call("BEGIN :1 := 1 / 0; END;", &(Out::<i64>::new(),)).await, Err(Error::Db(_))));
+        assert_eq!(c.query_scalar::<i32, _>("SELECT 5 FROM dual", &()).await.unwrap(), 5);
+    });
+}

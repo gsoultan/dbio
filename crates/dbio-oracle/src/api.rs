@@ -49,6 +49,14 @@ macro_rules! conn_api {
             $aw!(self.core.execute(sql, params))
         }
 
+        /// Runs a PL/SQL block and returns the values of its OUT binds
+        /// ([`Out`](crate::Out)) and IN OUT binds, in the order of the binds.
+        /// The row stays valid until the connection is next used.
+        #[inline]
+        pub $($kw)? fn call<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Row<'_>> {
+            $aw!(self.core.call(sql, params))
+        }
+
         /// Runs a query and returns its first result's rows, read from the
         /// socket as they are asked for.
         #[inline]

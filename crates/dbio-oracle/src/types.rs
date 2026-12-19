@@ -118,6 +118,7 @@ pub(crate) struct BindCtx {
 /// connection reuses.
 pub struct Param<'a> {
     pub(crate) meta: &'a mut Vec<u8>,
+    pub(crate) kinds: &'a mut Vec<(u8, u8)>,
     pub(crate) vals: &'a mut Vec<u8>,
     /// Values of `LONG` types, which go after all the others.
     pub(crate) longs: &'a mut Vec<u8>,
@@ -129,6 +130,7 @@ impl Param<'_> {
     /// text its character set.
     #[inline]
     fn describe(&mut self, typ: u8, max_len: u32, text: bool) {
+        self.kinds.push((typ, u8::from(text)));
         let m = &mut *self.meta;
         m.extend_from_slice(&[typ, 3, 0, 0]);
         put_ub(m, max_len as u64);
@@ -212,6 +214,53 @@ pub trait ToSql {
         let max = p.ctx.max_varchar;
         p.null(ty::VARCHAR, max, true);
         Ok(())
+    }
+}
+
+/// An OUT bind of a PL/SQL block, of the type `T` its value is read as:
+/// sent as NULL of `T`'s type, its value read back by
+/// [`Conn::call`](crate::Conn::call). An IN OUT bind is the value itself.
+///
+/// ```no_run
+/// # fn f(c: &mut dbio_oracle::Conn) -> dbio_oracle::Result<()> {
+/// use dbio_oracle::Out;
+/// let row = c.call("BEGIN :1 := UPPER(:2); :3 := :3 * 2; END;", &(Out::<String>::new(), "abc", 21i64))?;
+/// let (s, n): (String, i64) = (row.get(0)?, row.get(1)?);
+/// # Ok(()) }
+/// ```
+pub struct Out<T>(std::marker::PhantomData<fn() -> T>);
+
+impl<T> Out<T> {
+    /// An OUT bind read as `T`.
+    pub fn new() -> Self {
+        Out(std::marker::PhantomData)
+    }
+}
+
+impl<T> Default for Out<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Clone for Out<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Out<T> {}
+
+impl<T> std::fmt::Debug for Out<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Out<{}>", std::any::type_name::<T>())
+    }
+}
+
+impl<T: ToSql> ToSql for Out<T> {
+    #[inline]
+    fn to_sql(&self, p: &mut Param<'_>) -> Result<()> {
+        T::to_null(p)
     }
 }
 

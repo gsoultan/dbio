@@ -491,3 +491,59 @@ fn tls_to_a_plain_listener_fails_cleanly() {
     assert!(r.is_err());
     assert!(t.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[test]
+fn out_binds() {
+    use dbio_oracle::Out;
+    let mut c = conn!();
+    // OUT of several types, IN OUT, and IN binds between them.
+    let sql = "BEGIN :1 := UPPER(:2); :3 := :3 * 2; :4 := :5 + 0.5; :6 := NULL; \
+               :7 := HEXTORAW('DEADBEEF'); :8 := TIMESTAMP '2024-02-29 13:14:15.5'; :9 := RPAD('x', 5000, 'y'); END;";
+    let p = (
+        Out::<String>::new(),
+        "abc",
+        21i64,
+        Out::<f64>::new(),
+        1.25f64,
+        Out::<String>::new(),
+        Out::<Vec<u8>>::new(),
+        Out::<Timestamp>::new(),
+        Out::<String>::new(),
+    );
+    for _ in 0..3 {
+        let row = c.call(sql, &p).unwrap();
+        assert_eq!(row.len(), 7);
+        assert_eq!(row.get::<String, _>(0).unwrap(), "ABC");
+        assert_eq!(row.get::<i64, _>(1).unwrap(), 42);
+        assert_eq!(row.get::<f64, _>(2).unwrap(), 1.75);
+        assert!(row.is_null(3));
+        assert_eq!(row.get::<Option<String>, _>(3).unwrap(), None);
+        assert_eq!(row.get::<Vec<u8>, _>(4).unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        let ts: Timestamp = row.get(5).unwrap();
+        assert_eq!((ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second), (2024, 2, 29, 13, 14, 15));
+        let long: String = row.get(6).unwrap();
+        assert_eq!(long.len(), 5000);
+        assert!(long.starts_with("xy"));
+    }
+    // A block with only IN binds gives an empty row; plain statements still work.
+    let row = c.call("DECLARE x NUMBER; BEGIN x := :1; END;", &(1i32,)).unwrap();
+    assert!(row.is_empty());
+    let n: i64 = c.query_scalar("SELECT 7 FROM dual", &()).unwrap();
+    assert_eq!(n, 7);
+    // An error in the block is returned, and the connection goes on.
+    let Err(e) = c.call("BEGIN :1 := 1 / 0; END;", &(Out::<i64>::new(),)) else { panic!("no error") };
+    assert_eq!(e.code(), Some(1476));
+    let row = c.call("BEGIN :1 := :1 || 'z'; END;", &("y",)).unwrap();
+    assert_eq!(row.get::<&str, _>(0).unwrap(), "yz");
+    // A stored procedure with OUT parameters.
+    c.execute(
+        "CREATE OR REPLACE PROCEDURE dbio_out_proc(a IN NUMBER, b OUT NUMBER, s IN OUT VARCHAR2) AS \
+         BEGIN b := a * 10; s := s || '!'; END;",
+        &(),
+    )
+    .unwrap();
+    let row = c.call("BEGIN dbio_out_proc(:1, :2, :3); END;", &(4i32, Out::<i64>::new(), "hi")).unwrap();
+    assert_eq!(row.get::<i64, _>(0).unwrap(), 40);
+    assert_eq!(row.get::<&str, _>(1).unwrap(), "hi!");
+    c.execute("DROP PROCEDURE dbio_out_proc", &()).unwrap();
+}

@@ -100,4 +100,4 @@ pub use error::{ConversionError, DbError, Error, Result, code};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
 pub use tx::{IsolationLevel, TxOptions};
-pub use types::{FromSql, IntervalDs, IntervalYm, Number, Param, Timestamp, TimestampTz, ToSql, TypeInfo};
+pub use types::{FromSql, IntervalDs, IntervalYm, Number, Out, Param, Timestamp, TimestampTz, ToSql, TypeInfo};

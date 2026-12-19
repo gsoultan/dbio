@@ -156,6 +156,14 @@ fn steady_state_allocates_nothing() {
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
 
+    let block = "BEGIN :1 := UPPER(:2); :3 := :3 * 2; END;";
+    let n = allocs(|i| {
+        let row = c.call(block, &(dbio_oracle::Out::<String>::new(), "abc", i64::from(i))).unwrap();
+        assert_eq!(row.get::<&str, _>(0).unwrap(), "ABC");
+        assert_eq!(row.get::<i64, _>(1).unwrap(), i64::from(i) * 2);
+    });
+    assert_eq!(n, 0, "OUT binds");
+
     let n = allocs(|i| {
         let e = c.execute(&update, &("not a number", i % 100 + 1)).unwrap_err();
         assert!(e.as_db().is_some());
@@ -213,6 +221,17 @@ fn kinetio_steady_state(cfg: &dbio_oracle::Config) {
             let mut tx = c.transaction().await.unwrap();
             tx.query_scalar::<i32, _>("SELECT :1 FROM dual", &(i,)).await.unwrap();
             tx.commit().await.unwrap();
+        });
+        count!("kinetio OUT binds", |i| {
+            let row = c
+                .call(
+                    "BEGIN :1 := UPPER(:2); :3 := :3 * 2; END;",
+                    &(dbio_oracle::Out::<String>::new(), "abc", i64::from(i)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<&str, _>(0).unwrap(), "ABC");
+            assert_eq!(row.get::<i64, _>(1).unwrap(), i64::from(i) * 2);
         });
         count!("kinetio transaction dropped", |i| {
             let mut tx = c.transaction().await.unwrap();

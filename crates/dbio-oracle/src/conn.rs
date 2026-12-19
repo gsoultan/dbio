@@ -72,6 +72,8 @@ enum Ev {
     Other,
     /// The server waits for an acknowledgement before it goes on.
     Flush,
+    /// A PL/SQL block's OUT binds, read.
+    Out,
 }
 
 /// One value of a row as it lies in the message, before it is placed.
@@ -91,6 +93,8 @@ pub(crate) enum Source {
     Last,
     /// A cached statement's.
     Stmt(u32),
+    /// A PL/SQL block's OUT binds.
+    Out,
 }
 
 /// What the reply being read has said so far.
@@ -102,6 +106,12 @@ struct Reply {
     /// Bind directions of a PL/SQL block: 32 in, 16 out, 48 both.
     dirs: Vec<u8>,
     nbinds: usize,
+    /// Each bind's type and character set form, as sent.
+    kinds: Vec<(u8, u8)>,
+    /// The OUT and IN OUT binds, as columns of the row their values make.
+    out_cols: Vec<Column>,
+    /// Whether that row has come.
+    out_ready: bool,
     ended: bool,
     described: bool,
     /// A describe of a statement run on its cached cursor keeps the
@@ -424,6 +434,7 @@ impl<S: Connect> Core<S> {
         match self.src {
             Source::Last => &self.last_cols,
             Source::Stmt(slot) => self.cache.info(slot).map(|i| i.columns.as_slice()).unwrap_or_default(),
+            Source::Out => &self.reply.out_cols,
         }
     }
 
@@ -574,7 +585,7 @@ impl<S: Connect> Core<S> {
         }
         if define {
             let (cols, o) = match self.src {
-                Source::Last => (self.last_cols.as_slice(), &mut self.io.wbuf),
+                Source::Last | Source::Out => (self.last_cols.as_slice(), &mut self.io.wbuf),
                 Source::Stmt(slot) => {
                     (self.cache.info(slot).map(|i| i.columns.as_slice()).unwrap_or_default(), &mut self.io.wbuf)
                 }
@@ -620,8 +631,16 @@ impl<S: Connect> Core<S> {
         self.meta.clear();
         self.vals.clear();
         self.longs.clear();
+        self.reply.kinds.clear();
+        self.reply.out_ready = false;
         let ctx = self.bind_ctx();
-        params.encode(&mut Binds { meta: &mut self.meta, vals: &mut self.vals, longs: &mut self.longs, ctx })?;
+        params.encode(&mut Binds {
+            meta: &mut self.meta,
+            kinds: &mut self.reply.kinds,
+            vals: &mut self.vals,
+            longs: &mut self.longs,
+            ctx,
+        })?;
         let kind = statement_kind(sql);
         let autocommit = self.tx_depth == 0 && matches!(kind, Kind::Dml | Kind::Plsql);
         let mut retried = false;
@@ -664,6 +683,15 @@ impl<S: Connect> Core<S> {
                         put_ub(o, 0);
                     } else if kind == Kind::Query {
                         let op = OP_EXECUTE | OP_NOT_PLSQL | if n > 0 { OP_BIND } else { 0 };
+                        self.write_oall8(op, cursor, "", kind, 0, n, false);
+                    } else if kind == Kind::Plsql && n > 0 {
+                        // A block with binds runs through the full call,
+                        // which carries their directions: a re-execution
+                        // would take its OUT binds' buffers for input.
+                        let mut op = OP_EXECUTE | OP_BIND | OP_PLSQL_BIND | OP_PLSQL;
+                        if autocommit {
+                            op |= OP_COMMIT;
+                        }
                         self.write_oall8(op, cursor, "", kind, 0, n, false);
                     } else {
                         let o = &mut self.io.wbuf;
@@ -783,7 +811,7 @@ impl<S: Connect> Core<S> {
         if self.needs_define {
             self.needs_define = false;
             let cols = match self.src {
-                Source::Last => &mut self.last_cols,
+                Source::Last | Source::Out => &mut self.last_cols,
                 Source::Stmt(slot) => {
                     // The cursor keeps its defines: later runs fetch with
                     // their execution.
@@ -852,7 +880,7 @@ impl<S: Connect> Core<S> {
             let caps = &self.caps;
             let reply = &mut self.reply;
             let cols: &mut Vec<Column> = match self.src {
-                Source::Last => &mut self.last_cols,
+                Source::Last | Source::Out => &mut self.last_cols,
                 Source::Stmt(slot) => &mut self.cache.info_mut(slot)?.columns,
             };
             let ev = self.io.parse(big, |r| message(r, reply, caps, cols, max)).await?;
@@ -862,6 +890,7 @@ impl<S: Connect> Core<S> {
                     *s = Span::default();
                 }
                 self.hold.clear();
+                self.reply.out_ready = false;
             }
             match ev {
                 Ev::Row => {
@@ -879,6 +908,13 @@ impl<S: Connect> Core<S> {
                     if self.reply.err.is_none() {
                         self.affected = self.reply.rows;
                     }
+                }
+                Ev::Out => {
+                    let src = std::mem::replace(&mut self.src, Source::Out);
+                    let r = self.place_row();
+                    self.src = src;
+                    r?;
+                    self.reply.out_ready = true;
                 }
                 Ev::Flush => {
                     self.io.send_packet(PKT_DATA, &[0, 0, MSG_FLUSH_OUT_BINDS]).await?;
@@ -954,6 +990,7 @@ impl<S: Connect> Core<S> {
         let cols = match self.src {
             Source::Last => self.last_cols.as_slice(),
             Source::Stmt(slot) => self.cache.info(slot).map(|i| i.columns.as_slice()).unwrap_or_default(),
+            Source::Out => self.reply.out_cols.as_slice(),
         };
         for (i, raw) in self.reply.raws.iter().enumerate() {
             let (Some(span), Some(col)) = (self.spans.get_mut(i), cols.get(i)) else { break };
@@ -1042,6 +1079,23 @@ impl<S: Connect> Core<S> {
         let r = self.reply_result();
         self.release_cursor();
         r
+    }
+
+    /// Runs a PL/SQL block and returns its OUT and IN OUT binds' values, in
+    /// the order of the binds; a block with none gives an empty row.
+    pub(crate) async fn call<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Row<'_>> {
+        self.check().await?;
+        self.exec_raw(sql, params).await?;
+        let columns: &[Column] = if self.reply.out_ready { &self.reply.out_cols } else { &[] };
+        Ok(Row {
+            buf: self.io.buf.as_slice(),
+            moved: self.io.moved,
+            arena: &self.arena,
+            text: &self.text,
+            hold: &self.hold,
+            spans: if self.reply.out_ready { &self.spans } else { &[] },
+            columns,
+        })
     }
 
     pub(crate) async fn query<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<RawRows<'_, S>> {
@@ -1248,8 +1302,8 @@ fn message(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, cols: &mut Vec<Column>, 
         }
         MSG_ROW_DATA => {
             if !st.dirs.is_empty() && cols.is_empty() {
-                out_binds(r, st, max)?;
-                Ok(Ev::Other)
+                out_binds(r, st, caps, max)?;
+                Ok(Ev::Out)
             } else {
                 row(r, st, cols, max)?;
                 Ok(Ev::Row)
@@ -1665,13 +1719,41 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
     Ok(())
 }
 
-/// The values of a PL/SQL block's OUT binds, which the driver skips.
-fn out_binds(r: &mut Rd<'_>, st: &Reply, max: usize) -> Parse<()> {
-    for &d in &st.dirs {
+/// The values of a PL/SQL block's OUT and IN OUT binds, read as a row whose
+/// columns are those binds, typed as they were sent.
+fn out_binds(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, max: usize) -> Parse<()> {
+    let mut cols = std::mem::take(&mut st.out_cols);
+    let mut n = 0;
+    for (i, &d) in st.dirs.iter().enumerate() {
         if d == 32 {
             continue;
         }
-        r.clr(max)?;
+        let (typ, text) = st.kinds.get(i).copied().unwrap_or((ty::VARCHAR, 1));
+        if cols.len() <= n {
+            cols.push(Column::default());
+        }
+        if let Some(c) = cols.get_mut(n) {
+            c.info = TypeInfo {
+                ty: typ,
+                csfrm: text,
+                charset: if text != 0 { caps.charset } else { 0 },
+                ..TypeInfo::default()
+            };
+            c.info.size = 32767;
+            c.char_len = 32767;
+            c.define = 0;
+            c.nullable = true;
+        }
+        n += 1;
+    }
+    cols.truncate(n);
+    st.out_cols = cols;
+    st.has_bitvec = false;
+    st.raws.clear();
+    for _ in 0..n {
+        // Each value, then its actual length, which a value that fits
+        // leaves at 0.
+        st.raws.push(Raw::Clr(r.clr(max)?));
         r.sb()?;
     }
     Ok(())
