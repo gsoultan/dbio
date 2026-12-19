@@ -33,6 +33,16 @@
 //! the same write as its first statement, and a batch is one write and one
 //! round trip.
 //!
+//! # Change data capture
+//!
+//! [`binlog`] reads the binary log as a replica does: call
+//! [`Conn::binlog_stream`] with [`binlog::BinlogOptions`] and read
+//! [`binlog::Event`]s from the [`BinlogStream`]. Each transaction's rows
+//! come between its `Begin` and `Commit`; the commit's position (or the
+//! stream's GTID set) is what to save to resume after it. The server needs
+//! `log_bin` with `binlog_format = ROW`, and the user `REPLICATION SLAVE`
+//! and `REPLICATION CLIENT`.
+//!
 //! # Safety
 //!
 //! Parameters are always bound on the server, never interpolated. Every
@@ -63,6 +73,7 @@
 mod api;
 mod auth;
 mod batch;
+pub mod binlog;
 mod blocking;
 mod cache;
 mod config;
@@ -79,7 +90,7 @@ mod tls;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, Conn, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, BinlogStream, Conn, Rows, Transaction};
 pub use cache::Statement;
 pub use config::{Config, DEFAULT_STATEMENT_CACHE, Host, SslMode};
 pub use conn::{CancelToken, StatementRef, ToStatement};

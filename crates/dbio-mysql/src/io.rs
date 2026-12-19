@@ -122,6 +122,15 @@ impl<S: Transport> Io<S> {
         self.rbuf.get(s..e).unwrap_or_default()
     }
 
+    /// Waits until a packet's header has arrived, consuming nothing: a
+    /// timeout here leaves the stream where it was.
+    pub(crate) async fn wait_header(&mut self) -> Result<()> {
+        if self.rend - self.rpos >= 4 {
+            return Ok(());
+        }
+        self.fill(4).await
+    }
+
     /// The next packet's payload, as where it sits in [`Io::buf`]. It stays
     /// there until the next call.
     #[inline]

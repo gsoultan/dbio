@@ -1,6 +1,7 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
 use crate::batch::RawBatch;
+use crate::binlog::{BinlogOptions, BinlogState, BinlogStatus, Event, GtidSet, PositionRef, TableMap};
 use crate::cache::Statement;
 use crate::config::Config;
 use crate::conn::{CancelToken, Core, RawRows, ToStatement};
@@ -151,6 +152,24 @@ impl Drop for BatchResults<'_> {
             let _ = blocking!(self.raw.for_each(|_| Ok(())));
         }
     }
+}
+
+/// A binary log stream, from [`Conn::binlog_stream`]: a change data
+/// capture source.
+///
+/// Changes come a transaction at a time, in commit order:
+/// [`Event::Begin`], the tables mapped and each event's rows, then
+/// [`Event::Commit`], whose [`position`](crate::binlog::Commit::position)
+/// is what to save; [`gtid_set`](Self::gtid_set) is the alternative where
+/// the server uses GTIDs. Rows are read in place from the event: once each
+/// table is mapped, a change allocates nothing.
+pub struct BinlogStream {
+    conn: Conn,
+    state: BinlogState,
+}
+
+impl BinlogStream {
+    binlog_api!(; blocking);
 }
 
 #[allow(unused_imports)]
