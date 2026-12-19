@@ -111,6 +111,8 @@ pub(crate) struct Core<S> {
     pub(crate) isolation_sql: &'static str,
     pub(crate) begin_sql: &'static str,
     pub(crate) caps: u32,
+    /// MariaDB's extended capabilities agreed: the metadata cache, or none.
+    pub(crate) mariadb_caps: u32,
     affected_rows: u64,
     last_insert_id: u64,
     warnings: u16,
@@ -174,6 +176,9 @@ struct Handshake {
     connection_id: u32,
     nonce: Vec<u8>,
     caps: u32,
+    /// MariaDB's extended capabilities, which it sends where MySQL leaves
+    /// zeros, telling them apart by clearing CLIENT_LONG_PASSWORD.
+    mariadb_caps: u32,
     plugin: String,
 }
 
@@ -220,8 +225,15 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
     let mut nonce = vec![n0, n1, n2, n3, n4, n5, n6, n7];
     let mut caps = u16::from_le_bytes([c0, c1]) as u32;
     let mut plugin = String::new();
-    // charset (1), status (2), capabilities high (2), nonce length (1), reserved (10).
-    if let Some((&[_, _, _, h0, h1, nonce_len, ..], rest)) = rest.split_first_chunk::<16>() {
+    let mut mariadb_caps = 0;
+    // charset (1), status (2), capabilities high (2), nonce length (1),
+    // reserved (6), MariaDB's extended capabilities (4).
+    if let Some((&[_, _, _, h0, h1, nonce_len, _, _, _, _, _, _, m0, m1, m2, m3], rest)) =
+        rest.split_first_chunk::<16>()
+    {
+        if caps & CLIENT_LONG_PASSWORD == 0 {
+            mariadb_caps = u32::from_le_bytes([m0, m1, m2, m3]);
+        }
         caps |= (u16::from_le_bytes([h0, h1]) as u32) << 16;
         let mut rest = rest;
         if caps & CLIENT_SECURE_CONNECTION != 0 {
@@ -235,7 +247,7 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
             plugin = String::from_utf8_lossy(rest.get(..end).unwrap_or_default()).into_owned();
         }
     }
-    Ok(Handshake { version, connection_id, nonce, caps, plugin })
+    Ok(Handshake { version, connection_id, nonce, caps, mariadb_caps, plugin })
 }
 
 impl<S: Connect> Core<S> {
@@ -256,6 +268,7 @@ impl<S: Connect> Core<S> {
             isolation_sql: "",
             begin_sql: "",
             caps: 0,
+            mariadb_caps: 0,
             affected_rows: 0,
             last_insert_id: 0,
             warnings: 0,
@@ -331,6 +344,7 @@ impl<S: Connect> Core<S> {
             caps |= CLIENT_SSL;
         }
         self.caps = caps & (h.caps | CLIENT_SSL);
+        self.mariadb_caps = h.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA;
         let required = !unix && config.ssl_mode != SslMode::Disabled && config.ssl_mode != SslMode::Preferred;
         if required && self.caps & CLIENT_SSL == 0 {
             return Err(if cfg!(feature = "tls") {
@@ -390,7 +404,8 @@ impl<S: Connect> Core<S> {
         w.extend_from_slice(&self.caps.to_le_bytes());
         w.extend_from_slice(&MAX_PACKET.to_le_bytes());
         w.push(self.config.collation);
-        w.extend_from_slice(&[0; 23]);
+        w.extend_from_slice(&[0; 19]);
+        w.extend_from_slice(&self.mariadb_caps.to_le_bytes());
     }
 
     /// A plugin's first answer to the nonce.
@@ -698,10 +713,27 @@ impl<S: Connect> Core<S> {
             Some(_) => {
                 let mut at = 0;
                 let n = match lenenc_int(p, &mut at) {
-                    Ok(n) if at == p.len() && n > 0 && n < 4096 => n as usize,
+                    Ok(n) if n > 0 && n < 4096 => n as usize,
                     _ => return Err(self.fatal(Error::Protocol("malformed result header"))),
                 };
-                self.read_columns(n, src).await?;
+                // With MariaDB's metadata cache, a byte says whether the
+                // columns follow; a statement's come only when they change.
+                let follows = match (self.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA != 0, p.get(at..)) {
+                    (false, Some([])) => true,
+                    (true, Some([f])) => *f != 0,
+                    _ => return Err(self.fatal(Error::Protocol("malformed result header"))),
+                };
+                if follows {
+                    self.read_columns(n, src).await?;
+                } else {
+                    let known = match src {
+                        Source::Stmt(slot) => self.cache.info_mut(slot).map(|i| i.columns.len()).unwrap_or(0),
+                        Source::Text => 0,
+                    };
+                    if known != n {
+                        return Err(self.fatal(Error::Protocol("cached result columns that do not match")));
+                    }
+                }
                 Ok(Head::Rows)
             }
             None => Err(self.fatal(Error::Protocol("empty packet"))),
@@ -762,11 +794,15 @@ impl<S: Connect> Core<S> {
                 Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
                 _ => {
                     let mut at = 0;
-                    let n = lenenc_int(p, &mut at).map_err(|e| self.fatal(e))?;
-                    for _ in 0..n {
-                        self.recv().await?;
+                    let parsed = lenenc_int(p, &mut at);
+                    let cached = self.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA != 0 && p.get(at) == Some(&0);
+                    let n = parsed.map_err(|e| self.fatal(e))?;
+                    if !cached {
+                        for _ in 0..n {
+                            self.recv().await?;
+                        }
+                        self.skip_eof().await?;
                     }
-                    self.skip_eof().await?;
                     loop {
                         let (s, e) = self.recv().await?;
                         let p = self.io.body(s, e);

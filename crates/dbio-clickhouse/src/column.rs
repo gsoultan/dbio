@@ -349,6 +349,12 @@ impl Column {
                                 need = end - data.len();
                                 break;
                             }
+                            if self.strs.len() == self.strs.capacity() {
+                                // Room to spare, so that blocks whose rows vary
+                                // a little, as profile events do, do not grow
+                                // it again and again.
+                                self.strs.reserve((self.strs.len() + n.count).max(256));
+                            }
                             self.strs.push((start as u32, len as u32));
                             *pos = end;
                             done += 1;

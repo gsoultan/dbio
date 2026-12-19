@@ -43,12 +43,16 @@ fn table(c: &mut Conn, ddl: &str) -> (String, String) {
     c.execute(&format!("CREATE TABLE dbo.{name} ({ddl})"), &()).unwrap();
     let sql =
         format!("EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'{name}', @role_name = NULL");
-    // Turning capture on takes locks the capture job also takes: a
-    // deadlock there is retried.
+    // The first table of a database also creates the capture job, which two
+    // tests doing it at once trip over: one at a time. Turning capture on
+    // takes locks the capture job also takes: a deadlock there is retried.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     let mut tries = 0;
     while let Err(e) = c.execute(&sql, &()) {
         tries += 1;
-        assert!(tries < 10 && e.to_string().contains("deadlock"), "{e}");
+        let m = e.to_string();
+        assert!(tries < 10 && (m.contains("deadlock") || m.contains("22832")), "{e}");
         std::thread::sleep(Duration::from_millis(500));
     }
     let instance = format!("dbo_{name}");
