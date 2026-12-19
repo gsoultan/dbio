@@ -1,12 +1,13 @@
 //! The connection core: the protocol, written once over any transport.
 
 use crate::cache::{Cache, Prepared};
-use crate::config::{Config, Tls};
+use crate::config::{Compressor, Config, Tls};
 use crate::error::{Error, Result, code};
 use crate::io::Io;
 use crate::lz4;
 use crate::meta::{Columns, Meta};
 use crate::proto::*;
+use crate::ring::{Sharding, TABLET_PAYLOAD};
 use crate::row::{FromRow, Params, Row, Span};
 use dbio_core::buf::Reader;
 use dbio_core::connect::Connect;
@@ -57,8 +58,8 @@ pub enum BatchKind {
 pub(crate) struct Core<S> {
     pub(crate) io: Io<S>,
     broken: bool,
-    compress: bool,
-    /// LZ4's match table, when compressing.
+    compress: Option<Compressor>,
+    /// The compressor's match table.
     lz_table: Vec<u32>,
     /// A compressed frame's body, decompressed.
     zin: Vec<u8>,
@@ -87,6 +88,18 @@ pub(crate) struct Core<S> {
     pub(crate) consistency: u16,
     serial: Option<u16>,
     page_size: i32,
+    /// On ScyllaDB, the shard the connection is served by and how the node
+    /// splits its tokens.
+    pub(crate) shard: Option<(u16, Sharding)>,
+    /// Whether statements are traced.
+    pub(crate) tracing: bool,
+    /// The trace of the last reply, if it was traced.
+    pub(crate) trace_id: Option<[u8; 16]>,
+    /// Where the last reply's tablet payload is in the frame, if it had
+    /// one.
+    tablet: Option<(usize, usize)>,
+    /// Whether the last statement changed the schema.
+    pub(crate) schema_changed: bool,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -129,7 +142,7 @@ impl<S: Connect> Core<S> {
         Err(last.unwrap_or(Error::Config("no hosts")))
     }
 
-    async fn open(config: &Config, host: &str, port: u16) -> Result<Self> {
+    pub(crate) async fn open(config: &Config, host: &str, port: u16) -> Result<Self> {
         let mut stream = S::connect_tcp(host, port, config.connect_timeout).await?;
         stream.set_timeout(config.connect_timeout)?;
         if config.tls != Tls::Off {
@@ -138,7 +151,7 @@ impl<S: Connect> Core<S> {
         let mut c = Core {
             io: Io::new(stream, config.max_frame),
             broken: false,
-            compress: false,
+            compress: None,
             lz_table: Vec::new(),
             zin: Vec::new(),
             zout: Vec::new(),
@@ -158,6 +171,11 @@ impl<S: Connect> Core<S> {
             consistency: config.consistency as u16,
             serial: (config.serial_consistency != Consistency::Serial).then_some(config.serial_consistency as u16),
             page_size: config.page_size,
+            shard: None,
+            tracing: false,
+            trace_id: None,
+            tablet: None,
+            schema_changed: false,
         };
         let r = async {
             c.startup(config).await?;
@@ -184,10 +202,12 @@ impl<S: Connect> Core<S> {
         if op != OP_SUPPORTED {
             return Err(Error::Protocol("an unexpected reply to OPTIONS"));
         }
-        let lz4 = supports(self.frame_body(), b"COMPRESSION", b"lz4");
-        if config.compression && !lz4 {
-            return Err(Error::Config("the node does not offer lz4 compression"));
+        if let Some(c) = config.compression
+            && !supports(self.frame_body(), b"COMPRESSION", c.name().as_bytes())
+        {
+            return Err(Error::Config("the node does not offer the compression asked for"));
         }
+        self.shard = sharding(self.frame_body());
         self.begin(OP_STARTUP);
         let mut pairs: [(&str, &str); 4] = [
             ("CQL_VERSION", "3.0.0"),
@@ -196,8 +216,8 @@ impl<S: Connect> Core<S> {
             ("", ""),
         ];
         let mut n = 3;
-        if config.compression {
-            pairs[3] = ("COMPRESSION", "lz4");
+        if let Some(c) = config.compression {
+            pairs[3] = ("COMPRESSION", c.name());
             n = 4;
         }
         self.io.wbuf.put_short(n as u16);
@@ -209,7 +229,7 @@ impl<S: Connect> Core<S> {
         self.send(false).await?;
         // Every frame after STARTUP goes compressed.
         self.compress = config.compression;
-        if self.compress {
+        if self.compress == Some(Compressor::Lz4) {
             self.lz_table = vec![0; lz4::TABLE];
         }
         match self.read_reply().await? {
@@ -326,20 +346,33 @@ impl<S: Connect> Core<S> {
     /// Sends the request in `io.wbuf`, or with `page` the one in `pbuf`,
     /// compressing it first if the connection compresses.
     async fn send(&mut self, page: bool) -> Result<()> {
-        let src = if page { &self.pbuf } else { &self.io.wbuf };
-        let bytes: &[u8] = if self.compress && src.len() > HEADER {
-            let (head, body) = src.split_at(HEADER);
-            self.zout.clear();
-            self.zout.extend_from_slice(head);
-            if let Some(f) = self.zout.get_mut(1) {
-                *f |= FLAG_COMPRESSION;
+        let src = if page { &mut self.pbuf } else { &mut self.io.wbuf };
+        if self.tracing
+            && matches!(src.get(4), Some(&(OP_QUERY | OP_EXECUTE | OP_BATCH)))
+            && let Some(f) = src.get_mut(1)
+        {
+            *f |= FLAG_TRACING;
+        }
+        let src = &*src;
+        let bytes: &[u8] = match self.compress {
+            Some(c) if src.len() > HEADER => {
+                let (head, body) = src.split_at(HEADER);
+                self.zout.clear();
+                self.zout.extend_from_slice(head);
+                if let Some(f) = self.zout.get_mut(1) {
+                    *f |= FLAG_COMPRESSION;
+                }
+                match c {
+                    Compressor::Lz4 => {
+                        self.zout.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                        lz4::encode(&mut self.zout, body, &mut self.lz_table);
+                    }
+                    Compressor::Snappy => dbio_core::snappy::compress(body, &mut self.zout, &mut self.lz_table),
+                }
+                finish(&mut self.zout)?;
+                &self.zout
             }
-            self.zout.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            lz4::encode(&mut self.zout, body, &mut self.lz_table);
-            finish(&mut self.zout)?;
-            &self.zout
-        } else {
-            src
+            _ => src,
         };
         let r = Io::send(&mut self.io.stream, &mut self.io.interrupted, bytes).await;
         if self.io.wbuf.capacity() > crate::io::BUF_KEEP {
@@ -368,26 +401,47 @@ impl<S: Connect> Core<S> {
             }
             self.body_z = h.flags & FLAG_COMPRESSION != 0;
             if self.body_z {
+                const BAD: Error = Error::Protocol("a malformed compressed frame");
                 let body = self.io.body();
-                let (n, block) = body.split_first_chunk::<4>().ok_or(MALFORMED)?;
-                let n = u32::from_be_bytes(*n) as usize;
-                // An LZ4 block grows at most 255 times as it decodes; a
-                // claim past that is false, and would allocate for nothing.
-                if n > self.io.max_frame || n > 255 * block.len() + 16 {
-                    return Err(MALFORMED);
-                }
-                self.zin.clear();
-                self.zin.resize(n, 0);
-                lz4::decode(&mut self.zin, block).map_err(|()| Error::Protocol("a malformed compressed frame"))?;
+                let n = match self.compress {
+                    Some(Compressor::Lz4) => {
+                        let (n, block) = body.split_first_chunk::<4>().ok_or(MALFORMED)?;
+                        let n = u32::from_be_bytes(*n) as usize;
+                        // An LZ4 block grows at most 255 times as it decodes;
+                        // a claim past that is false, and would allocate for
+                        // nothing.
+                        if n > self.io.max_frame || n > 255 * block.len() + 16 {
+                            return Err(MALFORMED);
+                        }
+                        self.zin.clear();
+                        self.zin.resize(n, 0);
+                        lz4::decode(&mut self.zin, block).map_err(|()| BAD)?;
+                        n
+                    }
+                    Some(Compressor::Snappy) => {
+                        let n = dbio_core::snappy::decompressed_len(body).map_err(|_| BAD)?;
+                        // A Snappy element of at most five bytes copies at
+                        // most 64.
+                        if n > self.io.max_frame || n > 32 * body.len() + 16 {
+                            return Err(MALFORMED);
+                        }
+                        self.zin.clear();
+                        dbio_core::snappy::decompress(body, n, &mut self.zin).map_err(|_| BAD)?;
+                        n
+                    }
+                    None => return Err(Error::Protocol("a compressed frame on a connection that compresses none")),
+                };
                 if self.zin.capacity() > crate::io::BUF_KEEP && n < crate::io::BUF_KEEP / 4 {
                     self.zin.shrink_to(n);
                 }
             }
             let len = if self.body_z { self.zin.len() } else { h.len };
             // What the flags announce comes before the body proper.
-            let mut r = Reader::new(self.frame_bytes());
+            let mut r = Reader::new(if self.body_z { &self.zin } else { self.io.body() });
+            let mut trace_id = None;
+            let mut tablet = None;
             if h.flags & FLAG_TRACING != 0 {
-                r.bytes(16).ok_or(MALFORMED)?;
+                trace_id = Some(r.array::<16>().ok_or(MALFORMED)?);
             }
             if h.flags & FLAG_WARNING != 0 {
                 r.string_list().ok_or(MALFORMED)?;
@@ -395,10 +449,18 @@ impl<S: Connect> Core<S> {
             if h.flags & FLAG_CUSTOM_PAYLOAD != 0 {
                 let n = r.short().ok_or(MALFORMED)?;
                 for _ in 0..n {
-                    r.string().ok_or(MALFORMED)?;
-                    r.value().ok_or(MALFORMED)?;
+                    let k = r.string().ok_or(MALFORMED)?;
+                    let v = r.value().ok_or(MALFORMED)?;
+                    if k == TABLET_PAYLOAD
+                        && let Some(v) = v
+                    {
+                        let end = len - r.rest().len();
+                        tablet = Some((end - v.len(), end));
+                    }
                 }
             }
+            self.trace_id = trace_id;
+            self.tablet = tablet;
             self.body = (len - r.rest().len(), len);
             if h.opcode == OP_ERROR {
                 return Err(parse_error(self.frame_body()));
@@ -417,6 +479,18 @@ impl<S: Connect> Core<S> {
     #[inline(always)]
     fn frame_body(&self) -> &[u8] {
         self.frame_bytes().get(self.body.0..self.body.1).unwrap_or_default()
+    }
+
+    /// The tablet payload of the last reply, if it had one.
+    pub(crate) fn tablet_payload(&self) -> Option<&[u8]> {
+        let (a, b) = self.tablet?;
+        self.frame_bytes().get(a..b)
+    }
+
+    /// The bind markers of `cql`'s prepared statement, if it is cached:
+    /// for a session to learn how to route it.
+    pub(crate) fn prepared_params(&self, cql: &str) -> Option<&Meta> {
+        self.cache.peek(cql).and_then(|slot| self.cache.get(slot).ok()).map(|p| &p.params)
     }
 
     async fn exchange(&mut self) -> Result<u8> {
@@ -491,7 +565,10 @@ impl<S: Connect> Core<S> {
                     self.cache.clear();
                 }
             }
-            RESULT_SCHEMA_CHANGE => self.cache.clear(),
+            RESULT_SCHEMA_CHANGE => {
+                self.schema_changed = true;
+                self.cache.clear();
+            }
             RESULT_VOID | RESULT_PREPARED => {}
             _ => return Err(Error::Protocol("a result of an unknown kind")),
         }
@@ -573,6 +650,7 @@ impl<S: Connect> Core<S> {
     async fn run<P: Params + ?Sized>(&mut self, cql: &str, params: &P) -> Result<i32> {
         self.check()?;
         self.res = Res::NONE;
+        self.schema_changed = false;
         let n = params.count();
         if n == 0 {
             self.begin(OP_QUERY);
@@ -892,6 +970,110 @@ impl<S: Connect> Core<S> {
             }
         }
     }
+}
+
+/// What a node pushes to a connection registered for events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// A node joined, left or moved: the topology is to be read again.
+    Topology,
+    /// A node came up (`true`) or went down.
+    Status(std::net::IpAddr, bool),
+    /// A keyspace's or a table's schema changed.
+    Schema { keyspace: Box<str>, table: Option<Box<str>> },
+}
+
+impl<S: Connect> Core<S> {
+    /// Registers the connection for topology, status and schema events.
+    pub(crate) async fn register(&mut self) -> Result<()> {
+        self.check()?;
+        self.begin(OP_REGISTER);
+        let w = &mut self.io.wbuf;
+        w.put_short(3);
+        for e in ["TOPOLOGY_CHANGE", "STATUS_CHANGE", "SCHEMA_CHANGE"] {
+            w.put_string(e);
+        }
+        match self.exchange().await? {
+            OP_READY => Ok(()),
+            _ => Err(self.fatal(Error::Protocol("an unexpected reply to REGISTER"))),
+        }
+    }
+
+    /// Whether something has arrived, or the connection ended, without
+    /// waiting: an event to read.
+    pub(crate) fn event_ready(&mut self) -> bool {
+        !self.is_closed() && (self.io.has_buffered() || !self.io.stream.idle_ok())
+    }
+
+    /// Reads the frame that arrived: an event, or `None` for anything else.
+    /// The connection must not compress.
+    pub(crate) async fn read_event(&mut self) -> Result<Option<Event>> {
+        self.check()?;
+        let h = self.io.read_frame().await;
+        let h = h.map_err(|e| self.fatal(e))?;
+        if h.stream != -1 || h.opcode != OP_EVENT || h.flags & FLAG_COMPRESSION != 0 {
+            return Ok(None);
+        }
+        let mut r = Reader::new(self.io.body());
+        let kind = r.string().ok_or(MALFORMED)?;
+        let change = r.string().ok_or(MALFORMED)?;
+        Ok(Some(match kind {
+            b"TOPOLOGY_CHANGE" => Event::Topology,
+            b"STATUS_CHANGE" => {
+                let n = r.u8().ok_or(MALFORMED)?;
+                let ip = match (n, r.bytes(n as usize)) {
+                    (4, Some(b)) => std::net::IpAddr::from(<[u8; 4]>::try_from(b).map_err(|_| MALFORMED)?),
+                    (16, Some(b)) => std::net::IpAddr::from(<[u8; 16]>::try_from(b).map_err(|_| MALFORMED)?),
+                    _ => return Err(MALFORMED),
+                };
+                Event::Status(ip, change == b"UP")
+            }
+            b"SCHEMA_CHANGE" => {
+                let target = r.string().ok_or(MALFORMED)?;
+                let keyspace = String::from_utf8_lossy(r.string().ok_or(MALFORMED)?).into();
+                let table = match target {
+                    b"TABLE" => Some(String::from_utf8_lossy(r.string().ok_or(MALFORMED)?).into()),
+                    _ => None,
+                };
+                Event::Schema { keyspace, table }
+            }
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// The first value a SUPPORTED body lists under `key`.
+fn supported<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut r = Reader::new(body);
+    let n = r.short()?;
+    for _ in 0..n {
+        let k = r.string()?;
+        let m = r.short()?;
+        let mut first = None;
+        for _ in 0..m {
+            let v = r.string()?;
+            first = first.or(Some(v));
+        }
+        if k == key {
+            return first;
+        }
+    }
+    None
+}
+
+/// The shard a ScyllaDB connection is served by and how its node splits
+/// tokens, from the SUPPORTED options; `None` for any other server, or a
+/// split the driver does not know.
+fn sharding(body: &[u8]) -> Option<(u16, Sharding)> {
+    let num = |k: &[u8]| -> Option<u64> { std::str::from_utf8(supported(body, k)?).ok()?.parse().ok() };
+    if supported(body, b"SCYLLA_SHARDING_ALGORITHM")? != b"biased-token-round-robin" {
+        return None;
+    }
+    let (shard, shards, msb) = (num(b"SCYLLA_SHARD")?, num(b"SCYLLA_NR_SHARDS")?, num(b"SCYLLA_SHARDING_IGNORE_MSB")?);
+    if shards == 0 || shards > u16::MAX as u64 || shard >= shards || msb > 63 {
+        return None;
+    }
+    Some((shard as u16, Sharding { shards: shards as u16, ignore_msb: msb as u8 }))
 }
 
 /// Whether a SUPPORTED body lists `value` (in any case) under `key`.

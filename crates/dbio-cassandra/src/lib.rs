@@ -1,5 +1,6 @@
 //! An Apache Cassandra and ScyllaDB driver written from the native
-//! protocol up (version 4: Cassandra 2.2 to 5, every ScyllaDB).
+//! protocol up (version 4: Cassandra 2.2 to 5, every ScyllaDB), for one
+//! connection or a whole cluster.
 //!
 //! ```no_run
 //! use dbio_cassandra::{Conn, Uuid};
@@ -26,6 +27,13 @@
 //! parameters goes as a QUERY. Pages of a result are fetched as the rows
 //! are read, and [`Conn::batch`] sends any number of statements as one
 //! BATCH.
+//!
+//! # Sessions
+//!
+//! [`Session`] takes a whole cluster: it finds the nodes, follows their
+//! events, keeps connections to each (to each shard, on ScyllaDB), and
+//! sends each statement to a replica of its partition, passing over nodes
+//! that fail. See [`session`].
 //!
 //! # Change data capture
 //!
@@ -90,11 +98,14 @@ mod lz4;
 mod meta;
 mod pool;
 mod proto;
+mod ring;
 mod row;
+pub mod session;
+mod trace;
 mod types;
 
-pub use blocking::{Batch, CdcStream, CommitLogStream, Conn, Rows};
-pub use config::{Config, DEFAULT_PORT, Tls};
+pub use blocking::{Batch, CdcStream, CommitLogStream, Conn, NodeManager, Rows, Session, SessionConn};
+pub use config::{Compressor, Config, DEFAULT_PORT, Tls};
 pub use conn::BatchKind;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, code};
@@ -104,4 +115,6 @@ pub use meta::{Column, Columns, Fields, Type, type_id};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use proto::Consistency;
 pub use row::{ColumnIndex, FromRow, Params, Row};
+pub use session::Node;
+pub use trace::{Trace, TraceEvent};
 pub use types::{CqlDuration, Date, Decimal, FromCql, IsNull, List, Map, RawValue, ToCql, Udt, Unset, Uuid, write_udt};

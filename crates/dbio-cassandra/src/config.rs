@@ -21,6 +21,24 @@ pub enum Tls {
     Insecure,
 }
 
+/// How frames are compressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compressor {
+    /// LZ4, which every node offers.
+    Lz4,
+    /// Snappy: Cassandra up to 4.1 and ScyllaDB offer it.
+    Snappy,
+}
+
+impl Compressor {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Compressor::Lz4 => "lz4",
+            Compressor::Snappy => "snappy",
+        }
+    }
+}
+
 /// The default port of the native protocol.
 pub const DEFAULT_PORT: u16 = 9042;
 
@@ -32,15 +50,17 @@ pub const DEFAULT_PORT: u16 = 9042;
 /// ```
 ///
 /// The schemes `cassandra`, `scylla`, `scylladb` and `cql` are the same.
-/// The connection goes to the first host that answers. The options are
-/// `consistency`, `serial_consistency`, `page_size`, `connect_timeout` and
-/// `timeout` (in seconds, or with a unit: `500ms`, `2s`, `1m`),
-/// `compression` (`lz4` or `none`), `tls` (`true`, `verify-ca` or
-/// `skip-verify`), `tls_server_name`, `tls_ca` (a PEM file) and
-/// `statement_cache_size`. caduceus's session options (`local_dc`,
-/// `conns_per_host`, `discovery`, `token_aware`, `shard_aware`,
-/// `max_requests_per_conn`) are accepted and ignored by a single
-/// connection; any other is an error. `Debug` never prints the password.
+/// A connection goes to the first host that answers; a
+/// [`Session`](crate::Session) starts from them and finds the rest. The
+/// options are `consistency`, `serial_consistency`, `page_size`,
+/// `connect_timeout` and `timeout` (in seconds, or with a unit: `500ms`,
+/// `2s`, `1m`), `compression` (`lz4`, `snappy` or `none`), `tls` (`true`,
+/// `verify-ca` or `skip-verify`), `tls_server_name`, `tls_ca` (a PEM file)
+/// and `statement_cache_size`; and for a session `local_dc`,
+/// `conns_per_host`, `discovery`, `token_aware`, `shard_aware` and
+/// `idempotent`. caduceus's `max_requests_per_conn` is accepted and
+/// ignored: a connection here carries one request at a time. Any other
+/// option is an error. `Debug` never prints the password.
 #[derive(Clone)]
 pub struct Config {
     pub(crate) hosts: Vec<(String, u16)>,
@@ -52,12 +72,18 @@ pub struct Config {
     pub(crate) page_size: i32,
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) io_timeout: Option<Duration>,
-    pub(crate) compression: bool,
+    pub(crate) compression: Option<Compressor>,
     pub(crate) tls: Tls,
     pub(crate) tls_ca: Option<PathBuf>,
     pub(crate) tls_server_name: String,
     pub(crate) statement_cache_size: usize,
     pub(crate) max_frame: usize,
+    pub(crate) local_dc: String,
+    pub(crate) conns_per_host: usize,
+    pub(crate) discovery: bool,
+    pub(crate) token_aware: bool,
+    pub(crate) shard_aware: bool,
+    pub(crate) idempotent: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -74,6 +100,7 @@ impl std::fmt::Debug for Config {
             .field("io_timeout", &self.io_timeout)
             .field("compression", &self.compression)
             .field("tls", &self.tls)
+            .field("local_dc", &self.local_dc)
             .finish_non_exhaustive()
     }
 }
@@ -102,12 +129,18 @@ impl Config {
             // A host that never answers cannot hang the caller.
             connect_timeout: Some(Duration::from_secs(10)),
             io_timeout: None,
-            compression: false,
+            compression: None,
             tls: Tls::Off,
             tls_ca: None,
             tls_server_name: String::new(),
             statement_cache_size: 512,
             max_frame: MAX_FRAME,
+            local_dc: String::new(),
+            conns_per_host: 8,
+            discovery: true,
+            token_aware: true,
+            shard_aware: true,
+            idempotent: false,
         }
     }
 
@@ -168,7 +201,52 @@ impl Config {
     }
     /// Compresses frames both ways with LZ4.
     pub fn compression(&mut self, on: bool) -> &mut Self {
-        self.compression = on;
+        self.compression = on.then_some(Compressor::Lz4);
+        self
+    }
+    /// Compresses frames both ways with `c`, or not at all.
+    pub fn compressor(&mut self, c: Option<Compressor>) -> &mut Self {
+        self.compression = c;
+        self
+    }
+    /// A session's datacenter: its nodes are tried before the others.
+    /// Unset, every datacenter is the same.
+    pub fn local_dc(&mut self, dc: &str) -> &mut Self {
+        self.local_dc = dc.into();
+        self
+    }
+    /// The most connections a session keeps to one node, 8 unless set;
+    /// on ScyllaDB they are spread over the node's shards, one at least
+    /// to each.
+    pub fn conns_per_host(&mut self, n: usize) -> &mut Self {
+        self.conns_per_host = n.max(1);
+        self
+    }
+    /// Whether a session finds the cluster's other nodes in `system.peers`
+    /// and follows its topology events; on unless set. Off, it uses the
+    /// hosts given alone.
+    pub fn discovery(&mut self, on: bool) -> &mut Self {
+        self.discovery = on;
+        self
+    }
+    /// Whether a session sends a statement to a replica of the partition
+    /// its parameters name; on unless set.
+    pub fn token_aware(&mut self, on: bool) -> &mut Self {
+        self.token_aware = on;
+        self
+    }
+    /// Whether a session sends a statement, on ScyllaDB, to the shard
+    /// that owns its partition; on unless set.
+    pub fn shard_aware(&mut self, on: bool) -> &mut Self {
+        self.shard_aware = on;
+        self
+    }
+    /// Whether a session may send a write again to another node when the
+    /// connection it was sent on fails: the write may then be applied
+    /// twice. Off unless set; reads are always sent again, and so is any
+    /// statement whose connection failed before it was sent.
+    pub fn idempotent(&mut self, on: bool) -> &mut Self {
+        self.idempotent = on;
         self
     }
     /// TLS (with the `tls` feature).
@@ -283,9 +361,10 @@ impl std::str::FromStr for Config {
                 "timeout" | "io_timeout" => c.io_timeout = Some(duration(&v)?).filter(|d| !d.is_zero()),
                 "compression" | "compressor" => {
                     c.compression = match v.to_ascii_lowercase().as_str() {
-                        "lz4" => true,
-                        "" | "none" | "false" => false,
-                        _ => return Err(Error::Config("an unsupported compression; the driver speaks lz4")),
+                        "lz4" => Some(Compressor::Lz4),
+                        "snappy" => Some(Compressor::Snappy),
+                        "" | "none" | "false" => None,
+                        _ => return Err(Error::Config("an unsupported compression; the driver speaks lz4 and snappy")),
                     }
                 }
                 "tls" | "ssl" => tls_mode = Some(v.to_ascii_lowercase()),
@@ -295,10 +374,16 @@ impl std::str::FromStr for Config {
                     c.statement_cache_size =
                         v.parse::<usize>().map_err(|_| Error::Config("an invalid statement_cache_size"))?.max(1)
                 }
-                "local_dc" | "conns_per_host" | "max_requests_per_conn" => {}
-                "discovery" | "token_aware" | "shard_aware" => {
-                    boolean(&v)?;
+                "local_dc" => c.local_dc = v,
+                "conns_per_host" => {
+                    c.conns_per_host =
+                        v.parse::<usize>().map_err(|_| Error::Config("an invalid conns_per_host"))?.clamp(1, 1024)
                 }
+                "max_requests_per_conn" => {}
+                "discovery" => c.discovery = boolean(&v)?,
+                "token_aware" => c.token_aware = boolean(&v)?,
+                "shard_aware" => c.shard_aware = boolean(&v)?,
+                "idempotent" => c.idempotent = boolean(&v)?,
                 _ => return Err(Error::Config("an unknown option")),
             }
         }
@@ -328,7 +413,15 @@ mod tests {
         assert_eq!(c.keyspace, "ks");
         assert_eq!(c.consistency, Consistency::One);
         assert_eq!(c.page_size, 100);
-        assert!(c.compression);
+        assert_eq!(c.compression, Some(Compressor::Lz4));
+        assert_eq!(c.local_dc, "dc1");
+        let c2: Config =
+            "cql://h?compression=snappy&discovery=false&conns_per_host=3&token_aware=0&shard_aware=no&idempotent=true"
+                .parse()
+                .unwrap();
+        assert_eq!(c2.compression, Some(Compressor::Snappy));
+        assert!(!c2.discovery && !c2.token_aware && !c2.shard_aware && c2.idempotent);
+        assert_eq!(c2.conns_per_host, 3);
         assert_eq!(c.io_timeout, Some(Duration::from_millis(500)));
         assert_eq!(c.tls, Tls::Insecure);
         assert!(!format!("{c:?}").contains("p:ss"));

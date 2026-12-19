@@ -229,3 +229,54 @@ fn commitlog_stream() {
         c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
     });
 }
+
+#[test]
+fn session() {
+    run(|u| async move {
+        use dbio_cassandra::kinetio::Session;
+        let s = Session::connect(&u).await.unwrap();
+        assert!(!s.nodes().is_empty());
+        let t = table();
+        s.execute(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v text)"), &()).await.unwrap();
+        let ins = format!("INSERT INTO {t} (id, v) VALUES (?, ?)");
+        let sel = format!("SELECT v FROM {t} WHERE id = ?");
+        for i in 0..100 {
+            s.execute(&ins, &(i, format!("v{i}"))).await.unwrap();
+        }
+        // Tasks on the core share the session.
+        let mut tasks = Vec::new();
+        for k in 0..4 {
+            let s = s.clone();
+            let sel = sel.clone();
+            tasks.push(kinetio::spawn(async move {
+                for i in (k * 25)..(k * 25 + 25) {
+                    let v: String = s.query_scalar(&sel, &(i,)).await.unwrap();
+                    assert_eq!(v, format!("v{i}"));
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(s.replicas(&sel, &(1,)).len(), 1);
+        let mut c = s.conn_for(&sel, &(3,)).await.unwrap();
+        let mut rows = c.query(&sel, &(3,)).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<&str, _>(0).unwrap(), "v3");
+        drop(c);
+        // A statement dropped part-way leaves its connection closed, and
+        // the session goes on with another.
+        let r = kinetio::time::timeout(
+            Duration::from_micros(1),
+            s.query_all::<(i32, String), _>(&format!("SELECT id, v FROM {t}"), &()),
+        )
+        .await;
+        assert!(r.is_err());
+        let all: Vec<(i32, String)> = s.query_all(&format!("SELECT id, v FROM {t}"), &()).await.unwrap();
+        assert_eq!(all.len(), 100);
+        let id = s.execute_traced(&sel, &(1,)).await.unwrap();
+        assert_eq!(s.trace(id).await.unwrap().id, id);
+        s.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
+        s.close();
+        assert!(matches!(s.execute(&sel, &(1,)).await, Err(Error::Closed)));
+    });
+}

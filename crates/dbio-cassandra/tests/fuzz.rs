@@ -4,7 +4,7 @@
 //! driver must return (an error or a value) and never panic or hang. Needs
 //! no database.
 
-use dbio_cassandra::{BatchKind, Config, Conn, List, Map, Row, Udt, Uuid};
+use dbio_cassandra::{BatchKind, Compressor, Config, Conn, List, Map, Row, Session, Udt, Uuid};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -234,12 +234,29 @@ fn answer(opcode: u8, body: &[u8], login: bool, rng: &mut Rng) -> (u8, Vec<u8>) 
     }
 }
 
-fn serve(mut s: TcpStream, seed: u64, login: bool) {
+fn serve(mut s: TcpStream, seed: u64, login: bool, snappy: bool) {
     let mut rng = Rng(seed);
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    while let Some((stream, opcode, body)) = request(&mut s) {
+    let mut started = false;
+    while let Some((stream, opcode, mut body)) = request(&mut s) {
+        if snappy && started {
+            // Requests after STARTUP come compressed.
+            let mut raw = Vec::new();
+            if let Ok(n) = dbio_core::snappy::decompressed_len(&body)
+                && dbio_core::snappy::decompress(&body, n, &mut raw).is_ok()
+            {
+                body = raw;
+            }
+        }
+        started |= opcode == 0x01;
         let (op, reply_body) = answer(opcode, &body, login, &mut rng);
         let mut reply = frame(stream, op, &reply_body);
+        if snappy && started && rng.below(4) != 0 {
+            let mut z = Vec::new();
+            dbio_core::snappy::compress(&reply_body, &mut z, &mut Vec::new());
+            reply = frame(stream, op, &z);
+            reply[1] |= 1;
+        }
         match rng.below(12) {
             0 => reply = mutate(&mut rng, reply),
             1 | 2 => reply = frame(stream, op, &mutate(&mut rng, reply_body)),
@@ -337,13 +354,56 @@ fn client(cfg: &Config) {
     });
 }
 
+fn session_client(cfg: &Config) {
+    let Ok(s) = Session::connect_config(cfg) else { return };
+    let _ = s.nodes();
+    let _ = s.execute("UPDATE t SET name = 'x' WHERE id = ?", &(2,));
+    let _ = s.query_one::<(i32, String), _>("SELECT id, name FROM t WHERE id = ?", &(3,));
+    let _ = s.query_all::<(i32,), _>("SELECT id FROM t", &());
+    let _ = s.for_each("SELECT * FROM t WHERE id = ?", &(4,), |r| {
+        read_all(r);
+        Ok(())
+    });
+    let _ = s.replicas("SELECT * FROM t WHERE id = ?", &(4,));
+    if let Ok(id) = s.execute_traced("SELECT * FROM t", &()) {
+        let _ = s.trace(id);
+    }
+    if let Ok(mut c) = s.conn_for("SELECT * FROM t WHERE id = ?", &(5,)) {
+        let _ = c.ping();
+    }
+}
+
 fn run(login: bool, compress: bool, seeds: std::ops::Range<u64>) {
+    run_with(login, compress, false, seeds)
+}
+
+fn run_with(login: bool, compress: bool, session: bool, seeds: std::ops::Range<u64>) {
     for seed in seeds {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
         let server = std::thread::spawn(move || {
-            if let Ok((s, _)) = l.accept() {
-                serve(s, seed, login);
+            // A session opens a control connection, then one to probe the
+            // node and one to lend: each is served, until the client ends.
+            l.set_nonblocking(true).ok();
+            let until = Instant::now() + Duration::from_secs(20);
+            let mut served = Vec::new();
+            while Instant::now() < until && served.len() < 6 && !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                match l.accept() {
+                    Ok((s, _)) => {
+                        s.set_nonblocking(false).ok();
+                        let k = served.len() as u64;
+                        served.push(std::thread::spawn(move || serve(s, seed * 7 + k, login, compress)));
+                        if !session {
+                            break;
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            for t in served {
+                t.join().unwrap();
             }
         });
         let mut cfg = Config::new();
@@ -355,11 +415,17 @@ fn run(login: bool, compress: bool, seeds: std::ops::Range<u64>) {
         if login {
             cfg.user("u").password("p");
         }
-        // The fake node never compresses; the driver still must cope with
-        // frames that claim to be.
-        let _ = compress;
+        if compress {
+            cfg.compressor(Some(Compressor::Snappy));
+        }
         let t = Instant::now();
-        client(&cfg);
+        if session {
+            cfg.discovery(seed % 2 == 0);
+            session_client(&cfg);
+        } else {
+            client(&cfg);
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(t.elapsed() < Duration::from_secs(20), "seed {seed} took {:?}", t.elapsed());
         server.join().unwrap();
     }
@@ -368,6 +434,17 @@ fn run(login: bool, compress: bool, seeds: std::ops::Range<u64>) {
 #[test]
 fn broken_nodes_never_panic_or_hang() {
     run(false, false, 0..400);
+}
+
+#[test]
+fn broken_snappy_frames_never_panic_or_hang() {
+    run(false, true, 2000..2300);
+}
+
+#[test]
+fn broken_sessions_never_panic_or_hang() {
+    run_with(false, false, true, 3000..3150);
+    run_with(true, true, true, 4000..4060);
 }
 
 #[test]

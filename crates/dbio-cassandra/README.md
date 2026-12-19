@@ -21,8 +21,10 @@ b.send()?;
 
 | | |
 | :--- | :--- |
-| **Connect** | `cassandra://` (or `scylla://`, `cql://`) URLs with one or more hosts, tried in turn; connect and I/O timeouts, consistency and serial consistency, page size. Native protocol v4, `PasswordAuthenticator` (SASL PLAIN), LZ4 frame compression (`compression=lz4`). TLS with the `tls` feature: `tls`, `tls_ca`, `tls_server_name` |
+| **Connect** | `cassandra://` (or `scylla://`, `cql://`) URLs with one or more hosts, tried in turn; connect and I/O timeouts, consistency and serial consistency, page size. Native protocol v4, `PasswordAuthenticator` (SASL PLAIN), LZ4 and Snappy frame compression (`compression=lz4`, `compression=snappy`). TLS with the `tls` feature: `tls`, `tls_ca`, `tls_server_name` |
 | **Statements** | `execute`, `query` (rows streamed page by page: the next page is asked for when the last row of this one is read), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`; parameters as tuples or `&[&dyn ToCql]`. A statement with parameters is prepared once, cached by its CQL (LRU, 512 by default) and executed without its result metadata; an unprepared or changed statement is prepared again and retried once, and a schema change clears the cache. `prepare` for statements kept apart |
+| **Session** | `Session::connect` takes the whole cluster: it reads the nodes from `system.local` and `system.peers` and each keyspace's replication, registers for topology, status and schema events, and keeps a pool of connections to each node (`conns_per_host`). A statement whose partition key is bound goes to a replica of its partition: the key hashed with Murmur3, the replicas placed as Cassandra places them (`SimpleStrategy`, `NetworkTopologyStrategy` with racks, `EverywhereStrategy`), spread over in turn but for lightweight transactions. On ScyllaDB each node's connections are spread over its shards and a statement goes to the shard that owns its token, and tables on tablets are routed by the tablets the nodes name. `local_dc` first, nodes down last with a growing backoff. A node that fails is passed over: always if the statement was not sent, and for reads and `idempotent` writes if it was; overloaded, bootstrapping and unavailable answers go to the next node too. A schema change waits for the nodes to agree on it. `execute`, `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, `conn_for` (a routed connection, for rows as they come or a batch), `nodes`, `replicas`. Safe to share between threads; kinetio's is per core |
+| **Tracing** | `set_tracing` on a connection or a session, `trace_id`, `execute_traced`, and `trace` to read what each node recorded from `system_traces`, waiting for the coordinator to finish writing it |
 | **Batch** | logged, unlogged and counter batches in one frame, of prepared statements |
 | **Lightweight transactions** | `execute` and a batch's `send` return whether an `IF` condition applied |
 | **Types** | every CQL type: integers to `varint`, `float`, `double`, `decimal`, `boolean`, `text`/`ascii`, `blob`, `uuid`/`timeuuid`, `inet`, `timestamp`, `date`, `time`, `duration`, `counter`, lists, sets, maps, tuples, user-defined types and vectors; `Option` for null and `Unset` to leave a column alone. Collections and UDTs are read in place (`List`, `Map`, `Udt`) |
@@ -189,6 +191,9 @@ func BenchmarkZZCass(b *testing.B) {
 
 ## Still to come
 
-A session over many nodes with topology discovery and server events, token-
-and shard-aware routing, speculative retries, request tracing, protocol v5,
-and Snappy compression.
+Speculative execution (a second node asked before the first answers: a
+blocking connection here waits on one socket at a time), native protocol
+v5's framing (v4 is spoken by every Cassandra and ScyllaDB release, and v5
+by Cassandra 4 and newer only), and ScyllaDB's shard-aware port (it needs
+the local port chosen before connecting, which `std` does not offer without
+`unsafe`; connections are spread over shards by retrying instead).

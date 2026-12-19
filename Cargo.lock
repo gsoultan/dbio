@@ -3,17 +3,6 @@
 version = 4
 
 [[package]]
-name = "aes"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
-dependencies = [
- "cfg-if",
- "cipher",
- "cpufeatures 0.2.17",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -82,16 +71,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "cipher"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
-dependencies = [
- "crypto-common 0.1.7",
- "inout",
-]
 
 [[package]]
 name = "cmake"
@@ -177,15 +156,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dbio-arangodb"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
@@ -204,34 +174,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dbio-cassandra"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-clickhouse"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-cockroach"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "dbio-postgres",
- "kinetio",
-]
-
-[[package]]
 name = "dbio-core"
 version = "0.1.0"
 dependencies = [
@@ -239,65 +181,6 @@ dependencies = [
  "kinetio",
  "rustls",
  "webpki-roots",
-]
-
-[[package]]
-name = "dbio-druid"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-elastic"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-gremlin"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
- "sha1 0.11.0",
-]
-
-[[package]]
-name = "dbio-hive"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-milvus"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-mongo"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "hmac",
- "kinetio",
- "md-5",
- "sha1 0.11.0",
- "sha2",
 ]
 
 [[package]]
@@ -314,43 +197,10 @@ name = "dbio-mysql"
 version = "0.1.0"
 dependencies = [
  "dbio-core",
- "hmac",
  "kinetio",
  "rand_core",
  "rsa",
  "sha1 0.10.7",
- "sha1 0.11.0",
- "sha2",
-]
-
-[[package]]
-name = "dbio-nebula"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-neo4j"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-oracle"
-version = "0.1.0"
-dependencies = [
- "aes",
- "dbio-bench-harness",
- "dbio-core",
- "hmac",
- "kinetio",
- "md-5",
  "sha1 0.11.0",
  "sha2",
 ]
@@ -364,42 +214,6 @@ dependencies = [
  "kinetio",
  "md-5",
  "sha2",
-]
-
-[[package]]
-name = "dbio-qdrant"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-redis"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-trino"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
-]
-
-[[package]]
-name = "dbio-weaviate"
-version = "0.1.0"
-dependencies = [
- "dbio-bench-harness",
- "dbio-core",
- "kinetio",
 ]
 
 [[package]]
@@ -496,15 +310,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
-]
-
-[[package]]
-name = "inout"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
-dependencies = [
- "generic-array",
 ]
 
 [[package]]

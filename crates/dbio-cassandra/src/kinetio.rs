@@ -39,11 +39,16 @@ use crate::conn::{BatchKind, Core, RawRows};
 use crate::error::{Error, Result};
 use crate::meta::Columns;
 use crate::row::{FromRow, Params, Row};
+use crate::session::{Execute, ForEach, Node, QueryAll, QueryOpt, ReadTrace, Shared, Traced};
+use crate::trace::Trace;
 use crate::types::FromCql;
 use crate::types::List;
+use crate::types::Uuid;
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
 use dbio_core::pool::PoolConfig;
+use std::marker::PhantomData;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A connection to a Cassandra or ScyllaDB node on the kinetio runtime.
@@ -170,4 +175,88 @@ impl Conn {
     pub async fn commitlog_stream(self, opts: &CommitLogOptions) -> Result<CommitLogStream> {
         CommitLogStream::open(self, opts).await
     }
+}
+
+/// Opens the connections a kinetio [`Session`] keeps to one node, or to
+/// one shard of a ScyllaDB node.
+pub struct NodeManager {
+    config: Config,
+    shard: Option<u16>,
+}
+
+impl LocalManage for NodeManager {
+    type Conn = Conn;
+    type Error = Error;
+
+    async fn connect(&self) -> Result<Conn> {
+        // The node picks the shard a connection lands on, the one with the
+        // fewest: connections to others are held until one lands on the
+        // shard wanted, then let go. Past a bound, any will do.
+        let mut held = Vec::new();
+        loop {
+            let c = Conn::connect_config(&self.config).await?;
+            let shards = c.core.shard.map_or(1, |s| s.1.shards);
+            if self.shard.is_none()
+                || c.core.shard.map(|s| s.0) == self.shard
+                || held.len() + 1 >= crate::session::shard_tries(self.shard, shards)
+            {
+                return Ok(c);
+            }
+            held.push(c);
+        }
+    }
+
+    async fn recycle(&self, conn: &mut Conn, idle: Duration) -> bool {
+        !conn.is_closed() && (idle < CHECK_AFTER || conn.check_conn())
+    }
+
+    fn is_reusable(&self, conn: &mut Conn) -> bool {
+        !conn.core.is_closed()
+    }
+}
+
+pub(crate) struct Lender(LocalPool<NodeManager>);
+
+impl crate::session::Lender for Lender {
+    type S = KStream;
+    type Lent = SessionConn;
+
+    fn open(config: Config, shard: Option<u16>, size: usize) -> Self {
+        let pc = PoolConfig { max_size: size, ..Default::default() };
+        Lender(LocalPool::new(NodeManager { config, shard }, pc))
+    }
+
+    async fn lend(&self) -> Result<SessionConn> {
+        self.0.get().await.map_err(crate::session::pool_error)
+    }
+
+    fn core(l: &mut SessionConn) -> &mut Core<KStream> {
+        &mut l.core
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+/// A connection a kinetio [`Session`] lends, to one node; it goes back
+/// when dropped.
+pub type SessionConn = LocalPooled<NodeManager>;
+
+/// A session over a whole cluster on the kinetio runtime, as
+/// [`crate::Session`] is on the blocking API. Like its connections it
+/// belongs to the core that opened it; clone it for the tasks there.
+#[derive(Clone)]
+pub struct Session {
+    shared: Arc<Shared<Lender>>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").field("nodes", &self.nodes().len()).finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    session_api!(async; awaiting);
 }

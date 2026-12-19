@@ -129,6 +129,32 @@ macro_rules! conn_api {
             Batch { conn: self, err: None }
         }
 
+        /// On ScyllaDB, the shard that serves the connection, and how many
+        /// the node has.
+        pub fn shard(&self) -> Option<(u16, u16)> {
+            self.core.shard.map(|(s, sh)| (s, sh.shards))
+        }
+
+        /// Traces the statements that follow, or stops: each node records
+        /// what it did for them in `system_traces`. [`Self::trace_id`]
+        /// names the last one's trace, and [`Self::trace`] reads it.
+        pub fn set_tracing(&mut self, on: bool) {
+            self.core.tracing = on;
+        }
+
+        /// The trace of the last statement, if it was traced.
+        pub fn trace_id(&self) -> Option<Uuid> {
+            self.core.trace_id.map(Uuid)
+        }
+
+        /// Reads a trace from `system_traces`, waiting up to two seconds
+        /// for the coordinator to record the request's end; a trace still
+        /// unfinished then comes as it stands
+        /// ([`Trace::is_complete`](crate::Trace::is_complete)).
+        pub $($kw)? fn trace(&mut self, id: Uuid) -> Result<Trace> {
+            $aw!(self.core.trace(id))
+        }
+
         /// Whether the connection can no longer be used.
         pub fn is_closed(&self) -> bool {
             self.core.is_closed()
@@ -433,6 +459,110 @@ macro_rules! commitlog_api {
         /// The connection back.
         pub fn into_conn(self) -> Conn {
             self.conn
+        }
+    };
+}
+
+macro_rules! session_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Connects to the cluster with a URL: to the first host that
+        /// answers, where the session reads the cluster's nodes, and then
+        /// to each node as statements need it.
+        pub $($kw)? fn connect(params: &str) -> Result<Session> {
+            let config: Config = params.parse()?;
+            Ok(Session { shared: Arc::new($aw!(Shared::connect(&config))?) })
+        }
+
+        /// Connects to the cluster with a [`Config`].
+        pub $($kw)? fn connect_config(config: &Config) -> Result<Session> {
+            Ok(Session { shared: Arc::new($aw!(Shared::connect(config))?) })
+        }
+
+        /// Runs a statement on a replica of its partition, as
+        /// [`Conn::execute`] does; returns whether it was applied.
+        pub $($kw)? fn execute<P: Params + ?Sized>(&self, cql: &str, params: &P) -> Result<bool> {
+            $aw!(self.shared.run(cql, params, Execute))
+        }
+
+        /// Runs a query that must return exactly one row.
+        pub $($kw)? fn query_one<R: FromRow, P: Params + ?Sized>(&self, cql: &str, params: &P) -> Result<R> {
+            $aw!(self.shared.run(cql, params, QueryOpt::<R>(PhantomData)))?.ok_or(Error::NoRows)
+        }
+
+        /// Runs a query that returns at most one row.
+        pub $($kw)? fn query_opt<R: FromRow, P: Params + ?Sized>(&self, cql: &str, params: &P) -> Result<Option<R>> {
+            $aw!(self.shared.run(cql, params, QueryOpt::<R>(PhantomData)))
+        }
+
+        /// Runs a query that returns exactly one row of one column.
+        pub $($kw)? fn query_scalar<R: for<'a> FromCql<'a>, P: Params + ?Sized>(&self, cql: &str, params: &P) -> Result<R> {
+            match $aw!(self.shared.run(cql, params, QueryOpt::<(R,)>(PhantomData))) {
+                Ok(Some((v,))) => Ok(v),
+                Ok(None) => Err(Error::NoRows),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Collects every row.
+        pub $($kw)? fn query_all<R: FromRow, P: Params + ?Sized>(&self, cql: &str, params: &P) -> Result<Vec<R>> {
+            $aw!(self.shared.run(cql, params, QueryAll::<R>(PhantomData)))
+        }
+
+        /// Calls `f` on each row, every page of them, returning how many
+        /// there were. Once `f` has had a row, a failure is returned rather
+        /// than the query run again elsewhere.
+        pub $($kw)? fn for_each<P: Params + ?Sized, F>(&self, cql: &str, params: &P, f: F) -> Result<u64>
+        where
+            F: FnMut(&Row<'_>) -> Result<()>,
+        {
+            $aw!(self.shared.run(cql, params, ForEach { f, seen: false }))
+        }
+
+        /// A connection to the best node for `cql` with `params`, a replica
+        /// of their partition if the session knows it: to read rows as they
+        /// come with [`Conn::query`], or to send a batch. It goes back to
+        /// the session when dropped.
+        pub $($kw)? fn conn_for<P: Params + ?Sized>(&self, cql: &str, params: &P) -> Result<SessionConn> {
+            $aw!(self.shared.conn_for(cql, params))
+        }
+
+        /// A connection to any node.
+        pub $($kw)? fn conn(&self) -> Result<SessionConn> {
+            $aw!(self.shared.conn_for("", &()))
+        }
+
+        /// Runs a statement with tracing on and returns its trace's id;
+        /// [`Self::trace`] reads it.
+        pub $($kw)? fn execute_traced<P: Params + ?Sized>(&self, cql: &str, params: &P) -> Result<Uuid> {
+            $aw!(self.shared.run(cql, params, Traced))?.map(Uuid).ok_or(Error::Protocol("the node sent no trace"))
+        }
+
+        /// Traces every statement the session runs, or stops.
+        pub fn set_tracing(&self, on: bool) {
+            self.shared.tracing.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Reads a trace, as [`Conn::trace`] does.
+        pub $($kw)? fn trace(&self, id: Uuid) -> Result<Trace> {
+            $aw!(self.shared.run("SELECT", &(), ReadTrace(id)))
+        }
+
+        /// The nodes the session knows, as the cluster last described them.
+        pub fn nodes(&self) -> Vec<Node> {
+            self.shared.nodes()
+        }
+
+        /// The nodes that hold the partition `params` name for `cql`, as the
+        /// session routes it: empty until the session has run the statement
+        /// once, or if it cannot tell.
+        pub fn replicas<P: Params + ?Sized>(&self, cql: &str, params: &P) -> Vec<Node> {
+            self.shared.replicas(cql, params)
+        }
+
+        /// Closes every connection; statements fail with
+        /// [`Error::Closed`] after.
+        pub fn close(&self) {
+            self.shared.close();
         }
     };
 }

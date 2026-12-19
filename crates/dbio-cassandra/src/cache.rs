@@ -49,6 +49,12 @@ impl Cache {
         Some(slot)
     }
 
+    /// The slot of a cached statement, leaving its use as it was.
+    #[inline]
+    pub(crate) fn peek(&self, cql: &str) -> Option<u32> {
+        self.map.get(cql).copied()
+    }
+
     #[inline]
     pub(crate) fn get(&self, slot: u32) -> crate::Result<&Prepared> {
         self.slots.get(slot as usize).and_then(Option::as_ref).ok_or(MISSING)
