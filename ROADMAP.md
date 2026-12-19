@@ -17,6 +17,8 @@ is still to come for it, is in its crate's README.
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
 | 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases | |
+| 11 | MongoDB: change streams as a CDC source (collection, database and cluster; resume tokens, automatic resume, pre- and post-images) | done |
+| 12 | CDC for the rest caduceus covers: SQL Server, CockroachDB changefeeds, Oracle LogMiner, Cassandra/ScyllaDB, Redis, ClickHouse | next |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and

@@ -24,7 +24,7 @@ const MIN_WIRE_VERSION: i32 = 8;
 
 /// Which concern a command carries from the configuration.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Concern {
+pub(crate) enum Concern {
     None,
     Read,
     Write,
@@ -38,18 +38,21 @@ pub(crate) struct Core<S> {
     body: (usize, usize),
     pub(crate) server: ServerInfo,
     /// A cursor to kill with the next request, and its namespace.
-    kill_id: i64,
-    kill_ns: String,
+    pub(crate) kill_id: i64,
+    pub(crate) kill_ns: String,
     /// The request id of a kill written ahead of the request: its reply
     /// comes first.
     kill_req: i32,
     /// The namespace of the cursor being read, `db.collection`.
-    cur_ns: String,
+    pub(crate) cur_ns: String,
     wc: Option<DocBuf>,
     rc: Option<DocBuf>,
     pub(crate) default_db: String,
     /// Whether the server offers SCRAM-SHA-256 for the user.
     sha256: bool,
+    /// The configuration it was opened with, for a change stream that
+    /// resumes on a new connection.
+    pub(crate) config: Option<std::sync::Arc<Config>>,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -155,6 +158,7 @@ impl<S: Connect> Core<S> {
                 return Err(Error::Io(e));
             }
             c.cur_ns.clear();
+            c.config = Some(std::sync::Arc::new(config.clone()));
             return Ok(c);
         }
         Err(last.unwrap_or(Error::Config("no hosts")))
@@ -181,6 +185,7 @@ impl<S: Connect> Core<S> {
             rc: None,
             default_db: config.default_db().into(),
             sha256: true,
+            config: None,
         };
         if let Err(e) = c.hello(config).await {
             c.close_now();
@@ -440,7 +445,7 @@ impl<S: Connect> Core<S> {
     /// Starts a request and writes its command document: what `f` writes,
     /// the configured concern, and `$db`.
     #[inline]
-    fn command(&mut self, db: &str, concern: Concern, f: impl FnOnce(&mut Writer<'_>)) -> Result<usize> {
+    pub(crate) fn command(&mut self, db: &str, concern: Concern, f: impl FnOnce(&mut Writer<'_>)) -> Result<usize> {
         let start = self.begin();
         let mut w = Writer::new(&mut self.io.wbuf);
         let at = w.begin();
@@ -493,7 +498,7 @@ impl<S: Connect> Core<S> {
     /// Sends the request whose message starts at `start`, and reads its
     /// reply; a reply that says the command failed is an error.
     #[inline]
-    async fn exchange(&mut self, start: usize) -> Result<()> {
+    pub(crate) async fn exchange(&mut self, start: usize) -> Result<()> {
         let len = self.io.wbuf.len() - start;
         if len > self.server.max_message_size.max(1 << 20) {
             return Err(Error::Usage("a message larger than the server's maxMessageSizeBytes"));

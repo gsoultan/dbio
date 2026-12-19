@@ -25,15 +25,6 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      mongo:
-        image: mongo:8
-        env:
-          MONGO_INITDB_ROOT_USERNAME: dbio
-          MONGO_INITDB_ROOT_PASSWORD: dbio
-        ports:
-        - 27017:27017
-        options: '--health-cmd "mongosh --quiet --eval ''db.runCommand({ping: 1}).ok''" --health-interval 2s --health-timeout 5s --health-retries 30'
     env:
       MONGO_URL: mongodb://dbio:dbio@127.0.0.1:27017/dbio_test?authSource=admin
     steps:
@@ -42,6 +33,26 @@ jobs:
       with:
         components: clippy
     - uses: Swatinem/rust-cache@v2
+    # A one-member replica set: change streams need one. A service
+    # container cannot take mongod's arguments, so it is started here.
+    - name: Start MongoDB as a replica set
+      run: |
+        openssl rand -base64 756 > "$RUNNER_TEMP/keyfile"
+        chmod 400 "$RUNNER_TEMP/keyfile"
+        sudo chown 999:999 "$RUNNER_TEMP/keyfile"
+        docker run -d --name mongo -p 27017:27017 \
+          -e MONGO_INITDB_ROOT_USERNAME=dbio -e MONGO_INITDB_ROOT_PASSWORD=dbio \
+          -v "$RUNNER_TEMP/keyfile:/data/keyfile:ro" \
+          mongo:8 --replSet rs0 --keyFile /data/keyfile --bind_ip_all
+        # The image's first start creates the user on a temporary server,
+        # then restarts: initiate until the set has its primary.
+        for i in $(seq 1 90); do
+          docker exec mongo mongosh -u dbio -p dbio --quiet --eval \
+            'try { rs.status().ok } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]}) }' >/dev/null 2>&1 || true
+          docker exec mongo mongosh -u dbio -p dbio --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -q true && break
+          sleep 1
+        done
+        docker exec mongo mongosh -u dbio -p dbio --quiet --eval 'db.hello().setName'
     - run: cargo clippy -p dbio-mongo --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-mongo --all-features
     - run: cargo clippy -p dbio-mongo --all-targets -- -D warnings
