@@ -2,8 +2,9 @@
 //! `qdrant://api-key@127.0.0.1:6334`.
 
 use dbio_qdrant::{
-    Batch, CollectionConfig, CollectionStatus, Condition, Config, Conn, Distance, Error, FieldType, Filter, Match,
-    Point, PointId, PoolConfig, Range, Search, Value, ValueRef, Vector, VectorParams, VectorRef, pool,
+    AliasChange, Batch, CollectionConfig, CollectionStatus, Condition, Config, Conn, Distance, Error, FieldType,
+    Filter, Fusion, GroupKey, Input, Match, Point, PointId, PoolConfig, Prefetch, Query, QueryKind, Range,
+    RecommendStrategy, Search, Value, ValueRef, Vector, VectorParams, VectorRef, pool,
 };
 use std::time::Duration;
 
@@ -258,4 +259,218 @@ fn connections() {
         c.health().unwrap();
     }
     assert!(c.check_conn());
+}
+
+#[test]
+fn universal_queries_and_aliases() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("query");
+    c.create_collection(&CollectionConfig {
+        name: &coll,
+        named_vectors: &[("d", VectorParams { size: 2, distance: Distance::Dot, ..Default::default() })],
+        sparse_vectors: &["s"],
+        ..Default::default()
+    })
+    .unwrap();
+    c.create_field_index(&coll, "n", FieldType::Integer).unwrap();
+    c.create_field_index(&coll, "g", FieldType::Keyword).unwrap();
+    let dense: Vec<[f32; 2]> = (0..10).map(|i| [1.0, i as f32]).collect();
+    let idx: Vec<[u32; 1]> = (0..10).map(|i| [i % 3]).collect();
+    let groups = ["a", "b"];
+    for i in 0..10usize {
+        let vs = [("d", Vector::Dense(&dense[i])), ("s", Vector::Sparse { indices: &idx[i], values: &[1.0] })];
+        let payload = [("n", Value::Int(i as i64)), ("g", Value::from(groups[i % 2]))];
+        c.upsert(
+            &coll,
+            &[Point { id: PointId::Num(i as u64), vectors: &vs, payload: &payload, ..Default::default() }],
+            true,
+        )
+        .unwrap();
+    }
+    let ids = |mut p: dbio_qdrant::Points<'_>| {
+        let mut v = Vec::new();
+        while let Some(x) = p.next().unwrap() {
+            let PointId::Num(n) = x.id else { panic!() };
+            v.push(n);
+        }
+        v
+    };
+
+    // Nearest by a dense vector: the largest second coordinate first.
+    let q = Query {
+        query: Some(QueryKind::Nearest(Input::Dense(&[0.0, 1.0]))),
+        using: "d",
+        limit: 3,
+        with_payload: true,
+        ..Default::default()
+    };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()), [9, 8, 7]);
+    // Nearest to a stored point, by id.
+    let q = Query {
+        query: Some(QueryKind::Nearest(Input::Id(PointId::Num(9)))),
+        using: "d",
+        limit: 2,
+        ..Default::default()
+    };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()), [8, 7]);
+
+    // Hybrid: a dense and a sparse prefetch fused by RRF.
+    let pre = [
+        Prefetch {
+            query: Some(QueryKind::Nearest(Input::Dense(&[0.0, 1.0]))),
+            using: "d",
+            limit: 5,
+            ..Default::default()
+        },
+        Prefetch {
+            query: Some(QueryKind::Nearest(Input::Sparse { indices: &[0], values: &[1.0] })),
+            using: "s",
+            limit: 5,
+            ..Default::default()
+        },
+    ];
+    for f in [Fusion::Rrf, Fusion::Dbsf] {
+        let q = Query { prefetch: &pre, query: Some(QueryKind::Fusion(f)), limit: 3, ..Default::default() };
+        let got = ids(c.query(&coll, &q).unwrap());
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], 9, "{f:?}");
+    }
+    // A nested prefetch narrows by filter, then the outer query reranks.
+    let filter =
+        Filter { must: &[Condition::Range("n", Range { lt: Some(5.0), ..Default::default() })], ..Default::default() };
+    let inner = [Prefetch { filter: Some(&filter), limit: 10, ..Default::default() }];
+    let outer = [Prefetch {
+        prefetch: &inner,
+        query: Some(QueryKind::Nearest(Input::Dense(&[0.0, 1.0]))),
+        using: "d",
+        limit: 10,
+        ..Default::default()
+    }];
+    let q = Query {
+        prefetch: &outer,
+        query: Some(QueryKind::Nearest(Input::Dense(&[0.0, 1.0]))),
+        using: "d",
+        limit: 2,
+        ..Default::default()
+    };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()), [4, 3]);
+
+    // Recommend, both strategies.
+    for strategy in [RecommendStrategy::AverageVector, RecommendStrategy::BestScore] {
+        let pos = [Input::Id(PointId::Num(9))];
+        let neg = [Input::Dense(&[0.0, -1.0])];
+        let q = Query {
+            query: Some(QueryKind::Recommend { positive: &pos, negative: &neg, strategy }),
+            using: "d",
+            limit: 1,
+            ..Default::default()
+        };
+        assert_eq!(ids(c.query(&coll, &q).unwrap()).len(), 1);
+    }
+    // Discover and context.
+    let pairs = [(Input::Id(PointId::Num(9)), Input::Id(PointId::Num(0)))];
+    let q = Query {
+        query: Some(QueryKind::Discover { target: Input::Dense(&[0.0, 1.0]), context: &pairs }),
+        using: "d",
+        limit: 2,
+        ..Default::default()
+    };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()).len(), 2);
+    let q = Query { query: Some(QueryKind::Context(&pairs)), using: "d", limit: 2, ..Default::default() };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()).len(), 2);
+    // Order by a payload key, both ways, with a filter.
+    let q = Query { query: Some(QueryKind::OrderBy { key: "n", descending: true }), limit: 3, ..Default::default() };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()), [9, 8, 7]);
+    let q = Query {
+        query: Some(QueryKind::OrderBy { key: "n", descending: false }),
+        filter: Some(&filter),
+        limit: 10,
+        ..Default::default()
+    };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()), [0, 1, 2, 3, 4]);
+    // A random sample, and no query at all (in id order), with an offset.
+    let q = Query { query: Some(QueryKind::Sample), limit: 4, ..Default::default() };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()).len(), 4);
+    let q = Query { limit: 2, offset: 3, ..Default::default() };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()), [3, 4]);
+    // Exact search and a score threshold.
+    let q = Query {
+        query: Some(QueryKind::Nearest(Input::Dense(&[0.0, 1.0]))),
+        using: "d",
+        exact: true,
+        hnsw_ef: 64,
+        score_threshold: Some(7.5),
+        limit: 10,
+        ..Default::default()
+    };
+    assert_eq!(ids(c.query(&coll, &q).unwrap()), [9, 8]);
+
+    // A batch: each query's points in order.
+    let qs = [
+        Query {
+            query: Some(QueryKind::Nearest(Input::Dense(&[0.0, 1.0]))),
+            using: "d",
+            limit: 1,
+            ..Default::default()
+        },
+        Query { query: Some(QueryKind::OrderBy { key: "n", descending: false }), limit: 2, ..Default::default() },
+    ];
+    let mut b = c.query_batch(&coll, &qs).unwrap();
+    assert_eq!(ids(b.next().unwrap().unwrap()), [9]);
+    assert_eq!(ids(b.next().unwrap().unwrap()), [0, 1]);
+    assert!(b.next().unwrap().is_none());
+
+    // Groups by a keyword.
+    let q = Query {
+        query: Some(QueryKind::Nearest(Input::Dense(&[0.0, 1.0]))),
+        using: "d",
+        limit: 2,
+        with_payload: true,
+        ..Default::default()
+    };
+    let mut gs = c.query_groups(&coll, &q, "g", 2).unwrap();
+    let mut seen = Vec::new();
+    while let Some(g) = gs.next().unwrap() {
+        let GroupKey::Str(k) = g.key else { panic!("{:?}", g.key) };
+        let hits = ids(g.hits);
+        assert_eq!(hits.len(), 2);
+        seen.push((k.to_string(), hits));
+    }
+    seen.sort();
+    assert_eq!(seen, [("a".to_string(), vec![8, 6]), ("b".to_string(), vec![9, 7])]);
+    // A grouped query takes no offset.
+    assert!(c.query_groups(&coll, &Query { offset: 1, ..q }, "g", 2).is_err());
+    // A refused query leaves the client usable.
+    let bad = Query { query: Some(QueryKind::Nearest(Input::Dense(&[1.0]))), using: "d", ..Default::default() };
+    assert!(c.query(&coll, &bad).unwrap_err().as_db().is_some());
+
+    // Aliases.
+    let a1 = name("alias1");
+    let a2 = name("alias2");
+    c.create_alias(&a1, &coll).unwrap();
+    let has = |c: &mut Conn, alias: &str, all: bool| {
+        let mut l = if all { c.aliases().unwrap() } else { c.collection_aliases(&coll).unwrap() };
+        let mut found = false;
+        while let Some((a, col)) = l.next().unwrap() {
+            if a == alias {
+                assert_eq!(col, coll);
+                found = true;
+            }
+        }
+        found
+    };
+    assert!(has(&mut c, &a1, true));
+    assert!(has(&mut c, &a1, false));
+    // A query through the alias.
+    let q = Query { limit: 1, ..Default::default() };
+    assert_eq!(ids(c.query(&a1, &q).unwrap()), [0]);
+    c.rename_alias(&a1, &a2).unwrap();
+    assert!(!has(&mut c, &a1, true));
+    assert!(has(&mut c, &a2, false));
+    c.update_aliases(&[AliasChange::Delete(&a2), AliasChange::Create { collection: &coll, alias: &a1 }]).unwrap();
+    assert!(!has(&mut c, &a2, true));
+    c.delete_alias(&a1).unwrap();
+    assert!(!has(&mut c, &a1, false));
+    c.delete_collection(&coll).unwrap();
 }

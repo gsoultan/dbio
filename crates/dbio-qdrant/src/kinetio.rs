@@ -32,6 +32,7 @@ use crate::conn::{Core, Names};
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::point::{Batch, Point, PointId, Points, Search};
+use crate::query::{AliasChange, Aliases, Batches, Groups, Query};
 use crate::value::Value;
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};

@@ -4,8 +4,8 @@
 
 use dbio_qdrant::kinetio::{Conn, pool};
 use dbio_qdrant::{
-    Batch, CollectionConfig, Condition, Config, Distance, Error, Filter, Point, PointId, PoolConfig, Search, Value,
-    VectorParams,
+    Batch, CollectionConfig, Condition, Config, Distance, Error, Filter, Fusion, GroupKey, Input, Point, PointId,
+    PoolConfig, Prefetch, Query, QueryKind, Search, Value, VectorParams,
 };
 use std::time::Duration;
 
@@ -72,6 +72,31 @@ fn points_and_search() {
         let mut got = c.get(&coll, &[PointId::Num(3)], true).await.unwrap();
         assert_eq!(got.next().unwrap().unwrap().vectors.vector().unwrap().unwrap().dense().unwrap().len(), 2);
         assert!(c.collection(&name("missing")).await.unwrap_err().is_not_found());
+        // The Query API: a fused prefetch, a batch, groups and an alias.
+        let pre = [Prefetch {
+            query: Some(QueryKind::Nearest(Input::Dense(&[7.0, 1.0]))),
+            filter: Some(&filter),
+            limit: 5,
+            ..Default::default()
+        }];
+        let q = Query { prefetch: &pre, query: Some(QueryKind::Fusion(Fusion::Rrf)), limit: 2, ..Default::default() };
+        let mut hits = c.query(&coll, &q).await.unwrap();
+        let mut n = 0;
+        while hits.next().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 2);
+        let mut b = c.query_batch(&coll, &[q, q]).await.unwrap();
+        assert!(b.next().unwrap().is_some() && b.next().unwrap().is_some() && b.next().unwrap().is_none());
+        let q = Query { query: Some(QueryKind::Nearest(Input::Id(PointId::Num(3)))), limit: 3, ..Default::default() };
+        let mut gs = c.query_groups(&coll, &q, "n", 1).await.unwrap();
+        while let Some(g) = gs.next().unwrap() {
+            assert!(matches!(g.key, GroupKey::Integer(_) | GroupKey::Unsigned(_)));
+        }
+        let alias = name("alias");
+        c.create_alias(&alias, &coll).await.unwrap();
+        assert_eq!(c.collection_aliases(&coll).await.unwrap().next().unwrap(), Some((alias.as_str(), coll.as_str())));
+        c.delete_alias(&alias).await.unwrap();
         c.delete_collection(&coll).await.unwrap();
         c.close();
         assert!(c.is_closed());

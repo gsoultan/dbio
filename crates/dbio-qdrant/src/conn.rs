@@ -13,6 +13,7 @@ use crate::h2::{Bufs, H2};
 use crate::hpack;
 use crate::point::{Batch, Point, PointId, Points, Search};
 use crate::proto::{self, Fields};
+use crate::query::{AliasChange, Aliases, Batches, Groups, Query, write_alias_changes};
 use crate::value::{Value, sub, write_map};
 use dbio_core::connect::Connect;
 
@@ -303,6 +304,57 @@ impl<S: Connect> Core<S> {
         write_map(&mut self.req, 3, payload, 0)?;
         proto::message(&mut self.req, 5, |b| ids_list(b, 1, ids))?;
         Update::read(self.call(b"/qdrant.Points/SetPayload").await?)
+    }
+
+    pub(crate) async fn query(&mut self, collection: &str, q: &Query<'_>) -> Result<Points<'_>> {
+        self.ready()?;
+        q.write(&mut self.req, collection, None)?;
+        let b = self.call(b"/qdrant.Points/Query").await?;
+        Ok(Points::new(b, 1, 6, 3))
+    }
+
+    pub(crate) async fn query_batch(&mut self, collection: &str, qs: &[Query<'_>]) -> Result<Batches<'_>> {
+        self.ready()?;
+        let r = &mut self.req;
+        proto::bytes(r, 1, collection.as_bytes());
+        for q in qs {
+            proto::message(r, 2, |b| q.write(b, collection, None))?;
+        }
+        let b = self.call(b"/qdrant.Points/QueryBatch").await?;
+        Ok(Batches::new(b))
+    }
+
+    pub(crate) async fn query_groups(
+        &mut self,
+        collection: &str,
+        q: &Query<'_>,
+        group_by: &str,
+        group_size: u64,
+    ) -> Result<Groups<'_>> {
+        self.ready()?;
+        q.write(&mut self.req, collection, Some((group_by, group_size)))?;
+        let b = self.call(b"/qdrant.Points/QueryGroups").await?;
+        Groups::new(b)
+    }
+
+    pub(crate) async fn update_aliases(&mut self, changes: &[AliasChange<'_>]) -> Result<()> {
+        self.ready()?;
+        write_alias_changes(&mut self.req, changes)?;
+        self.call(b"/qdrant.Collections/UpdateAliases").await?;
+        Ok(())
+    }
+
+    pub(crate) async fn aliases(&mut self, collection: Option<&str>) -> Result<Aliases<'_>> {
+        self.ready()?;
+        let path: &[u8] = match collection {
+            Some(c) => {
+                proto::bytes(&mut self.req, 1, c.as_bytes());
+                b"/qdrant.Collections/ListCollectionAliases"
+            }
+            None => b"/qdrant.Collections/ListAliases",
+        };
+        let b = self.call(path).await?;
+        Ok(Aliases::new(b))
     }
 
     pub(crate) async fn search(&mut self, collection: &str, s: &Search<'_>) -> Result<Points<'_>> {

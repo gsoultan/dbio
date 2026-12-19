@@ -202,9 +202,42 @@ func BenchmarkZZQdrant(b *testing.B) {
 }
 ```
 
+## The Query API and aliases
+
+`Conn::query` runs Qdrant's universal query: nearest by a dense, sparse or
+multi-vector or by a stored point's id, recommend (average vector or best
+score), discover, context, order by a payload key, fusion (RRF or DBSF) and
+a random sample. `Prefetch` nests queries for hybrid search: each prefetch
+narrows the candidates the next one reranks, and fusion merges several.
+`query_batch` sends many queries in one request, `query_groups` groups the
+hits by a payload key. Queries are written from borrowed parts and read
+where they lie: once warm, none of them allocates.
+
+```rust,no_run
+use dbio_qdrant::{Conn, Fusion, Input, Prefetch, Query, QueryKind};
+# fn main() -> dbio_qdrant::Result<()> {
+let mut c = Conn::connect("qdrant://127.0.0.1:6334")?;
+let pre = [
+    Prefetch { query: Some(QueryKind::Nearest(Input::Dense(&[0.1, 0.2]))), using: "dense", limit: 20, ..Default::default() },
+    Prefetch {
+        query: Some(QueryKind::Nearest(Input::Sparse { indices: &[3, 17], values: &[0.5, 0.2] })),
+        using: "sparse",
+        limit: 20,
+        ..Default::default()
+    },
+];
+let q = Query { prefetch: &pre, query: Some(QueryKind::Fusion(Fusion::Rrf)), limit: 10, ..Default::default() };
+let mut hits = c.query("docs", &q)?;
+while let Some(h) = hits.next()? {
+    println!("{} {}", h.id, h.score);
+}
+# Ok(()) }
+```
+
+Aliases: `create_alias`, `rename_alias`, `delete_alias`, `update_aliases`
+(several changes at once, atomically), `aliases` and `collection_aliases`.
+
 ## Still to come
 
-The Query API (`Query`, hybrid and fusion queries, prefetch), recommend and
-discover, grouped search, batched searches in one call, payload from JSON
-text, snapshots, aliases, sharding keys, gRPC compression and several calls
-in flight on one connection.
+Payload from JSON text, snapshots, sharding keys, gRPC compression and
+several calls in flight on one connection.

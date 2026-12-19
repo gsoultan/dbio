@@ -4,7 +4,8 @@
 //! never hang. A fake server answers each call from a script.
 
 use dbio_qdrant::{
-    CollectionConfig, Condition, Config, Conn, Filter, Point, PointId, Search, Value, ValueRef, VectorParams,
+    AliasChange, CollectionConfig, Condition, Config, Conn, Filter, Fusion, GroupKey, Input, Point, PointId, Prefetch,
+    Query, QueryKind, Search, Value, ValueRef, VectorParams,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -160,6 +161,69 @@ fn info_reply() -> Vec<u8> {
     })
 }
 
+fn batch_reply() -> Vec<u8> {
+    msg(|b| {
+        bytes(b, 1, &msg(|b| bytes(b, 1, &point(1, 6, 3))));
+        bytes(
+            b,
+            1,
+            &msg(|b| {
+                bytes(b, 1, &point(2, 6, 3));
+                bytes(b, 1, &point(3, 6, 3));
+            }),
+        );
+    })
+}
+
+fn groups_reply() -> Vec<u8> {
+    msg(|b| {
+        bytes(
+            b,
+            1,
+            &msg(|b| {
+                bytes(
+                    b,
+                    1,
+                    &msg(|b| {
+                        bytes(b, 1, &msg(|b| bytes(b, 3, b"a")));
+                        bytes(b, 2, &point(1, 6, 3));
+                        bytes(b, 2, &point(2, 6, 3));
+                    }),
+                );
+                bytes(
+                    b,
+                    1,
+                    &msg(|b| {
+                        bytes(b, 1, &msg(|b| uint(b, 2, 7)));
+                        bytes(b, 2, &point(3, 6, 3));
+                    }),
+                );
+            }),
+        )
+    })
+}
+
+fn aliases_reply() -> Vec<u8> {
+    msg(|b| {
+        bytes(
+            b,
+            1,
+            &msg(|b| {
+                bytes(b, 1, b"x");
+                bytes(b, 2, b"a");
+            }),
+        );
+        bytes(
+            b,
+            1,
+            &msg(|b| {
+                bytes(b, 1, b"y");
+                bytes(b, 2, b"b");
+            }),
+        );
+    })
+}
+
 // ---- HTTP/2 frames, by hand --------------------------------------------------------
 
 fn frame(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
@@ -280,7 +344,7 @@ fn config(port: u16) -> Config {
     cfg
 }
 
-const OPS: usize = 6;
+const OPS: usize = 9;
 
 /// Reads a point all the ways there are.
 fn read_point(p: &dbio_qdrant::PointRef<'_>) {
@@ -339,6 +403,43 @@ fn op(c: &mut Conn, op: usize) {
             let payload = [("n", Value::Int(1))];
             let _ =
                 c.upsert("a", &[Point { id: 1.into(), vector: &[1.0], payload: &payload, ..Default::default() }], true);
+        }
+        6 => {
+            let pre =
+                [Prefetch { query: Some(QueryKind::Nearest(Input::Dense(&[1.0]))), limit: 5, ..Default::default() }];
+            let q = Query {
+                prefetch: &pre,
+                query: Some(QueryKind::Fusion(Fusion::Rrf)),
+                with_payload: true,
+                ..Default::default()
+            };
+            let Ok(mut hits) = c.query("a", &q) else { return };
+            while let Ok(Some(p)) = hits.next() {
+                read_point(&p);
+            }
+        }
+        7 => {
+            let qs = [Query::default(), Query::default()];
+            let Ok(mut b) = c.query_batch("a", &qs) else { return };
+            while let Ok(Some(mut pts)) = b.next() {
+                while let Ok(Some(p)) = pts.next() {
+                    read_point(&p);
+                }
+            }
+        }
+        8 => {
+            let Ok(mut gs) = c.query_groups("a", &Query { limit: 3, ..Default::default() }, "g", 2) else {
+                if let Ok(mut a) = c.aliases() {
+                    while let Ok(Some(_)) = a.next() {}
+                }
+                return;
+            };
+            while let Ok(Some(mut g)) = gs.next() {
+                let _ = format!("{:?}", g.key);
+                while let Ok(Some(p)) = g.hits.next() {
+                    read_point(&p);
+                }
+            }
         }
         _ => {
             if let Ok(mut n) = c.collections() {
@@ -399,6 +500,10 @@ fn replies(chunk: usize) -> Vec<(usize, Vec<u8>)> {
         (3, answer(3, &count_reply(), chunk)),
         (4, answer(3, &update_reply(), chunk)),
         (5, answer(3, &list_reply(), chunk)),
+        (6, answer(3, &search_reply(), chunk)),
+        (7, answer(3, &batch_reply(), chunk)),
+        (8, answer(3, &groups_reply(), chunk)),
+        (8, answer(3, &aliases_reply(), chunk)),
     ]
 }
 
@@ -636,4 +741,70 @@ fn a_server_that_is_not_http2() {
     });
     assert!(Conn::connect_config(&config(port)).is_err());
     let _ = CollectionConfig { name: "a", vectors: Some(VectorParams::default()), ..Default::default() };
+}
+
+#[test]
+fn queries_groups_and_aliases_read() {
+    for chunk in [100_000, 5] {
+        let (port, seen) = serve(vec![
+            answer(1, &health(), chunk),
+            answer(3, &search_reply(), chunk),
+            answer(5, &batch_reply(), chunk),
+            answer(7, &groups_reply(), chunk),
+            answer(9, &aliases_reply(), chunk),
+            answer(11, &aliases_reply(), chunk),
+            answer(13, &msg(|_| {}), chunk),
+            answer(15, &msg(|_| {}), chunk),
+        ]);
+        let mut c = Conn::connect_config(&config(port)).unwrap();
+        let pre = [Prefetch { query: Some(QueryKind::Nearest(Input::Dense(&[1.0]))), limit: 5, ..Default::default() }];
+        let q = Query { prefetch: &pre, query: Some(QueryKind::Fusion(Fusion::Dbsf)), limit: 2, ..Default::default() };
+        let mut hits = c.query("a", &q).unwrap();
+        assert_eq!(hits.next().unwrap().unwrap().score, 0.75);
+        assert_eq!(hits.next().unwrap().unwrap().id, PointId::Num(2));
+        assert!(hits.next().unwrap().is_none());
+        let mut b = c.query_batch("a", &[q, q]).unwrap();
+        let mut sizes = Vec::new();
+        while let Some(mut p) = b.next().unwrap() {
+            let mut n = 0;
+            while p.next().unwrap().is_some() {
+                n += 1;
+            }
+            sizes.push(n);
+        }
+        assert_eq!(sizes, [1, 2]);
+        let mut gs = c.query_groups("a", &q, "g", 2).unwrap();
+        let g = gs.next().unwrap().unwrap();
+        assert_eq!(g.key, GroupKey::Str("a"));
+        let mut g2 = gs.next().unwrap().unwrap();
+        assert_eq!(g2.key, GroupKey::Integer(7));
+        assert_eq!(g2.hits.next().unwrap().unwrap().id, PointId::Num(3));
+        assert!(gs.next().unwrap().is_none());
+        let mut a = c.aliases().unwrap();
+        assert_eq!(
+            (a.next().unwrap(), a.next().unwrap(), a.next().unwrap()),
+            (Some(("x", "a")), Some(("y", "b")), None)
+        );
+        let mut a = c.collection_aliases("a").unwrap();
+        assert_eq!(a.next().unwrap(), Some(("x", "a")));
+        c.create_alias("z", "a").unwrap();
+        c.update_aliases(&[AliasChange::Rename { from: "z", to: "w" }, AliasChange::Delete("w")]).unwrap();
+        // Usage errors are refused before anything is sent.
+        let bad = Input::Sparse { indices: &[1, 2], values: &[1.0] };
+        assert!(c.query("a", &Query { query: Some(QueryKind::Nearest(bad)), ..Default::default() }).is_err());
+        assert!(c.query_groups("a", &Query { offset: 1, ..Default::default() }, "g", 1).is_err());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/qdrant.Qdrant/HealthCheck",
+                "/qdrant.Points/Query",
+                "/qdrant.Points/QueryBatch",
+                "/qdrant.Points/QueryGroups",
+                "/qdrant.Collections/ListAliases",
+                "/qdrant.Collections/ListCollectionAliases",
+                "/qdrant.Collections/UpdateAliases",
+                "/qdrant.Collections/UpdateAliases",
+            ]
+        );
+    }
 }
