@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       HIVE_URL: hive://127.0.0.1:10000/default
+      HIVE_HTTP_URL: hive://127.0.0.1:10001/default?transport=http
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
@@ -36,13 +37,22 @@ jobs:
     - name: Start HiveServer2
       run: |
         docker run -d --name hive -p 10000:10000 -e SERVICE_NAME=hiveserver2 apache/hive:4.0.1
+        # A second server on the HTTP transport.
+        docker run -d --name hivehttp -p 10001:10001 -e SERVICE_NAME=hiveserver2 \
+          -e SERVICE_OPTS="-Dhive.server2.transport.mode=http -Dhive.server2.thrift.http.port=10001" apache/hive:4.0.1
         # The port opens before the service takes sessions: wait for a
         # query to answer, not for the port.
+        up=
         for i in $(seq 90); do
-          docker exec hive beeline -u 'jdbc:hive2://localhost:10000/' -n hive -e 'SELECT 1' >/dev/null 2>&1 && exit 0
+          docker exec hive beeline -u 'jdbc:hive2://localhost:10000/' -n hive -e 'SELECT 1' >/dev/null 2>&1 && { up=1; break; }
           sleep 2
         done
-        docker logs hive
+        [ -n "$up" ] || { docker logs hive; exit 1; }
+        for i in $(seq 90); do
+          docker exec hivehttp beeline -u 'jdbc:hive2://localhost:10001/;transportMode=http;httpPath=cliservice' -n hive -e 'SELECT 1' >/dev/null 2>&1 && exit 0
+          sleep 2
+        done
+        docker logs hivehttp
         exit 1
     - run: cargo clippy -p dbio-hive --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-hive --all-features

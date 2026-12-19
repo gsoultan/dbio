@@ -118,6 +118,47 @@ macro_rules! conn_api {
             Ok(Rows { raw: $aw!(self.core.table_columns(schema_pattern, table_pattern, column_pattern))? })
         }
 
+        /// Starts a statement without waiting for it to run (`runAsync`):
+        /// returns once the server has it. Then [`Conn::poll`] asks where
+        /// it stands, [`Conn::wait`] waits with progress, [`Conn::logs`]
+        /// reads what the server logs for it, [`Conn::cancel`] stops it, and
+        /// [`Conn::results`] reads its rows. The next statement closes it.
+        pub $($kw)? fn submit<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<()> {
+            $aw!(self.core.submit(sql, params))
+        }
+
+        /// Where the submitted statement stands. The server holds the call
+        /// up to its long-polling timeout (5 seconds by default) while the
+        /// statement runs. A statement that failed returns its error.
+        pub $($kw)? fn poll(&mut self) -> Result<OpStatus> {
+            $aw!(self.core.poll())
+        }
+
+        /// Waits for the submitted statement to finish, calling `progress`
+        /// with each status. A statement cancelled or past its query
+        /// timeout is an error.
+        pub $($kw)? fn wait<F: FnMut(&OpStatus)>(&mut self, progress: F) -> Result<()> {
+            $aw!(self.core.wait(progress))
+        }
+
+        /// Cancels the submitted statement.
+        pub $($kw)? fn cancel(&mut self) -> Result<()> {
+            $aw!(self.core.cancel())
+        }
+
+        /// The rows of the submitted statement, waiting for it to finish
+        /// first.
+        pub $($kw)? fn results(&mut self) -> Result<Rows<'_>> {
+            Ok(Rows { raw: $aw!(self.core.results())? })
+        }
+
+        /// Calls `f` with each line of the server's log for the submitted
+        /// (or last) statement written since the last call, and returns how
+        /// many there were. Read the log before the rows.
+        pub $($kw)? fn logs<F: FnMut(&str)>(&mut self, f: F) -> Result<u64> {
+            $aw!(self.core.logs(f))
+        }
+
         /// Checks that the session is open, with a call that touches no
         /// data.
         pub $($kw)? fn ping(&mut self) -> Result<()> {

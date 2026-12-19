@@ -155,3 +155,27 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn submitted_statements_and_http() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        c.submit("SELECT ? * 2", &(21,)).await.unwrap();
+        let mut polls = 0;
+        c.wait(|_| polls += 1).await.unwrap();
+        assert!(polls >= 1);
+        assert!(c.logs(|_| {}).await.unwrap() > 0);
+        {
+            let mut rows = c.results().await.unwrap();
+            assert_eq!(rows.next().await.unwrap().unwrap().get::<i32, _>(0).unwrap(), 42);
+        }
+        c.submit("SELECT 1", &()).await.unwrap();
+        c.cancel().await.unwrap();
+        assert_eq!(c.query_scalar::<i32, _>("SELECT 2", &()).await.unwrap(), 2);
+        if let Some(h) = std::env::var("HIVE_HTTP_URL").ok().filter(|u| !u.is_empty()) {
+            let mut c = Conn::connect(&h).await.unwrap();
+            assert_eq!(c.query_scalar::<i32, _>("SELECT 3", &()).await.unwrap(), 3);
+            c.close().await.unwrap();
+        }
+    });
+}

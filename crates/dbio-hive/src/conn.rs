@@ -7,9 +7,9 @@
 //! trip, a query two, its later batches fetched one ahead of the rows
 //! being read.
 
-use crate::config::{Auth, Config, Tls};
+use crate::config::{Auth, Config, Tls, Transport};
 use crate::error::{DbError, Error, Result, server_text};
-use crate::io::Io;
+use crate::io::{Http, Io};
 use crate::row::{
     Batch, ColView, Column, FromRow, K_BINARY, K_BOOL, K_BYTE, K_DOUBLE, K_I16, K_I32, K_I64, K_STRING, Params, Row,
     TYPE_NAMES, bind, type_id,
@@ -67,6 +67,69 @@ pub(crate) struct Core<S> {
     cols: Vec<Column>,
     ncols: usize,
     pub(crate) batch: Batch,
+    /// The server's limit on each statement, in seconds; 0 for none.
+    query_timeout: i64,
+    /// A statement started with `submit` that has not finished yet, and
+    /// whether it has rows.
+    pending: bool,
+    has_rows: bool,
+}
+
+/// A statement's state on the server (`TOperationState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpState {
+    /// Accepted, not started.
+    Initialized,
+    /// Running.
+    Running,
+    /// Done: its rows, if any, can be read.
+    Finished,
+    /// Cancelled.
+    Canceled,
+    /// Closed.
+    Closed,
+    /// Failed.
+    Error,
+    /// A state the server does not know.
+    Unknown,
+    /// Waiting to run.
+    Pending,
+    /// Past its query timeout.
+    TimedOut,
+}
+
+impl OpState {
+    fn from_i32(n: i32) -> Self {
+        match n {
+            0 => OpState::Initialized,
+            1 => OpState::Running,
+            2 => OpState::Finished,
+            3 => OpState::Canceled,
+            4 => OpState::Closed,
+            5 => OpState::Error,
+            7 => OpState::Pending,
+            8 => OpState::TimedOut,
+            _ => OpState::Unknown,
+        }
+    }
+
+    /// Whether the statement is still to finish.
+    pub fn is_running(self) -> bool {
+        matches!(self, OpState::Initialized | OpState::Running | OpState::Pending)
+    }
+}
+
+/// Where a statement started with `submit` stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpStatus {
+    /// Its state.
+    pub state: OpState,
+    /// How far along it is, from 0 to 1, when the engine says (Tez and
+    /// LLAP do).
+    pub progress: Option<f64>,
+    /// Rows it changed, when the server says.
+    pub rows_modified: Option<i64>,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -81,12 +144,20 @@ impl<S> std::fmt::Debug for Core<S> {
 impl<S: Connect> Core<S> {
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
         let deadline = config.connect_timeout.and_then(|d| Instant::now().checked_add(d));
+        let http = config.transport == Transport::Http;
+        let framed = config.auth == Auth::Plain && !http;
+        // The HTTP head is checked before anything is sent.
+        let http_head = if http {
+            let login = (config.auth == Auth::Plain).then(|| login(config));
+            Some(Http::new(&config.host, config.port, &config.http_path, login, &config.http_headers)?)
+        } else {
+            None
+        };
         let mut stream = S::connect_tcp(&config.host, config.port, config.connect_timeout).await?;
         stream.set_timeout(config.connect_timeout)?;
         if config.tls != Tls::Off {
             stream = start_tls(config, &config.host, stream).await?;
         }
-        let framed = config.auth == Auth::Plain;
         let mut c = Core {
             io: Io::new(stream, framed, config.max_message),
             broken: false,
@@ -102,8 +173,12 @@ impl<S: Connect> Core<S> {
             cols: Vec::new(),
             ncols: 0,
             batch: Batch::default(),
+            query_timeout: config.query_timeout.map_or(0, |d| d.as_secs().clamp(1, i64::MAX as u64) as i64),
+            pending: false,
+            has_rows: false,
         };
         c.io.deadline = deadline;
+        c.io.http = http_head;
         let r = async {
             if framed {
                 c.sasl_plain(config).await?;
@@ -308,6 +383,7 @@ impl<S: Connect> Core<S> {
         F: FnOnce(&mut Writer<'_>) -> Result<()>,
     {
         let seq = self.seq;
+        self.pending = false;
         let closing = self.begin()?;
         let at = self.call(method);
         self.put_session();
@@ -323,7 +399,8 @@ impl<S: Connect> Core<S> {
         self.read_op(method).await
     }
 
-    async fn statement<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<bool> {
+    async fn statement<P: Params + ?Sized>(&mut self, sql: &str, params: &P, run_async: bool) -> Result<bool> {
+        let timeout = self.query_timeout;
         self.operate("ExecuteStatement", |w| {
             w.field(STRING, 2);
             let len_at = w.buf.len();
@@ -334,9 +411,14 @@ impl<S: Connect> Core<S> {
             if let Some(h) = w.buf.get_mut(len_at..len_at + 4) {
                 h.copy_from_slice(&n.to_be_bytes());
             }
-            // Run to the end before replying: no status to poll.
+            // Without run_async, the statement runs to its end before the
+            // server replies: no status to poll.
             w.field(BOOL, 4);
-            w.bool(false);
+            w.bool(run_async);
+            if timeout > 0 {
+                w.field(I64, 5);
+                w.i64(timeout);
+            }
             Ok(())
         })
         .await
@@ -344,13 +426,165 @@ impl<S: Connect> Core<S> {
 
     /// Runs a statement whose rows, if any, are not wanted.
     pub(crate) async fn execute<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<()> {
-        self.statement(sql, params).await.map(|_| ())
+        self.statement(sql, params, false).await.map(|_| ())
+    }
+
+    /// Starts a statement and returns once the server has it, not once it
+    /// has run: see [`Core::poll`], [`Core::wait`], [`Core::cancel`] and
+    /// [`Core::results`].
+    pub(crate) async fn submit<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<()> {
+        self.has_rows = self.statement(sql, params, true).await?;
+        self.pending = true;
+        Ok(())
+    }
+
+    fn need_op(&mut self) -> Result<()> {
+        self.check()?;
+        if !self.op_open {
+            return Err(Error::Usage("no statement is open: call submit first"));
+        }
+        Ok(())
+    }
+
+    /// Asks where the open statement stands. Hive holds the call until the
+    /// statement finishes or its long-polling timeout passes
+    /// (`hive.server2.long.polling.timeout`, 5 seconds by default). A
+    /// statement that failed returns its error.
+    pub(crate) async fn poll(&mut self) -> Result<OpStatus> {
+        self.need_op()?;
+        self.io.wbuf.clear();
+        self.io.trim();
+        let at = self.call("GetOperationStatus");
+        self.put_op();
+        let mut w = Writer { buf: &mut self.io.wbuf };
+        w.field(BOOL, 2);
+        w.bool(true);
+        self.end_call(at)?;
+        self.send(false).await?;
+        let seq = self.read_seq;
+        let r = self.io.read(|m| reply(m, "GetOperationStatus", seq, op_status_resp)).await;
+        let (err, st, rows) = r.map_err(|e| self.fatal(e))?;
+        self.read_seq = seq.wrapping_add(1);
+        if let Some(e) = err {
+            self.pending = false;
+            return Err(e);
+        }
+        if !st.state.is_running() {
+            self.pending = false;
+            if let Some(rows) = rows {
+                self.has_rows = rows;
+            }
+        }
+        Ok(st)
+    }
+
+    /// Polls until the open statement is done, calling `progress` with each
+    /// status. A cancelled statement or one past its query timeout is an
+    /// error.
+    pub(crate) async fn wait<F: FnMut(&OpStatus)>(&mut self, mut progress: F) -> Result<()> {
+        let mut pause = Duration::from_millis(5);
+        loop {
+            let started = Instant::now();
+            let st = self.poll().await?;
+            progress(&st);
+            match st.state {
+                OpState::Finished => return Ok(()),
+                OpState::Canceled => return Err(stopped("HY008", "the statement was cancelled")),
+                OpState::TimedOut => return Err(stopped("HYT00", "the statement ran past its query timeout")),
+                OpState::Closed => return Err(stopped("HY010", "the statement was closed")),
+                OpState::Error | OpState::Unknown => {
+                    return Err(stopped("HY000", "the statement ended in a state the server does not name"));
+                }
+                _ => {}
+            }
+            // A server that answers at once (no long polling) is asked
+            // again after a pause that grows to a second.
+            if started.elapsed() < Duration::from_millis(50) {
+                S::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
+
+    /// Cancels the open statement.
+    pub(crate) async fn cancel(&mut self) -> Result<()> {
+        self.need_op()?;
+        self.io.wbuf.clear();
+        self.io.trim();
+        let at = self.call("CancelOperation");
+        self.put_op();
+        self.end_call(at)?;
+        self.send(false).await?;
+        self.pending = false;
+        match self.read_status("CancelOperation").await {
+            Ok(None) => Ok(()),
+            Ok(Some(e)) => Err(e),
+            Err(e) => Err(self.fatal(e)),
+        }
+    }
+
+    /// The rows of the statement `submit` started, once it is done
+    /// ([`Core::wait`] waits for it).
+    pub(crate) async fn results(&mut self) -> Result<RawRows<'_, S>> {
+        self.need_op()?;
+        if self.pending {
+            self.wait(|_| {}).await?;
+        }
+        let has_rows = self.has_rows;
+        self.has_rows = false;
+        self.open_rows(has_rows).await
+    }
+
+    /// Reads the server's log of the open statement, calling `f` with each
+    /// line written since the last call (`hive.server2.logging.operation.enabled`).
+    /// Returns how many lines there were.
+    pub(crate) async fn logs<F: FnMut(&str)>(&mut self, mut f: F) -> Result<u64> {
+        self.need_op()?;
+        if self.owed > 0 {
+            return Err(Error::Usage("a statement's logs are read before its rows"));
+        }
+        let mut n = 0;
+        loop {
+            self.io.wbuf.clear();
+            self.io.trim();
+            let at = self.call("FetchResults");
+            self.put_op();
+            let mut w = Writer { buf: &mut self.io.wbuf };
+            w.field(I32, 2);
+            w.i32(0); // FETCH_NEXT
+            w.field(I64, 3);
+            w.i64(i64::from(self.fetch_size));
+            w.field(I16, 4);
+            w.i16(1); // the log
+            self.end_call(at)?;
+            self.send(false).await?;
+            let seq = self.read_seq;
+            let Self { io, batch, .. } = self;
+            let limit = io.max_message();
+            let r = io.read(|m| reply(m, "FetchResults", seq, |r| fetch_resp(r, m, 1, batch, limit))).await;
+            let err = r.map_err(|e| self.fatal(e))?;
+            self.read_seq = seq.wrapping_add(1);
+            if let Some(e) = err {
+                self.batch.clear();
+                return Err(e);
+            }
+            let rows = self.batch.rows;
+            if rows == 0 {
+                return Ok(n);
+            }
+            let msg = self.batch.bytes(self.io.message());
+            for row in 0..rows {
+                f(log_line(msg, &self.batch, row));
+            }
+            n += rows as u64;
+            self.batch.clear();
+        }
     }
 
     /// Runs a query: the statement, then its columns and first two
     /// batches asked for in one write, the first read.
     pub(crate) async fn query<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<RawRows<'_, S>> {
-        let has_rows = self.statement(sql, params).await?;
+        let has_rows = self.statement(sql, params, false).await?;
         self.open_rows(has_rows).await
     }
 
@@ -448,7 +682,8 @@ impl<S: Connect> Core<S> {
         let seq = self.read_seq;
         let Self { io, batch, ncols, .. } = self;
         let ncols = *ncols;
-        let r = io.read(|m| reply(m, "FetchResults", seq, |r| fetch_resp(r, m, ncols, batch))).await;
+        let limit = io.max_message();
+        let r = io.read(|m| reply(m, "FetchResults", seq, |r| fetch_resp(r, m, ncols, batch, limit))).await;
         let err = r.map_err(|e| self.fatal(e))?;
         self.read_seq = seq.wrapping_add(1);
         self.owed -= 1;
@@ -475,7 +710,7 @@ impl<S: Connect> Core<S> {
 
     #[inline]
     pub(crate) fn row(&self, row: usize) -> Row<'_> {
-        Row { buf: self.io.message(), cols: self.columns(), batch: &self.batch, row }
+        Row { buf: self.batch.bytes(self.io.message()), cols: self.columns(), batch: &self.batch, row }
     }
 
     pub(crate) async fn query_opt<R: FromRow, P: Params + ?Sized>(
@@ -890,6 +1125,63 @@ fn operation_resp(r: &mut Reader<'_>, op: &mut Vec<u8>) -> Result<(Option<Error>
     }
 }
 
+/// An error for a statement that stopped short.
+fn stopped(sql_state: &str, message: &str) -> Error {
+    Error::Db(Box::new(DbError { sql_state: sql_state.into(), code: 0, message: message.into() }))
+}
+
+/// The text of a log batch's row: its one column's string.
+fn log_line<'a>(msg: &'a [u8], batch: &Batch, row: usize) -> &'a str {
+    let Some(col) = batch.cols.first() else { return "" };
+    let Some(&off) = batch.offs.get(col.offs as usize + row) else { return "" };
+    let mut r = Reader::new(msg.get(off as usize..).unwrap_or_default());
+    let b = r.bytes().unwrap_or_default();
+    std::str::from_utf8(b).unwrap_or_default()
+}
+
+/// TGetOperationStatusResp: the state, the error of a statement that
+/// failed, its progress, and whether it has rows.
+fn op_status_resp(r: &mut Reader<'_>) -> Result<(Option<Error>, OpStatus, Option<bool>)> {
+    let mut st = OpStatus { state: OpState::Unknown, progress: None, rows_modified: None };
+    let (mut state, mut sql_state, mut code, mut text, mut rows) = (None, &[][..], 0, &[][..], None);
+    let err = fields(r, |r, k, id| {
+        match (id, k) {
+            (2, I32) => state = Some(r.i32()?),
+            (3, STRING) => sql_state = r.bytes()?,
+            (4, I32) => code = r.i32()?,
+            (5, STRING) => text = r.bytes()?,
+            (9, BOOL) => rows = Some(r.u8()? != 0),
+            (10, STRUCT) => {
+                while let Some((k, id)) = r.field()? {
+                    if (id, k) == (3, DOUBLE) {
+                        let p = r.f64()?;
+                        st.progress = p.is_finite().then_some(p.clamp(0.0, 1.0));
+                    } else {
+                        r.skip(k, 3)?;
+                    }
+                }
+            }
+            (11, I64) => st.rows_modified = Some(r.i64()?).filter(|&n| n >= 0),
+            _ => r.skip(k, 2)?,
+        }
+        Ok(())
+    })?;
+    if err.is_some() {
+        return Ok((err, st, rows));
+    }
+    let state = state.ok_or(Error::Protocol("a status without a state"))?;
+    st.state = OpState::from_i32(state);
+    if st.state == OpState::Error {
+        let mut message = server_text(text);
+        if message.is_empty() {
+            message.push_str("the statement failed");
+        }
+        let e = Error::Db(Box::new(DbError { sql_state: server_text(sql_state), code, message }));
+        return Ok((Some(e), st, rows));
+    }
+    Ok((None, st, rows))
+}
+
 /// A TGetInfoValue's string: where it lies in `all`.
 fn info_resp(r: &mut Reader<'_>, all: &[u8]) -> Result<(Option<Error>, (usize, usize))> {
     let mut span = (0, 0);
@@ -1083,9 +1375,8 @@ fn qualifiers(
 }
 
 /// FetchResults: its TRowSet's columns, where they lie in `all`.
-fn fetch_resp(r: &mut Reader<'_>, all: &[u8], ncols: usize, batch: &mut Batch) -> Result<Option<Error>> {
+fn fetch_resp(r: &mut Reader<'_>, all: &[u8], ncols: usize, batch: &mut Batch, limit: usize) -> Result<Option<Error>> {
     batch.clear();
-    let mut problem = None;
     let err = fields(r, |r, k, id| {
         if (id, k) != (3, STRUCT) {
             return r.skip(k, 2);
@@ -1108,11 +1399,24 @@ fn fetch_resp(r: &mut Reader<'_>, all: &[u8], ncols: usize, batch: &mut Batch) -
                     }
                 }
                 (4, STRING) => {
-                    if !r.bytes()?.is_empty() {
-                        problem = Some(Error::Usage(
-                            "the server sent its results compressed \
-                             (hive.server2.thrift.resultset.serialize.in.tasks), which is not supported",
-                        ));
+                    // The columns serialized in the server's tasks: compact
+                    // Thrift, written out again in the binary protocol.
+                    let b = r.bytes()?;
+                    if !b.is_empty() {
+                        if !batch.cols.is_empty() {
+                            return Err(Error::Protocol("a batch with columns of both forms"));
+                        }
+                        let mut compact = std::mem::take(&mut batch.compact);
+                        let done = crate::compact::transcode(b, &mut compact, limit).and_then(|()| {
+                            let mut c = Reader::new(&compact);
+                            while !c.buf.is_empty() {
+                                column(&compact, &mut c, batch)?;
+                            }
+                            Ok(())
+                        });
+                        batch.compact = compact;
+                        done?;
+                        batch.transcoded = true;
                     }
                 }
                 _ => r.skip(k, 3)?,
@@ -1120,10 +1424,10 @@ fn fetch_resp(r: &mut Reader<'_>, all: &[u8], ncols: usize, batch: &mut Batch) -
         }
         Ok(())
     })?;
-    if err.is_none() && problem.is_none() && batch.rows > 0 && batch.cols.len() != ncols {
+    if err.is_none() && batch.rows > 0 && batch.cols.len() != ncols {
         return Err(Error::Protocol("a batch whose columns are not the result's"));
     }
-    Ok(err.or(problem))
+    Ok(err)
 }
 
 /// A TColumn: a union of typed columns.

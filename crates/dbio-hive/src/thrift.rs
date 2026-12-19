@@ -63,6 +63,11 @@ impl Writer<'_> {
         self.buf.push(v as u8);
     }
 
+    pub(crate) fn i16(&mut self, v: i16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    #[inline]
     pub(crate) fn i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
@@ -144,6 +149,16 @@ impl<'a> Reader<'a> {
     #[inline]
     pub(crate) fn i32(&mut self) -> Result<i32> {
         Ok(i32::from_be_bytes(self.be()?))
+    }
+
+    #[inline]
+    pub(crate) fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_be_bytes(self.be()?))
+    }
+
+    #[inline]
+    pub(crate) fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_be_bytes(self.be()?))
     }
 
     /// A string or binary.

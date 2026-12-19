@@ -61,6 +61,14 @@ fn steady_state_allocates_nothing() {
     steady_state(&cfg);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);
+    // The same over HTTP, when a server for it is given.
+    if let Some(url) = std::env::var("HIVE_HTTP_URL").ok().filter(|u| !u.is_empty()) {
+        let mut cfg: Config = url.parse().unwrap();
+        cfg.fetch_size(100);
+        steady_state(&cfg);
+        #[cfg(feature = "kinetio")]
+        kinetio_steady_state(&cfg);
+    }
 }
 
 fn steady_state(cfg: &Config) {
@@ -105,6 +113,15 @@ fn steady_state(cfg: &Config) {
     assert_eq!(n, 0, "execute");
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
+    let n = allocs(|i| {
+        // Submitted, waited on, its log and its row read.
+        c.submit("SELECT ? + 2", &(i,)).unwrap();
+        c.wait(|_| {}).unwrap();
+        c.logs(|l| assert!(!l.is_empty())).unwrap();
+        let mut rows = c.results().unwrap();
+        assert_eq!(rows.next().unwrap().unwrap().get::<i64, _>(0).unwrap(), i + 2);
+    });
+    assert_eq!(n, 0, "submit, wait, logs and results");
 }
 
 #[cfg(feature = "kinetio")]
@@ -129,6 +146,10 @@ fn kinetio_steady_state(cfg: &Config) {
                 assert_eq!(k, 299 * 300 / 2);
                 c.execute("SET hive.exec.parallel=true", &()).await.unwrap();
                 c.ping().await.unwrap();
+                c.submit("SELECT ? + 2", &(i,)).await.unwrap();
+                c.wait(|_| {}).await.unwrap();
+                let mut rows = c.results().await.unwrap();
+                assert_eq!(rows.next().await.unwrap().unwrap().get::<i64, _>(0).unwrap(), i + 2);
             }
             ON.store(false, Ordering::SeqCst);
         }

@@ -120,6 +120,10 @@ pub(crate) struct Batch {
     /// For each text or binary cell, where its length prefix is.
     pub(crate) offs: Vec<u32>,
     pub(crate) rows: usize,
+    /// Whether the columns came serialized (compact Thrift), and lie in
+    /// `compact` written out again, not in the reply.
+    pub(crate) transcoded: bool,
+    pub(crate) compact: Vec<u8>,
 }
 
 impl Batch {
@@ -127,6 +131,14 @@ impl Batch {
         self.cols.clear();
         self.offs.clear();
         self.rows = 0;
+        self.transcoded = false;
+    }
+
+    /// The bytes the batch's columns lie in: the reply's, or the
+    /// serialized columns written out again.
+    #[inline]
+    pub(crate) fn bytes<'a>(&'a self, reply: &'a [u8]) -> &'a [u8] {
+        if self.transcoded { &self.compact } else { reply }
     }
 }
 

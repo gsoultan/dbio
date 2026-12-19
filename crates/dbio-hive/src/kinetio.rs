@@ -27,7 +27,7 @@
 //! unknown.
 
 use crate::config::Config;
-use crate::conn::{Core, RawRows};
+use crate::conn::{Core, OpStatus, RawRows};
 use crate::error::{Error, Result};
 use crate::row::{Column, FromRow, Params, Row};
 use crate::value::FromValue;

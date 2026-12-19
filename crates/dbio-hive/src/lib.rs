@@ -1,6 +1,7 @@
 //! An Apache Hive and Spark Thrift Server driver written from the wire
 //! protocol up: HiveServer2's TCLIService over Thrift's binary protocol,
-//! with SASL PLAIN or NOSASL, protocol versions 6 to 8.
+//! on the socket (SASL PLAIN or NOSASL) or over HTTP ([`Transport::Http`]),
+//! protocol versions 6 to 8.
 //!
 //! ```no_run
 //! use dbio_hive::Conn;
@@ -28,6 +29,12 @@
 //! takes two: the statement, then its columns and first two batches asked
 //! for together. While a batch's rows are read, the next one is asked
 //! for. Rows borrow the batch they came in, read in place.
+//!
+//! [`Conn::submit`] starts a statement without waiting for it;
+//! [`Conn::poll`], [`Conn::wait`] (with progress), [`Conn::logs`],
+//! [`Conn::cancel`] and [`Conn::results`] follow it.
+//! [`Config::query_timeout`] has the server stop statements that run too
+//! long.
 //!
 //! # Blocking and async
 //!
@@ -68,6 +75,7 @@
 #[macro_use]
 mod api;
 mod blocking;
+mod compact;
 mod config;
 mod conn;
 mod error;
@@ -80,7 +88,8 @@ mod thrift;
 mod value;
 
 pub use blocking::{Conn, Rows};
-pub use config::{Auth, Config, DEFAULT_PORT, FETCH_SIZE, MAX_MESSAGE, Tls};
+pub use config::{Auth, Config, DEFAULT_HTTP_PORT, DEFAULT_PORT, FETCH_SIZE, MAX_MESSAGE, Tls, Transport};
+pub use conn::{OpState, OpStatus};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
 pub use pool::{Manager, Pool, PooledConn, pool};
