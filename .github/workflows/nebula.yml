@@ -26,6 +26,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     env:
+      # One test at a time: on NebulaGraph 3.8, statements of sessions
+      # running side by side now and then fail with "Execution had been
+      # killed" (one in four runs of live.rs in parallel, none of fifteen
+      # one at a time).
+      RUST_TEST_THREADS: 1
       NEBULA_URL: nebula://root:nebula@127.0.0.1:9669/dbio_test
     steps:
     - uses: actions/checkout@v4

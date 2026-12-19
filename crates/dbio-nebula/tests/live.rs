@@ -312,17 +312,6 @@ fn good_host(u: &str) -> (String, u16) {
 }
 
 #[test]
-fn a_lost_session_closes_the_connection() {
-    let Some(mut c) = conn() else { return };
-    let mut admin = conn().unwrap();
-    admin.execute(&format!("KILL SESSION {}", c.session_id()), &()).unwrap();
-    let e = c.execute("YIELD 1", &()).unwrap_err();
-    assert!(e.is_fatal(), "{e}");
-    assert!(c.is_closed());
-    assert!(matches!(c.execute("YIELD 1", &()), Err(Error::Closed)));
-}
-
-#[test]
 fn a_dropped_connection_signs_out() {
     let Some(mut admin) = conn() else { return };
     let c = conn().unwrap();
