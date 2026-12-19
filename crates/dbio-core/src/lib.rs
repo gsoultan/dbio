@@ -36,6 +36,7 @@ pub mod kinetio;
 pub mod local_pool;
 pub mod pool;
 pub mod random;
+pub mod saslprep;
 pub mod stream;
 #[cfg(feature = "tls")]
 pub mod tls;

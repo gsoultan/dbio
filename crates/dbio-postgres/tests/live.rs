@@ -218,6 +218,37 @@ fn authentication() {
     drop(good);
 }
 
+/// A password with full-width letters, a no-break space and a soft hyphen:
+/// the server ran it through SASLprep when it was set, so the client must
+/// too, or SCRAM fails.
+#[test]
+fn saslprep_password() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let set = "SET password_encryption = 'scram-sha-256'; DROP ROLE IF EXISTS dbio_prep; \
+               CREATE ROLE dbio_prep LOGIN PASSWORD 'ｐａｓｓ\u{a0}wo\u{ad}rd'";
+    if let Err(e) = c.batch_execute(set) {
+        eprintln!("cannot create a role ({e}); skipping");
+        return;
+    }
+    for pw in ["ｐａｓｓ\u{a0}wo\u{ad}rd", "pass word"] {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.user("dbio_prep").password(pw);
+        match Conn::connect_config(&cfg) {
+            Ok(mut p) => {
+                assert_eq!(p.query_scalar::<String, _, _>("SELECT current_user::text", &()).unwrap(), "dbio_prep")
+            }
+            // pg_hba.conf may not let the role in by password at all.
+            Err(e) if e.code() == Some("28000") => return,
+            Err(e) => panic!("{pw:?}: {e}"),
+        }
+    }
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.user("dbio_prep").password("password");
+    assert_eq!(Conn::connect_config(&cfg).unwrap_err().code(), Some("28P01"));
+    c.batch_execute("DROP ROLE dbio_prep").unwrap();
+}
+
 #[test]
 fn statement_cache_evicts_and_survives_discard() {
     let Some(u) = url() else { return };
@@ -840,4 +871,75 @@ fn row_stream_owns_its_connection() {
         }
     }
     assert!(matches!(r, Err(Error::Db(ref e)) if e.code == "22012"), "{r:?}");
+}
+
+#[test]
+fn target_session_attrs_pick_a_server() {
+    use dbio_postgres::TargetSessionAttrs as T;
+    let Some(u) = url() else { return };
+    let base: Config = u.parse().unwrap();
+    let with = |t: T, extra: Option<&str>| {
+        let mut c = base.clone();
+        // A host that refuses first: the next is tried.
+        let real = u.parse::<Config>().unwrap();
+        c.host("127.0.0.1", 1);
+        for h in real.hosts() {
+            if let dbio_postgres::Host::Tcp(n, p) = h {
+                c.add_host(n, *p);
+            }
+        }
+        c.connect_timeout(Duration::from_secs(5)).target_session_attrs(t);
+        if let Some(o) = extra {
+            c.options(o);
+        }
+        Conn::connect_config(&c)
+    };
+    // The test server is a primary that takes writes.
+    for t in [T::Any, T::Primary, T::ReadWrite, T::PreferStandby] {
+        let mut c = with(t, None).unwrap_or_else(|e| panic!("{t:?}: {e}"));
+        assert_eq!(c.query_scalar::<i32, _, _>("SELECT 1", &()).unwrap(), 1);
+    }
+    for t in [T::Standby, T::ReadOnly] {
+        assert!(matches!(with(t, None), Err(Error::Config(_))), "{t:?}");
+    }
+    // Read-only by default: read-only fits, read-write does not.
+    let ro = Some("-c default_transaction_read_only=on");
+    let mut c = with(T::ReadOnly, ro).unwrap();
+    assert!(c.execute("CREATE TEMP TABLE ro_t (x int)", &()).is_err());
+    assert!(matches!(with(T::ReadWrite, ro), Err(Error::Config(_))));
+    // Shuffled hosts still find the one that answers.
+    let mut c = base.clone();
+    c.load_balance_hosts(true).connect_timeout(Duration::from_secs(5));
+    for _ in 0..5 {
+        Conn::connect_config(&c).unwrap();
+    }
+}
+
+/// Against a primary and a standby: PG_STANDBY_URL names a server in
+/// recovery, DATABASE_URL a primary.
+#[test]
+fn target_session_attrs_with_a_standby() {
+    use dbio_postgres::TargetSessionAttrs as T;
+    let (Some(p), Some(s)) = (url(), std::env::var("PG_STANDBY_URL").ok().filter(|u| !u.is_empty())) else { return };
+    let (p, s): (Config, Config) = (p.parse().unwrap(), s.parse().unwrap());
+    let both = |first: &Config, second: &Config, t: T| {
+        let mut c = first.clone();
+        for h in second.hosts() {
+            if let dbio_postgres::Host::Tcp(n, port) = h {
+                c.add_host(n, *port);
+            }
+        }
+        c.target_session_attrs(t);
+        let mut conn = Conn::connect_config(&c).unwrap();
+        conn.query_scalar::<bool, _, _>("SELECT pg_is_in_recovery()", &()).unwrap()
+    };
+    // Whichever comes first, each kind finds its server.
+    for (a, b) in [(&p, &s), (&s, &p)] {
+        assert!(!both(a, b, T::Primary));
+        assert!(!both(a, b, T::ReadWrite));
+        assert!(both(a, b, T::Standby));
+        assert!(both(a, b, T::ReadOnly));
+        assert!(both(a, b, T::PreferStandby));
+    }
+    assert!(!both(&p, &p, T::PreferStandby), "a primary when no standby answers");
 }

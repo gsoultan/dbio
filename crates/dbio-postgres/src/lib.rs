@@ -91,7 +91,7 @@ pub mod types;
 
 pub use blocking::{Batch, BatchResults, Conn, CopyIn, ReplicationStream, RowStream, Rows, Transaction};
 pub use cache::Statement;
-pub use config::{Config, Host, SslMode};
+pub use config::{Config, Host, SslMode, TargetSessionAttrs};
 pub use conn::{CancelToken, Notification, StatementRef, ToStatement};
 pub use copy::quote_identifier;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};

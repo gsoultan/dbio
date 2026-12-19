@@ -2,7 +2,7 @@
 
 use crate::auth::{Scram, md5_password};
 use crate::cache::{Cache, Statement, StmtInfo};
-use crate::config::{Config, Host, SslMode};
+use crate::config::{Config, Host, SslMode, TargetSessionAttrs};
 use crate::error::{DbError, Error, Result};
 use crate::io::Io;
 use crate::proto;
@@ -159,26 +159,132 @@ async fn negotiate_tls<S: Connect>(config: &Config, host: &Host, mut stream: S) 
     }
 }
 
+/// What [`Core::fits`] found of a server.
+enum Fit {
+    Yes,
+    /// Not the kind preferred, but taken if no other is.
+    Later,
+    No(&'static str),
+}
+
+/// Shuffles the hosts' order, seeded by the clock: spreading connections
+/// needs no more than that.
+fn shuffle(v: &mut [usize]) {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+        | 1;
+    for i in (1..v.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
 impl<S: Connect> Core<S> {
-    /// Connects with a [`Config`], trying its hosts in order. A refusal that
-    /// another host would give too, a wrong password or a missing database,
-    /// stops there.
+    /// Connects with a [`Config`], trying its hosts in order (or shuffled,
+    /// with `load_balance_hosts`) until one is the kind
+    /// `target_session_attrs` asks for. A refusal that another host would
+    /// give too, a wrong password or a missing database, stops there.
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
+        let mut order: Vec<usize> = (0..config.hosts.len()).collect();
+        if config.load_balance {
+            shuffle(&mut order);
+        }
         let mut last = Error::Config("no hosts");
-        for host in &config.hosts {
+        // A primary, kept in case no standby answers: prefer-standby.
+        let mut held: Option<Self> = None;
+        for host in order.iter().filter_map(|&i| config.hosts.get(i)) {
             match Self::connect_host(config, host).await {
-                Ok(c) => return Ok(c),
+                Ok(mut c) => match c.fits(config.target).await {
+                    Ok(Fit::Yes) => {
+                        if let Some(mut h) = held.take() {
+                            let _ = h.close().await;
+                        }
+                        return Ok(c);
+                    }
+                    Ok(Fit::Later) if held.is_none() => held = Some(c),
+                    Ok(Fit::Later) => {
+                        let _ = c.close().await;
+                    }
+                    Ok(Fit::No(why)) => {
+                        let _ = c.close().await;
+                        last = Error::Config(why);
+                    }
+                    Err(e) => {
+                        let _ = c.close().await;
+                        last = e;
+                    }
+                },
                 Err(e) => {
                     let final_ = matches!(&e, Error::Auth(_) | Error::Config(_))
                         || e.code().is_some_and(|c| c.starts_with("28") || c == "3D000");
                     if final_ {
+                        if let Some(mut h) = held.take() {
+                            let _ = h.close().await;
+                        }
                         return Err(e);
                     }
                     last = e;
                 }
             }
         }
-        Err(last)
+        match held {
+            Some(h) => Ok(h),
+            None => Err(last),
+        }
+    }
+
+    /// Whether the server logged into is the kind asked for. PostgreSQL 14
+    /// and later report `in_hot_standby` and `default_transaction_read_only`
+    /// at login, so it costs no round trip; an older server is asked.
+    async fn fits(&mut self, t: TargetSessionAttrs) -> Result<Fit> {
+        use TargetSessionAttrs::*;
+        if t == Any {
+            return Ok(Fit::Yes);
+        }
+        let standby = match self.parameter("in_hot_standby") {
+            Some(v) => v == "on",
+            None => {
+                self.query_opt::<(bool,), _>("SELECT pg_is_in_recovery()".statement(), &()).await?.is_some_and(|(b,)| b)
+            }
+        };
+        Ok(match t {
+            Any => Fit::Yes,
+            Primary if standby => Fit::No("no server is a primary"),
+            Standby if !standby => Fit::No("no server is a standby"),
+            PreferStandby if !standby => Fit::Later,
+            Primary | Standby | PreferStandby => Fit::Yes,
+            ReadWrite => {
+                if self.read_only(standby).await? {
+                    Fit::No("no server takes writes")
+                } else {
+                    Fit::Yes
+                }
+            }
+            ReadOnly => {
+                if self.read_only(standby).await? {
+                    Fit::Yes
+                } else {
+                    Fit::No("no server is read-only")
+                }
+            }
+        })
+    }
+
+    /// Whether a session here is read-only by default.
+    async fn read_only(&mut self, standby: bool) -> Result<bool> {
+        if standby {
+            return Ok(true);
+        }
+        Ok(match self.parameter("default_transaction_read_only") {
+            Some(v) => v == "on",
+            None => self
+                .query_opt::<(String,), _>("SHOW transaction_read_only".statement(), &())
+                .await?
+                .is_some_and(|(v,)| v == "on"),
+        })
     }
 
     async fn connect_host(config: &Config, host: &Host) -> Result<Self> {
@@ -288,7 +394,9 @@ impl<S: Connect> Core<S> {
                             let s = scram
                                 .as_mut()
                                 .ok_or_else(|| Error::Protocol("SASL continue without a SASL exchange"))?;
-                            let reply = s.finish(password()?.as_bytes(), r.rest())?;
+                            // As the server ran it through SASLprep when the password was set.
+                            let prepared = dbio_core::saslprep::prepare(password()?);
+                            let reply = s.finish(prepared.as_bytes(), r.rest())?;
                             proto::password(&mut self.io.wbuf, reply.as_bytes(), false);
                             self.flush().await?;
                         }

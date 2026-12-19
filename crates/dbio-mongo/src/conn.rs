@@ -12,8 +12,8 @@ use crate::config::{Config, Mechanism, Tls, W};
 use crate::error::{DbError, Error, Result, WriteError, code};
 use crate::io::{HEADER, Io};
 use crate::options::{FindOptions, ServerInfo, UpdateOptions, UpdateResult};
-use crate::saslprep;
 use dbio_core::connect::Connect;
+use dbio_core::saslprep;
 
 const OP_MSG: i32 = 2013;
 const OP_COMPRESSED: i32 = 2012;

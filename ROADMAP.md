@@ -26,9 +26,14 @@ is still to come for it, is in its crate's README.
 | 17 | ClickHouse: polling CDC on cursor columns, as caduceus's (`ReplacingMergeTree` replaces and deletes, lag, resume from a position) | done |
 | 18 | Apache Cassandra: the commit log in `cdc_raw` as a CDC source (versions 6 to 8, LZ4, Snappy and Deflate, schema read again on new tables, resume and acknowledged-segment removal) | done |
 
-Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
-non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
-OAuth, `target_session_attrs`, pgvector and hstore, large objects, an allocation-free
+Done for PostgreSQL in this round: every built-in type in binary (network,
+time, geometry, ranges, multiranges, arrays of any dimension, numeric),
+`target_session_attrs` and `load_balance_hosts` over several hosts, and
+SASLprep of non-ASCII passwords (in `dbio-core`, shared with MongoDB).
+
+Still to come for PostgreSQL itself: protocol 3.2 negotiation, channel
+binding (SCRAM-SHA-256-PLUS), Kerberos and OAuth, pgvector and hstore,
+large objects, an allocation-free
 TLS path on rustls's unbuffered API, and a `database/sql`-style generic
 interface.
 

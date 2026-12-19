@@ -21,6 +21,27 @@ pub enum SslMode {
     VerifyFull,
 }
 
+/// Which server of several a connection takes: libpq's
+/// `target_session_attrs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TargetSessionAttrs {
+    /// The first that answers.
+    #[default]
+    Any,
+    /// One whose sessions can write: not a standby, and
+    /// `default_transaction_read_only` off.
+    ReadWrite,
+    /// One whose sessions are read-only: a standby, or
+    /// `default_transaction_read_only` on.
+    ReadOnly,
+    /// One that is not in recovery.
+    Primary,
+    /// One in recovery.
+    Standby,
+    /// A standby if there is one, else any.
+    PreferStandby,
+}
+
 /// Where a server listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Host {
@@ -51,6 +72,8 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) statement_cache_capacity: usize,
     pub(crate) io_timeout: Option<Duration>,
+    pub(crate) target: TargetSessionAttrs,
+    pub(crate) load_balance: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -64,6 +87,8 @@ impl std::fmt::Debug for Config {
             .field("ssl_mode", &self.ssl_mode)
             .field("connect_timeout", &self.connect_timeout)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("target_session_attrs", &self.target)
+            .field("load_balance_hosts", &self.load_balance)
             .finish_non_exhaustive()
     }
 }
@@ -112,7 +137,43 @@ impl Config {
                 .or(Some(DEFAULT_CONNECT_TIMEOUT)),
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
             io_timeout: None,
+            target: env("PGTARGETSESSIONATTRS").and_then(|v| parse_target(&v)).unwrap_or_default(),
+            load_balance: env("PGLOADBALANCEHOSTS").as_deref() == Some("random"),
         }
+    }
+
+    /// Which server of the hosts to take: `target_session_attrs`. Hosts are
+    /// tried in order (or shuffled, see
+    /// [`load_balance_hosts`](Self::load_balance_hosts)) until one is the
+    /// kind asked for.
+    pub fn target_session_attrs(&mut self, t: TargetSessionAttrs) -> &mut Self {
+        self.target = t;
+        self
+    }
+
+    /// Tries the hosts in a random order, to spread connections over them:
+    /// `load_balance_hosts=random`.
+    pub fn load_balance_hosts(&mut self, on: bool) -> &mut Self {
+        self.load_balance = on;
+        self
+    }
+
+    /// Command-line options for the server, as libpq's `options`: for
+    /// example `-c search_path=app`.
+    pub fn options(&mut self, options: &str) -> &mut Self {
+        self.options = Some(options.into());
+        self
+    }
+
+    /// The hosts, in the order given.
+    pub fn hosts(&self) -> &[Host] {
+        &self.hosts
+    }
+
+    /// Adds a host to try after the others.
+    pub fn add_host(&mut self, host: &str, port: u16) -> &mut Self {
+        self.hosts.push(host_of(host, port));
+        self
     }
 
     /// Replaces the hosts with one.
@@ -249,13 +310,20 @@ impl Config {
                 self.statement_cache_capacity =
                     value.parse().map_err(|_| Error::Config("statement_cache_capacity is not a number"))?
             }
+            "target_session_attrs" => {
+                self.target = parse_target(value).ok_or(Error::Config(
+                    "target_session_attrs is not any, read-write, read-only, primary, standby or prefer-standby",
+                ))?
+            }
+            "load_balance_hosts" => {
+                self.load_balance = match value {
+                    "disable" => false,
+                    "random" => true,
+                    _ => return Err(Error::Config("load_balance_hosts is not disable or random")),
+                }
+            }
             // Accepted so that strings written for libpq parse, and ignored.
-            "client_encoding"
-            | "target_session_attrs"
-            | "keepalives"
-            | "keepalives_idle"
-            | "sslcompression"
-            | "gssencmode" => {}
+            "client_encoding" | "keepalives" | "keepalives_idle" | "sslcompression" | "gssencmode" => {}
             _ => return Err(Error::Config("unknown connection setting")),
         }
         Ok(())
@@ -396,9 +464,34 @@ fn split_host_port(s: &str) -> Result<(&str, Option<u16>)> {
     }
 }
 
+fn parse_target(v: &str) -> Option<TargetSessionAttrs> {
+    Some(match v {
+        "any" => TargetSessionAttrs::Any,
+        "read-write" => TargetSessionAttrs::ReadWrite,
+        "read-only" => TargetSessionAttrs::ReadOnly,
+        "primary" => TargetSessionAttrs::Primary,
+        "standby" => TargetSessionAttrs::Standby,
+        "prefer-standby" => TargetSessionAttrs::PreferStandby,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_attrs_and_load_balancing() {
+        let c: Config =
+            "postgres://u@a,b:5433/d?target_session_attrs=read-write&load_balance_hosts=random".parse().unwrap();
+        assert_eq!(c.target, TargetSessionAttrs::ReadWrite);
+        assert!(c.load_balance);
+        assert_eq!(c.hosts.len(), 2);
+        let c: Config = "host=a target_session_attrs=prefer-standby".parse().unwrap();
+        assert_eq!(c.target, TargetSessionAttrs::PreferStandby);
+        assert!("host=a target_session_attrs=writer".parse::<Config>().is_err());
+        assert!("host=a load_balance_hosts=yes".parse::<Config>().is_err());
+    }
 
     #[test]
     fn url() {

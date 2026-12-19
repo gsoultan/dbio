@@ -93,8 +93,6 @@ mod io;
 pub mod kinetio;
 mod options;
 mod pool;
-mod saslprep;
-mod saslprep_tables;
 pub mod watch;
 
 pub use blocking::{ChangeStream, Collection, Conn, Cursor};
