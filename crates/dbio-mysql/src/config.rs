@@ -55,6 +55,7 @@ pub struct Config {
     pub(crate) server_public_key: Option<PathBuf>,
     pub(crate) found_rows: bool,
     pub(crate) attributes: Vec<(String, String)>,
+    pub(crate) compress: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -105,6 +106,7 @@ impl Config {
             server_public_key: None,
             found_rows: false,
             attributes: Vec::new(),
+            compress: false,
         }
     }
 
@@ -208,6 +210,15 @@ impl Config {
         self
     }
 
+    /// The compressed protocol (zlib), for a slow link: the server
+    /// compresses what it sends, which this client inflates; what the client
+    /// sends goes as it is. It costs CPU on both ends, so leave it off on a
+    /// fast network.
+    pub fn compress(&mut self, yes: bool) -> &mut Self {
+        self.compress = yes;
+        self
+    }
+
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
         let flag = |v: &str| match v {
             "true" | "1" | "TRUE" | "True" => Ok(true),
@@ -259,6 +270,7 @@ impl Config {
             "allow-public-key-retrieval" | "allowPublicKeyRetrieval" => self.allow_public_key_retrieval = flag(value)?,
             "server-public-key" | "serverPubKey" => self.server_public_key = Some(value.into()),
             "found-rows" | "clientFoundRows" => self.found_rows = flag(value)?,
+            "compress" | "compression" => self.compress = flag(value)?,
             // key:value pairs separated by commas, as the Go driver has them.
             "connection-attributes" | "connectionAttributes" => {
                 for pair in value.split(',').filter(|p| !p.is_empty()) {

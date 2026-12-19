@@ -42,3 +42,4 @@ pub mod stream;
 pub mod tls;
 pub mod transport;
 pub mod url;
+pub mod zlib;

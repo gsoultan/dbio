@@ -40,12 +40,13 @@
 //! Segments compressed with LZ4, Snappy or Deflate are read; encrypted ones
 //! are not. Once warm, reading a change allocates nothing.
 
-use crate::codec::{arr2, arr4, crc_ints, crc32, inflate_zlib, snappy};
+use crate::codec::{arr2, arr4, crc_ints, crc32, snappy};
 use crate::conn::Core;
 use crate::error::{Error, Result};
 use crate::meta::{PRIMITIVES, Type};
 use crate::types::{FromCql, List, Uuid, read_uvint};
 use dbio_core::connect::Connect;
+use dbio_core::zlib::inflate as inflate_zlib;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

@@ -6,6 +6,7 @@ pub(crate) const CLIENT_LONG_PASSWORD: u32 = 1;
 pub(crate) const CLIENT_FOUND_ROWS: u32 = 1 << 1;
 pub(crate) const CLIENT_LONG_FLAG: u32 = 1 << 2;
 pub(crate) const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
+pub(crate) const CLIENT_COMPRESS: u32 = 1 << 5;
 pub(crate) const CLIENT_LOCAL_FILES: u32 = 1 << 7;
 pub(crate) const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 pub(crate) const CLIENT_SSL: u32 = 1 << 11;

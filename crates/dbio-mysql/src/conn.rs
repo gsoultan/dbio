@@ -311,6 +311,9 @@ impl<S: Connect> Core<S> {
         }
         conn.io.stream.set_timeout(config.io_timeout)?;
         conn.io.logged_in();
+        if conn.caps & CLIENT_COMPRESS != 0 {
+            conn.io.compress();
+        }
         Ok(conn)
     }
 
@@ -337,6 +340,9 @@ impl<S: Connect> Core<S> {
         }
         if config.found_rows {
             caps |= CLIENT_FOUND_ROWS;
+        }
+        if config.compress {
+            caps |= CLIENT_COMPRESS;
         }
         let unix = matches!(config.host, Host::Unix(_));
         let want_tls = !unix && config.ssl_mode != SslMode::Disabled && cfg!(feature = "tls");

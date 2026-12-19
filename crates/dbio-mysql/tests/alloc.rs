@@ -154,6 +154,24 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "windowed batch");
 
+    // The compressed protocol: frames written and inflated into buffers
+    // kept from one statement to the next.
+    let mut zc = Conn::connect_config(cfg.clone().compress(true)).unwrap();
+    let n = allocs(|i| {
+        let v: i64 = zc.query_scalar("SELECT ? + 1", &(i,)).unwrap();
+        assert_eq!(v, i + 1);
+        let mut k = 0;
+        zc.for_each(all_bin.as_str(), &(0i64,), |r| {
+            let _: &str = r.get(1)?;
+            k += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(k, 100);
+    });
+    assert_eq!(n, 0, "compressed");
+    drop(zc);
+
     c.execute(format!("DROP TABLE {table}").as_str(), &()).unwrap();
 
     #[cfg(feature = "kinetio")]

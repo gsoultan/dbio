@@ -40,11 +40,12 @@ interface.
 
 Done for MySQL in this round: `LOAD DATA LOCAL INFILE` from any reader,
 MariaDB's `client_ed25519` and `parsec` logins, connection attributes,
-`GEOMETRY` and `VECTOR` types, and MariaDB's result-metadata cache (a
-statement's columns are sent again only when they change).
+`GEOMETRY` and `VECTOR` types, MariaDB's result-metadata cache (a
+statement's columns are sent again only when they change), and the
+compressed protocol (zlib, inflated in `dbio-core`).
 
 Still to come for MySQL: MySQL's optional result metadata,
-`COM_STMT_SEND_LONG_DATA`, cursors, and compression.
+`COM_STMT_SEND_LONG_DATA`, cursors, and zstd compression.
 
 Still to come for SQL Server: cancelling a running statement (an ATTENTION
 packet), named instances through the browser service, Azure SQL's gateway

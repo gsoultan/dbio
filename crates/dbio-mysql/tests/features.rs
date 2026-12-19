@@ -182,3 +182,58 @@ fn mariadb_ed25519_and_parsec() {
         assert!(Conn::connect_config(&cfg).is_err(), "{user}");
     }
 }
+
+#[test]
+fn compressed_protocol() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.compress(true);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let (_, on): (String, String) = c.query_one("SHOW SESSION STATUS LIKE 'Compression'", &()).unwrap();
+    assert_eq!(on, "ON");
+    for i in 0..50i64 {
+        assert_eq!(c.query_scalar::<i64, _, _>("SELECT ? + 1", &(i,)).unwrap(), i + 1);
+    }
+    // Rows the server compresses, read in many frames.
+    let _ = c.execute("SET SESSION cte_max_recursion_depth = 30000", &());
+    let _ = c.execute("SET SESSION max_recursive_iterations = 30000", &());
+    let mut n = 0i64;
+    c.for_each(
+        "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 20000) SELECT n, REPEAT('x', 200) FROM s",
+        &(),
+        |r| {
+            n += r.get::<i64, _>(0)?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(n, 20000 * 20001 / 2);
+    // Values larger than a frame, both ways.
+    let max: i64 = c.query_scalar("SELECT @@max_allowed_packet", &()).unwrap();
+    if max > 40 << 20 {
+        let big: Vec<u8> = (0..20 << 20).map(|i: u32| (i % 251) as u8).collect();
+        let back: Vec<u8> = c.query_scalar("SELECT ?", &(&big[..],)).unwrap();
+        assert!(back == big);
+    }
+    let t = table(&mut c, "id INT, name VARCHAR(20)");
+    let mut data = String::new();
+    for i in 0..10_000 {
+        data.push_str(&format!("{i}\tname {i}\n"));
+    }
+    let local: i64 = c.query_scalar("SELECT @@GLOBAL.local_infile", &()).unwrap();
+    if local == 1 {
+        let sql = format!("LOAD DATA LOCAL INFILE 'x' INTO TABLE {t}");
+        assert_eq!(c.load_data_local(&sql, &mut data.as_bytes()).unwrap(), 10_000);
+    }
+    let mut tx = c.transaction().unwrap();
+    tx.execute(format!("INSERT INTO {t} VALUES (?, ?)").as_str(), &(-1, "tx")).unwrap();
+    tx.commit().unwrap();
+    let k: i64 = c.query_scalar(format!("SELECT COUNT(*) FROM {t} WHERE id = -1").as_str(), &()).unwrap();
+    assert_eq!(k, 1);
+    let mut b = c.batch();
+    for i in 0..1000 {
+        b.add(format!("INSERT INTO {t} VALUES (?, 'b')").as_str(), &(i,));
+    }
+    b.send().unwrap().finish().unwrap();
+    c.ping().unwrap();
+}
