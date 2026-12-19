@@ -52,9 +52,89 @@ fn read(r: &Row<'_>) -> (i64, usize) {
 const MANY: &str = "SELECT a * 1000 + b AS x, 'customer \"' || CAST(b AS VARCHAR) AS s, X'0102' AS v, \
                     CAST(b AS DOUBLE) AS d FROM UNNEST(sequence(0, 2)) AS s(a) CROSS JOIN UNNEST(sequence(1, 1000)) AS t(b)";
 
+/// A coordinator and its storage in one: answers by the request's path,
+/// for ever, on each connection it takes.
+fn spooling_server() -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+    let info = ok(r#"{"nodeVersion":{"version":"1"},"starting":false}"#);
+    // [[1,"a"],[2,"b"]] in base64.
+    let page = ok(&format!(
+        r#"{{"id":"q","columns":[{{"name":"n","type":"integer"}},{{"name":"s","type":"varchar"}}],"data":{{"encoding":"json","segments":[{{"type":"inline","data":"W1sxLCJhIl0sWzIsImIiXV0="}},{{"type":"spooled","uri":"http://127.0.0.1:{port}/v1/spooled/download/1","ackUri":"http://127.0.0.1:{port}/v1/spooled/ack/1","headers":{{"x-k":["v"]}}}}]}}}}"#
+    ));
+    let segment = ok(r#"[[3,"c"],[4,"d"]]"#);
+    let ack = ok("");
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let (info, page, segment, ack) = (info.clone(), page.clone(), segment.clone(), ack.clone());
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                loop {
+                    let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&b[..n]),
+                        }
+                        continue;
+                    };
+                    let head = std::str::from_utf8(&buf[..p]).unwrap_or_default();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() < p + 4 + len {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&b[..n]),
+                        }
+                        continue;
+                    }
+                    let reply = if head.starts_with("GET /v1/info") {
+                        &info
+                    } else if head.starts_with("POST") {
+                        &page
+                    } else if head.starts_with("GET /v1/spooled/download") {
+                        &segment
+                    } else {
+                        &ack
+                    };
+                    buf.drain(..p + 4 + len);
+                    if s.write_all(reply).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn spooled(port: u16) {
+    let mut cfg = dbio_trino::Config::new();
+    cfg.host("127.0.0.1", port).spooling(true);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let n = allocs(|_| {
+        let mut rows = c.query("SELECT n, s", &()).unwrap();
+        let mut sum = 0;
+        while let Some(r) = rows.next().unwrap() {
+            sum += r.get::<i32, _>(0).unwrap();
+            assert_eq!(r.get::<&str, _>(1).unwrap().len(), 1);
+        }
+        assert_eq!(sum, 10);
+    });
+    assert_eq!(n, 0, "spooled segments");
+}
+
 // One test, so the counter sees one thread only.
 #[test]
 fn steady_state_allocates_nothing() {
+    // The scripted server's threads allocate too: it runs alone first.
+    spooled(spooling_server());
     let Some(url) = std::env::var("TRINO_URL").ok().filter(|u| !u.is_empty()) else { return };
     steady_state(&url);
     #[cfg(feature = "kinetio")]

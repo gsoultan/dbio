@@ -1,7 +1,7 @@
 //! The blocking API: [`Conn`] and its [`Rows`], over std sockets.
 
 use crate::config::Config;
-use crate::conn::{Core, RawRows, QueryStats};
+use crate::conn::{Core, QueryStats, RawRows};
 use crate::error::{Error, Result};
 use crate::http::Stream;
 use crate::row::{Column, FromRow, Params, Row};

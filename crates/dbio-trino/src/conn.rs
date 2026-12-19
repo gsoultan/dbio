@@ -27,6 +27,8 @@ const PREPARED: &str = "dbio_q";
 /// again.
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
 const LONGEST_PAUSE: Duration = Duration::from_secs(2);
+/// The pause between polls of OAuth 2's token server.
+const TOKEN_POLL: Duration = Duration::from_millis(500);
 
 /// Waiting without the socket: between retries of a busy coordinator.
 pub(crate) trait Pause {
@@ -255,6 +257,25 @@ pub(crate) struct Core<S> {
     update_type: String,
     update_count: Option<u64>,
     stats: QueryStats,
+    /// A 401's `WWW-Authenticate` asking for OAuth 2's external login.
+    challenge: String,
+    /// The spooling protocol: where in the page the next segment starts
+    /// (0 when none is left), and whether the rows in hand are a
+    /// segment's, in `seg_buf`, rather than the page's.
+    seg_at: usize,
+    in_seg: bool,
+    seg_buf: Vec<u8>,
+    seg_uri: String,
+    seg_ack: String,
+    /// The headers a spooled segment's GETs carry, as request lines.
+    seg_headers: Vec<u8>,
+    /// A redirect's `Location`.
+    location: String,
+    /// The connection spooled segments are read over, the
+    /// `scheme://authority` it goes to, and its request.
+    spool: Option<Io<S>>,
+    spool_to: String,
+    spool_req: Vec<u8>,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -266,6 +287,59 @@ impl<S> std::fmt::Debug for Core<S> {
             .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
+}
+
+/// The host and port of `host:port`, `[v6]:port` or a bare host.
+fn split_authority(a: &str, default: u16) -> Option<(&str, u16)> {
+    let (host, port) = match a.strip_prefix('[') {
+        Some(v6) => {
+            let (h, rest) = v6.split_once(']')?;
+            (h, rest.strip_prefix(':'))
+        }
+        None => match a.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (a, None),
+        },
+    };
+    let port = match port {
+        Some(p) => p.parse().ok().filter(|&p| p != 0)?,
+        None => default,
+    };
+    (!host.is_empty()).then_some((host, port))
+}
+
+/// Whether `needle` is in `hay`.
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Where a header line starts in a request's head, not its body.
+fn find_line(req: &[u8], name: &[u8]) -> Option<usize> {
+    let head = req.windows(4).position(|w| w == b"\r\n\r\n").map_or(req.len(), |e| e + 2);
+    let mut at = 0;
+    while at < head {
+        let line = req.get(at..head)?;
+        if line.len() >= name.len() && line.get(..name.len()).is_some_and(|l| l.eq_ignore_ascii_case(name)) {
+            return Some(at);
+        }
+        at += line.windows(2).position(|w| w == b"\r\n")? + 2;
+    }
+    None
+}
+
+/// The login page and the token server of a `WWW-Authenticate: Bearer
+/// x_redirect_server="...", x_token_server="..."`.
+fn challenge_uris(h: &str) -> Option<(Option<&str>, &str)> {
+    let param = |name: &str| {
+        let i = h.find(name)?;
+        let rest = h.get(i + name.len()..)?.trim_start().strip_prefix('=')?.trim_start();
+        match rest.strip_prefix('"') {
+            Some(q) => q.split_once('"').map(|(v, _)| v),
+            None => Some(rest.split([',', ' ']).next().unwrap_or_default()),
+        }
+    };
+    let token = param("x_token_server").filter(|t| !t.is_empty())?;
+    Some((param("x_redirect_server").filter(|r| !r.is_empty()), token))
 }
 
 /// Whether a value can go in a header as it is.
@@ -295,7 +369,14 @@ impl<S: Connect + Pause> Core<S> {
             return Err(Error::Config("a line break in a setting"));
         }
         let mut auth = String::new();
-        if !config.access_token.is_empty() {
+        let shared = config
+            .external_auth
+            .as_ref()
+            .and_then(|x| x.token.lock().ok().filter(|t| !t.is_empty()).map(|t| t.clone()));
+        if let Some(token) = shared {
+            auth.push_str("Bearer ");
+            auth.push_str(&token);
+        } else if !config.access_token.is_empty() {
             auth.push_str("Bearer ");
             auth.push_str(&config.access_token);
         } else if !config.password.is_empty() {
@@ -339,6 +420,17 @@ impl<S: Connect + Pause> Core<S> {
             update_type: String::new(),
             update_count: None,
             stats: QueryStats::default(),
+            challenge: String::new(),
+            seg_at: 0,
+            in_seg: false,
+            seg_buf: Vec::new(),
+            seg_uri: String::new(),
+            seg_ack: String::new(),
+            seg_headers: Vec::new(),
+            location: String::new(),
+            spool: None,
+            spool_to: String::new(),
+            spool_req: Vec::new(),
         })
     }
 
@@ -348,7 +440,7 @@ impl<S: Connect + Pause> Core<S> {
         let mut stream = S::connect_tcp(&c.host, c.port, c.connect_timeout).await?;
         stream.set_timeout(c.connect_timeout)?;
         if c.tls != Tls::Off {
-            stream = start_tls(c, &c.host, stream).await?;
+            stream = start_tls(c, &c.host, stream, true).await?;
         }
         stream.set_timeout(Some(c.poll_timeout))?;
         self.io = Some(Io::new(stream, c.max_response));
@@ -451,6 +543,9 @@ impl<S: Connect + Pause> Core<S> {
         // Without this, Trino rounds times and timestamps to milliseconds
         // and leaves their precision out of their types.
         put("Client-Capabilities", &[b"PARAMETRIC_DATETIME"]);
+        if c.spooling {
+            put("Query-Data-Encoding", &[b"json"]);
+        }
         if !c.time_zone.is_empty() {
             put("Time-Zone", &[c.time_zone.as_bytes()]);
         }
@@ -510,9 +605,44 @@ impl<S: Connect + Pause> Core<S> {
     /// Sends the request written and reads its response, which must be a
     /// success. A kept-alive connection the coordinator closed while idle
     /// is opened again and the request sent once more; a busy coordinator's
-    /// 502, 503 and 504 are retried, with pauses, until `deadline`.
+    /// 502, 503 and 504 are retried, with pauses, until `deadline`. A 401
+    /// that asks for OAuth 2's external login, with it set up, logs in and
+    /// sends the request again.
     async fn round(&mut self, deadline: Instant) -> Result<()> {
         let mut pause = FIRST_PAUSE;
+        let mut logged_in = false;
+        loop {
+            match self.exchange(true).await? {
+                200..=299 => return Ok(()),
+                busy @ 502..=504 => {
+                    if Instant::now() + pause > deadline {
+                        return Err(Error::Http(busy, "the coordinator stayed busy".into()));
+                    }
+                    S::pause(pause).await;
+                    pause = (pause * 2).min(LONGEST_PAUSE);
+                }
+                401 if !logged_in && !self.challenge.is_empty() && self.config.external_auth.is_some() => {
+                    logged_in = true;
+                    let request = std::mem::take(&mut self.req);
+                    let r = self.log_in().await;
+                    self.req = request;
+                    r?;
+                    self.set_auth_line();
+                }
+                401 => return Err(Error::Auth),
+                status => {
+                    let body = self.io.as_ref().map(|io| io.body()).unwrap_or_default();
+                    return Err(Error::Http(status, server_text::<500>(body).into()));
+                }
+            }
+        }
+    }
+
+    /// Sends the request written and reads its response, whatever its
+    /// status. A kept-alive connection the coordinator closed while idle
+    /// is opened again and the request sent once more. `session` takes
+    /// what a success changes in the session.
+    async fn exchange(&mut self, session_headers: bool) -> Result<u16> {
         let mut stale_retry = true;
         loop {
             self.check()?;
@@ -520,22 +650,34 @@ impl<S: Connect + Pause> Core<S> {
             if fresh {
                 self.open().await?;
             }
-            let Core { io, session, req, prefix, .. } = self;
+            let Core { io, session, req, prefix, challenge, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
             io.reset();
             let served = io.served;
+            challenge.clear();
             let r = async {
                 io.flush(req).await?;
                 io.read(|status, name, value| {
                     if (200..300).contains(&status) {
-                        session.absorb(prefix, name, value);
+                        if session_headers {
+                            session.absorb(prefix, name, value);
+                        }
+                    } else if status == 401
+                        && name.eq_ignore_ascii_case(b"www-authenticate")
+                        && contains(value, b"x_token_server")
+                    {
+                        challenge.clear();
+                        challenge.push_str(&String::from_utf8_lossy(value));
                     }
                 })
                 .await
             }
             .await;
-            let head = match r {
-                Ok(h) => h,
+            match r {
+                Ok(head) => {
+                    self.reopen = head.close;
+                    return Ok(head.status);
+                }
                 Err(e) => {
                     let stale = !fresh && served > 0 && io.got == 0 && matches!(e, Error::Io(_));
                     self.drop_io();
@@ -545,22 +687,337 @@ impl<S: Connect + Pause> Core<S> {
                     }
                     return Err(e);
                 }
-            };
-            self.reopen = head.close;
-            match head.status {
-                200..=299 => return Ok(()),
-                502..=504 => {
-                    if Instant::now() + pause > deadline {
-                        return Err(Error::Http(head.status, "the coordinator stayed busy".into()));
+            }
+        }
+    }
+
+    /// OAuth 2's external login: takes a token another client of the same
+    /// `Config` got since, or sends the person to the login page and
+    /// polls the coordinator's token server until it has one.
+    async fn log_in(&mut self) -> Result<()> {
+        let Some(ext) = self.config.external_auth.clone() else { return Err(Error::Auth) };
+        let current = self.auth.strip_prefix("Bearer ").unwrap_or_default();
+        if let Ok(t) = ext.token.lock()
+            && !t.is_empty()
+            && *t != current
+        {
+            self.auth = format!("Bearer {t}");
+            return Ok(());
+        }
+        let (redirect, token_server) = challenge_uris(&self.challenge).ok_or(Error::Auth)?;
+        let mut next = self.local_path(token_server)?;
+        if let Some(r) = redirect {
+            (ext.open)(r);
+        }
+        let give_up = Instant::now() + ext.timeout;
+        // The token server answers each poll within a few seconds, with
+        // the token, an error, or where to ask next.
+        loop {
+            if Instant::now() > give_up {
+                return Err(Error::Http(401, "no login within the external login's timeout".into()));
+            }
+            self.start_request("GET", &next);
+            self.req.extend_from_slice(b"\r\n");
+            let status = self.exchange(false).await?;
+            let body = self.io.as_ref().map(|io| io.body()).unwrap_or_default();
+            if !(200..300).contains(&status) {
+                return Err(Error::Http(status, server_text::<500>(body).into()));
+            }
+            let (mut token, mut uri, mut error) = (String::new(), String::new(), String::new());
+            json::object(body, json::ws(body, 0), |k, s, e| match k {
+                b"token" => json::set_str(body, s, e, &mut token),
+                b"nextUri" => json::set_str(body, s, e, &mut uri),
+                b"error" => json::set_str(body, s, e, &mut error),
+                _ => Ok(()),
+            })?;
+            if !error.is_empty() {
+                return Err(Error::Http(401, error.into()));
+            }
+            if !token.is_empty() {
+                let t = token;
+                if !header_safe(&t) {
+                    return Err(Error::Protocol("a token that cannot go in a header"));
+                }
+                if let Ok(mut shared) = ext.token.lock() {
+                    shared.clear();
+                    shared.push_str(&t);
+                }
+                self.auth = format!("Bearer {t}");
+                return Ok(());
+            }
+            if uri.is_empty() {
+                return Err(Error::Protocol("a token server reply without a token or nextUri"));
+            }
+            next = self.local_path(&uri)?;
+            S::pause(TOKEN_POLL).await;
+        }
+    }
+
+    /// The path of a URI on the coordinator, which must be the one this
+    /// client talks to: a token server elsewhere is refused.
+    fn local_path(&self, uri: &str) -> Result<String> {
+        let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
+        let (authority, path) = match rest.find('/') {
+            Some(i) if uri.contains("://") => (rest.get(..i).unwrap_or_default(), rest.get(i..).unwrap_or("/")),
+            _ if uri.starts_with('/') => ("", uri),
+            _ => return Err(Error::Protocol("a token server URI without a path")),
+        };
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let name = match host.strip_prefix('[') {
+            Some(v6) => v6.split_once(']').map_or(v6, |(h, _)| h),
+            None => host.split_once(':').map_or(host, |(h, _)| h),
+        };
+        if !authority.is_empty() && !name.eq_ignore_ascii_case(&self.config.host) {
+            return Err(Error::Protocol("a token server on another host"));
+        }
+        if !header_safe(path) || path.contains(' ') {
+            return Err(Error::Protocol("a token server path that cannot go in a request"));
+        }
+        Ok(path.to_owned())
+    }
+
+    /// Puts the client's credentials in the request written.
+    fn set_auth_line(&mut self) {
+        let req = &mut self.req;
+        // Take out the old Authorization line, if any.
+        if let Some(at) = find_line(req, b"Authorization: ") {
+            let end =
+                req.get(at..).and_then(|r| r.windows(2).position(|w| w == b"\r\n")).map_or(req.len(), |e| at + e + 2);
+            req.drain(at..end);
+        }
+        // And put the new one after the request line.
+        let after = req.windows(2).position(|w| w == b"\r\n").map_or(req.len(), |e| e + 2);
+        let mut line = Vec::with_capacity(self.auth.len() + 17);
+        line.extend_from_slice(b"Authorization: ");
+        line.extend_from_slice(self.auth.as_bytes());
+        line.extend_from_slice(b"\r\n");
+        req.splice(after..after, line);
+    }
+
+    // ---- the spooling protocol ---------------------------------------------------
+
+    /// Reads the page's next segment into `seg_buf` and points the rows at
+    /// it: decoded from the page if inline, fetched and acknowledged if
+    /// spooled. False when the page has no segment left.
+    async fn next_segment(&mut self) -> Result<bool> {
+        if self.seg_at == 0 {
+            return Ok(false);
+        }
+        let r = self.segment().await;
+        if r.is_err() {
+            // What is left of the query is not to be trusted.
+            self.seg_at = 0;
+            self.pos = self.end;
+        }
+        r.map(|()| true)
+    }
+
+    async fn segment(&mut self) -> Result<()> {
+        const BAD: Error = Error::Protocol("a malformed segment");
+        let Core { io, seg_at, seg_buf, seg_uri, seg_ack, seg_headers, scratch, in_seg, pos, end, .. } = self;
+        let b = io.as_ref().map(|io| io.body()).unwrap_or_default();
+        let at = std::mem::take(seg_at);
+        *in_seg = true;
+        *pos = 0;
+        *end = 0;
+        seg_buf.clear();
+        seg_uri.clear();
+        seg_ack.clear();
+        seg_headers.clear();
+        let (mut kind, mut data) = (0u8, None);
+        let e = json::object(b, at, |k, s, e| {
+            match k {
+                b"type" => {
+                    kind = match b.get(s..e) {
+                        Some(b"\"inline\"") => 1,
+                        Some(b"\"spooled\"") => 2,
+                        _ => 3,
                     }
-                    S::pause(pause).await;
-                    pause = (pause * 2).min(LONGEST_PAUSE);
                 }
-                401 => return Err(Error::Auth),
-                status => {
-                    let body = self.io.as_ref().map(|io| io.body()).unwrap_or_default();
-                    return Err(Error::Http(status, server_text::<500>(body).into()));
+                b"data" if b.get(s) == Some(&b'"') => data = Some((s, e)),
+                b"uri" => json::set_str(b, s, e, seg_uri)?,
+                b"ackUri" => json::set_str(b, s, e, seg_ack)?,
+                b"headers" if b.get(s) == Some(&b'{') => {
+                    json::object(b, s, |name, vs, _| {
+                        let ok = !name.is_empty()
+                            && name.iter().all(|&c| c.is_ascii_graphic() && c != b':' && c != b'"' && c != b'\\');
+                        if !ok || b.get(vs) != Some(&b'[') {
+                            return Err(BAD);
+                        }
+                        json::array(b, vs, |s, e| {
+                            seg_headers.extend_from_slice(name);
+                            seg_headers.extend_from_slice(b": ");
+                            let v = b.get(s + 1..e.saturating_sub(1)).filter(|_| b.get(s) == Some(&b'"')).ok_or(BAD)?;
+                            let from = seg_headers.len();
+                            json::unescape(v, seg_headers)?;
+                            if seg_headers
+                                .get(from..)
+                                .is_some_and(|v| v.iter().any(|&c| c == b'\r' || c == b'\n' || c == 0))
+                            {
+                                return Err(BAD);
+                            }
+                            seg_headers.extend_from_slice(b"\r\n");
+                            Ok(())
+                        })
+                        .map(drop)
+                    })?;
                 }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        let j = json::ws(b, e);
+        match b.get(j) {
+            Some(b',') => *seg_at = json::ws(b, j + 1),
+            Some(b']') => {}
+            _ => return Err(BAD),
+        }
+        match kind {
+            1 => {
+                let (s, e) = data.ok_or(BAD)?;
+                let mut raw = b.get(s + 1..e.saturating_sub(1)).ok_or(BAD)?;
+                // Base64 holds no escape but a solidus written `\/`.
+                if raw.contains(&b'\\') {
+                    scratch.clear();
+                    scratch.extend(raw.iter().filter(|&&c| c != b'\\'));
+                    raw = scratch.as_slice();
+                }
+                if !crate::row::base64(raw, seg_buf) {
+                    return Err(BAD);
+                }
+            }
+            2 if !seg_uri.is_empty() => self.download().await?,
+            _ => return Err(Error::Protocol("a segment of a type not known")),
+        }
+        let Core { seg_buf, pos, end, .. } = self;
+        let s = json::ws(seg_buf, 0);
+        if seg_buf.get(s) != Some(&b'[') {
+            return Err(BAD);
+        }
+        let e = json::value_end(seg_buf, s)?;
+        let first = json::ws(seg_buf, s + 1);
+        if seg_buf.get(first) != Some(&b']') {
+            *pos = first;
+            *end = e;
+        }
+        Ok(())
+    }
+
+    /// Fetches a spooled segment into `seg_buf`, following redirects to
+    /// storage, then acknowledges it so it is deleted at once.
+    async fn download(&mut self) -> Result<()> {
+        let mut uri = std::mem::take(&mut self.seg_uri);
+        let mut r = Err(Error::Protocol("a segment redirected too many times"));
+        for _ in 0..5 {
+            match self.spool_get(&uri, true).await {
+                Ok(200..=299) => {
+                    r = Ok(());
+                    break;
+                }
+                Ok(301..=303 | 307 | 308) if !self.location.is_empty() => {
+                    uri.clear();
+                    // A path alone is on the same host.
+                    if self.location.starts_with('/') {
+                        uri.push_str(&self.spool_to);
+                    }
+                    uri.push_str(&self.location);
+                }
+                Ok(status) => {
+                    let body = self.spool.as_ref().map(|io| io.body()).unwrap_or_default();
+                    r = Err(Error::Http(status, server_text::<500>(body).into()));
+                    break;
+                }
+                Err(e) => {
+                    r = Err(e);
+                    break;
+                }
+            }
+        }
+        self.seg_uri = uri;
+        r?;
+        if !self.seg_ack.is_empty() {
+            let ack = std::mem::take(&mut self.seg_ack);
+            // A segment not acknowledged is deleted when it expires.
+            let _ = self.spool_get(&ack, false).await;
+            self.seg_ack = ack;
+        }
+        Ok(())
+    }
+
+    /// A GET of an absolute URI over the spooling connection, opened to
+    /// its host if not already; with `keep`, a success's body is put in
+    /// `seg_buf`. Returns the status.
+    async fn spool_get(&mut self, uri: &str, keep: bool) -> Result<u16> {
+        const BAD: Error = Error::Protocol("a malformed segment URI");
+        let (tls, rest) = if let Some(r) = uri.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = uri.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err(BAD);
+        };
+        let (authority, path) =
+            rest.find('/').map_or((rest, "/"), |i| (rest.get(..i).unwrap_or_default(), rest.get(i..).unwrap_or("/")));
+        if authority.is_empty() || authority.contains('@') || !header_safe(uri) || uri.contains(' ') {
+            return Err(BAD);
+        }
+        let (host, port) = split_authority(authority, if tls { 443 } else { 80 }).ok_or(BAD)?;
+        let to = uri.get(..uri.len() - path.len()).unwrap_or_default();
+        if self.spool_to != to || self.spool.as_ref().is_none_or(|io| io.interrupted) {
+            if let Some(mut io) = self.spool.take() {
+                io.shutdown();
+            }
+            self.spool_to.clear();
+            let c = &self.config;
+            let mut stream = S::connect_tcp(host, port, c.connect_timeout).await?;
+            stream.set_timeout(c.connect_timeout)?;
+            if tls {
+                stream = start_tls(c, host, stream, host.eq_ignore_ascii_case(&c.host)).await?;
+            }
+            stream.set_timeout(Some(c.poll_timeout))?;
+            self.spool = Some(Io::new(stream, c.max_response));
+            self.spool_to.push_str(to);
+        }
+        let Core { spool, spool_req: req, seg_headers, seg_buf, location, .. } = self;
+        req.clear();
+        req.extend_from_slice(b"GET ");
+        req.extend_from_slice(path.as_bytes());
+        req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        req.extend_from_slice(authority.as_bytes());
+        req.extend_from_slice(b"\r\n");
+        req.extend_from_slice(seg_headers);
+        req.extend_from_slice(b"\r\n");
+        let Some(io) = spool.as_mut() else { return Err(Error::Closed) };
+        io.reset();
+        location.clear();
+        let r = async {
+            io.flush(req).await?;
+            io.read(|status, name, value| {
+                if (300..400).contains(&status) && name.eq_ignore_ascii_case(b"location") {
+                    location.clear();
+                    location.push_str(std::str::from_utf8(value).unwrap_or_default());
+                }
+            })
+            .await
+        }
+        .await;
+        match r {
+            Ok(head) => {
+                if keep && (200..300).contains(&head.status) {
+                    seg_buf.extend_from_slice(io.body());
+                }
+                if head.close
+                    && let Some(mut io) = spool.take()
+                {
+                    io.shutdown();
+                }
+                Ok(head.status)
+            }
+            Err(e) => {
+                if let Some(mut io) = spool.take() {
+                    io.shutdown();
+                }
+                Err(e)
             }
         }
     }
@@ -577,6 +1034,7 @@ impl<S: Connect + Pause> Core<S> {
         self.bare_request("DELETE", true, "");
         self.next.clear();
         self.pos = self.end;
+        self.seg_at = 0;
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         if self.round(deadline).await.is_err() {
             self.drop_io();
@@ -588,7 +1046,7 @@ impl<S: Connect + Pause> Core<S> {
     /// Posts a statement and reads pages until its columns, or its end.
     async fn start<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<()> {
         self.submit(sql, params).await?;
-        while !self.has_cols && !self.next.is_empty() && self.pos == self.end {
+        while !self.has_cols && !self.next.is_empty() && self.pos == self.end && self.seg_at == 0 {
             self.fetch().await?;
         }
         Ok(())
@@ -624,7 +1082,24 @@ impl<S: Connect + Pause> Core<S> {
     /// Reads a page of results: where its rows are, its columns the first
     /// time, the next page's path, and its error.
     fn page(&mut self) -> Result<()> {
-        let Core { io, next, query_id, cols, ncols, has_cols, pos, end, update_type, update_count, stats, .. } = self;
+        let Core {
+            io,
+            next,
+            query_id,
+            cols,
+            ncols,
+            has_cols,
+            pos,
+            end,
+            update_type,
+            update_count,
+            stats,
+            seg_at,
+            in_seg,
+            ..
+        } = self;
+        *seg_at = 0;
+        *in_seg = false;
         let b = io.as_ref().map(|io| io.body()).unwrap_or_default();
         let (mut data, mut columns, mut error, mut next_at) = (None, None, None, None);
         let start = json::ws(b, 0);
@@ -694,6 +1169,31 @@ impl<S: Connect + Pause> Core<S> {
                     *pos = first;
                     *end = e;
                 }
+            } else if b.get(s) == Some(&b'{') {
+                // The spooling protocol: {"encoding":"json","segments":[...]}.
+                let mut segments = None;
+                let mut json_encoded = false;
+                json::object(b, s, |k, vs, ve| {
+                    match k {
+                        b"encoding" => json_encoded = b.get(vs..ve) == Some(b"\"json\""),
+                        b"segments" if b.get(vs) == Some(&b'[') => segments = Some(vs),
+                        b"segments" => return Err(Error::Protocol("malformed segments")),
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                if !json_encoded {
+                    return Err(Error::Protocol("segments in an encoding not asked for"));
+                }
+                if let Some(vs) = segments {
+                    let first = json::ws(b, vs + 1);
+                    if b.get(first) != Some(&b']') {
+                        if !*has_cols {
+                            return Err(Error::Protocol("rows without columns"));
+                        }
+                        *seg_at = first;
+                    }
+                }
             } else if b.get(s) != Some(&b'n') {
                 return Err(Error::Protocol("malformed data"));
             }
@@ -739,8 +1239,8 @@ impl<S: Connect + Pause> Core<S> {
 
     /// Reads the row at `pos`, and moves past it.
     fn row(&mut self) -> Result<Row<'_>> {
-        let Core { io, cols, ncols, cells, scratch, pos, end, .. } = self;
-        let page = io.as_ref().map(|io| io.body()).unwrap_or_default();
+        let Core { io, cols, ncols, cells, scratch, pos, end, in_seg, seg_buf, .. } = self;
+        let page = if *in_seg { seg_buf.as_slice() } else { io.as_ref().map(|io| io.body()).unwrap_or_default() };
         let cols = cols.get(..*ncols).unwrap_or_default();
         let re = match split_row(page, *pos, cols, cells, scratch) {
             Ok(re) => re,
@@ -882,6 +1382,9 @@ impl<S: Connect + Pause> Core<S> {
     pub(crate) fn close_now(&mut self) {
         self.closed = true;
         self.drop_io();
+        if let Some(mut io) = self.spool.take() {
+            io.shutdown();
+        }
     }
 
     /// Cancels a query dropped unread, waiting a few seconds at most, and
@@ -963,6 +1466,9 @@ impl<S: Connect + Pause> RawRows<'_, S> {
 
     pub(crate) async fn next(&mut self) -> Result<Option<Row<'_>>> {
         while !self.ready() {
+            if self.core.next_segment().await? {
+                continue;
+            }
             if self.core.next.is_empty() {
                 return Ok(None);
             }
@@ -994,13 +1500,18 @@ impl<S: Connect + Pause> RawRows<'_, S> {
 }
 
 #[cfg(feature = "tls")]
-async fn start_tls<S: Connect>(config: &Config, host: &str, sock: S) -> Result<S> {
+async fn start_tls<S: Connect>(config: &Config, host: &str, sock: S, coordinator: bool) -> Result<S> {
     use dbio_core::tls::{TlsError, TlsMode, TlsOptions};
+    // Elsewhere, such as object storage holding spooled segments, the
+    // certificate is checked against the public roots unless checks are
+    // off altogether.
     let mode = match config.tls {
         Tls::Verify => TlsMode::VerifyFull,
+        Tls::Off if !coordinator => TlsMode::VerifyFull,
         _ => TlsMode::Unverified,
     };
-    let options = TlsOptions { mode, root_cert: config.tls_ca.clone(), client_cert: None, client_key: None };
+    let root_cert = if coordinator { config.tls_ca.clone() } else { None };
+    let options = TlsOptions { mode, root_cert, client_cert: None, client_key: None };
     sock.start_tls(&options, host).await.map_err(|e| match e {
         TlsError::Config(m) => Error::Config(m),
         TlsError::Handshake(_) => Error::Tls("the TLS handshake failed"),
@@ -1009,6 +1520,35 @@ async fn start_tls<S: Connect>(config: &Config, host: &str, sock: S) -> Result<S
 }
 
 #[cfg(not(feature = "tls"))]
-async fn start_tls<S: Connect>(_: &Config, _: &str, _: S) -> Result<S> {
+async fn start_tls<S: Connect>(_: &Config, _: &str, _: S, _: bool) -> Result<S> {
     Err(Error::Config("HTTPS needs this crate's tls feature"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenges() {
+        let h = r#"Bearer x_redirect_server="https://t:8443/oauth2/token/initiate/ab", x_token_server="https://t:8443/oauth2/token/ab""#;
+        assert_eq!(
+            challenge_uris(h),
+            Some((Some("https://t:8443/oauth2/token/initiate/ab"), "https://t:8443/oauth2/token/ab"))
+        );
+        assert_eq!(challenge_uris("Bearer x_token_server=/t/1"), Some((None, "/t/1")));
+        assert_eq!(challenge_uris("Bearer x_token_server = \"/t/1\" , x_redirect_server=\"\""), Some((None, "/t/1")));
+        assert_eq!(challenge_uris("Bearer realm=\"x\""), None);
+        assert_eq!(challenge_uris("Bearer x_token_server=\"/unterminated"), None);
+        assert_eq!(challenge_uris("Bearer x_token_server"), None);
+        assert_eq!(challenge_uris("x_token_server="), None);
+    }
+
+    #[test]
+    fn header_lines() {
+        let r = b"POST / HTTP/1.1\r\nHost: h\r\nauthorization: Bearer x\r\n\r\nAuthorization: body";
+        assert_eq!(find_line(r, b"Authorization: "), Some(26));
+        assert_eq!(find_line(b"GET / HTTP/1.1\r\nHost: h\r\n\r\nAuthorization: x", b"Authorization: "), None);
+        assert_eq!(find_line(b"", b"Authorization: "), None);
+        assert_eq!(find_line(b"no line end", b"Authorization: "), None);
+    }
 }

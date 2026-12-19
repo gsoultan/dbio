@@ -83,10 +83,10 @@ mod row;
 mod value;
 
 pub use blocking::{Conn, Rows};
+pub use config::{Config, EXTERNAL_AUTH_TIMEOUT, MAX_RESPONSE, OpenUrl, Tls};
 pub use conn::{QueryState, QueryStats};
-pub use doc::Json;
-pub use config::{Config, MAX_RESPONSE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
+pub use doc::Json;
 pub use error::{ConversionError, DbError, Error, Result};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Binder, Column, ColumnIndex, FromRow, Params, Row};

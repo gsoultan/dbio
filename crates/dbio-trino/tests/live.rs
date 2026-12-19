@@ -1,7 +1,9 @@
 //! Tests against a running Trino. They are skipped unless TRINO_URL is set,
 //! e.g. `http://dbio@127.0.0.1:8080/memory/default`.
 
-use dbio_trino::{Config, Conn, Date, Decimal, Error, Json, PoolConfig, QueryState, Timestamp, TimestampTz, ToSql, Value};
+use dbio_trino::{
+    Config, Conn, Date, Decimal, Error, Json, PoolConfig, QueryState, Timestamp, TimestampTz, ToSql, Value,
+};
 
 fn url() -> Option<String> {
     std::env::var("TRINO_URL").ok().filter(|u| !u.is_empty())
@@ -277,4 +279,18 @@ fn reads_arrays_maps_and_rows_as_json() {
     assert_eq!(nested.at(0).and_then(|v| v.at(0)).and_then(|v| v.as_str()).as_deref(), Some("p\"q"));
     assert!(nested.at(1).unwrap().is_null());
     assert!(r.get::<Json, _>(4).is_err());
+}
+
+#[test]
+fn spooling_falls_back_when_the_coordinator_has_none() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.spooling(true);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let mut rows = c.query("SELECT x FROM UNNEST(sequence(1, 5000)) AS t(x)", &()).unwrap();
+    let mut sum = 0i64;
+    while let Some(r) = rows.next().unwrap() {
+        sum += r.get::<i64, _>(0).unwrap();
+    }
+    assert_eq!(sum, 5000 * 5001 / 2);
 }

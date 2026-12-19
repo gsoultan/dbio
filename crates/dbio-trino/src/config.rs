@@ -3,7 +3,30 @@
 use crate::error::{Error, Result};
 use dbio_core::url::percent_decode;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// What is called with the URL a person opens in a browser to log in, for
+/// OAuth 2's external login.
+pub type OpenUrl = dyn Fn(&str) + Send + Sync;
+
+/// OAuth 2's external login: how the person is sent to log in, and the
+/// token it gave, shared by every client made from the same `Config`.
+pub(crate) struct ExternalAuth {
+    pub(crate) open: Box<OpenUrl>,
+    pub(crate) timeout: Duration,
+    /// The last token the coordinator gave; empty before the first login.
+    pub(crate) token: Mutex<String>,
+}
+
+impl std::fmt::Debug for ExternalAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalAuth").field("timeout", &self.timeout).finish_non_exhaustive()
+    }
+}
+
+/// How long a person has to log in by default.
+pub const EXTERNAL_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The largest response body taken by default. A broken or hostile
 /// coordinator cannot make the client hold more.
@@ -43,6 +66,8 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) poll_timeout: Duration,
     pub(crate) max_response: usize,
+    pub(crate) external_auth: Option<Arc<ExternalAuth>>,
+    pub(crate) spooling: bool,
 }
 
 impl Default for Config {
@@ -73,6 +98,8 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(30)),
             poll_timeout: Duration::from_secs(60),
             max_response: MAX_RESPONSE,
+            external_auth: None,
+            spooling: false,
         }
     }
 
@@ -94,6 +121,39 @@ impl Config {
     /// A bearer token, as for OAuth 2 or a JWT, in place of a password.
     pub fn access_token(&mut self, token: &str) -> &mut Self {
         self.access_token = token.into();
+        self
+    }
+
+    /// OAuth 2's external login, for a coordinator set up with
+    /// `http-server.authentication.oauth2`: when it refuses a request and
+    /// asks for a login, `open` is called with the URL the person must
+    /// open in a browser, and the client waits up to `timeout` for the
+    /// coordinator's token, then sends the request again with it. The
+    /// token is kept and shared by every client made from this `Config`
+    /// (and its clones, a pool's too), so the person logs in once; a
+    /// token that expires is asked for again the same way.
+    ///
+    /// ```no_run
+    /// # use dbio_trino::Config;
+    /// let mut c = Config::new();
+    /// c.host("trino.example.com", 443)
+    ///     .external_auth(|url| eprintln!("Open {url} to log in"), std::time::Duration::from_secs(120));
+    /// ```
+    pub fn external_auth(&mut self, open: impl Fn(&str) + Send + Sync + 'static, timeout: Duration) -> &mut Self {
+        self.external_auth =
+            Some(Arc::new(ExternalAuth { open: Box::new(open), timeout, token: Mutex::new(String::new()) }));
+        self
+    }
+
+    /// Asks for the spooling protocol (Trino 466 on), in its `json`
+    /// encoding: a large result comes as segments, small ones in the page
+    /// and large ones in object storage, read with one GET each and
+    /// acknowledged with another, so the coordinator does not carry the
+    /// rows. A coordinator without spooling set up answers as it always
+    /// does. Its compressed encodings are not asked for: dbio carries no
+    /// zstd or lz4.
+    pub fn spooling(&mut self, on: bool) -> &mut Self {
+        self.spooling = on;
         self
     }
 
@@ -180,7 +240,7 @@ impl std::str::FromStr for Config {
     /// PrestoDB. The options are `ssl` (`true`, `false`, or `insecure` to
     /// skip checking the certificate), `source`, `client_tags` (separated
     /// by commas), `session` (`name:value` pairs separated by commas),
-    /// `time_zone`, `access_token`, `poll_timeout`, `connect_timeout`,
+    /// `time_zone`, `access_token`, `spooling` (`true` or `false`), `poll_timeout`, `connect_timeout`,
     /// `max_response_size`, `tls_ca` and the pool's.
     fn from_str(url: &str) -> Result<Self> {
         let (scheme, rest) = url.split_once("://").ok_or(Error::Config("a URL needs a scheme, such as trino://"))?;
@@ -254,6 +314,13 @@ impl std::str::FromStr for Config {
                 }
                 "time_zone" => c.time_zone = v,
                 "access_token" => c.access_token = v,
+                "spooling" | "encoding" => {
+                    c.spooling = match v.as_str() {
+                        "true" | "json" => true,
+                        "false" | "" => false,
+                        _ => return Err(Error::Config("an invalid spooling: true, false or json")),
+                    }
+                }
                 "poll_timeout" => {
                     let d = duration(&v)?;
                     if d.is_zero() {
