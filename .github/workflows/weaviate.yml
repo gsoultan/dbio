@@ -1,0 +1,58 @@
+# dbio-weaviate: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-weaviate
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-weaviate/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/weaviate.yml
+  pull_request:
+    paths:
+    - crates/dbio-weaviate/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/weaviate.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      WEAVIATE_URL: weaviate://dbio-key@127.0.0.1:8080
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start Weaviate
+      run: |
+        docker run -d --name weaviate -p 8080:8080 \
+          -e AUTHENTICATION_APIKEY_ENABLED=true -e AUTHENTICATION_APIKEY_ALLOWED_KEYS=dbio-key \
+          -e AUTHENTICATION_APIKEY_USERS=admin -e AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=false \
+          -e AUTHORIZATION_ADMINLIST_ENABLED=true -e AUTHORIZATION_ADMINLIST_USERS=admin \
+          -e DEFAULT_VECTORIZER_MODULE=none -e PERSISTENCE_DATA_PATH=/var/lib/weaviate \
+          cr.weaviate.io/semitechnologies/weaviate:1.28.4
+        for i in $(seq 60); do
+          curl -sf http://127.0.0.1:8080/v1/.well-known/ready >/dev/null && exit 0
+          sleep 2
+        done
+        docker logs weaviate
+        exit 1
+    - run: cargo clippy -p dbio-weaviate --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-weaviate --all-features
+    - run: cargo clippy -p dbio-weaviate --all-targets -- -D warnings
+    - run: cargo test -p dbio-weaviate
+    - run: cargo clippy -p dbio-weaviate --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-weaviate --no-default-features
+    - run: cargo test -p dbio-weaviate --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll
