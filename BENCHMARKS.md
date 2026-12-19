@@ -1,5 +1,9 @@
 # Benchmarks
 
+PostgreSQL, MySQL and SQL Server are measured here. Every other driver keeps
+its numbers in its own crate's README, and its benchmark in its crate:
+`cargo run --release -p dbio-<driver> --example bench`.
+
 ## PostgreSQL
 
 The workloads of caduceus's `benchmarks/driver_test.go`, the same SQL on one
@@ -132,165 +136,56 @@ the write, `COMMIT`); its wall time is mostly the server's.
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
 
-## Weaviate
+## SQL Server
 
-Weaviate 1.28.4 (the `semitechnologies/weaviate:1.28.4` image, one node,
-API-key authentication, no vectorizer) on the same 4-core Linux machine,
-over 127.0.0.1. caduceus e297ee3 on Go 1.27.5; dbio-weaviate from this
-repository, one client, blocking and on kinetio (`KINETIO_SPIN_US=0`).
-Three rounds; each cell is the median. The class `Bench` has 1000 objects
-`{n, name, amount}` with 8-dimensional vectors. dbio hands out values as
-`&str`, numbers and booleans read where they lie in the response; caduceus
-decodes with `encoding/json` into maps.
+The workloads of caduceus's `benchmarks/mssql_test.go`, on its fixture: a
+table of `(id int PRIMARY KEY, name nvarchar(64), created datetime2(6),
+amount float)`, 1000 rows (10 for Rows10).
+
+| workload | what |
+| :--- | :--- |
+| QueryRow | one row by primary key, every column decoded, `name` into a `String` as Go's `Scan` does |
+| Rows10 | `WHERE id > @p1` over 10 rows: prepared, `sp_execute` |
+| Rows1000RPC | `WHERE id > @p1` over 1000 rows: prepared, `sp_execute` |
+| Rows1000Batch | the same 1000 rows with no parameter: a SQL batch |
+| Exec | `UPDATE … SET amount = @p1 WHERE id = @p2` |
+| Transaction | `BEGIN TRANSACTION`, a read, a write, `COMMIT` |
+
+SQL Server 2022 (16.0.4335.5, the `mcr.microsoft.com/mssql/server:2022-latest`
+image) on the same 4-core Linux machine, over 127.0.0.1 with the login
+encrypted and the rest in the clear (`encrypt=false` for both). caduceus
+v0.3's native `mssql.Conn` on Go 1.27.5; dbio-mssql from this repository,
+blocking and on kinetio (`KINETIO_SPIN_US=0`). The two ran alternately, three
+rounds of three seconds a workload; each cell is the median. The row
+workloads read `name` as `&str`: TDS sends it as UTF-16, and dbio converts it
+into a buffer the connection reuses.
 
 | workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| Get | 379 µs | **266 µs** | 274 µs | 206 µs | **32.6 µs** (−84%) | 37.6 µs | 85 / **0** |
-| Replace | 575 µs | **523 µs** | 534 µs | 227 µs | **41.4 µs** (−82%) | 48.5 µs | 84 / **0** |
-| Search10 | 1.90 ms | **1.62 ms** | 1.62 ms | 489 µs | **75.5 µs** (−85%) | 84.9 µs | 427 / **0** |
-| Search100Filter | 6.23 ms | **5.42 ms** | 5.43 ms | 1.78 ms | **204 µs** (−89%) | 216 µs | 3164 / **0** |
-| Count | 3.24 ms | **3.08 ms** | 3.15 ms | 318 µs | **52.8 µs** (−83%) | 63.7 µs | 109 / **0** |
-| Batch100 | 6.25 ms | 5.46 ms | **5.21 ms** | 1.94 ms | **282 µs** (−85%) | 289 µs | 1134 / **0** |
+| QueryRow | 162.9 µs | **147.0 µs** | 152.0 µs | 38.6 µs | **16.3 µs** (−58%) | 17.6 µs | 2 / **1** (the caller's `String`) |
+| Rows10 | 148.5 µs | 149.0 µs | 149.2 µs | 35.4 µs | **17.2 µs** (−51%) | 18.4 µs | 11 / **0** |
+| Rows1000Batch | 517.4 µs | **395.7 µs** | 408.4 µs | 155.5 µs | **117.1 µs** (−25%) | 117.8 µs | 1001 / **0** |
+| Rows1000RPC | 714.4 µs | **387.0 µs** | 398.5 µs | 183.9 µs | **117.2 µs** (−36%) | 119.6 µs | 1001 / **0** |
+| Exec | 380.1 µs | 382.4 µs | **330.9 µs** | 41.7 µs | 18.0 µs | **17.5 µs** (−58%) | 2 / **0** |
+| Transaction | 1035.2 µs | 859.3 µs | **785.2 µs** | 170.2 µs | 66.7 µs | **65.2 µs** (−62%) | 6 / **0** |
 
-Get reads one object by id, without its vector; Replace replaces one with
-its vector; Search10 asks for the 10 objects nearest a vector and
-Search100Filter for the 100 nearest with `n < 500`, each hit's `n`, `name`,
-`amount` and distance read; Count counts the objects with `n < 500`;
-Batch100 writes 100 objects in one batch request. The wall time is mostly
-the server's; the driver's cost is the CPU column. caduceus goes through
-`net/http` and `encoding/json`; dbio writes the request into a buffer it
-keeps and reads the response where it lies.
+SQL Server's own time is most of every round trip here, and it moved by
+±15% from round to round for both drivers; the client's CPU did not. For
+reference, microsoft/go-mssqldb in the same runs took 270 µs wall and 108 µs
+CPU for Rows10, 1.04 ms and 1.08 ms for Rows1000RPC (prepared), and 1.10 ms
+and 345 µs for Transaction, with 161 to 7837 allocations an operation.
+
+A transaction is four round trips for both drivers: SQL Server takes one
+request at a time and an RPC cannot carry `BEGIN TRANSACTION`, so it goes
+alone before a first statement that has parameters, then the read, the
+write and `COMMIT`.
 
 ### Running it
 
-    # dbio: loads the class
-    WEAVIATE_URL='weaviate://api-key@127.0.0.1:8080' KINETIO_SPIN_US=0 \
-        cargo run --release -p dbio-bench Weaviate
+    # dbio
+    MSSQL_URL='sqlserver://sa:pass@127.0.0.1:1433?database=db&TrustServerCertificate=true' \
+        cargo run --release -p dbio-bench MSSQL
 
-    # caduceus, after dbio has loaded the class: save the file below as
-    # weaviate/zz_weaviate_bench_test.go in its repository, then
-    cd weaviate && WEAVIATE_URL='weaviate://api-key@127.0.0.1:8080' \
-        go test -run x -bench ZZWeaviate -benchtime 2s .
-
-```go
-package weaviate
-
-import (
-	"fmt"
-	"os"
-	"syscall"
-	"testing"
-)
-
-func zzCPU() int64 {
-	var u syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
-	return u.Utime.Nano() + u.Stime.Nano()
-}
-
-func zzRun(b *testing.B, f func(i int)) {
-	b.ReportAllocs()
-	for i := 0; i < 20; i++ {
-		f(i)
-	}
-	b.ResetTimer()
-	c0 := zzCPU()
-	for i := 0; i < b.N; i++ {
-		f(i)
-	}
-	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
-}
-
-func zzVector(i int) []float32 {
-	v := make([]float32, 8)
-	for j := range v {
-		v[j] = float32((i*31+j*17)%97) / 97.0
-	}
-	return v
-}
-
-func zzRead(b *testing.B, hits []Object) int {
-	n := 0
-	for _, h := range hits {
-		name, _ := h.Properties["name"].(string)
-		if _, ok := h.Properties["n"]; !ok {
-			b.Fatal("no n")
-		}
-		if _, ok := h.Properties["amount"]; !ok {
-			b.Fatal("no amount")
-		}
-		if _, ok := h.Additional["distance"]; !ok {
-			b.Fatal("no distance")
-		}
-		n += len(name)
-	}
-	return n
-}
-
-// Runs against the Bench class dbio-bench loads.
-func BenchmarkZZWeaviate(b *testing.B) {
-	ctx := b.Context()
-	c, err := Connect(ctx, os.Getenv("WEAVIATE_URL"))
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer c.Close()
-	objs := make([]Object, 1000)
-	for i := range objs {
-		objs[i] = Object{Class: "Bench", ID: fmt.Sprintf("00000000-0000-0000-0000-%012d", i),
-			Properties: map[string]any{"n": i, "name": "customer", "amount": float64(i) * 1.5}, Vector: zzVector(i)}
-	}
-	half := Lt("n", 500)
-	search := func(i, limit int, w *Where) GetRequest {
-		return GetRequest{Class: "Bench", Properties: []string{"n", "name", "amount"}, Additional: []string{"distance"},
-			NearVector: &NearVector{Vector: objs[i%1000].Vector}, Where: w, Limit: limit}
-	}
-	b.Run("Get", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			o, err := c.Get(ctx, "Bench", objs[i%1000].ID, "", false)
-			if err != nil || o == nil || len(o.Properties) == 0 {
-				b.Fatal(err)
-			}
-		})
-	})
-	b.Run("Replace", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			if err := c.Replace(ctx, objs[i%1000]); err != nil {
-				b.Fatal(err)
-			}
-		})
-	})
-	b.Run("Search10", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			hits, err := c.Search(ctx, search(i, 10, nil))
-			if err != nil || zzRead(b, hits) != 80 {
-				b.Fatal(err)
-			}
-		})
-	})
-	b.Run("Search100Filter", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			hits, err := c.Search(ctx, search(i, 100, half))
-			if err != nil || zzRead(b, hits) != 800 {
-				b.Fatal(err)
-			}
-		})
-	})
-	b.Run("Count", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			n, err := c.Count(ctx, "Bench", half, "")
-			if err != nil || n != 500 {
-				b.Fatal(err, n)
-			}
-		})
-	})
-	b.Run("Batch100", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			s := (i * 100) % 1000
-			if _, err := c.BatchCreate(ctx, objs[s:s+100]); err != nil {
-				b.Fatal(err)
-			}
-		})
-	})
-}
-```
+    # caduceus, from its repository
+    cd benchmarks && MSSQL_DSN='sqlserver://sa:pass@127.0.0.1:1433?database=db&encrypt=false&TrustServerCertificate=true' \
+        go test -run x -bench 'MSSQL(QueryRow|Rows|Exec|Transaction)/caduceus$' -benchtime 3s .

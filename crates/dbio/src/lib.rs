@@ -6,13 +6,13 @@
 //! | :--- | :--- | :--- |
 //! | `postgres` (default) | [`dbio-postgres`](postgres) | PostgreSQL, and servers that speak its protocol |
 //! | `mysql` | [`dbio-mysql`](mysql) | MySQL and MariaDB |
-//! | `weaviate` | [`dbio-weaviate`](weaviate) | Weaviate |
+//! | `mssql` | [`dbio-mssql`](mssql) | SQL Server and Azure SQL |
 #![forbid(unsafe_code)]
 
 pub use dbio_core as core;
+#[cfg(feature = "mssql")]
+pub use dbio_mssql as mssql;
 #[cfg(feature = "mysql")]
 pub use dbio_mysql as mysql;
 #[cfg(feature = "postgres")]
 pub use dbio_postgres as postgres;
-#[cfg(feature = "weaviate")]
-pub use dbio_weaviate as weaviate;

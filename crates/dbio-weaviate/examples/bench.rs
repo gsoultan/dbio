@@ -3,8 +3,11 @@
 //! 8-dimensional vectors; an object read by id, a replace, a near-vector
 //! search for 10 hits, one for 100 hits under a filter, a count under a
 //! filter and a batch of 100 objects, on the blocking API and on kinetio's.
+//!
+//!     WEAVIATE_URL=... cargo run --release -p dbio-weaviate --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_weaviate::{Batch, Conn, GetRequest, Hits, NearVector, Object, Where};
 
 const CLASS: &str = "Bench";
@@ -124,7 +127,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_weaviate::kinetio::Conn::connect(url).await.unwrap();
         let k = |i: i64| (i % 1000) as usize;
         let half = Where::lt(&["n"], 500);
@@ -163,4 +166,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("WEAVIATE_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set WEAVIATE_URL to the server to measure"),
+    }
 }
