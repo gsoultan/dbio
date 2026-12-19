@@ -166,6 +166,49 @@ fn steady_state(url: &str) {
         rows.next().unwrap().unwrap();
     });
     assert_eq!(n, 0, "SQL pages");
+
+    // A point-in-time search to its end, and one left after a page.
+    let n = allocs(|_| {
+        let mut p = c.pit_search(ix, r#"{"size":30}"#, Duration::from_secs(30)).unwrap();
+        let mut seen = 0;
+        while let Some(page) = p.next().unwrap() {
+            seen += page.len();
+        }
+        assert_eq!(seen, 100);
+        let mut p = c.pit_search(ix, r#"{"size":30}"#, Duration::from_secs(30)).unwrap();
+        assert_eq!(p.next().unwrap().unwrap().len(), 30);
+    });
+    assert_eq!(n, 0, "point-in-time search");
+    let n = allocs(|i| {
+        let ids = [f.ids[i].as_str(), "missing", f.ids[i + 1].as_str()];
+        let r = c.mget(ix, &ids).unwrap();
+        assert!(r.doc(0).unwrap().found && !r.doc(1).unwrap().found && r.doc(2).unwrap().found);
+    });
+    assert_eq!(n, 0, "mget");
+    let mut ms = dbio_elastic::MultiSearch::with_capacity(4096);
+    let n = allocs(|_| {
+        ms.add(ix, r#"{"query":{"range":{"n":{"lt":10}}},"size":10}"#).add(ix, r#"{"size":0}"#);
+        let mut r = c.msearch(&mut ms).unwrap();
+        assert_eq!(r.get(0).unwrap().len(), 10);
+        assert_eq!(r.get(1).unwrap().total(), 100);
+    });
+    assert_eq!(n, 0, "msearch");
+
+    // Gzip both ways, and the nodes asked for before each request.
+    let mut cfg: Config = url.parse().unwrap();
+    cfg.compression(true).sniff_interval(Some(Duration::from_millis(1)));
+    let mut g = Conn::connect_config(&cfg).unwrap();
+    let mut bulk = Bulk::with_capacity(16 << 10);
+    let n = allocs(|i| {
+        for j in 0..20 {
+            bulk.index(ix, &f.ids[(i + j) % 100], &f.docs[(i + j) % 100]);
+        }
+        assert!(!g.bulk(&mut bulk, Refresh::No).unwrap().errors());
+        let r = g.search(ix, r#"{"size":100}"#).unwrap();
+        assert_eq!(r.len(), 100);
+        std::thread::sleep(Duration::from_millis(1));
+    });
+    assert_eq!(n, 0, "gzip and sniffing");
     c.delete_index(ix).unwrap();
 }
 
@@ -210,6 +253,28 @@ fn kinetio_steady_state(url: &str) {
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+
+        let mut ms = dbio_elastic::MultiSearch::with_capacity(4096);
+        for i in 0..30 {
+            if i == 5 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            let mut p = c.pit_search(ix, r#"{"size":40}"#, Duration::from_secs(30)).await.unwrap();
+            let mut seen = 0;
+            while let Some(page) = p.next().await.unwrap() {
+                seen += page.len();
+            }
+            assert_eq!(seen, 100);
+            let r = c.mget(ix, &[f.ids[i].as_str(), "missing"]).await.unwrap();
+            assert!(r.doc(0).unwrap().found && !r.doc(1).unwrap().found);
+            ms.add(ix, r#"{"size":5}"#).add(ix, r#"{"size":0}"#);
+            let mut r = c.msearch(&mut ms).await.unwrap();
+            assert_eq!(r.get(0).unwrap().len(), 5);
+            assert_eq!(r.get(1).unwrap().total(), 100);
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio point in time, mget and msearch");
         c.delete_index(ix).await.unwrap();
     });
 }

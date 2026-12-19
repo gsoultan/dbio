@@ -275,3 +275,156 @@ fn failover() {
         assert!(e.is_fatal(), "{e}");
     }
 }
+
+#[test]
+fn point_in_time_mget_and_msearch() {
+    use dbio_elastic::MultiSearch;
+    for url in urls() {
+        let mut c = Conn::connect(&url).unwrap();
+        let index = fresh_index(
+            &mut c,
+            "pit",
+            r#"{"settings":{"number_of_replicas":0,"number_of_shards":3},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        );
+        let mut bulk = Bulk::new();
+        for i in 0..95 {
+            bulk.index(&index, &format!("p{i}"), &format!("{{\"n\":{i}}}"));
+        }
+        assert!(!c.bulk(&mut bulk, Refresh::WaitFor).unwrap().errors());
+
+        // Paged in index order, 10 at a time: every document once.
+        let mut p = c.pit_search(&index, r#"{"size":10}"#, Duration::from_secs(30)).unwrap();
+        assert_eq!(p.total(), 95);
+        let (mut pages, mut seen) = (0, std::collections::BTreeSet::new());
+        while let Some(page) = p.next().unwrap() {
+            pages += 1;
+            for h in page.hits() {
+                assert!(h.sort.starts_with('['), "{}", h.raw);
+                assert!(seen.insert(h.id.to_owned()), "{} twice", h.id);
+            }
+        }
+        assert_eq!((pages, seen.len()), (10, 95));
+        assert!(p.next().unwrap().is_none());
+
+        // A sort of its own, and no size: one page of 1000 at most. On
+        // OpenSearch the sort must be total; Elasticsearch adds its own
+        // tiebreaker.
+        let sort =
+            if c.info().unwrap().is_opensearch() { r#"[{"n":"desc"},{"_id":"asc"}]"# } else { r#"[{"n":"desc"}]"# };
+        let body = format!(r#"{{"query":{{"range":{{"n":{{"lt":40}}}}}},"sort":{sort}}}"#);
+        let mut p = c.pit_search(&index, &body, Duration::from_secs(30)).unwrap();
+        let page = p.next().unwrap().unwrap();
+        assert_eq!(page.len(), 40);
+        assert_eq!(page.hit(0).unwrap().id, "p39");
+        assert!(p.next().unwrap().is_none());
+
+        // Left after a page: closed before the next request.
+        let mut p = c.pit_search(&index, r#"{"size":20}"#, Duration::from_secs(30)).unwrap();
+        assert_eq!(p.next().unwrap().unwrap().len(), 20);
+        assert_eq!(c.count(&index, "").unwrap(), 95);
+        assert!(c.pit_search(&index, r#"{"search_after":[1]}"#, Duration::from_secs(5)).is_err());
+        assert!(c.pit_search(&index, "[1]", Duration::from_secs(5)).is_err());
+
+        // One of the user's own.
+        let id = c.open_pit(&index, Duration::from_secs(30)).unwrap().to_owned();
+        let r = c.search("", &format!(r#"{{"pit":{{"id":"{id}"}},"size":1}}"#)).unwrap();
+        assert_eq!(r.total(), 95);
+        c.close_pit(&id).unwrap();
+        assert!(c.search("", &format!(r#"{{"pit":{{"id":"{id}"}},"size":1}}"#)).is_err());
+
+        // _mget.
+        let r = c.mget(&index, &["p3", "nope", "p90"]).unwrap();
+        let docs: Vec<_> = r.docs().map(|d| (d.id, d.found, d.source)).collect();
+        assert_eq!(docs, [("p3", true, r#"{"n":3}"#), ("nope", false, ""), ("p90", true, r#"{"n":90}"#)]);
+        assert_eq!(r.doc(0).unwrap().version, 1);
+        assert_eq!(r.doc(2).unwrap().json().get("n").and_then(|n| n.as_i64()), Some(90));
+        let r = c.mget_docs(&[(index.as_str(), "p1"), ("dbio_no_such_index", "p1")]).unwrap();
+        assert_eq!(r.len(), 2);
+        assert!(r.doc(0).unwrap().found);
+        let missing = r.doc(1).unwrap();
+        assert!(!missing.found && missing.error.contains("index_not_found"), "{}", missing.raw);
+        assert!(c.mget(&index, &[]).is_err());
+
+        // _msearch: two searches and one that fails.
+        let mut ms = MultiSearch::new();
+        ms.add(&index, r#"{"query":{"term":{"n":7}}}"#).add("dbio_no_such_index", "").add_with(
+            &format!("{{\"index\":\"{index}\"}}"),
+            "{\"size\":0,\n\"query\":{\"range\":{\"n\":{\"gte\":90}}}}",
+        );
+        assert_eq!(ms.len(), 3);
+        let mut r = c.msearch(&mut ms).unwrap();
+        assert!(ms.is_empty());
+        assert_eq!(r.len(), 3);
+        let first = r.get(0).unwrap();
+        assert_eq!((first.total(), first.hit(0).unwrap().id), (1, "p7"));
+        let e = r.get(1).unwrap_err();
+        assert!(e.is_not_found(), "{e}");
+        assert_eq!(r.get(2).unwrap().total(), 5);
+        assert!(r.get(3).is_err());
+        assert!(c.msearch(&mut ms).is_err());
+
+        c.delete_index(&index).unwrap();
+        c.close().unwrap();
+    }
+}
+
+#[test]
+fn gzip_both_ways() {
+    for url in urls() {
+        let mut config: Config = url.parse().unwrap();
+        config.compression(true);
+        let mut c = Conn::connect_config(&config).unwrap();
+        let index = fresh_index(&mut c, "gzip", r#"{"settings":{"number_of_replicas":0}}"#);
+        // A bulk of some 200 KiB, packed, and searches whose answers come
+        // packed.
+        let mut bulk = Bulk::new();
+        let text = "lorem ipsum dolor sit amet ".repeat(40);
+        for i in 0..200 {
+            bulk.index(&index, &format!("g{i}"), &format!("{{\"n\":{i},\"text\":\"{text}{i}\"}}"));
+        }
+        assert!(bulk.size() > 200_000);
+        assert!(!c.bulk(&mut bulk, Refresh::WaitFor).unwrap().errors());
+        let r = c.search(&index, r#"{"size":200,"sort":[{"n":"asc"}]}"#).unwrap();
+        assert_eq!((r.total(), r.len()), (200, 200));
+        assert!(r.hit(199).unwrap().source.ends_with("199\"}"));
+        let big = format!("{{\"text\":\"{}\"}}", "x".repeat(5000));
+        assert_eq!(c.index(&index, "big", &big, Refresh::Yes).unwrap().result, "created");
+        assert_eq!(c.get(&index, "big").unwrap().unwrap(), big);
+        // An error's body, packed too.
+        let e = c.request("POST", &format!("/{index}/_search"), r#"{"query":{"bogus":{}}}"#).unwrap_err();
+        assert_eq!(e.status(), Some(400), "{e}");
+        assert!(e.as_db().unwrap().reason.contains("bogus") || !e.as_db().unwrap().error_type.is_empty(), "{e}");
+        c.delete_index(&index).unwrap();
+    }
+}
+
+#[test]
+fn sniffs_the_nodes() {
+    for url in urls() {
+        let mut c = Conn::connect(&url).unwrap();
+        let raw = c.request("GET", "/_nodes/http?filter_path=nodes.*.http.publish_address", "").unwrap();
+        let addr = raw.split("\"publish_address\":\"").nth(1).unwrap().split('"').next().unwrap();
+        let addr = addr.rsplit('/').next().unwrap().to_owned();
+        // A cluster in a container may publish an address this host cannot
+        // reach.
+        let reachable = addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok());
+        if !reachable {
+            eprintln!("skipped: {addr} is not reachable from here");
+            continue;
+        }
+        assert_eq!(c.sniff().unwrap(), 1);
+        assert!(format!("{c:?}").contains(&addr), "{c:?}");
+        c.ping().unwrap();
+
+        let mut config: Config = url.parse().unwrap();
+        config.sniff_on_start(true).sniff_interval(Some(Duration::from_millis(1)));
+        let mut c = Conn::connect_config(&config).unwrap();
+        assert!(format!("{c:?}").contains(&addr), "{c:?}");
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(2));
+            c.ping().unwrap();
+        }
+    }
+}

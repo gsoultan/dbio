@@ -29,6 +29,7 @@ pub mod base64;
 pub mod buf;
 pub mod cdc;
 pub mod connect;
+pub mod gzip;
 pub mod hash;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;

@@ -11,7 +11,7 @@ const INFO: &[u8] = br#"{"name":"n","cluster_name":"c","version":{"number":"8.17
 
 /// One body that every reader finds its part in: a search's, a bulk's, a
 /// SQL page's, a document's and a count's.
-const BODY: &[u8] = br#"{"took":3,"timed_out":false,"_scroll_id":"s\u00e9","hits":{"total":{"value":2,"relation":"eq"},"max_score":1.5,"hits":[{"_index":"i","_id":"a\"1","_score":1.5,"_source":{"x":[1,{"y":null}]}},{"_index":"i","_id":"b","_score":null}]},"aggregations":{"n":{"value":2}},"errors":true,"items":[{"index":{"_index":"i","_id":"1","_version":1,"result":"created","status":201}},{"create":{"_index":"i","_id":"2","status":409,"error":{"type":"x"}}}],"columns":[{"name":"n","type":"long"},{"name":"s","type":"keyword"},{"name":"d","type":"double"},{"name":"b","type":"boolean"},{"name":"g","type":"geo_point"}],"rows":[[1,"x\u00e9\"",1.5,true,{"lat":1}],[null,"","NaN",false,[1,2]]],"_index":"i","_id":"x","_version":2,"result":"updated","_seq_no":5,"_primary_term":1,"found":true,"_source":{"a":"b"},"count":12}"#;
+const BODY: &[u8] = br#"{"took":3,"timed_out":false,"_scroll_id":"s\u00e9","hits":{"total":{"value":2,"relation":"eq"},"max_score":1.5,"hits":[{"_index":"i","_id":"a\"1","_score":1.5,"_source":{"x":[1,{"y":null}]},"sort":[1,"a"]},{"_index":"i","_id":"b","_score":null}]},"aggregations":{"n":{"value":2}},"errors":true,"items":[{"index":{"_index":"i","_id":"1","_version":1,"result":"created","status":201}},{"create":{"_index":"i","_id":"2","status":409,"error":{"type":"x"}}}],"columns":[{"name":"n","type":"long"},{"name":"s","type":"keyword"},{"name":"d","type":"double"},{"name":"b","type":"boolean"},{"name":"g","type":"geo_point"}],"rows":[[1,"x\u00e9\"",1.5,true,{"lat":1}],[null,"","NaN",false,[1,2]]],"_index":"i","_id":"x","_version":2,"result":"updated","_seq_no":5,"_primary_term":1,"found":true,"_source":{"a":"b"},"count":12,"id":"p1","pit_id":"p2","docs":[{"_index":"i","_id":"1","found":true,"_version":1,"_source":{"a":1}},{"_id":"2","error":{"type":"x"}}],"responses":[{"hits":{"hits":[{"_id":"m"}]},"status":200},{"error":{"type":"y"},"status":404}],"nodes":{"n1":{"http":{"publish_address":"h/127.0.0.1:1"}},"n2":{"http":{"publish_address":"[::1]:2"}}}}"#;
 
 fn ok(body: &[u8]) -> Vec<u8> {
     let mut r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len())
@@ -83,7 +83,7 @@ fn config(port: u16) -> Config {
     cfg
 }
 
-const OPS: usize = 7;
+const OPS: usize = 11;
 
 /// Runs operation `op` against a server that answers it with `reply`,
 /// reading all it can.
@@ -94,6 +94,8 @@ fn op(c: &mut Conn, op: usize) {
                 let _ = (r.total(), r.total_relation(), r.aggregations(), r.scroll_id(), format!("{r:?}"));
                 for h in r.hits() {
                     let _ = (h.id, h.index, h.source, h.raw, h.score);
+                    let j = h.json();
+                    let _ = (j.path("x.1.y"), j.entries().count(), j.get("x").map(|x| x.iter().count()));
                 }
             }
         }
@@ -131,6 +133,38 @@ fn op(c: &mut Conn, op: usize) {
         }
         5 => {
             let _ = c.count("i", "");
+        }
+        7 => {
+            if let Ok(mut p) = c.pit_search("i", r#"{"size":2}"#, Duration::from_secs(1)) {
+                for _ in 0..100 {
+                    let Ok(Some(p)) = p.next() else { break };
+                    for h in p.hits() {
+                        let _ = (h.id, h.sort);
+                    }
+                }
+            }
+        }
+        8 => {
+            if let Ok(r) = c.mget("i", &["1", "2"]) {
+                let _ = format!("{r:?}");
+                for d in r.docs() {
+                    let _ = (d.id, d.found, d.source, d.error, d.version);
+                }
+            }
+        }
+        9 => {
+            let mut ms = dbio_elastic::MultiSearch::new();
+            ms.add("i", "{}").add("", "");
+            if let Ok(mut r) = c.msearch(&mut ms) {
+                for i in 0..r.len() + 1 {
+                    if let Ok(s) = r.get(i) {
+                        let _ = (s.len(), s.total(), s.hits().map(|h| h.id.len()).sum::<usize>());
+                    }
+                }
+            }
+        }
+        10 => {
+            let _ = c.sniff().map(|_| format!("{c:?}"));
         }
         _ => {
             if let Ok(mut s) = c.scroll("i", "{}", Duration::from_secs(1)) {
@@ -212,6 +246,46 @@ fn whole_script_reads() {
         // The same connection serves the next request.
         c.request("GET", "/", "").unwrap();
     }
+}
+
+fn gzipped(body: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::new();
+    dbio_core::gzip::Gzip::new().pack(body, &mut packed);
+    let mut r =
+        format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", packed.len()).into_bytes();
+    r.extend_from_slice(&packed);
+    r
+}
+
+#[test]
+fn gzip_bodies_read_and_break_safely() {
+    // Whole, the gzip body reads as the plain one.
+    let port = serve(vec![ok(INFO), gzipped(BODY), gzipped(BODY)]);
+    let mut c = Conn::connect_config(&config(port)).unwrap();
+    let r = c.search("i", "{}").unwrap();
+    assert_eq!((r.total(), r.len(), r.hit(0).unwrap().sort), (2, 2, r#"[1,"a"]"#));
+    assert_eq!(c.count("i", "").unwrap(), 12);
+    let f = fake();
+    let full = gzipped(BODY);
+    let head = full.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    for at in head..full.len() {
+        let mut r = full.clone();
+        r[at] ^= 0x5a;
+        f.run(r, [at % OPS]);
+    }
+    // A body cut short, with the length to match; and one that claims to
+    // unpack to more than the limit.
+    for cut in (head..full.len()).step_by(7) {
+        let body = &full[head..cut];
+        let mut r =
+            format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        r.extend_from_slice(body);
+        f.run(r, [cut % OPS]);
+    }
+    let mut big = full.clone();
+    let n = big.len();
+    big[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    f.run(big, 0..OPS);
 }
 
 #[test]

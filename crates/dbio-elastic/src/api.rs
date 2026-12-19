@@ -155,6 +155,62 @@ macro_rules! conn_api {
             Ok(Scroll { raw: RawScroll { core: &mut self.core, first: true, total } })
         }
 
+        /// Reads every document a search matches, a page at a time, in a
+        /// point in time opened on `index` and closed after the last page:
+        /// the search sees the index as it was when opened, and pages by
+        /// `search_after`, which, unlike a scroll, holds no search context
+        /// between pages. `body` is the query DSL as JSON, without `pit` or
+        /// `search_after`; its `size` is the page's, 1000 if it has none.
+        /// Without a `sort`, the hits come in index order; a `sort` given on
+        /// OpenSearch must order the hits totally, such as with `_id` last.
+        /// `keep_alive` is how long the cluster keeps the point in time
+        /// between pages. One left before its end is closed before the next
+        /// request.
+        pub $($kw)? fn pit_search(&mut self, index: &str, body: &str, keep_alive: std::time::Duration) -> Result<PitSearch<'_>> {
+            $aw!(self.core.pit_search(index, body, keep_alive))?;
+            let total = self.core.search_total();
+            Ok(PitSearch { raw: RawPit { core: &mut self.core, first: true, total } })
+        }
+
+        /// Opens a point in time on `index`, for searches of your own with
+        /// `"pit":{"id":...}`; returns its id, borrowed until the next
+        /// request. Close it with [`Conn::close_pit`].
+        pub $($kw)? fn open_pit(&mut self, index: &str, keep_alive: std::time::Duration) -> Result<&str> {
+            $aw!(self.core.open_pit(index, keep_alive))
+        }
+
+        /// Closes the point in time `id`.
+        pub $($kw)? fn close_pit(&mut self, id: &str) -> Result<()> {
+            $aw!(self.core.close_pit(id))
+        }
+
+        /// Reads the documents `ids` of `index` in one request (`_mget`),
+        /// in the order asked for; a document not there is not `found`.
+        pub $($kw)? fn mget(&mut self, index: &str, ids: &[&str]) -> Result<MgetResult<'_>> {
+            $aw!(self.core.mget(index, ids))
+        }
+
+        /// Reads documents of several indices in one request: each is
+        /// `(index, id)`.
+        pub $($kw)? fn mget_docs(&mut self, docs: &[(&str, &str)]) -> Result<MgetResult<'_>> {
+            $aw!(self.core.mget_docs(docs))
+        }
+
+        /// Sends the searches of `searches` as one `_msearch` request, and
+        /// empties it, keeping its buffer. A search that failed does not
+        /// fail the request: its answer is its error.
+        pub $($kw)? fn msearch(&mut self, searches: &mut MultiSearch) -> Result<MultiSearchResult<'_>> {
+            $aw!(self.core.msearch(searches))
+        }
+
+        /// Asks the cluster for its nodes (`GET /_nodes/http`) and sends
+        /// the next requests to those, in place of the nodes known; returns
+        /// how many there are. See also [`Config::sniff_on_start`] and
+        /// [`Config::sniff_interval`].
+        pub $($kw)? fn sniff(&mut self) -> Result<usize> {
+            $aw!(self.core.sniff())
+        }
+
         /// Sends the writes of `bulk` as one `_bulk` request, and empties it,
         /// keeping its buffer. A write that failed does not fail the
         /// request: see [`BulkResult::errors`].
@@ -271,6 +327,28 @@ macro_rules! scroll_api {
         }
 
         /// Clears the scroll on the cluster now, before its end.
+        pub $($kw)? fn close(mut self) {
+            $aw!(self.raw.close())
+        }
+    };
+}
+
+macro_rules! pit_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The next page of hits, or `None` at the end, when the point in
+        /// time is closed. It lives until the next call.
+        #[inline]
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Option<SearchResult<'_>>> {
+            $aw!(self.raw.next())
+        }
+
+        /// How many documents the search matched.
+        pub fn total(&self) -> u64 {
+            self.raw.total
+        }
+
+        /// Closes the point in time now, before its end.
         pub $($kw)? fn close(mut self) {
             $aw!(self.raw.close())
         }
