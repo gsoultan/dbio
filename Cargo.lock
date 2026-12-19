@@ -159,9 +159,17 @@ dependencies = [
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
+ "dbio-bench-harness",
  "dbio-mssql",
  "dbio-mysql",
  "dbio-postgres",
+ "kinetio",
+]
+
+[[package]]
+name = "dbio-bench-harness"
+version = "0.0.0"
+dependencies = [
  "kinetio",
 ]
 

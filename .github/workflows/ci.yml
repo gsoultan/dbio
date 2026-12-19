@@ -1,5 +1,10 @@
 name: CI
 
+# The whole workspace, and the PostgreSQL, MySQL and SQL Server servers.
+# Every other driver has a workflow of its own, .github/workflows/<driver>.yml,
+# with its servers, so a driver's pull request touches no shared file. Here
+# its live tests skip, without its URL.
+
 on:
   push:
     branches: [main]
