@@ -65,7 +65,11 @@ fn streams_a_collections_changes() {
     let u = ev.update_description().unwrap();
     assert_eq!(u.updated_fields.get::<&str>("name").unwrap(), "b");
     assert_eq!(u.removed_fields.iter_as::<&str>().next().unwrap().unwrap(), "n");
-    assert!(ev.full_document().is_some());
+    // `updateLookup` reads the document as it is when the event is read:
+    // here it may already be replaced or deleted, so it is `c` or absent.
+    if let Some(d) = ev.full_document() {
+        assert_eq!(d.get::<&str>("name").unwrap(), "c");
+    }
 
     let ev = s.next().unwrap().unwrap();
     assert_eq!(ev.op(), Some(Op::Replace));
