@@ -345,9 +345,18 @@ fn broken_cluster_nodes_never_panic_or_hang() {
     let cases: u64 = std::env::var("DBIO_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    // The cluster opens connections of its own (to "other" nodes, after a
+    // broken one), so the server takes every connection until the client
+    // is done rather than one per case: a listener gone early would turn
+    // the last cases into refused connects, retried with backoff.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
     let server = std::thread::spawn(move || {
-        for seed in 1..=cases {
+        for seed in 1u64.. {
             let Ok((s, _)) = listener.accept() else { return };
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             serve_cluster(s, seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), port);
         }
     });
@@ -380,6 +389,7 @@ fn broken_cluster_nodes_never_panic_or_hang() {
         // backlog until its case is over: each server case ends it.
         assert!(t.elapsed() < Duration::from_secs(10), "case {seed} took {:?}", t.elapsed());
     }
+    done.store(true, std::sync::atomic::Ordering::Release);
     drop(std::net::TcpStream::connect(("127.0.0.1", port)));
     let _ = server.join();
 }
