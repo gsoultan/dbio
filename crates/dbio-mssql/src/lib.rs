@@ -45,6 +45,13 @@
 //! whole session, and `encrypt=disable` nothing, for a server without TLS.
 //! The server's certificate is verified unless `TrustServerCertificate=true`.
 //!
+//! # Change data capture
+//!
+//! [`Conn::cdc_stream`] turns a connection into a [`CdcStream`] over the
+//! database's CDC tables: changes read in place in commit order, DDL, and
+//! commits whose LSN is what to save to resume. See [`cdc`]. CDC must be on
+//! for the database and its tables, and SQL Server Agent running.
+//!
 //! # Safety
 //!
 //! Parameters are always bound on the server, never interpolated. Every
@@ -75,6 +82,7 @@ mod api;
 mod batch;
 mod blocking;
 mod cache;
+pub mod cdc;
 mod config;
 mod conn;
 mod error;
@@ -89,7 +97,7 @@ mod tls;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, Conn, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, CdcStream, Conn, Rows, Transaction};
 pub use config::{Config, DEFAULT_STATEMENT_CACHE, Encrypt};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, number};

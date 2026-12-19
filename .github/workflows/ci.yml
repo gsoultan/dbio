@@ -54,6 +54,10 @@ jobs:
         env:
           ACCEPT_EULA: "Y"
           MSSQL_SA_PASSWORD: Dbio_test1!
+          # Change data capture: the Developer edition, with SQL Server
+          # Agent to run the capture job.
+          MSSQL_PID: Developer
+          MSSQL_AGENT_ENABLED: "true"
         ports: ["1433:1433"]
         options: >-
           --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Dbio_test1!' -Q 'SELECT 1'" --health-interval 3s --health-timeout 5s --health-retries 40

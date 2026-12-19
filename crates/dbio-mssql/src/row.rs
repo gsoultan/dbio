@@ -61,6 +61,7 @@ pub(crate) struct Span {
     pub(crate) ty: Option<TypeInfo>,
 }
 
+#[derive(Clone, Copy)]
 /// One row, borrowing the bytes the server sent. It lives until the next
 /// row is read, and copies nothing: `&str` and `&[u8]` values point into
 /// the connection's buffers.
@@ -90,7 +91,7 @@ impl<'r> Row<'r> {
     }
 
     #[inline]
-    fn value(&self, span: &Span) -> Option<&'r [u8]> {
+    pub(crate) fn value(&self, span: &Span) -> Option<&'r [u8]> {
         let (s, e) = (span.start as usize, span.start as usize + span.len as usize);
         match span.loc {
             Loc::Null => None,

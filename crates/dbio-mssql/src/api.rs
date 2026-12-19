@@ -146,6 +146,14 @@ macro_rules! conn_api {
             $aw!(self.core.close())
         }
 
+        /// Turns the connection into a change data capture stream over the
+        /// database's capture instances. CDC must be on for the database and
+        /// its tables, with SQL Server Agent running the capture job.
+        pub $($kw)? fn cdc_stream(mut self, opts: &CdcOptions) -> Result<CdcStream> {
+            let state = $aw!(CdcState::start(&mut self.core, opts))?;
+            Ok(CdcStream { conn: self, state })
+        }
+
         /// Starts a transaction, or a savepoint if one is already open.
         pub $($kw)? fn transaction(&mut self) -> Result<Transaction<'_>> {
             let depth = $aw!(self.core.begin(TxOptions::default()))?;
@@ -292,6 +300,43 @@ macro_rules! batch_results_api {
         /// Reads every result left, returning the first error.
         pub $($kw)? fn finish(mut self) -> Result<()> {
             $aw!(self.raw.finish())
+        }
+    };
+}
+
+macro_rules! cdc_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Waits for the next event, polling the change tables and waiting
+        /// on the server between polls that find nothing. The event's rows
+        /// are read from the stream's buffers: it borrows the stream until
+        /// the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Event<'_>> {
+            match $aw!(self.state.next(&mut self.conn.core, None))? {
+                Some(ev) => Ok(ev),
+                None => Err(Error::Protocol("a CDC wait ended without an event")),
+            }
+        }
+
+        /// Waits up to `timeout` for the next event; `None` if none came.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<Event<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            $aw!(self.state.next(&mut self.conn.core, Some(deadline)))
+        }
+
+        /// The lowest LSN the next poll reads from.
+        pub fn next_lsn(&self) -> Lsn {
+            self.state.from()
+        }
+
+        /// Whether the connection can no longer be used.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        /// Ends the stream and the session.
+        pub $($kw)? fn close(mut self) -> Result<()> {
+            $aw!(self.conn.core.close())
         }
     };
 }
