@@ -9,10 +9,10 @@ leading Rust driver for that database.
 | 1 | PostgreSQL: core protocol, statement cache, transactions, batch, COPY, LISTEN/NOTIFY, cancel, pool, TLS | done |
 | 2 | MySQL and MariaDB: text and binary protocols, caching_sha2 and native auth, statement cache, transactions, batch, pool, TLS | done |
 | 3 | PostgreSQL and MySQL: async front ends on kinetio over the same protocol code, per-core pools; no third-party crates but cryptography and TLS | done |
-| 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | next |
+| 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | |
 | 5 | MySQL binlog and CDC | |
-| 6 | SQL Server (TDS) | |
-| 7 | Redis (RESP3, client-side caching) | |
+| 6 | SQL Server (TDS 7.4): SQL login, TLS, statement cache on `sp_prepexec`/`sp_execute`, transactions, batch, multiple results, pool, blocking and kinetio | done |
+| 7 | Redis (RESP3, client-side caching) | next |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
 | 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases, Pebble | |
@@ -29,3 +29,10 @@ result-metadata cache and MySQL's optional result metadata (both save the
 column definitions each execution resends), `ed25519` and other MariaDB
 plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
 compression, and `GEOMETRY` and `VECTOR` types.
+
+Still to come for SQL Server: cancelling a running statement (an ATTENTION
+packet), named instances through the browser service, Azure SQL's gateway
+redirection, Entra ID (Azure AD) and Windows logins, Always Encrypted,
+table-valued parameters, bulk copy (`INSERT BULK`), MARS, `varchar` in code
+pages other than ASCII, UTF-8 and Windows-1252, `geography`, `geometry`,
+`hierarchyid` and CLR types as more than bytes, and change tracking / CDC.
