@@ -1,0 +1,54 @@
+# dbio-oracle: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-oracle
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-oracle/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/oracle.yml
+  pull_request:
+    paths:
+    - crates/dbio-oracle/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/oracle.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23-slim
+        env:
+          ORACLE_PASSWORD: dbio
+          APP_USER: dbio
+          APP_USER_PASSWORD: dbio
+        ports:
+        - 1521:1521
+        options: --health-cmd healthcheck.sh --health-interval 5s --health-timeout 5s --health-retries 60
+    env:
+      ORACLE_URL: oracle://dbio:dbio@127.0.0.1:1521/FREEPDB1
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - run: cargo clippy -p dbio-oracle --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-oracle --all-features
+    - run: cargo clippy -p dbio-oracle --all-targets -- -D warnings
+    - run: cargo test -p dbio-oracle
+    - run: cargo clippy -p dbio-oracle --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-oracle --no-default-features
+    - run: cargo test -p dbio-oracle --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

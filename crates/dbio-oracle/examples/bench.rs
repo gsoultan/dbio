@@ -1,7 +1,10 @@
 //! dbio-oracle on the workloads of caduceus/oracle's benchmark (the same
 //! table, SQL and row counts), on the blocking API and on kinetio's.
+//!
+//!     ORACLE_URL=... cargo run --release -p dbio-oracle --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async};
+
 use dbio_oracle::{Conn, Timestamp};
 
 const COLUMNS: &str = "SELECT id, name, created, amount FROM dbio_bench_customers";
@@ -133,4 +136,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("ORACLE_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set ORACLE_URL to the server to measure"),
+    }
 }
