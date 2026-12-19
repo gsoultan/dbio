@@ -283,3 +283,44 @@ fn array_dml() {
         d.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
     });
 }
+
+#[test]
+fn lob_streaming() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let t = table(&mut c, "id NUMBER, b BLOB, t CLOB").await;
+        c.execute(&format!("INSERT INTO {t} VALUES (1, EMPTY_BLOB(), EMPTY_CLOB())"), &()).await.unwrap();
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+        let mut tx = c.transaction().await.unwrap();
+        {
+            let mut lob = tx.lob(&format!("SELECT b FROM {t} WHERE id = 1 FOR UPDATE"), &()).await.unwrap().unwrap();
+            lob.write(0, &big).await.unwrap();
+            assert_eq!(lob.len().await.unwrap(), big.len() as u64);
+        }
+        {
+            let mut lob = tx.lob(&format!("SELECT t FROM {t} WHERE id = 1 FOR UPDATE"), &()).await.unwrap().unwrap();
+            lob.write_str(0, "héllo €").await.unwrap();
+            let mut out = Vec::new();
+            assert_eq!(lob.read(1, 4, &mut out).await.unwrap(), 4);
+            assert_eq!(out, "éllo".as_bytes());
+        }
+        tx.commit().await.unwrap();
+        let mut out = Vec::new();
+        {
+            let mut lob = c.lob(&format!("SELECT b FROM {t} WHERE id = 1"), &()).await.unwrap().unwrap();
+            assert_eq!(lob.read(0, 1 << 20, &mut out).await.unwrap(), big.len() as u64);
+            assert!(out == big);
+            // Dropped part-way: the connection closes rather than leave the
+            // reply half read.
+            let r = kinetio::time::timeout(Duration::from_micros(10), lob.read(0, 1 << 20, &mut out)).await;
+            if r.is_ok() {
+                // Too quick to drop: the connection goes on.
+                c.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
+                return;
+            }
+        }
+        assert!(c.is_closed());
+        let mut d = Conn::connect(&u).await.unwrap();
+        d.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
+    });
+}

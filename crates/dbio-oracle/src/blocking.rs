@@ -63,6 +63,16 @@ impl Drop for Rows<'_> {
     }
 }
 
+/// A LOB that [`Conn::lob`] found, read and written in pieces through its
+/// locator: a call a piece, so a LOB larger than memory streams.
+pub struct Lob<'c> {
+    core: &'c mut Core<Stream>,
+}
+
+impl Lob<'_> {
+    lob_api!(; blocking);
+}
+
 /// A transaction, or a savepoint inside one. It dereferences to the
 /// [`Conn`], so every statement method runs inside it.
 ///

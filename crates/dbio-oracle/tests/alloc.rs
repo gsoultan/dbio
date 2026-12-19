@@ -223,6 +223,32 @@ fn steady_state_allocates_nothing() {
         assert_eq!(n, 0, "JSON");
     }
 
+    c.execute("DROP TABLE IF EXISTS dbio_alloc_lob PURGE", &()).unwrap();
+    c.execute("CREATE TABLE dbio_alloc_lob (id NUMBER, b BLOB, t CLOB)", &()).unwrap();
+    c.execute("INSERT INTO dbio_alloc_lob VALUES (1, EMPTY_BLOB(), EMPTY_CLOB())", &()).unwrap();
+    let mut out = Vec::with_capacity(64 * 1024);
+    let data = [7u8; 16 * 1024];
+    let n = allocs(|i| {
+        let mut tx = c.transaction().unwrap();
+        {
+            let mut lob = tx.lob("SELECT b FROM dbio_alloc_lob WHERE id = 1 FOR UPDATE", &()).unwrap().unwrap();
+            lob.write(0, &data).unwrap();
+            assert_eq!(lob.len().unwrap(), data.len() as u64);
+            out.clear();
+            assert_eq!(lob.read(0, data.len() as u64, &mut out).unwrap(), data.len() as u64);
+            lob.trim(i as u64).unwrap();
+        }
+        {
+            let mut lob = tx.lob("SELECT t FROM dbio_alloc_lob WHERE id = 1 FOR UPDATE", &()).unwrap().unwrap();
+            lob.write_str(0, "héllo wörld €").unwrap();
+            out.clear();
+            assert_eq!(lob.read(0, 100, &mut out).unwrap(), 13);
+        }
+        tx.commit().unwrap();
+    });
+    assert_eq!(n, 0, "LOB");
+    c.execute("DROP TABLE dbio_alloc_lob PURGE", &()).unwrap();
+
     let n = allocs(|i| {
         let e = c.execute(&update, &("not a number", i % 100 + 1)).unwrap_err();
         assert!(e.as_db().is_some());
@@ -313,6 +339,23 @@ fn kinetio_steady_state(cfg: &dbio_oracle::Config) {
         count!("kinetio execute_many", |_i| {
             assert_eq!(c.execute_many("DECLARE x NUMBER; BEGIN x := :1; END;", &many).await.unwrap(), 50);
         });
+        c.execute("DROP TABLE IF EXISTS dbio_alloc_klob PURGE", &()).await.unwrap();
+        c.execute("CREATE TABLE dbio_alloc_klob (id NUMBER, b BLOB)", &()).await.unwrap();
+        c.execute("INSERT INTO dbio_alloc_klob VALUES (1, EMPTY_BLOB())", &()).await.unwrap();
+        let mut out = Vec::with_capacity(64 * 1024);
+        let data = [7u8; 16 * 1024];
+        count!("kinetio LOB", |i| {
+            let mut tx = c.transaction().await.unwrap();
+            {
+                let mut lob = tx.lob("SELECT b FROM dbio_alloc_klob WHERE id = 1 FOR UPDATE", &()).await.unwrap().unwrap();
+                lob.write(0, &data).await.unwrap();
+                out.clear();
+                assert_eq!(lob.read(0, data.len() as u64, &mut out).await.unwrap(), data.len() as u64);
+                lob.trim(i as u64).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        });
+        c.execute("DROP TABLE dbio_alloc_klob PURGE", &()).await.unwrap();
         count!("kinetio transaction dropped", |i| {
             let mut tx = c.transaction().await.unwrap();
             tx.query_scalar::<i32, _>("SELECT :1 FROM dual", &(i,)).await.unwrap();

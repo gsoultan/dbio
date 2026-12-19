@@ -82,6 +82,16 @@ impl Drop for Rows<'_> {
     }
 }
 
+/// A LOB that [`Conn::lob`] found, read and written in pieces through its
+/// locator: a call a piece, so a LOB larger than memory streams.
+pub struct Lob<'c> {
+    core: &'c mut Core<KStream>,
+}
+
+impl Lob<'_> {
+    lob_api!(async; awaiting);
+}
+
 /// A transaction, or a savepoint inside one, dereferencing to the
 /// [`Conn`]. Dropped neither committed nor rolled back, it sends its
 /// rollback at once.

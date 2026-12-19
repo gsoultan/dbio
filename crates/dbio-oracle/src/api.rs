@@ -49,6 +49,18 @@ macro_rules! conn_api {
             $aw!(self.core.execute(sql, params))
         }
 
+        /// Runs a query for a LOB, to read or write it in pieces rather than
+        /// whole: the `CLOB`, `NCLOB` or `BLOB` in the first column of its
+        /// first row. `None` when there is no row or the LOB is NULL. To
+        /// write, select the row `FOR UPDATE` in a transaction.
+        pub $($kw)? fn lob<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Option<Lob<'_>>> {
+            if $aw!(self.core.lob_open(sql, params))? {
+                Ok(Some(Lob { core: &mut self.core }))
+            } else {
+                Ok(None)
+            }
+        }
+
         /// Runs a DML statement or PL/SQL block once for each row of
         /// `rows` (array DML): in one round trip when the rows' bind types
         /// match, as they do for tuples of the same types. Returns the rows
@@ -451,6 +463,48 @@ macro_rules! logminer_api {
         /// Gives the connection back.
         pub fn into_conn(self) -> Conn {
             self.conn
+        }
+    };
+}
+
+macro_rules! lob_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The length: bytes of a BLOB, characters of a CLOB.
+        pub $($kw)? fn len(&mut self) -> Result<u64> {
+            $aw!(self.core.lob_len())
+        }
+
+        /// Whether the LOB holds nothing.
+        pub $($kw)? fn is_empty(&mut self) -> Result<bool> {
+            Ok($aw!(self.core.lob_len())? == 0)
+        }
+
+        /// The LOB's chunk size: reads and writes are fastest in multiples
+        /// of it.
+        pub $($kw)? fn chunk_size(&mut self) -> Result<u32> {
+            $aw!(self.core.lob_chunk_size())
+        }
+
+        /// Reads up to `amount` bytes of a BLOB, or characters of a CLOB
+        /// (as UTF-8), from `offset` (counted from 0), appending them to
+        /// `out`. Returns how many were read; 0 past the end.
+        pub $($kw)? fn read(&mut self, offset: u64, amount: u64, out: &mut Vec<u8>) -> Result<u64> {
+            $aw!(self.core.lob_read(offset, amount, out))
+        }
+
+        /// Writes bytes to a BLOB at `offset` (from 0), growing it as needed.
+        pub $($kw)? fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+            $aw!(self.core.lob_write(offset, data))
+        }
+
+        /// Writes text to a CLOB at `offset` (characters from 0).
+        pub $($kw)? fn write_str(&mut self, offset: u64, text: &str) -> Result<()> {
+            $aw!(self.core.lob_write(offset, text.as_bytes()))
+        }
+
+        /// Cuts the LOB to `len` bytes or characters.
+        pub $($kw)? fn trim(&mut self, len: u64) -> Result<()> {
+            $aw!(self.core.lob_trim(len))
         }
     };
 }

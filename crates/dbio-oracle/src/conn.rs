@@ -144,6 +144,15 @@ struct Reply {
     /// reply's.
     batch: Vec<(u32, u32, String)>,
     nbatch: usize,
+    /// The reply is to a LOB operation: its data and return parameters
+    /// are the LOB's.
+    lob_op: bool,
+    /// The LOB the last `lob` query found: its locator, which operations
+    /// send and the server may update.
+    lob_loc: Vec<u8>,
+    /// What a LOB read returned, and the amount an operation reported.
+    lob_data: Vec<u8>,
+    lob_amount: Option<i64>,
     ended: bool,
     described: bool,
     /// A describe of a statement run on its cached cursor keeps the
@@ -205,6 +214,11 @@ pub(crate) struct Core<S> {
     want_batch_errors: bool,
     /// Array DML outside a transaction commits with its last request only.
     defer_commit: bool,
+    /// The query is for a LOB's locator: not cached, its LOBs defined as
+    /// locators rather than values.
+    lob_query: bool,
+    /// The LOB's type and character set form.
+    lob_ty: (u8, u8),
     /// The rows array DML found errors in, across its requests.
     batch_errors: Vec<crate::error::BatchError>,
     nbatch_errors: usize,
@@ -314,6 +328,8 @@ impl<S: Connect> Core<S> {
             framed: false,
             want_batch_errors: false,
             defer_commit: false,
+            lob_query: false,
+            lob_ty: (0, 0),
             batch_errors: Vec::new(),
             nbatch_errors: 0,
             close: Vec::new(),
@@ -785,7 +801,8 @@ impl<S: Connect> Core<S> {
         loop {
             self.reply.nbinds = n;
             self.reply.dirs.clear();
-            let cached = if self.cache.enabled() && kind != Kind::Other { self.cache.lookup(sql) } else { None };
+            let cacheable = self.cache.enabled() && kind != Kind::Other && !self.lob_query;
+            let cached = if cacheable { self.cache.lookup(sql) } else { None };
             let reuse = match cached {
                 Some(slot) => {
                     let info = self.cache.info(slot)?;
@@ -870,7 +887,7 @@ impl<S: Connect> Core<S> {
                     t
                 }
                 None => {
-                    let slot = if self.cache.enabled() && kind != Kind::Other {
+                    let slot = if cacheable {
                         if let Some(c) = self.cache.evict() {
                             self.close.push(c);
                         }
@@ -967,8 +984,10 @@ impl<S: Connect> Core<S> {
                     &mut info.columns
                 }
             };
+            let locators = self.lob_query;
             for col in cols.iter_mut() {
                 col.define = match col.info.ty {
+                    ty::CLOB | ty::BLOB if locators => col.info.ty,
                     ty::CLOB => ty::LONG_VARCHAR,
                     // The server writes a vector out as text, a JSON value
                     // as its OSON image, with the row.
@@ -1147,6 +1166,9 @@ impl<S: Connect> Core<S> {
             let (Some(span), Some(col)) = (self.spans.get_mut(i), cols.get(i)) else { break };
             let info = &col.info;
             let charset = if info.charset == 0 && info.csfrm == 2 { ncharset } else { info.charset };
+            // A LOB locator is bytes, whatever the LOB's character set.
+            let locator = matches!(info.ty, ty::CLOB | ty::BLOB) && col.define == info.ty;
+            let convert = !locator && info.needs_conversion() && converted(charset);
             *span = match *raw {
                 Raw::Repeat => continue,
                 Raw::Null | Raw::Clr(Clr::Null) => Span::default(),
@@ -1181,7 +1203,7 @@ impl<S: Connect> Core<S> {
                 }
                 Raw::Clr(Clr::Bytes { start, len }) => {
                     let b = self.io.buf.get(start..start + len).unwrap_or_default();
-                    if info.needs_conversion() && converted(charset) {
+                    if convert {
                         let s = self.text.len();
                         if !decode_text(b, charset, &mut self.text) {
                             return Err(Error::Unsupported("a character set the driver does not read"));
@@ -1201,7 +1223,7 @@ impl<S: Connect> Core<S> {
                     let s = self.arena.len();
                     gather(&self.io.buf, start, len, big, &mut self.arena)
                         .map_err(|_| Error::Protocol("a chunked value that does not parse twice"))?;
-                    if info.needs_conversion() && converted(charset) {
+                    if convert {
                         let t = self.text.len();
                         let ok = decode_text(self.arena.get(s..).unwrap_or_default(), charset, &mut self.text);
                         if !ok {
@@ -1254,6 +1276,182 @@ impl<S: Connect> Core<S> {
         let r = self.reply_result();
         self.release_cursor();
         r
+    }
+
+    /// Runs a query and keeps the locator of the LOB in its first row's
+    /// first column, for the LOB calls. `false` when there is no row or the
+    /// LOB is NULL.
+    pub(crate) async fn lob_open<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<bool> {
+        self.check().await?;
+        self.reply.lob_loc.clear();
+        self.lob_query = true;
+        let r = self.lob_find(sql, params).await;
+        self.lob_query = false;
+        r
+    }
+
+    async fn lob_find<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<bool> {
+        let mut rows = self.query(sql, params).await?;
+        let found = match rows.next().await? {
+            Some(row) => {
+                let ty = row.columns.first().map(|c| (c.info.ty, c.info.csfrm));
+                match (ty, row.raw(0)) {
+                    (Some(t @ (ty::CLOB | ty::BLOB, _)), Some(loc)) if !loc.is_empty() => Some((t, loc.len())),
+                    (Some((ty::CLOB | ty::BLOB, _)), _) => None,
+                    _ => {
+                        rows.finish_reply().await?;
+                        return Err(Error::Unsupported("the query's first column is not a CLOB, NCLOB or BLOB"));
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some((t, _)) = found {
+            // The row is still in the buffers: copy its locator out.
+            let conn = &mut *rows.conn;
+            let span = conn.spans.first().copied().unwrap_or_default();
+            let loc = value_of(&conn.io.buf, conn.io.moved, &conn.arena, &conn.text, &conn.hold, &span);
+            conn.reply.lob_loc.clear();
+            conn.reply.lob_loc.extend_from_slice(loc);
+            conn.lob_ty = t;
+        }
+        rows.finish_reply().await?;
+        Ok(found.is_some())
+    }
+
+    /// One LOB operation on the kept locator, with the amount it reports.
+    async fn lob_call(&mut self, op: u32, offset: u64, amount: Option<u64>, data: Option<&[u8]>) -> Result<i64> {
+        self.check().await?;
+        if self.reply.lob_loc.is_empty() {
+            return Err(Error::CursorGone);
+        }
+        self.start_req();
+        let o = &mut self.io.wbuf;
+        o.extend_from_slice(&[MSG_FUNCTION, FN_LOB_OP, 0]);
+        o.push(1);
+        put_ub(o, self.reply.lob_loc.len() as u64);
+        o.push(0); // no destination locator
+        put_ub(o, 0); // destination locator length
+        put_ub(o, 0); // short source offset
+        put_ub(o, 0); // short destination offset
+        o.push(0); // no character set
+        o.push(0); // no short amount
+        o.push(0); // no NULL LOB
+        put_ub(o, op as u64);
+        o.push(0); // no SCN array
+        o.push(0);
+        put_ub(o, offset);
+        put_ub(o, 0);
+        o.push(amount.is_some() as u8);
+        o.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        o.extend_from_slice(&self.reply.lob_loc);
+        if let Some(d) = data {
+            o.push(MSG_LOB_DATA);
+            put_clr(o, d, self.caps.big_chunks);
+        }
+        if let Some(a) = amount {
+            put_ub(o, a);
+        }
+        self.reply.lob_op = true;
+        self.reply.lob_amount = amount.map(|a| a as i64);
+        self.reply.lob_data.clear();
+        let r = match self.send_req().await {
+            Ok(()) => self.drain().await,
+            Err(e) => Err(e),
+        };
+        self.reply.lob_op = false;
+        r?;
+        self.reply_result()?;
+        Ok(self.reply.lob_amount.unwrap_or(0))
+    }
+
+    /// Whether the LOB's text travels as UTF-16: an NCLOB, or a CLOB of a
+    /// database whose character set varies in width.
+    fn lob_utf16(&self) -> bool {
+        self.lob_ty.0 == ty::CLOB
+            && (self.lob_ty.1 == 2 || self.reply.lob_loc.get(6).is_some_and(|&f| f & 0x80 != 0))
+    }
+
+    /// The LOB's length: bytes of a BLOB, characters of a CLOB.
+    pub(crate) async fn lob_len(&mut self) -> Result<u64> {
+        let n = self.lob_call(LOB_GET_LENGTH, 0, Some(0), None).await?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// The LOB's chunk size, which reads and writes are best a multiple of.
+    pub(crate) async fn lob_chunk_size(&mut self) -> Result<u32> {
+        let n = self.lob_call(LOB_GET_CHUNK_SIZE, 0, Some(0), None).await?;
+        Ok(n.clamp(0, u32::MAX as i64) as u32)
+    }
+
+    /// Reads up to `amount` bytes (BLOB) or characters (CLOB) from
+    /// `offset` (from 0), appending them to `out` (CLOB text as UTF-8).
+    /// Returns how many were read: 0 at the end.
+    pub(crate) async fn lob_read(&mut self, offset: u64, amount: u64, out: &mut Vec<u8>) -> Result<u64> {
+        if amount == 0 {
+            return Ok(0);
+        }
+        let n = self.lob_call(LOB_READ, offset.saturating_add(1), Some(amount), None).await?;
+        let data = &self.reply.lob_data;
+        if self.lob_ty.0 == ty::BLOB {
+            out.extend_from_slice(data);
+        } else if self.lob_utf16() {
+            if !decode_text(data, CS_AL16UTF16, out) {
+                return Err(Error::Protocol("LOB text that is not UTF-16"));
+            }
+        } else if converted(self.caps.charset) {
+            if !decode_text(data, self.caps.charset, out) {
+                return Err(Error::Unsupported("a character set the driver does not read"));
+            }
+        } else {
+            out.extend_from_slice(data);
+        }
+        self.lob_let_go();
+        Ok(n.max(0) as u64)
+    }
+
+    /// Writes `data` at `offset` (from 0): bytes to a BLOB, or text (UTF-8,
+    /// converted as the LOB needs) to a CLOB, whose offset counts
+    /// characters.
+    pub(crate) async fn lob_write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.lob_ty.0 == ty::CLOB {
+            let s = std::str::from_utf8(data).map_err(|_| Error::conversion(ty::CLOB, "&str", "not UTF-8"))?;
+            let mut enc = std::mem::take(&mut self.reply.lob_data);
+            enc.clear();
+            if self.lob_utf16() {
+                for u in s.encode_utf16() {
+                    enc.extend_from_slice(&u.to_be_bytes());
+                }
+            } else if converted(self.caps.charset) {
+                crate::types::encode_text(s, self.caps.charset, &mut enc);
+            } else {
+                enc.extend_from_slice(data);
+            }
+            let r = self.lob_call(LOB_WRITE, offset.saturating_add(1), None, Some(&enc)).await;
+            if self.reply.lob_data.capacity() < enc.capacity() {
+                enc.clear();
+                self.reply.lob_data = enc;
+            }
+            self.lob_let_go();
+            return r.map(drop);
+        }
+        self.lob_call(LOB_WRITE, offset.saturating_add(1), None, Some(data)).await.map(drop)
+    }
+
+    /// Lets go of a large read's or write's buffer, so an idle connection
+    /// holds little.
+    fn lob_let_go(&mut self) {
+        if self.reply.lob_data.capacity() > BIG_VALS {
+            self.reply.lob_data = Vec::new();
+        }
+    }
+
+    /// Cuts the LOB to `len` bytes or characters.
+    pub(crate) async fn lob_trim(&mut self, len: u64) -> Result<()> {
+        self.lob_call(LOB_TRIM, 0, Some(len), None).await.map(drop)
     }
 
     /// Runs a DML statement or PL/SQL block once for each row of `rows`, as
@@ -1580,6 +1778,32 @@ fn value_of<'a>(buf: &'a [u8], moved: usize, arena: &'a [u8], text: &'a [u8], ho
 /// Parses one message of a statement's reply.
 fn message(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, cols: &mut Vec<Column>, max: usize) -> Parse<Ev> {
     let t = r.u8()?;
+    if st.lob_op {
+        match t {
+            MSG_LOB_DATA => {
+                let c = r.clr(max)?;
+                st.lob_data.clear();
+                match c {
+                    Clr::Null => {}
+                    Clr::Bytes { start, len } => {
+                        st.lob_data.extend_from_slice(r.b.get(start..start + len).unwrap_or_default())
+                    }
+                    Clr::Chunked { start, len } => gather(r.b, start, len, r.big_chunks, &mut st.lob_data)?,
+                }
+                return Ok(Ev::Other);
+            }
+            MSG_PARAMETER => {
+                // The locator, as long as the one sent, then the amount.
+                let n = st.lob_loc.len();
+                let loc = r.take(n)?;
+                let amount = if st.lob_amount.is_some() { Some(r.sb()?) } else { None };
+                st.lob_loc.copy_from_slice(loc);
+                st.lob_amount = amount;
+                return Ok(Ev::Other);
+            }
+            _ => {}
+        }
+    }
     match t {
         MSG_DESCRIBE => {
             describe(r, cols, caps, st.keep_defines)?;
@@ -2064,6 +2288,14 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
                     } else {
                         Raw::Rowid([object, file, block, slot])
                     }
+                }
+            }
+            ty::CLOB | ty::BLOB if col.define == col.info.ty => {
+                // A locator: its length, size, chunk size, then itself.
+                if r.ub()? == 0 {
+                    Raw::Null
+                } else {
+                    Raw::Clr(r.clr(max)?)
                 }
             }
             ty::JSON if col.define == ty::JSON => {

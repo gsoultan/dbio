@@ -862,3 +862,119 @@ fn native_json() {
     drop(rows);
     drop_table(&mut c, &t);
 }
+
+#[test]
+fn lob_streaming() {
+    let mut c = conn!();
+    let t = table(&mut c, "id NUMBER, b BLOB, t CLOB, n NCLOB");
+    c.execute(
+        &format!("INSERT INTO {t} VALUES (1, HEXTORAW('0102030405'), 'héllo wörld €', N'ñandú €')"),
+        &(),
+    )
+    .unwrap();
+    c.execute(&format!("INSERT INTO {t} VALUES (2, EMPTY_BLOB(), EMPTY_CLOB(), EMPTY_CLOB())"), &()).unwrap();
+    c.execute(&format!("INSERT INTO {t} VALUES (3, NULL, NULL, NULL)"), &()).unwrap();
+
+    // Reads: whole, part, past the end.
+    let mut out = Vec::new();
+    {
+        let mut lob = c.lob(&format!("SELECT b FROM {t} WHERE id = 1"), &()).unwrap().unwrap();
+        assert_eq!(lob.len().unwrap(), 5);
+        assert!(lob.chunk_size().unwrap() > 0);
+        assert_eq!(lob.read(0, 100, &mut out).unwrap(), 5);
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+        out.clear();
+        assert_eq!(lob.read(1, 3, &mut out).unwrap(), 3);
+        assert_eq!(out, [2, 3, 4]);
+        out.clear();
+        assert_eq!(lob.read(100, 3, &mut out).unwrap(), 0);
+        assert!(out.is_empty());
+        assert_eq!(lob.read(0, 0, &mut out).unwrap(), 0);
+    }
+    for (col, want) in [("t", "héllo wörld €"), ("n", "ñandú €")] {
+        let mut lob = c.lob(&format!("SELECT {col} FROM {t} WHERE id = 1"), &()).unwrap().unwrap();
+        assert_eq!(lob.len().unwrap(), want.chars().count() as u64, "{col}");
+        out.clear();
+        lob.read(0, 1000, &mut out).unwrap();
+        assert_eq!(std::str::from_utf8(&out).unwrap(), want, "{col}");
+        out.clear();
+        assert_eq!(lob.read(1, 3, &mut out).unwrap(), 3, "{col}");
+        let part: String = want.chars().skip(1).take(3).collect();
+        assert_eq!(std::str::from_utf8(&out).unwrap(), part, "{col}");
+    }
+    // Empty and NULL LOBs, no row, a column that is not a LOB.
+    {
+        let mut lob = c.lob(&format!("SELECT t FROM {t} WHERE id = 2"), &()).unwrap().unwrap();
+        assert_eq!(lob.len().unwrap(), 0);
+        out.clear();
+        assert_eq!(lob.read(0, 10, &mut out).unwrap(), 0);
+    }
+    assert!(c.lob(&format!("SELECT b FROM {t} WHERE id = 3"), &()).unwrap().is_none());
+    assert!(c.lob(&format!("SELECT b FROM {t} WHERE id = 99"), &()).unwrap().is_none());
+    assert!(matches!(c.lob(&format!("SELECT id FROM {t}"), &()), Err(Error::Unsupported(_))));
+    // The connection is fine after.
+    assert_eq!(c.query_scalar::<i64, _>(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap(), 3);
+
+    // Writes in pieces larger than one packet, then trims.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let text = "ünïcode € ".repeat(9000);
+    let nchars = text.chars().count() as u64;
+    {
+        let mut tx = c.transaction().unwrap();
+        {
+            let mut lob = tx.lob(&format!("SELECT b FROM {t} WHERE id = 2 FOR UPDATE"), &()).unwrap().unwrap();
+            let chunk = lob.chunk_size().unwrap() as usize * 4;
+            for (i, part) in big.chunks(chunk).enumerate() {
+                lob.write((i * chunk) as u64, part).unwrap();
+            }
+            assert_eq!(lob.len().unwrap(), big.len() as u64);
+        }
+        for col in ["t", "n"] {
+            let mut lob = tx.lob(&format!("SELECT {col} FROM {t} WHERE id = 2 FOR UPDATE"), &()).unwrap().unwrap();
+            lob.write_str(0, &text).unwrap();
+            lob.write_str(nchars, "end").unwrap();
+            assert_eq!(lob.len().unwrap(), nchars + 3, "{col}");
+            lob.trim(nchars).unwrap();
+            assert_eq!(lob.len().unwrap(), nchars, "{col}");
+        }
+        tx.commit().unwrap();
+    }
+    // Read back in pieces, and as whole values.
+    {
+        let mut lob = c.lob(&format!("SELECT b FROM {t} WHERE id = 2"), &()).unwrap().unwrap();
+        out.clear();
+        let mut off = 0;
+        loop {
+            let n = lob.read(off, 65_536, &mut out).unwrap();
+            if n == 0 {
+                break;
+            }
+            off += n;
+        }
+        assert!(out == big);
+    }
+    for col in ["t", "n"] {
+        let mut lob = c.lob(&format!("SELECT {col} FROM {t} WHERE id = 2"), &()).unwrap().unwrap();
+        out.clear();
+        let mut off = 0;
+        loop {
+            let n = lob.read(off, 7_000, &mut out).unwrap();
+            if n == 0 {
+                break;
+            }
+            off += n;
+        }
+        assert!(std::str::from_utf8(&out).unwrap() == text, "{col}");
+        let whole: String = c.query_scalar(&format!("SELECT {col} FROM {t} WHERE id = 2"), &()).unwrap();
+        assert!(whole == text, "{col}");
+    }
+    let whole: Vec<u8> = c.query_scalar(&format!("SELECT b FROM {t} WHERE id = 2"), &()).unwrap();
+    assert!(whole == big);
+    // A write without the row locked fails, and the connection goes on.
+    {
+        let mut lob = c.lob(&format!("SELECT b FROM {t} WHERE id = 1"), &()).unwrap().unwrap();
+        assert!(matches!(lob.write(0, b"x"), Err(Error::Db(_))));
+    }
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 7 FROM dual", &()).unwrap(), 7);
+    drop_table(&mut c, &t);
+}

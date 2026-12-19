@@ -111,7 +111,22 @@ impl<S: Connect> Core<S> {
         w
     }
 
+    /// Logs in. The server names a session by the microsecond it opens in,
+    /// so two logins in the same one collide: such a login is tried again,
+    /// a few times at most.
     async fn authenticate(&mut self, config: &Config) -> Result<()> {
+        let mut tries = 0;
+        loop {
+            match self.authenticate_once(config).await {
+                Err(Error::Db(e)) if tries < 4 && e.message.starts_with("Insert session to local cache failed") => {
+                    tries += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn authenticate_once(&mut self, config: &Config) -> Result<()> {
         let mut w = self.call("authenticate", CALL);
         w.field(STRING, 1);
         w.bytes(config.user.as_bytes())?;
