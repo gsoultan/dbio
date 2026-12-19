@@ -10,11 +10,12 @@ keywords = ["mssql", "sqlserver", "tds", "database", "driver"]
 categories = ["database"]
 
 [features]
-default = ["tls"]
+default = ["tls", "kinetio"]
 # TLS through rustls. SQL Server encrypts at least the login unless told not
 # to (encrypt=disable), so this is on by default.
 tls = ["dbio-core/tls", "dep:rustls"]
-# The async API on the kinetio runtime (Linux, macOS, Windows).
+# The async API on the kinetio runtime (Linux, macOS, Windows), on by
+# default. `default-features = false` builds the blocking API alone.
 kinetio = ["dbio-core/kinetio"]
 
 [dependencies]
