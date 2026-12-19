@@ -5,6 +5,16 @@ use dbio_mssql::{Conn, DateTime};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Ten thousand rows from constants. Reading the system catalog
+/// (`sys.all_objects`) for rows instead deadlocks with the tests that create
+/// and drop tables at the same time, and the reader is the victim.
+macro_rules! tally {
+    () => {
+        "(VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) a(x) CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) b(x) \
+         CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) c(x) CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) d(x)"
+    };
+}
+
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
@@ -65,8 +75,13 @@ fn steady_state_allocates_nothing() {
     .unwrap();
     c.execute(
         &format!(
-            "INSERT INTO {table} SELECT TOP (100) n, CONCAT(N'customer-', n), SYSDATETIME(), n * 1.5 \
-             FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects) s"
+            concat!(
+                "INSERT INTO {table} SELECT TOP (100) n, CONCAT(N'customer-', n), SYSDATETIME(), n * 1.5 \
+                 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM ",
+                tally!(),
+                ") s"
+            ),
+            table = table
         ),
         &(),
     )
@@ -196,7 +211,7 @@ fn kinetio_steady_state(cfg: &dbio_mssql::Config) {
             let v: i32 = c.query_scalar("SELECT @p1 + 1", &(i,)).await.unwrap();
             assert_eq!(v, i + 1);
         });
-        let seq = "SELECT TOP (@p1) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), N'customer' FROM sys.all_objects";
+        let seq = concat!("SELECT TOP (@p1) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), N'customer' FROM ", tally!());
         count!("kinetio rows", |_i| {
             let mut rows = c.query(seq, &(100i64,)).await.unwrap();
             let mut k = 0;

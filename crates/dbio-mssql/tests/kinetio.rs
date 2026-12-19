@@ -6,6 +6,16 @@ use dbio_mssql::kinetio::{Conn, pool};
 use dbio_mssql::{Error, PoolConfig};
 use std::time::Duration;
 
+/// Ten thousand rows from constants. Reading the system catalog
+/// (`sys.all_objects`) for rows instead deadlocks with the tests that create
+/// and drop tables at the same time, and the reader is the victim.
+macro_rules! tally {
+    () => {
+        "(VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) a(x) CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) b(x) \
+         CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) c(x) CROSS JOIN (VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) d(x)"
+    };
+}
+
 fn url() -> Option<String> {
     std::env::var("MSSQL_URL").ok().filter(|u| !u.is_empty())
 }
@@ -28,11 +38,17 @@ async fn table(c: &mut Conn, ddl: &str) -> String {
 }
 
 /// More rows than a socket buffer holds.
-const BIG: &str =
-    "SELECT TOP (@p1) a.object_id, CONCAT(N'n', a.object_id) FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+const BIG: &str = concat!(
+    "SELECT TOP (@p1) n, CONCAT(N'n', n) FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM ",
+    tally!(),
+    ") s"
+);
 
-const SEQ: &str = "SELECT TOP (@p1) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS bigint) AS n, \
-                   CONCAT(N'n', ROW_NUMBER() OVER (ORDER BY (SELECT 1))) FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+const SEQ: &str = concat!(
+    "SELECT TOP (@p1) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS bigint) AS n, \
+     CONCAT(N'n', ROW_NUMBER() OVER (ORDER BY (SELECT 1))) FROM ",
+    tally!()
+);
 
 #[test]
 fn queries_and_rows() {
