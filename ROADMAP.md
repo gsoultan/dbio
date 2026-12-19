@@ -28,8 +28,7 @@ is still to come for it, is in its crate's README.
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
-OAuth, `target_session_attrs`, range, multirange, geometric, network and
-pgvector types, multi-dimensional arrays, large objects, an allocation-free
+OAuth, `target_session_attrs`, pgvector and hstore, large objects, an allocation-free
 TLS path on rustls's unbuffered API, and a `database/sql`-style generic
 interface.
 
