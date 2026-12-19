@@ -35,10 +35,13 @@
 //!
 //! # Servers
 //!
-//! MongoDB 4.2 and newer: a standalone server, a replica set's primary, or
-//! a mongos. With several hosts in the URL, the connection goes to the
-//! writable primary. Logins are SCRAM-SHA-256 (with SASLprep),
-//! SCRAM-SHA-1, PLAIN and X.509.
+//! MongoDB 4.2 and newer: a standalone server, a replica set, or a mongos,
+//! from a `mongodb://` or `mongodb+srv://` URL. The connection searches the
+//! members the servers list for one the read preference allows (the
+//! writable primary by default) within `serverSelectionTimeoutMS`. Logins
+//! are SCRAM-SHA-256 (with SASLprep), SCRAM-SHA-1, PLAIN and X.509.
+//! Sessions and transactions, retryable writes and reads, snappy and zlib
+//! wire compression, and GridFS are built in.
 //!
 //! # Performance
 //!
@@ -88,16 +91,20 @@ pub mod bson;
 mod config;
 mod conn;
 mod error;
+mod gridfs;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 mod options;
 mod pool;
+mod srv;
+mod topology;
 pub mod watch;
 
-pub use blocking::{ChangeStream, Collection, Conn, Cursor};
-pub use config::{Config, DEFAULT_MAX_MESSAGE_SIZE, Mechanism, Tls, W};
+pub use blocking::{ChangeStream, Collection, Conn, Cursor, Download, GridFs, Transaction, Upload};
+pub use gridfs::DEFAULT_CHUNK_SIZE;
+pub use config::{Compressor, Config, DEFAULT_MAX_MESSAGE_SIZE, Mechanism, ReadMode, ReadPreference, Tls, W};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
-pub use error::{ConversionError, DbError, Error, Result, WriteError, code};
-pub use options::{FindOptions, ServerInfo, UpdateOptions, UpdateResult};
+pub use error::{ConversionError, DbError, Error, Labels, Result, WriteError, code};
+pub use options::{FindOptions, ServerInfo, TransactionOptions, UpdateOptions, UpdateResult};
 pub use pool::{Manager, Pool, PooledConn, pool};

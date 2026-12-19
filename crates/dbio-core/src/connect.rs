@@ -46,6 +46,10 @@ pub trait Connect: Transport + Sized {
     /// Closes the connection without waiting, sending TLS close_notify
     /// first where it can.
     fn shutdown(&mut self);
+
+    /// Waits `d`: the thread sleeps on a blocking socket, the task on an
+    /// async one. For the pause between tries of a server search.
+    fn sleep(d: Duration) -> impl Future<Output = ()>;
 }
 
 impl Connect for crate::stream::Stream {
@@ -116,5 +120,9 @@ impl Connect for crate::stream::Stream {
 
     fn shutdown(&mut self) {
         crate::stream::Stream::shutdown(self)
+    }
+
+    async fn sleep(d: Duration) {
+        std::thread::sleep(d);
     }
 }

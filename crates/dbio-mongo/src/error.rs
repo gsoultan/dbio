@@ -85,6 +85,25 @@ impl Error {
         self.code() == Some(code::DUPLICATE_KEY)
     }
 
+    /// The server's labels on the error; none for an error of the client
+    /// or the network.
+    pub fn labels(&self) -> Labels {
+        match self {
+            Error::Db(e) => e.labels,
+            Error::Write(e) => e.labels,
+            _ => Labels::default(),
+        }
+    }
+
+    /// Whether the error has the label `name`, such as
+    /// [`Labels::TRANSIENT_TRANSACTION_ERROR`]. A network error in a
+    /// transaction has that one too: the connection is gone, and the
+    /// transaction with it, so it is run again from the start.
+    pub fn has_label(&self, name: &str) -> bool {
+        self.labels().has(name)
+            || (name == Labels::TRANSIENT_TRANSACTION_ERROR && matches!(self, Error::Io(_) | Error::Closed))
+    }
+
     /// Whether the error left the connection unusable. A server error, a
     /// write error and a conversion leave it ready for the next command.
     pub fn is_fatal(&self) -> bool {
@@ -154,6 +173,50 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// The labels a server puts on an error, which say what to do about it.
+/// A set of flags: copying it costs nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Labels(u8);
+
+impl Labels {
+    /// The transaction failed in a way that running it again from its
+    /// start may get past.
+    pub const TRANSIENT_TRANSACTION_ERROR: &'static str = "TransientTransactionError";
+    /// Whether the commit took is unknown: commit again.
+    pub const UNKNOWN_TRANSACTION_COMMIT_RESULT: &'static str = "UnknownTransactionCommitResult";
+    /// The write may be retried.
+    pub const RETRYABLE_WRITE_ERROR: &'static str = "RetryableWriteError";
+    /// The server did nothing of the write.
+    pub const NO_WRITES_PERFORMED: &'static str = "NoWritesPerformed";
+    /// A change stream may resume after this error.
+    pub const RESUMABLE_CHANGE_STREAM_ERROR: &'static str = "ResumableChangeStreamError";
+
+    const NAMES: [&'static str; 5] = [
+        Self::TRANSIENT_TRANSACTION_ERROR,
+        Self::UNKNOWN_TRANSACTION_COMMIT_RESULT,
+        Self::RETRYABLE_WRITE_ERROR,
+        Self::NO_WRITES_PERFORMED,
+        Self::RESUMABLE_CHANGE_STREAM_ERROR,
+    ];
+
+    /// Adds the label `name`; one this driver does not know is left out.
+    pub(crate) fn add(&mut self, name: &str) {
+        if let Some(i) = Self::NAMES.iter().position(|n| *n == name) {
+            self.0 |= 1 << i;
+        }
+    }
+
+    /// Whether the label `name` is set.
+    pub fn has(&self, name: &str) -> bool {
+        Self::NAMES.iter().position(|n| *n == name).is_some_and(|i| self.0 & 1 << i != 0)
+    }
+
+    /// Whether no label is set.
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// An error the server sent for a command. Classify it by
 /// [`code`](Self::code), not by the message.
 #[derive(Debug, Default, Clone)]
@@ -164,6 +227,8 @@ pub struct DbError {
     pub code_name: String,
     /// The message.
     pub message: String,
+    /// The error's labels, such as `TransientTransactionError`.
+    pub labels: Labels,
 }
 
 impl fmt::Display for DbError {
@@ -194,6 +259,8 @@ pub struct WriteError {
     /// Whether this is the write concern's failure: the writes were made
     /// but not acknowledged as asked.
     pub write_concern: bool,
+    /// The labels of the reply, such as `RetryableWriteError`.
+    pub labels: Labels,
 }
 
 impl fmt::Display for WriteError {

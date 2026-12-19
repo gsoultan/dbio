@@ -31,11 +31,12 @@
 //! socket, such as one a timeout cancels, leaves the connection closed:
 //! where its exchange stood is unknown.
 
-use crate::bson::{Array, Doc, Document, FromDoc, ToBson};
+use crate::bson::{Array, Doc, Document, FromDoc, ObjectId, ToBson};
+use crate::gridfs::{RawDownload, UploadState};
 use crate::config::Config;
 use crate::conn::{Core, RawCursor};
 use crate::error::{Error, Result};
-use crate::options::{FindOptions, ServerInfo, UpdateOptions, UpdateResult};
+use crate::options::{FindOptions, ServerInfo, TransactionOptions, UpdateOptions, UpdateResult};
 use crate::watch::{ChangeEvent, ChangeStreamOptions, ResumeToken, Target, WatchState};
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
@@ -56,6 +57,64 @@ impl Drop for Conn {
     fn drop(&mut self) {
         self.core.close_now();
     }
+}
+
+/// A transaction, from [`Conn::transaction`]: its commands go through
+/// [`collection`](Self::collection) and [`run_command`](Self::run_command),
+/// and are applied together at [`commit`](Self::commit). Dropped before
+/// its end, it is aborted with the connection's next request; the
+/// server aborts it too once it is older than its limit (60 seconds by
+/// default). An error labelled
+/// [`TransientTransactionError`](crate::Labels::TRANSIENT_TRANSACTION_ERROR)
+/// (see [`Error::has_label`](crate::Error::has_label)) means the whole
+/// transaction may be run again.
+pub struct Transaction<'c> {
+    conn: &'c mut Conn,
+}
+
+impl Transaction<'_> {
+    tx_api!(async; awaiting);
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        self.conn.core.drop_txn();
+    }
+}
+
+/// A GridFS bucket, from [`Conn::gridfs`].
+pub struct GridFs<'c> {
+    conn: &'c mut Conn,
+    db: &'c str,
+    bucket: &'c str,
+    chunk: u32,
+}
+
+impl GridFs<'_> {
+    gridfs_api!(async; awaiting);
+}
+
+/// A file being uploaded, from [`GridFs::open_upload`].
+pub struct Upload<'c> {
+    conn: &'c mut Conn,
+    db: &'c str,
+    bucket: &'c str,
+    filename: &'c str,
+    metadata: Option<&'c dyn Document>,
+    st: UploadState,
+}
+
+impl Upload<'_> {
+    upload_api!(async; awaiting);
+}
+
+/// A file being read, from [`GridFs::open_download`].
+pub struct Download<'c> {
+    raw: RawDownload<'c, KStream>,
+}
+
+impl Download<'_> {
+    download_api!(async; awaiting);
 }
 
 /// A collection of a database, on a borrowed connection.

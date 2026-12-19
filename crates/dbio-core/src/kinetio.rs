@@ -249,6 +249,10 @@ impl Connect for KStream {
             }
         };
     }
+
+    async fn sleep(d: Duration) {
+        kinetio::time::sleep(d).await;
+    }
 }
 
 #[cfg(feature = "tls")]

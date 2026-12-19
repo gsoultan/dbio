@@ -81,6 +81,31 @@ macro_rules! conn_api {
             $aw!(self.core.ping())
         }
 
+        /// Starts a transaction on the connection's session: the commands
+        /// run through the [`Transaction`] are applied together at its
+        /// [`commit`](Transaction::commit), or not at all. Nothing is sent
+        /// until its first command. Needs a replica set or a sharded
+        /// cluster. Dropped before its end, it is aborted with the
+        /// connection's next request.
+        pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+            self.core.start_txn(&TransactionOptions::default())?;
+            Ok(Transaction { conn: self })
+        }
+
+        /// Starts a transaction with options: its read concern, and the
+        /// write concern its commit waits for.
+        pub fn transaction_with(&mut self, opts: &TransactionOptions<'_>) -> Result<Transaction<'_>> {
+            self.core.start_txn(opts)?;
+            Ok(Transaction { conn: self })
+        }
+
+        /// The GridFS bucket `bucket` (`fs` is the usual name) of database
+        /// `db`: files stored in chunks, in `<bucket>.files` and
+        /// `<bucket>.chunks`.
+        pub fn gridfs<'a>(&'a mut self, db: &'a str, bucket: &'a str) -> GridFs<'a> {
+            GridFs { conn: self, db, bucket, chunk: crate::gridfs::DEFAULT_CHUNK_SIZE }
+        }
+
         /// Turns the connection into a change stream over collection `coll`
         /// of database `db`: a change data capture source. Needs a replica
         /// set or a sharded cluster.
@@ -387,6 +412,164 @@ macro_rules! watch_api {
         /// Ends the stream and its connection.
         pub fn close(self) -> Result<()> {
             self.conn.close()
+        }
+    };
+}
+
+macro_rules! tx_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The collection `name` of database `db`, its commands run in the
+        /// transaction.
+        #[inline]
+        pub fn collection<'a>(&'a mut self, db: &'a str, name: &'a str) -> Collection<'a> {
+            self.conn.collection(db, name)
+        }
+
+        /// Runs a command in the transaction.
+        pub $($kw)? fn run_command<D: Document + ?Sized>(&mut self, db: &str, cmd: &D) -> Result<Doc<'_>> {
+            $aw!(self.conn.core.run_command(db, cmd))
+        }
+
+        /// Runs a command that returns a cursor in the transaction.
+        pub $($kw)? fn run_cursor<D: Document + ?Sized>(&mut self, db: &str, cmd: &D) -> Result<Cursor<'_>> {
+            Ok(Cursor { raw: $aw!(self.conn.core.run_cursor(db, cmd))? })
+        }
+
+        /// Commits the transaction. One that fails on the network or as the
+        /// primary steps down is committed once more, on a new connection,
+        /// with a majority write concern; an error with the label
+        /// [`UnknownTransactionCommitResult`](crate::Labels::UNKNOWN_TRANSACTION_COMMIT_RESULT)
+        /// may be committed again.
+        pub $($kw)? fn commit(self) -> Result<()> {
+            let mut me = std::mem::ManuallyDrop::new(self);
+            $aw!(me.conn.core.commit_txn())
+        }
+
+        /// Aborts the transaction: nothing of it is applied.
+        pub $($kw)? fn abort(self) -> Result<()> {
+            let mut me = std::mem::ManuallyDrop::new(self);
+            $aw!(me.conn.core.abort_txn())
+        }
+    };
+}
+
+macro_rules! gridfs_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The chunk size of the files this bucket handle uploads: 255 KiB
+        /// unless set.
+        pub fn chunk_size(mut self, n: u32) -> Self {
+            self.chunk = n;
+            self
+        }
+
+        /// Stores `data` as file `filename`, and returns its id: the
+        /// chunks go as few messages as the server's limits allow.
+        pub $($kw)? fn upload(&mut self, filename: &str, data: &[u8]) -> Result<ObjectId> {
+            let mut st = $aw!(self.conn.core.grid_open_upload(self.db, self.bucket, self.chunk))?;
+            $aw!(self.conn.core.grid_write(self.db, self.bucket, &mut st, data))?;
+            $aw!(self.conn.core.grid_finish(self.db, self.bucket, filename, None, &mut st))
+        }
+
+        /// Opens a file to upload, written piece by piece; its chunks are
+        /// sent as they fill, and the file is stored at
+        /// [`Upload::finish`]. Dropped before that, its chunks are left
+        /// without a file: [`Upload::abort`] deletes them.
+        pub $($kw)? fn open_upload<'a>(&'a mut self, filename: &'a str) -> Result<Upload<'a>> {
+            let st = $aw!(self.conn.core.grid_open_upload(self.db, self.bucket, self.chunk))?;
+            Ok(Upload { conn: &mut *self.conn, db: self.db, bucket: self.bucket, filename, metadata: None, st })
+        }
+
+        /// [`open_upload`](Self::open_upload) with a `metadata` document
+        /// stored with the file.
+        pub $($kw)? fn open_upload_with<'a>(&'a mut self, filename: &'a str, metadata: Option<&'a dyn Document>) -> Result<Upload<'a>> {
+            let st = $aw!(self.conn.core.grid_open_upload(self.db, self.bucket, self.chunk))?;
+            Ok(Upload { conn: &mut *self.conn, db: self.db, bucket: self.bucket, filename, metadata, st })
+        }
+
+        /// Opens file `id` to read chunk by chunk; `None` if there is no
+        /// such file.
+        pub $($kw)? fn open_download(&mut self, id: ObjectId) -> Result<Option<Download<'_>>> {
+            let raw = $aw!(self.conn.core.grid_open_download(self.db, self.bucket, id))?;
+            Ok(raw.map(|raw| Download { raw }))
+        }
+
+        /// Appends file `id` to `out` and returns its length; `None` if
+        /// there is no such file.
+        pub $($kw)? fn download(&mut self, id: ObjectId, out: &mut Vec<u8>) -> Result<Option<u64>> {
+            let Some(mut d) = $aw!(self.conn.core.grid_open_download(self.db, self.bucket, id))? else { return Ok(None) };
+            out.reserve(usize::try_from(d.remaining()).unwrap_or(0).min(64 << 20));
+            let mut n = 0u64;
+            while let Some(c) = $aw!(d.next())? {
+                n += c.len() as u64;
+                out.extend_from_slice(c);
+            }
+            Ok(Some(n))
+        }
+
+        /// The id of a file by its name: `revision` -1 for the newest,
+        /// -2 the one before, 0 the first stored, 1 the next.
+        pub $($kw)? fn find_by_name(&mut self, filename: &str, revision: i32) -> Result<Option<ObjectId>> {
+            $aw!(self.conn.core.grid_find_name(self.db, self.bucket, filename, revision))
+        }
+
+        /// The file documents `filter` matches, such as
+        /// `doc! { "filename": "a.txt" }`.
+        pub $($kw)? fn find<F: Document + ?Sized>(&mut self, filter: &F) -> Result<Cursor<'_>> {
+            Ok(Cursor { raw: $aw!(self.conn.core.grid_find(self.db, self.bucket, filter))? })
+        }
+
+        /// Deletes file `id` and its chunks; `false` if there was none.
+        pub $($kw)? fn delete(&mut self, id: ObjectId) -> Result<bool> {
+            $aw!(self.conn.core.grid_delete(self.db, self.bucket, id))
+        }
+
+        /// Renames file `id`; `false` if there was none.
+        pub $($kw)? fn rename(&mut self, id: ObjectId, filename: &str) -> Result<bool> {
+            $aw!(self.conn.core.grid_rename(self.db, self.bucket, id, filename))
+        }
+
+        /// Drops the bucket: every file and chunk.
+        pub $($kw)? fn drop(&mut self) -> Result<()> {
+            $aw!(self.conn.core.grid_drop(self.db, self.bucket))
+        }
+    };
+}
+
+macro_rules! upload_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The id the file is stored under.
+        pub fn id(&self) -> ObjectId {
+            self.st.id
+        }
+
+        /// Appends `data` to the file.
+        pub $($kw)? fn write(&mut self, data: &[u8]) -> Result<()> {
+            $aw!(self.conn.core.grid_write(self.db, self.bucket, &mut self.st, data))
+        }
+
+        /// Sends what is left and stores the file; returns its id.
+        pub $($kw)? fn finish(mut self) -> Result<ObjectId> {
+            $aw!(self.conn.core.grid_finish(self.db, self.bucket, self.filename, self.metadata, &mut self.st))
+        }
+
+        /// Gives the upload up, deleting the chunks sent.
+        pub $($kw)? fn abort(self) -> Result<()> {
+            $aw!(self.conn.core.grid_abort(self.db, self.bucket, self.st.id))
+        }
+    };
+}
+
+macro_rules! download_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The bytes still to read.
+        pub fn remaining(&self) -> u64 {
+            self.raw.remaining()
+        }
+
+        /// The next chunk, read in place; `None` after the last. A chunk
+        /// missing, out of order or of the wrong size is an error.
+        pub $($kw)? fn next_chunk(&mut self) -> Result<Option<&[u8]>> {
+            $aw!(self.raw.next())
         }
     };
 }

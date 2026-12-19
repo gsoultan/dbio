@@ -177,3 +177,58 @@ fn change_stream() {
         c.collection(DB, &name).drop().await.unwrap();
     });
 }
+
+#[test]
+fn transactions_gridfs_and_compression() {
+    run(|u| async move {
+        let sep = if u.contains('?') { '&' } else { '?' };
+        let mut c = Conn::connect(&format!("{u}{sep}compressors=snappy")).await.unwrap();
+        assert!(c.server_info().compressor.is_some());
+        let name = coll_name();
+        c.collection(DB, &name).drop().await.unwrap();
+        if !c.server_info().set_name.is_empty() {
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &name).insert_one(&doc! { "_id": 1 }).await.unwrap();
+            tx.collection(DB, &name).insert_one(&doc! { "_id": 2 }).await.unwrap();
+            assert_eq!(tx.collection(DB, &name).count(&doc! {}).await.unwrap(), 2);
+            tx.commit().await.unwrap();
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &name).insert_one(&doc! { "_id": 3 }).await.unwrap();
+            tx.abort().await.unwrap();
+            {
+                let mut tx = c.transaction().unwrap();
+                tx.collection(DB, &name).insert_one(&doc! { "_id": 4 }).await.unwrap();
+            }
+            assert_eq!(c.collection(DB, &name).count(&doc! {}).await.unwrap(), 2);
+            // A future dropped in a transaction closes the connection; the
+            // server drops the transaction with it.
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &name).insert_one(&doc! { "_id": 5 }).await.unwrap();
+            let r = kinetio::time::timeout(
+                Duration::from_micros(1),
+                tx.collection(DB, &name).insert_many((100..20_000).map(|i| doc! { "_id": i, "s": "x".repeat(50) })),
+            )
+            .await;
+            assert!(r.is_err());
+            drop(tx);
+            assert!(c.is_closed());
+            let mut c2 = Conn::connect(&u).await.unwrap();
+            assert_eq!(c2.collection(DB, &name).count(&doc! {}).await.unwrap(), 2);
+            c = c2;
+        }
+        let bucket = coll_name();
+        let mut fs = c.gridfs(DB, &bucket).chunk_size(1024);
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let mut up = fs.open_upload("k").await.unwrap();
+        for part in data.chunks(3333) {
+            up.write(part).await.unwrap();
+        }
+        let id = up.finish().await.unwrap();
+        let mut out = Vec::new();
+        assert_eq!(fs.download(id, &mut out).await.unwrap(), Some(data.len() as u64));
+        assert!(out == data);
+        assert_eq!(fs.find_by_name("k", -1).await.unwrap(), Some(id));
+        fs.drop().await.unwrap();
+        c.collection(DB, &name).drop().await.unwrap();
+    });
+}

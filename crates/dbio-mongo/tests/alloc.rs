@@ -148,6 +148,49 @@ fn steady_state(cfg: &Config) {
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
 
+    if !c.server_info().set_name.is_empty() {
+        let n = allocs(|i| {
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &sink).insert_one(&doc! { "_id": ObjectId::new(), "n": i }).unwrap();
+            tx.collection(DB, &name).update_one(&doc! { "_id": i }, &doc! { "$set": { "tx": i } }).unwrap();
+            tx.commit().unwrap();
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &sink).insert_one(&doc! { "_id": ObjectId::new(), "n": i }).unwrap();
+            tx.abort().unwrap();
+        });
+        assert_eq!(n, 0, "transactions");
+    }
+
+    let bucket = format!("alloc_fs_{}", std::process::id());
+    let data: Vec<u8> = (0..50_000u32).map(|i| i as u8).collect();
+    let mut out = Vec::with_capacity(64 * 1024);
+    let n = allocs(|_| {
+        let mut fs = c.gridfs(DB, &bucket).chunk_size(4096);
+        let id = fs.upload("f", &data).unwrap();
+        out.clear();
+        assert_eq!(fs.download(id, &mut out).unwrap(), Some(data.len() as u64));
+        assert!(fs.delete(id).unwrap());
+    });
+    assert_eq!(n, 0, "GridFS upload, download, delete");
+    c.gridfs(DB, &bucket).drop().unwrap();
+
+    for comp in [dbio_mongo::Compressor::Snappy, dbio_mongo::Compressor::Zlib] {
+        let mut zc = cfg.clone();
+        zc.compressors(&[comp]);
+        let mut z = Conn::connect_config(&zc).unwrap();
+        assert_eq!(z.server_info().compressor, Some(comp));
+        let mut t = z.collection(DB, &name);
+        let n = allocs(|i| {
+            let d = t.find_one(&doc! { "_id": i }).unwrap().unwrap();
+            assert_eq!(read(d).0, i);
+            let mut cur = t.find(&doc! {}).unwrap();
+            while cur.next().unwrap().is_some() {}
+            drop(cur);
+            t.update_one(&doc! { "_id": i }, &doc! { "$set": { "z": i } }).unwrap();
+        });
+        assert_eq!(n, 0, "compressed {comp:?}");
+    }
+
     let n = allocs(|_| {
         let d = c.run_command("admin", &doc! { "ping": 1 }).unwrap();
         assert!(d.contains("ok").unwrap());
@@ -178,6 +221,11 @@ fn kinetio_steady_state(cfg: &Config) {
         let docs: Vec<Item> =
             (0..1000).map(|i| Item { id: i, name: "customer", amount: i as f64 * 1.5, tags: ["a", "b"] }).collect();
         t.insert_many(&docs).await.unwrap();
+        let rs = !c.server_info().set_name.is_empty();
+        let bucket = format!("kalloc_fs_{}", std::process::id());
+        let data: Vec<u8> = (0..50_000u32).map(|i| i as u8).collect();
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut t = c.collection(DB, &name);
 
         // Warm, then count, by hand: the closures of `allocs` cannot await.
         for round in 0..2 {
@@ -205,9 +253,25 @@ fn kinetio_steady_state(cfg: &Config) {
             }
             t.insert_many(docs.iter().map(|d| Item { id: d.id + 1000, ..*d })).await.unwrap();
             t.delete_many(&doc! { "_id": { "$gte": 1000 } }).await.unwrap();
+            if rs {
+                for i in 0..10 {
+                    let mut tx = c.transaction().unwrap();
+                    tx.collection(DB, &name).update_one(&doc! { "_id": i }, &doc! { "$set": { "tx": i } }).await.unwrap();
+                    tx.commit().await.unwrap();
+                }
+            }
+            let mut fs = c.gridfs(DB, &bucket).chunk_size(4096);
+            for _ in 0..5 {
+                let id = fs.upload("f", &data).await.unwrap();
+                out.clear();
+                fs.download(id, &mut out).await.unwrap();
+                fs.delete(id).await.unwrap();
+            }
+            t = c.collection(DB, &name);
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
         t.drop().await.unwrap();
+        c.gridfs(DB, &bucket).drop().await.unwrap();
     });
 }
