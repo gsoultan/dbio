@@ -1,0 +1,55 @@
+# dbio-hive: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-hive
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-hive/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/hive.yml
+  pull_request:
+    paths:
+    - crates/dbio-hive/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/hive.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      HIVE_URL: hive://127.0.0.1:10000/default
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start HiveServer2
+      run: |
+        docker run -d --name hive -p 10000:10000 -e SERVICE_NAME=hiveserver2 apache/hive:4.0.1
+        # The port opens before the service takes sessions: wait for a
+        # query to answer, not for the port.
+        for i in $(seq 90); do
+          docker exec hive beeline -u 'jdbc:hive2://localhost:10000/' -n hive -e 'SELECT 1' >/dev/null 2>&1 && exit 0
+          sleep 2
+        done
+        docker logs hive
+        exit 1
+    - run: cargo clippy -p dbio-hive --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-hive --all-features
+    - run: cargo clippy -p dbio-hive --all-targets -- -D warnings
+    - run: cargo test -p dbio-hive
+    - run: cargo clippy -p dbio-hive --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-hive --no-default-features
+    - run: cargo test -p dbio-hive --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll
