@@ -150,8 +150,8 @@ name = "dbio"
 version = "0.1.0"
 dependencies = [
  "dbio-core",
+ "dbio-mssql",
  "dbio-mysql",
- "dbio-nebula",
  "dbio-postgres",
 ]
 
@@ -159,9 +159,17 @@ dependencies = [
 name = "dbio-bench"
 version = "0.0.0"
 dependencies = [
+ "dbio-bench-harness",
+ "dbio-mssql",
  "dbio-mysql",
- "dbio-nebula",
  "dbio-postgres",
+ "kinetio",
+]
+
+[[package]]
+name = "dbio-bench-harness"
+version = "0.0.0"
+dependencies = [
  "kinetio",
 ]
 
@@ -176,6 +184,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbio-mssql"
+version = "0.1.0"
+dependencies = [
+ "dbio-core",
+ "kinetio",
+ "rustls",
+]
+
+[[package]]
 name = "dbio-mysql"
 version = "0.1.0"
 dependencies = [
@@ -186,14 +203,6 @@ dependencies = [
  "sha1 0.10.7",
  "sha1 0.11.0",
  "sha2",
-]
-
-[[package]]
-name = "dbio-nebula"
-version = "0.1.0"
-dependencies = [
- "dbio-core",
- "kinetio",
 ]
 
 [[package]]

@@ -10,12 +10,15 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
-| [`dbio-nebula`](crates/dbio-nebula) | NebulaGraph 3.x (Thrift) |
+| [`dbio-mssql`](crates/dbio-mssql) | SQL Server and Azure SQL |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
-More drivers follow caduceus's: SQL Server, ClickHouse, Redis, MongoDB,
-Cassandra, Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
+More drivers follow caduceus's: Redis, Oracle, ClickHouse, MongoDB,
+Cassandra and the rest, in the order of [ROADMAP.md](ROADMAP.md). Each is a
+crate of its own under [`crates/`](crates), and its README, beside its
+code, says what it supports, how it measures against caduceus and what is
+still to come.
 
 ```rust
 use dbio_postgres::Conn;
@@ -39,11 +42,11 @@ tx.commit()?;
 Each driver's protocol is written once, as async code generic over its
 transport. Two front ends run it, with the same methods:
 
-- **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`): std sockets,
+- **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`, `dbio_mssql::Conn`): std sockets,
   each call runs to completion on the calling thread.
 - **Async on [kinetio](https://github.com/gsoultan/kinetio)** (feature
   `kinetio`, on by default; Linux, macOS and Windows): `dbio_postgres::kinetio::Conn`,
-  `dbio_mysql::kinetio::Conn`, and a per-core pool. kinetio is a
+  `dbio_mysql::kinetio::Conn`, `dbio_mssql::kinetio::Conn`, and a per-core pool. kinetio is a
   thread-per-core runtime on io_uring (epoll where io_uring is not allowed),
   kqueue on macOS and I/O completion ports on Windows;
   sockets are read straight into the connection's buffers, with no copy and
@@ -165,38 +168,31 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
 
-## NebulaGraph
-
-```rust
-use dbio_nebula::{Conn, Vertex};
-
-let mut conn = Conn::connect("nebula://root:nebula@db:9669/social")?;
-let rs = conn.execute("MATCH (v:person) WHERE v.person.age > $age RETURN v, v.person.name AS name", &(("age", 30),))?;
-for row in rs.rows() {
-    let v: Vertex = row.get(0)?;
-    let name: &str = row.get("name")?; // points into the reply: no copy
-}
-```
+## SQL Server and Azure SQL
 
 | | |
 | :--- | :--- |
-| **Connect** | `nebula://user:pass@host1,host2/space` and `nebulas://` for TLS; the hosts are tried in turn, each connection starting at the next; connect and I/O timeouts, a bound on the reply's size. TLS with the `tls` feature |
-| **Statements** | `execute` (one write, one reply read whole; the `ResultSet` borrows it), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`; latency, space, partial success and its warning. Parameters as tuples of `(name, value)`, a slice of `(&str, &dyn ToValue)`, `Props` or a map |
-| **Types** | null (with its reason), booleans, integers (checked into narrower ones), floats, strings, lists, sets, maps; vertices with their tags, edges and paths; date, time, date-time, duration; geography points, line strings and polygons; nested data sets. All read in place, as they are asked for |
-| **More** | `ping`, the server's error codes (`code`), the session's space and time zone, a lost session closing its connection, sign-out on close and on drop, `check_conn`, a pool |
+| **Connect** | `sqlserver://` URLs or ADO.NET strings (`Server=tcp:host,1433;User ID=...;Initial Catalog=...`), connect and I/O timeouts, packet size. TDS 7.4, SQL Server login. TLS with the `tls` feature: `encrypt=false` (the login alone, as ADO.NET), `true` or `strict` (everything, the certificate verified), `disable`; `TrustServerCertificate`, `certificate` |
+| **Statements** | the same API as PostgreSQL and MySQL: `execute`, `query` (streamed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, tuples or `&[&dyn ToSql]`, parameters `@p1`, `@p2`, ... A statement with parameters is prepared once with `sp_prepexec`, cached by its SQL and its parameters' types (LRU, 64 by default) and run with `sp_execute` on its handle; one without goes as a SQL batch. A handle the server lost is prepared again and retried once. Multiple result sets with `next_result` |
+| **Transactions** | `transaction`, `transaction_with` (every isolation level, `SNAPSHOT` included, put back to `READ COMMITTED` after), savepoints for nested ones. `BEGIN TRANSACTION` rides at the head of the first statement when that is a SQL batch; a transaction committed before any statement ran sends nothing. A dropped transaction is rolled back at once; one the server rolled back on its own gives `TxAborted` |
+| **Batch** | any number of statements as RPC calls in one request and one round trip, in 32 KiB windows; each runs on its own, so wrap them in a transaction to commit them together (`pipeline()` is the same). SQL Server reads one request at a time, so windows follow one another |
+| **Types** | integers (checked narrowing), `bit`, `real`/`float`, `decimal`/`numeric`/`money` (exact `Decimal`, `f64`, or an integer), `char`/`varchar` (ASCII, UTF-8 and Windows-1252 collations), `nchar`/`nvarchar`/`ntext`/`xml` (UTF-16 converted to UTF-8 into a reused buffer, no allocation), `binary`/`varbinary`/`image`, `uniqueidentifier`, `date`, `time`, `datetime`/`smalldatetime`/`datetime2`, `datetimeoffset`, `sql_variant`, `(max)` values in chunks, `Option` for NULL |
+| **More** | `affected_rows`, `ping`, `reset` (the reset-connection flag, on an empty request), `check_conn`, server messages as `DbError` with number, state, class, procedure and line, a pool |
 
 ### Performance
 
-One connection, one caller, NebulaGraph 3.8 on the same 4-core machine,
-against caduceus's `nebula` package. Medians of three rounds (five for
-QueryOne's wall time); details in [BENCHMARKS.md](BENCHMARKS.md).
+On the workloads of caduceus's `benchmarks/mssql_test.go`, one connection,
+one caller, SQL Server 2022 on the same 4-core machine. Medians of three
+rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 
 | workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| QueryOne | 1.44 ms | **1.36 ms** | 1.38 ms | 107 µs | **36.7 µs** (−66%) | 40.6 µs | 52 / **0** |
-| Rows1000 | 3.01 ms | **1.27 ms** | 1.28 ms | 2.62 ms | **210 µs** (−92%) | 218 µs | 18517 / **0** |
-| Vertices100 | 2.37 ms | 1.86 ms | **1.77 ms** | 747 µs | **117 µs** (−84%) | 119 µs | 5025 / **0** |
-| Write | 927 µs | 884 µs | **771 µs** | 93.0 µs | 29.7 µs | **29.1 µs** (−69%) | 17 / **0** |
+| QueryRow | 162.9 µs | **147.0 µs** | 152.0 µs | 38.6 µs | **16.3 µs** (−58%) | 17.6 µs | 2 / **1** (the caller's `String`) |
+| Rows10 | 148.5 µs | 149.0 µs | 149.2 µs | 35.4 µs | **17.2 µs** (−51%) | 18.4 µs | 11 / **0** |
+| Rows1000Batch | 517.4 µs | **395.7 µs** | 408.4 µs | 155.5 µs | **117.1 µs** (−25%) | 117.8 µs | 1001 / **0** |
+| Rows1000RPC | 714.4 µs | **387.0 µs** | 398.5 µs | 183.9 µs | **117.2 µs** (−36%) | 119.6 µs | 1001 / **0** |
+| Exec | 380.1 µs | 382.4 µs | **330.9 µs** | 41.7 µs | 18.0 µs | **17.5 µs** (−58%) | 2 / **0** |
+| Transaction | 1035.2 µs | 859.3 µs | **785.2 µs** | 170.2 µs | 66.7 µs | **65.2 µs** (−62%) | 6 / **0** |
 
 ## Safety
 
@@ -204,7 +200,7 @@ No `unsafe` code (`#![forbid(unsafe_code)]`). Every length the server sends
 is checked before it is used, and no count it sends sizes an allocation the
 bytes could not fill: a broken or hostile server gets an error, not a panic
 or an out-of-memory. Messages are capped before login (1 MiB for
-PostgreSQL, 64 KiB for MySQL) and at 1 GiB after, and the read buffer grows
+PostgreSQL, 64 KiB for MySQL and SQL Server) and at 1 GiB after, and the read buffer grows
 as bytes arrive, not to the length a message claims.
 
 Library code denies `unwrap`, `expect`, `panic!`, `unreachable!` and
@@ -214,6 +210,25 @@ and replies: bit flips, truncation, forged lengths, junk, silence. Every
 case must end in an error, never a panic, within a bound. Connecting times
 out after 10 seconds by default, and every other wait can be bounded with
 an I/O timeout.
+
+## Adding a driver
+
+A driver touches nothing outside its own folder and its own CI workflow,
+so driver pull requests merge in any order without conflicts:
+
+- `crates/dbio-<name>/`: the crate (the workspace takes every crate under
+  `crates/`), its `README.md` (what it supports, its benchmark, what is
+  still to come), its tests (`live.rs`, `kinetio.rs`, `alloc.rs`,
+  `fuzz.rs`) and its benchmark, `examples/bench.rs`, on the shared timing
+  loop and counting allocator of `dbio-bench-harness` (`bench/harness`).
+  Run it with `cargo run --release -p dbio-<name> --example bench`.
+- `.github/workflows/<name>.yml`: its servers and its test runs, with the
+  blocking API alone (`--no-default-features`) and with all features.
+  `ci.yml` builds, lints and tests the whole workspace as well, where a
+  driver's live tests skip without its URL.
+
+`Cargo.lock`, the top-level documents and the `dbio` facade change in a
+pull request of their own, once a driver has landed.
 
 ## Licence
 

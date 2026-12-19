@@ -22,4 +22,10 @@ dbio-core.workspace = true
 kinetio = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The shared timing loop and counting allocator, for examples/bench.rs.
+dbio-bench-harness.workspace = true
 kinetio = { workspace = true, default-features = true }
+
+[[example]]
+name = "bench"
+required-features = ["kinetio"]

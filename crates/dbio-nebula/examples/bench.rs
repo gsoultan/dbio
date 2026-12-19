@@ -2,8 +2,11 @@
 //! BENCHMARKS.md: 1000 `bench` vertices of `(id, name, amount)` read by
 //! id, 100 at once as vertices, 1000 rows the server makes up, and an
 //! update, on the blocking API and on kinetio's.
+//!
+//!     NEBULA_URL=... cargo run --release -p dbio-nebula --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_nebula::{Conn, Row, Vertex};
 
 const ONE: &str = "MATCH (v:bench) WHERE id(v) == $id RETURN v.bench.id, v.bench.name, v.bench.amount";
@@ -87,7 +90,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, ids: &[String], fetch: &str) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_nebula::kinetio::Conn::connect(url).await.unwrap();
         if want("NebulaQueryOne") {
             bench_async!("NebulaQueryOne/dbio-kinetio", |i| {
@@ -122,4 +125,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, ids: &[String], fetch: &str) 
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("NEBULA_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set NEBULA_URL to the server to measure"),
+    }
 }
