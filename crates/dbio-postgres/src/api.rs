@@ -248,6 +248,41 @@ macro_rules! conn_api {
             $aw!(self.core.copy_in_rows(table, columns, rows))
         }
 
+        /// `IDENTIFY_SYSTEM` on a replication connection: the cluster's
+        /// identifier, timeline and current WAL position.
+        pub $($kw)? fn identify_system(&mut self) -> Result<SystemIdentity> {
+            $aw!(self.core.identify_system())
+        }
+
+        /// Creates a logical replication slot with output plugin `plugin`
+        /// (`pgoutput` for [`start_replication`](Self::start_replication)),
+        /// on a replication connection. A temporary slot is dropped when the
+        /// connection ends. Returns `None` if the slot exists and
+        /// `if_missing` is set.
+        pub $($kw)? fn create_replication_slot(
+            &mut self,
+            name: &str,
+            plugin: &str,
+            temporary: bool,
+            if_missing: bool,
+        ) -> Result<Option<SlotInfo>> {
+            $aw!(self.core.create_replication_slot(name, plugin, temporary, if_missing))
+        }
+
+        /// Drops a replication slot; with `wait`, waits for a connection
+        /// still using it to let go rather than failing.
+        pub $($kw)? fn drop_replication_slot(&mut self, name: &str, wait: bool) -> Result<()> {
+            $aw!(self.core.drop_replication_slot(name, wait))
+        }
+
+        /// Starts streaming a logical replication slot through `pgoutput`,
+        /// on a connection opened with [`Config::replication`]
+        /// (`replication=database`). The connection becomes the stream.
+        pub $($kw)? fn start_replication(mut self, opts: &ReplicationOptions) -> Result<ReplicationStream> {
+            let state = $aw!(self.core.start_replication(opts))?;
+            Ok(ReplicationStream { conn: self, state })
+        }
+
         /// Runs a `COPY ... TO STDOUT` and writes the data, in whatever
         /// format the statement asks for, to `out`. Returns the rows copied.
         pub $($kw)? fn copy_out(&mut self, copy_sql: &str, out: &mut impl std::io::Write) -> Result<u64> {
@@ -395,6 +430,70 @@ macro_rules! copy_api {
         /// Ends the COPY and returns the rows copied.
         pub $($kw)? fn finish(mut self) -> Result<u64> {
             $aw!(self.raw.finish())
+        }
+    };
+}
+
+macro_rules! replication_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Waits for the next event. While it waits it reports its position
+        /// to the server every status interval and answers keepalives; a
+        /// server that sends nothing at all for the server timeout is an
+        /// error. Rows are read in place: the event borrows the stream until
+        /// the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Event<'_>> {
+            match $aw!(self.state.next(&mut self.conn.core, None))? {
+                Some(ev) => Ok(ev),
+                None => Err(Error::Protocol("replication wait ended without an event")),
+            }
+        }
+
+        /// Waits up to `timeout` for the next event; `None` if none came.
+        /// The stream stays usable.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<Event<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            $aw!(self.state.next(&mut self.conn.core, Some(deadline)))
+        }
+
+        /// Acknowledges everything up to `lsn`, a [`Commit::position`]: the
+        /// slot may let the WAL before it go, and a restart resumes after
+        /// it. It reaches the server with the next status report; call
+        /// [`send_status`](Self::send_status) to send it now.
+        pub fn ack(&mut self, lsn: Lsn) {
+            self.state.ack(lsn);
+        }
+
+        /// Reports the position received and acknowledged to the server now.
+        pub $($kw)? fn send_status(&mut self) -> Result<()> {
+            $aw!(self.state.send_status(&mut self.conn.core))
+        }
+
+        /// The furthest position the server has sent.
+        pub fn received(&self) -> Lsn {
+            self.state.received()
+        }
+
+        /// The furthest position acknowledged.
+        pub fn acknowledged(&self) -> Lsn {
+            self.state.acknowledged()
+        }
+
+        /// A table the stream has described, by OID.
+        pub fn relation(&self, id: Oid) -> Option<&Relation> {
+            self.state.relation(id)
+        }
+
+        /// Whether the stream can no longer be used.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        /// Reports the acknowledged position and ends the session.
+        pub $($kw)? fn close(mut self) -> Result<()> {
+            let r = $aw!(self.state.send_status(&mut self.conn.core));
+            let c = $aw!(self.conn.core.close());
+            r.and(c)
         }
     };
 }

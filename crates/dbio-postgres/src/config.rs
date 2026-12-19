@@ -43,6 +43,7 @@ pub struct Config {
     pub(crate) dbname: Option<String>,
     pub(crate) application_name: Option<String>,
     pub(crate) options: Option<String>,
+    pub(crate) replication: bool,
     pub(crate) ssl_mode: SslMode,
     pub(crate) ssl_root_cert: Option<std::path::PathBuf>,
     pub(crate) ssl_cert: Option<std::path::PathBuf>,
@@ -93,6 +94,7 @@ impl Config {
             dbname: env("PGDATABASE"),
             application_name: env("PGAPPNAME"),
             options: env("PGOPTIONS"),
+            replication: false,
             ssl_mode: match env("PGSSLMODE").as_deref() {
                 Some("disable" | "allow") => SslMode::Disable,
                 Some("require") => SslMode::Require,
@@ -133,6 +135,15 @@ impl Config {
         self.dbname = Some(dbname.into());
         self
     }
+    /// Opens a logical replication connection (`replication=database`):
+    /// one that runs replication commands and streams a slot, with
+    /// [`Conn::start_replication`](crate::Conn::start_replication). It runs
+    /// only simple statements (`batch_execute`), not prepared ones.
+    pub fn replication(&mut self, on: bool) -> &mut Self {
+        self.replication = on;
+        self
+    }
+
     /// `application_name`, shown in `pg_stat_activity`.
     pub fn application_name(&mut self, name: &str) -> &mut Self {
         self.application_name = Some(name.into());
@@ -210,6 +221,13 @@ impl Config {
                 }
             }
             "options" => self.options = Some(value.into()),
+            "replication" => {
+                self.replication = match value {
+                    "database" => true,
+                    "false" | "off" | "no" | "0" => false,
+                    _ => return Err(Error::Config("only replication=database (logical replication) is supported")),
+                }
+            }
             "sslmode" => {
                 self.ssl_mode = match value {
                     "disable" | "allow" => SslMode::Disable,

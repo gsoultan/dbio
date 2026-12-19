@@ -69,6 +69,11 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Turn on logical replication on PostgreSQL
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U dbio -d dbio_test -c "ALTER SYSTEM SET wal_level = logical"
+          docker restart ${{ job.services.postgres.id }}
+          for i in $(seq 1 60); do docker exec ${{ job.services.postgres.id }} pg_isready -U dbio && break; sleep 1; done
       - name: Allow packets over 16 MiB on both MySQL servers
         run: |
           for port in 3306 3307; do

@@ -95,7 +95,7 @@ pub(crate) struct Core<S> {
     /// transaction. They are skipped on the way to the next reply.
     pub(crate) owed: u32,
     host: Host,
-    io_timeout: Option<Duration>,
+    pub(crate) io_timeout: Option<Duration>,
     process_id: i32,
     secret: Vec<u8>,
     parameters: Vec<(Box<str>, Box<str>)>,
@@ -238,6 +238,9 @@ impl<S: Connect> Core<S> {
         if let Some(o) = &config.options {
             params.push(("options", o));
         }
+        if config.replication {
+            params.push(("replication", "database"));
+        }
         proto::startup(&mut self.io.wbuf, &params);
         self.flush().await?;
         let password =
@@ -366,7 +369,7 @@ impl<S: Connect> Core<S> {
     }
 
     #[cold]
-    fn notice(&mut self, s: usize, e: usize) {
+    pub(crate) fn notice(&mut self, s: usize, e: usize) {
         if let Some(h) = self.notice_handler.as_mut() {
             h(&DbError::parse(self.io.body(s, e)));
         }
@@ -384,7 +387,7 @@ impl<S: Connect> Core<S> {
     }
 
     #[cold]
-    fn parameter_status(&mut self, s: usize, e: usize) {
+    pub(crate) fn parameter_status(&mut self, s: usize, e: usize) {
         let mut r = Reader::new(self.io.body(s, e));
         let (Some(k), Some(v)) = (r.cstr(), r.cstr()) else { return };
         let (k, v) = (String::from_utf8_lossy(k), String::from_utf8_lossy(v));

@@ -33,6 +33,14 @@
 //! batch is one write and one round trip, and a COPY sends its statement
 //! with the first chunk of data.
 //!
+//! # Change data capture
+//!
+//! [`replication`] streams a logical replication slot through `pgoutput`:
+//! open a connection with [`Config::replication`], call
+//! [`Conn::start_replication`], and read [`replication::Event`]s from the
+//! [`ReplicationStream`]. Each transaction's changes come between its
+//! `Begin` and `Commit`; the commit's position is what to save and `ack`.
+//!
 //! # Safety
 //!
 //! Parameters are always bound on the server, never interpolated. Every
@@ -74,13 +82,14 @@ mod io;
 pub mod kinetio;
 mod pool;
 mod proto;
+pub mod replication;
 mod row;
 #[cfg(feature = "tls")]
 mod tls;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, Conn, CopyIn, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, Conn, CopyIn, ReplicationStream, Rows, Transaction};
 pub use cache::Statement;
 pub use config::{Config, Host, SslMode};
 pub use conn::{CancelToken, Notification, StatementRef, ToStatement};
