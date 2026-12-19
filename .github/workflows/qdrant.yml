@@ -1,0 +1,53 @@
+# dbio-qdrant: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-qdrant
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-qdrant/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/qdrant.yml
+  pull_request:
+    paths:
+    - crates/dbio-qdrant/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/qdrant.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      QDRANT_URL: qdrant://dbio-key@127.0.0.1:6334
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start Qdrant
+      run: |
+        docker run -d --name qdrant -p 6333:6333 -p 6334:6334 -e QDRANT__SERVICE__API_KEY=dbio-key qdrant/qdrant:v1.13.6
+        for i in $(seq 60); do
+          curl -sf -H 'api-key: dbio-key' http://127.0.0.1:6333/readyz >/dev/null && exit 0
+          sleep 2
+        done
+        docker logs qdrant
+        exit 1
+    - run: cargo clippy -p dbio-qdrant --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-qdrant --all-features
+    - run: cargo clippy -p dbio-qdrant --all-targets -- -D warnings
+    - run: cargo test -p dbio-qdrant
+    - run: cargo clippy -p dbio-qdrant --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-qdrant --no-default-features
+    - run: cargo test -p dbio-qdrant --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll
