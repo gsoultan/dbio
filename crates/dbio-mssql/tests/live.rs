@@ -437,3 +437,68 @@ fn pool() {
     let mut c = pool.get().unwrap();
     assert_eq!(c.query_scalar::<i32, _>("SELECT 1", &()).unwrap(), 1);
 }
+
+/// `varchar` in the single-byte code pages beyond Windows-1252, read as
+/// `String`, equals what the server converts to `nvarchar` itself.
+#[test]
+fn varchar_code_pages() {
+    let mut c = conn!();
+    for (collation, text) in [
+        ("Cyrillic_General_CI_AS", "Привет, мир № 1"),
+        ("Polish_CI_AS", "Zażółć gęślą jaźń"),
+        ("Greek_CI_AS", "Καλημέρα κόσμε"),
+        ("Turkish_CI_AS", "Işık ğüşöç İ"),
+        ("Hebrew_CI_AS", "שלום עולם"),
+        ("Arabic_CI_AS", "مرحبا بالعالم"),
+        ("Estonian_CI_AS", "Tere õhtust, šokolaad"),
+        ("Vietnamese_CI_AS", "Xin chào"),
+        ("Thai_CI_AS", "สวัสดีชาวโลก"),
+        ("SQL_Latin1_General_CP437_CI_AS", "Grüße ½ ░▒▓"),
+        ("SQL_Latin1_General_CP850_CI_AS", "Ça coûte 5 €"),
+        ("SQL_Latin1_General_CP1251_CI_AS", "Ещё"),
+    ] {
+        let t = table(&mut c, &format!("v varchar(100) COLLATE {collation}"));
+        c.execute(&format!("INSERT INTO {t} VALUES (@p1)"), &(text,)).unwrap();
+        let (got, want): (String, String) =
+            c.query_one(&format!("SELECT v, CAST(v AS nvarchar(100)) FROM {t}"), &()).unwrap();
+        assert_eq!(got, want, "{collation}");
+        c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+    }
+}
+
+/// A named instance found through the browser service: a stand-in for the
+/// service on 127.0.0.1:1434 answers with the test server's port.
+#[test]
+fn named_instance_through_the_browser() {
+    let Some(u) = url() else { return };
+    let base: Config = u.parse().unwrap();
+    let Ok(sock) = std::net::UdpSocket::bind("127.0.0.1:1434") else {
+        eprintln!("UDP 1434 is taken; skipping");
+        return;
+    };
+    let port: u16 = u
+        .split_once("@")
+        .and_then(|(_, h)| h.split(['?', '/']).next()?.rsplit_once(':')?.1.parse().ok())
+        .unwrap_or(1433);
+    let browser = std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        let (n, from) = sock.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x04DBIOTEST\0");
+        let text = format!("ServerName;X;InstanceName;DBIOTEST;IsClustered;No;Version;16.0;tcp;{port};;");
+        let mut r = vec![5];
+        r.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        r.extend_from_slice(text.as_bytes());
+        sock.send_to(&r, from).unwrap();
+    });
+    let mut cfg = base.clone();
+    cfg.host("127.0.0.1", 1).named_instance("DBIOTEST");
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 1", &()).unwrap(), 1);
+    browser.join().unwrap();
+    // No service answering: a bounded wait and an error.
+    let mut cfg = base.clone();
+    cfg.host("127.0.0.1", 1).named_instance("NOBODY").connect_timeout(Duration::from_millis(300));
+    let t = std::time::Instant::now();
+    assert!(Conn::connect_config(&cfg).is_err());
+    assert!(t.elapsed() < Duration::from_secs(5));
+}

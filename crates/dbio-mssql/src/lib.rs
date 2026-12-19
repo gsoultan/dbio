@@ -81,8 +81,10 @@
 mod api;
 mod batch;
 mod blocking;
+mod browser;
 mod cache;
 pub mod cdc;
+mod codepage;
 mod config;
 mod conn;
 mod error;

@@ -48,11 +48,10 @@ Still to come for MySQL: MySQL's optional result metadata,
 `COM_STMT_SEND_LONG_DATA`, cursors, and zstd compression.
 
 Still to come for SQL Server: cancelling a running statement (an ATTENTION
-packet), named instances through the browser service, Azure SQL's gateway
-redirection, Entra ID (Azure AD) and Windows logins, Always Encrypted,
-table-valued parameters, bulk copy (`INSERT BULK`), MARS, `varchar` in code
-pages other than ASCII, UTF-8 and Windows-1252, `geography`, `geometry`,
-`hierarchyid` and CLR types as more than bytes, and change tracking / CDC.
+packet), Azure SQL's gateway redirection, Entra ID (Azure AD) and Windows
+logins, Always Encrypted, table-valued parameters, bulk copy (`INSERT BULK`),
+MARS, and `geography`, `geometry`, `hierarchyid` and CLR types as more than
+bytes.
 
 Not planned: Pebble. caduceus's Pebble driver wraps CockroachDB's embedded
 Go key-value store in-process; there is no wire protocol to port, and a

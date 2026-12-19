@@ -223,7 +223,13 @@ impl Call {
 impl<S: Connect> Core<S> {
     /// Connects with a [`Config`].
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
-        let mut stream = S::connect_tcp(&config.host, config.port, config.connect_timeout).await?;
+        let port = match &config.instance {
+            Some(name) if !config.port_given => {
+                crate::browser::instance_port(&config.host, name, config.connect_timeout)?
+            }
+            _ => config.port,
+        };
+        let mut stream = S::connect_tcp(&config.host, port, config.connect_timeout).await?;
         stream.set_timeout(config.connect_timeout)?;
         let mut conn = Core {
             io: Io::new(Wire::Plain(stream)),
