@@ -24,6 +24,7 @@ is still to come for it, is in its crate's README.
 | 15 | ScyllaDB: CDC log tables as a CDC source (generations and streams, windows behind the present, pre- and post-images) | done |
 | 16 | Redis: streams (`XREAD`, consumer groups) and keyspace notifications as CDC sources | done |
 | 17 | ClickHouse: polling CDC on cursor columns, as caduceus's (`ReplacingMergeTree` replaces and deletes, lag, resume from a position) | done |
+| 18 | Apache Cassandra: the commit log in `cdc_raw` as a CDC source (versions 6 to 8, LZ4, Snappy and Deflate, schema read again on new tables, resume and acknowledged-segment removal) | done |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and

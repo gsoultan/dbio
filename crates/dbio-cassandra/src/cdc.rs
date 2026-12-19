@@ -45,6 +45,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use crate::commitlog::{CommitLogOptions, CommitLogPosition, LogBound, LogChange, LogCommit, LogEvent, LogKind};
 pub use dbio_core::cdc::{Op, Table};
 
 /// 100-nanosecond intervals from 1582-10-15, the Gregorian reform, to the

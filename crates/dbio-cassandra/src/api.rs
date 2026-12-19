@@ -356,3 +356,83 @@ macro_rules! cdc_api {
         }
     };
 }
+
+/// A commit log stream's methods.
+macro_rules! commitlog_api {
+    ($($kw:ident)?; $aw:ident; $own:ident; $sleep:ident) => {
+        pub(crate) $($kw)? fn open(mut conn: Conn, opts: &CommitLogOptions) -> Result<Self> {
+            let state = LogState::new(opts)?;
+            let schema = $aw!(conn.core.log_schema(opts))?;
+            schema.check(opts)?;
+            Ok(CommitLogStream { conn, state, schema, opts: opts.clone() })
+        }
+
+        /// The next change or end of a mutation, reading the segments as
+        /// Cassandra syncs them and waiting the poll interval while caught
+        /// up. The event borrows the stream until the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<LogEvent<'_>> {
+            while !$own!(self.fill(None))? {}
+            self.state.pop(&self.schema).ok_or(Error::Usage("a commit log event went missing"))
+        }
+
+        /// Waits up to about `timeout` for the next event; `None` if none
+        /// came.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<LogEvent<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            if !$own!(self.fill(Some(deadline)))? {
+                return Ok(None);
+            }
+            Ok(self.state.pop(&self.schema))
+        }
+
+        $($kw)? fn fill(&mut self, deadline: Option<std::time::Instant>) -> Result<bool> {
+            loop {
+                match self.state.step(&self.schema)? {
+                    Step::Ready => return Ok(true),
+                    Step::Schema => {
+                        // A table or column it does not know: read again.
+                        self.schema = $aw!(self.conn.core.log_schema(&self.opts))?;
+                        self.state.retried = true;
+                    }
+                    Step::Wait => {
+                        let wait = match deadline {
+                            None => self.state.poll,
+                            Some(d) => {
+                                let now = std::time::Instant::now();
+                                if now >= d {
+                                    return Ok(false);
+                                }
+                                (d - now).min(self.state.poll)
+                            }
+                        };
+                        $sleep!(wait);
+                    }
+                }
+            }
+        }
+
+        /// Records that everything up to `position` is processed: with
+        /// [`CommitLogOptions::delete_acked`], the complete segments before
+        /// its segment are removed from `cdc_raw`.
+        pub fn ack(&mut self, position: &CommitLogPosition) -> Result<()> {
+            self.state.ack(position)
+        }
+
+        /// The position of the last commit handed on, or the one resumed
+        /// after.
+        pub fn position(&self) -> Option<CommitLogPosition> {
+            self.state.last
+        }
+
+        /// Whether the connection is closed.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        /// The connection back.
+        pub fn into_conn(self) -> Conn {
+            self.conn
+        }
+    };
+}

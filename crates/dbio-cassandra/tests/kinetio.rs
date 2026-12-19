@@ -178,3 +178,54 @@ fn cdc_stream() {
         c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
     });
 }
+
+#[test]
+fn commitlog_stream() {
+    let Some(dir) = std::env::var("CASSANDRA_CDC_DIR").ok().filter(|u| !u.is_empty()) else {
+        eprintln!("CASSANDRA_CDC_DIR not set; skipping");
+        return;
+    };
+    use dbio_cassandra::cdc::{CommitLogOptions, CommitLogPosition, LogEvent, Op};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let ks: String = c
+            .query_scalar("SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = 'dbio_test'", &())
+            .await
+            .unwrap();
+        let mut o = CommitLogOptions::new(&dir);
+        o.tables(&[&format!("{ks}.*")]).poll_interval(Duration::from_millis(50));
+        let mut s = Conn::connect(&u).await.unwrap().commitlog_stream(&o).await.unwrap();
+        while s.next_timeout(Duration::from_millis(300)).await.unwrap().is_some() {}
+        // A wait dropped part way leaves the stream as it was.
+        assert!(kinetio::time::timeout(Duration::from_millis(100), s.next()).await.is_err());
+        assert!(!s.is_closed());
+        // A table made after the stream opened: its first mutation has the
+        // stream read the schema again.
+        let t = format!("klog_{}", std::process::id());
+        c.execute(&format!("CREATE TABLE {t} (p int PRIMARY KEY, v text) WITH cdc = true"), &()).await.unwrap();
+        c.execute(&format!("INSERT INTO {t} (p, v) VALUES (1, 'a')"), &()).await.unwrap();
+        c.execute(&format!("DELETE FROM {t} WHERE p = 1"), &()).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut ops = Vec::new();
+        let mut pos: Option<CommitLogPosition> = None;
+        while ops.len() < 2 || pos.is_none() {
+            assert!(std::time::Instant::now() < deadline, "{ops:?}");
+            match s.next_timeout(Duration::from_secs(5)).await.unwrap() {
+                Some(LogEvent::Change(ch)) if ch.table().table == t => {
+                    assert_eq!(ch.key::<i32>("p").unwrap(), 1);
+                    if ch.op() == Op::Insert {
+                        assert_eq!(ch.get::<&str>("v").unwrap(), "a");
+                    }
+                    ops.push(ch.op());
+                    pos = None;
+                }
+                Some(LogEvent::Commit(cm)) if !ops.is_empty() => pos = Some(cm.position()),
+                _ => {}
+            }
+        }
+        assert_eq!(ops, [Op::Insert, Op::Delete]);
+        assert_eq!(s.position(), pos);
+        drop(s);
+        c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
+    });
+}

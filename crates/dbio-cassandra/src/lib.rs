@@ -78,6 +78,8 @@ mod api;
 mod blocking;
 mod cache;
 pub mod cdc;
+mod codec;
+mod commitlog;
 mod config;
 mod conn;
 mod error;
@@ -91,7 +93,7 @@ mod proto;
 mod row;
 mod types;
 
-pub use blocking::{Batch, CdcStream, Conn, Rows};
+pub use blocking::{Batch, CdcStream, CommitLogStream, Conn, Rows};
 pub use config::{Config, DEFAULT_PORT, Tls};
 pub use conn::BatchKind;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};

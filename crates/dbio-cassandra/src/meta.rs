@@ -58,7 +58,7 @@ pub struct Type<'a> {
 
 /// The encodings of the types a vector's element can be, for vectors,
 /// whose element the protocol names by its class.
-static PRIMITIVES: [(&str, [u8; 2]); 20] = [
+pub(crate) static PRIMITIVES: [(&str, [u8; 2]); 20] = [
     ("AsciiType", [0, 0x01]),
     ("LongType", [0, 0x02]),
     ("BytesType", [0, 0x03]),
@@ -86,6 +86,16 @@ impl<'a> Type<'a> {
     #[cfg(test)]
     pub(crate) fn at(b: &'a [u8]) -> Self {
         Type { b }
+    }
+
+    /// The type encoded in `b`, as the protocol writes it.
+    pub(crate) fn of(b: &'a [u8]) -> Self {
+        Type { b }
+    }
+
+    /// The type's encoding.
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        self.b
     }
 
     #[inline(always)]

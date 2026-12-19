@@ -29,16 +29,22 @@ jobs:
       CASSANDRA_URL: cassandra://dbio:dbio@127.0.0.1:9042/dbio_test
       # ScyllaDB's CDC logs; the tests make their own keyspace.
       SCYLLA_URL: cassandra://dbio:dbio@127.0.0.1:9043/system
+      # The node's cdc_raw, on a host directory: commit-log CDC.
+      CASSANDRA_CDC_DIR: /tmp/cassdata/cdc_raw
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy
     - uses: Swatinem/rust-cache@v2
-    - name: Start Cassandra 5 with password logins
+    - name: Start Cassandra 5 with password logins and CDC
+      # The whole data directory on the host: cdc_raw takes hard links of the
+      # commit log's segments, so both must be on one file system.
       run: |
-        docker run -d --name cassandra -p 9042:9042 -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:5 \
-          bash -c "sed -i 's/^authenticator:.*/authenticator: PasswordAuthenticator/' /etc/cassandra/cassandra.yaml && exec docker-entrypoint.sh cassandra -f"
+        mkdir -p /tmp/cassdata && chmod 777 /tmp/cassdata
+        docker run -d --name cassandra -p 9042:9042 -v /tmp/cassdata:/var/lib/cassandra \
+          -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:5 \
+          bash -c "sed -i -e 's/^authenticator:.*/authenticator: PasswordAuthenticator/' -e 's/^cdc_enabled: false/cdc_enabled: true/' -e 's/^commitlog_sync_period: .*/commitlog_sync_period: 100ms/' /etc/cassandra/cassandra.yaml && exec docker-entrypoint.sh cassandra -f"
     - name: Wait for Cassandra, then add the test role and keyspace
       run: |
         for i in $(seq 1 120); do

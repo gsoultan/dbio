@@ -4,6 +4,7 @@ use crate::cdc::{
     COLUMNS_CQL, CdcOptions, CdcPosition, CdcState, Event, GENERATIONS_CQL, STREAMS_CQL, StreamIds, TableInfo, min_at,
     ms_ticks, ticks_time,
 };
+use crate::commitlog::{CommitLogOptions, CommitLogPosition, LogEvent, LogState, Schema, Step};
 use crate::config::Config;
 use crate::conn::{BatchKind, Core, RawRows};
 use crate::error::{Error, Result};
@@ -73,5 +74,27 @@ impl Conn {
     /// logs hold for `opts`'s tables; see [`cdc`](crate::cdc).
     pub fn cdc_stream(self, opts: &CdcOptions) -> Result<CdcStream> {
         CdcStream::open(self, opts)
+    }
+}
+
+/// Reads Apache Cassandra's commit log segments in `cdc_raw`; see
+/// [`cdc`](crate::cdc). It owns its connection, which reads the schema.
+#[derive(Debug)]
+pub struct CommitLogStream {
+    conn: Conn,
+    state: LogState,
+    schema: Schema,
+    opts: CommitLogOptions,
+}
+
+impl CommitLogStream {
+    commitlog_api!(; blocking; now; sleep);
+}
+
+impl Conn {
+    /// Turns the connection into a stream of the changes in the node's
+    /// commit log segments; see [`cdc`](crate::cdc).
+    pub fn commitlog_stream(self, opts: &CommitLogOptions) -> Result<CommitLogStream> {
+        CommitLogStream::open(self, opts)
     }
 }
