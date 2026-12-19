@@ -4,8 +4,11 @@
 //! upsert of one, a search for the 10 nearest, one for the 100 nearest
 //! under a filter, a count under a filter and an upsert of 100, each read
 //! whole, on the blocking API and on kinetio's.
+//!
+//!     MILVUS_URL=... cargo run --release -p dbio-milvus --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_milvus::{CollectionOptions, Column, Conn, DataType, Field, Hits, Index, Query, Results, Schema, Search};
 
 const COLL: &str = "bench";
@@ -158,7 +161,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_milvus::kinetio::Conn::connect(url).await.unwrap();
         let k = |i: i64| (i % 1000) as usize;
         if want("MilvusQuery") {
@@ -194,4 +197,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("MILVUS_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set MILVUS_URL to the server to measure"),
+    }
 }

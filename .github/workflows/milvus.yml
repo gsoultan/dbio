@@ -1,0 +1,59 @@
+# dbio-milvus: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-milvus
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-milvus/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/milvus.yml
+  pull_request:
+    paths:
+    - crates/dbio-milvus/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/milvus.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      MILVUS_URL: milvus://root:Milvus@127.0.0.1:19530
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start Milvus
+      run: |
+        # Standalone, with its etcd embedded and its storage local.
+        printf 'listen-client-urls: http://0.0.0.0:2379\nadvertise-client-urls: http://0.0.0.0:2379\n' > "$RUNNER_TEMP/embedEtcd.yaml"
+        docker run -d --name milvus --security-opt seccomp:unconfined \
+          -e ETCD_USE_EMBED=true -e ETCD_DATA_DIR=/var/lib/milvus/etcd -e ETCD_CONFIG_PATH=/milvus/configs/embedEtcd.yaml \
+          -e COMMON_STORAGETYPE=local -e COMMON_SECURITY_AUTHORIZATIONENABLED=true \
+          -v "$RUNNER_TEMP/embedEtcd.yaml:/milvus/configs/embedEtcd.yaml" \
+          -p 19530:19530 -p 9091:9091 milvusdb/milvus:v2.5.4 milvus run standalone
+        for i in $(seq 120); do
+          curl -sf http://127.0.0.1:9091/healthz >/dev/null && exit 0
+          sleep 2
+        done
+        docker logs milvus
+        exit 1
+    - run: cargo clippy -p dbio-milvus --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-milvus --all-features
+    - run: cargo clippy -p dbio-milvus --all-targets -- -D warnings
+    - run: cargo test -p dbio-milvus
+    - run: cargo clippy -p dbio-milvus --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-milvus --no-default-features
+    - run: cargo test -p dbio-milvus --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll
