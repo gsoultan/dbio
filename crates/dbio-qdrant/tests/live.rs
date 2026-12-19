@@ -125,7 +125,8 @@ fn collections_and_points() {
     assert_eq!(c.count(&coll, None, true).unwrap(), 31);
     let not = [Condition::IsEmpty("city")];
     assert_eq!(c.count(&coll, Some(&Filter { must_not: &not, ..Default::default() }), true).unwrap(), 30);
-    let has = [Condition::HasId(&[PointId::Num(1), PointId::Uuid(uuid)])];
+    let ids = [PointId::Num(1), PointId::Uuid(uuid)];
+    let has = [Condition::HasId(&ids)];
     assert_eq!(c.count(&coll, Some(&Filter { must: &has, ..Default::default() }), true).unwrap(), 2);
 
     // Scroll in pages.
