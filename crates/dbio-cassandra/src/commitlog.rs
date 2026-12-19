@@ -799,6 +799,8 @@ struct Decoded {
     statics: Vec<u16>,
     regulars: Vec<u16>,
     subset: Vec<u16>,
+    /// The table a mutation named that the schema does not have.
+    unknown: Option<[u8; 16]>,
 }
 
 /// What decoding a mutation came to.
@@ -824,11 +826,15 @@ impl Decoded {
     /// Decodes a mutation into changes of the wanted tables.
     fn mutation(&mut self, b: &[u8], schema: &Schema) -> Result<Outcome> {
         self.clear();
+        self.unknown = None;
         let mut r = Reader { b, at: 0 };
         let n = r.count()?;
         for _ in 0..n {
             let id = r.take(16)?;
-            let Some((ti, t)) = schema.table(r.bytes(id)) else { return Ok(Outcome::Unknown) };
+            let Some((ti, t)) = schema.table(r.bytes(id)) else {
+                self.unknown = r.bytes(id).try_into().ok();
+                return Ok(Outcome::Unknown);
+            };
             match self.partition(&mut r, ti, t)? {
                 Outcome::Done => {}
                 Outcome::Unknown => return Ok(Outcome::Unknown),
@@ -1423,6 +1429,9 @@ pub(crate) struct LogState {
     ids: Vec<(i64, u32)>,
     /// The section under way: its mutations, uncompressed.
     sect: Vec<u8>,
+    /// An uncompressed section is read where it is, in `buf`: its start and
+    /// end there.
+    raw_sect: Option<(usize, usize)>,
     sect_marker: usize,
     sect_off: usize,
     /// Where the mutation under way starts in `sect`: its values are
@@ -1437,6 +1446,9 @@ pub(crate) struct LogState {
     pub(crate) last: Option<CommitLogPosition>,
     /// The schema was read again for the mutation under way.
     pub(crate) retried: bool,
+    /// Tables still unknown after the schema was read again: dropped, as an
+    /// id is never used again. Their writes are passed over at once.
+    gone: Vec<[u8; 16]>,
 }
 
 /// What a stream must do before a change is ready.
@@ -1473,6 +1485,7 @@ impl LogState {
             idx: Vec::new(),
             ids: Vec::new(),
             sect: Vec::new(),
+            raw_sect: None,
             sect_marker: 0,
             sect_off: 0,
             mut_at: 0,
@@ -1483,6 +1496,7 @@ impl LogState {
             commit: None,
             last: opts.after,
             retried: false,
+            gone: Vec::new(),
         })
     }
 
@@ -1507,11 +1521,23 @@ impl LogState {
         }
     }
 
+    /// The mutations of the section under way.
+    fn section(&self) -> &[u8] {
+        match self.raw_sect {
+            Some((a, b)) => self.buf.get(a..b).unwrap_or_default(),
+            None => &self.sect,
+        }
+    }
+
     /// Decodes the section's next mutation: `None` to go on, or what must
     /// happen first.
     fn next_mutation(&mut self, schema: &Schema) -> Result<Option<Step>> {
         let off = self.sect_off;
-        let Some(head) = self.sect.get(off..off + 8) else {
+        let sect = match self.raw_sect {
+            Some((a, b)) => self.buf.get(a..b).unwrap_or_default(),
+            None => &self.sect,
+        };
+        let Some(head) = sect.get(off..off + 8) else {
             self.end_section();
             return Ok(None);
         };
@@ -1522,15 +1548,15 @@ impl LogState {
             return Ok(None);
         }
         let size = usize::try_from(size).map_err(|_| SEGMENT)?;
-        if size < 10 || off + 12 + size > self.sect.len() {
+        if size < 10 || off + 12 + size > sect.len() {
             return Err(SEGMENT);
         }
         let crc = crc_ints(0, &[size as u32]);
         if crc != u32::from_be_bytes(arr4(head.get(4..).unwrap_or_default())) {
             return Err(SEGMENT);
         }
-        let data = self.sect.get(off + 8..off + 8 + size).ok_or(SEGMENT)?;
-        let tail = self.sect.get(off + 8 + size..off + 12 + size).ok_or(SEGMENT)?;
+        let data = sect.get(off + 8..off + 8 + size).ok_or(SEGMENT)?;
+        let tail = sect.get(off + 8 + size..off + 12 + size).ok_or(SEGMENT)?;
         if crc32(crc, data) != u32::from_be_bytes(arr4(tail)) {
             return Err(SEGMENT);
         }
@@ -1544,9 +1570,23 @@ impl LogState {
         self.mut_at = off + 8;
         match self.dec.mutation(data, schema) {
             Ok(Outcome::Done) => {}
-            Ok(Outcome::Unknown) if !self.retried => return Ok(Some(Step::Schema)),
-            // A table still unknown was dropped: its writes are passed over.
-            Ok(Outcome::Unknown) => self.dec.clear(),
+            Ok(Outcome::Unknown) => {
+                let gone = self.dec.unknown.is_some_and(|id| self.gone.binary_search(&id).is_ok());
+                if !gone && !self.retried {
+                    return Ok(Some(Step::Schema));
+                }
+                // A table still unknown was dropped: its writes are passed
+                // over, and its next ones without reading the schema again.
+                if let (false, Some(id)) = (gone, self.dec.unknown) {
+                    if self.gone.len() >= 4096 {
+                        self.gone.clear();
+                    }
+                    if let Err(k) = self.gone.binary_search(&id) {
+                        self.gone.insert(k, id);
+                    }
+                }
+                self.dec.clear();
+            }
             Err(e) => {
                 self.dec.clear();
                 if !self.retried {
@@ -1565,10 +1605,13 @@ impl LogState {
 
     fn end_section(&mut self) {
         self.in_sect = false;
+        self.raw_sect = None;
         (self.from, self.ufrom) = self.next_from;
-        // Bytes before the next section are not needed again.
+        // Bytes before the next section are not needed again: dropped once
+        // moving what follows costs no more than they take, or they pass
+        // KEEP, so the buffer stays as large as one read.
         let used = self.from.saturating_sub(self.base);
-        if used > KEEP && used <= self.buf.len() {
+        if used > 0 && used <= self.buf.len() && (used > KEEP || self.buf.len() - used <= used) {
             self.buf.drain(..used);
             self.base = self.from;
         }
@@ -1610,11 +1653,11 @@ impl LogState {
             return Ok(false);
         }
         match h.compression {
-            Compression::None => {
-                self.sect.clear();
-                self.sect.extend_from_slice(data);
+            Compression::None => self.raw_sect = Some((at + 8, next - self.base)),
+            c => {
+                self.raw_sect = None;
+                uncompress(c, data, &mut self.sect)?;
             }
-            c => uncompress(c, data, &mut self.sect)?,
         }
         self.sect_marker = pos;
         self.sect_off = 0;
@@ -1651,6 +1694,9 @@ impl LogState {
             (_, Some(f)) => f.metadata().map_err(Error::Io)?.len() as usize,
             (_, None) => 0,
         };
+        // A read at a time is at most KEEP, so the buffer stays small and
+        // moving what is left in it stays cheap.
+        let want = want.min(self.read_to + KEEP);
         let before = self.read_to;
         if want > self.read_to {
             let n = want - self.read_to;
@@ -1740,6 +1786,7 @@ impl LogState {
 
     fn close_file(&mut self) {
         self.file = None;
+        self.raw_sect = None;
         self.buf.clear();
         if self.buf.capacity() > 4 * KEEP {
             self.buf = Vec::new();
@@ -1959,7 +2006,7 @@ impl<'a> LogChange<'a> {
         let (s, n) = (v.start as usize, v.len as usize);
         let st: &'a LogState = self.st;
         Some(
-            if v.arena { st.dec.arena.get(s..s + n) } else { st.sect.get(st.mut_at + s..st.mut_at + s + n) }
+            if v.arena { st.dec.arena.get(s..s + n) } else { st.section().get(st.mut_at + s..st.mut_at + s + n) }
                 .unwrap_or_default(),
         )
     }

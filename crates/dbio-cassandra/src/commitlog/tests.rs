@@ -532,3 +532,31 @@ fn options() {
     o.tables(&["nodot"]);
     assert!(LogState::new(&o).is_err());
 }
+
+#[test]
+fn dropped_tables_read_the_schema_once() {
+    let m = mutations();
+    let (seg, ends) = segment(42, &[&m[..]]);
+    let dir = temp_dir();
+    write(&dir, "CommitLog-7-42.log", &seg);
+    write(&dir, "CommitLog-7-42_cdc.idx", format!("{}\nCOMPLETED", ends[0]).as_bytes());
+    // A schema without the table: it was dropped.
+    let schema = Schema::default();
+    let mut st = LogState::new(&CommitLogOptions::new(&dir)).unwrap();
+    let mut reloads = 0;
+    for _ in 0..100 {
+        match st.step(&schema).unwrap() {
+            Step::Schema => {
+                reloads += 1;
+                st.retried = true;
+            }
+            Step::Ready => {
+                st.pop(&schema);
+            }
+            Step::Wait => break,
+        }
+    }
+    assert_eq!(reloads, 1);
+    assert!(st.done);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
