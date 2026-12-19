@@ -265,7 +265,10 @@ mod tests {
         let mut packed = Vec::new();
         let mut back = Vec::new();
         let json: Vec<u8> = (0..2000)
-            .flat_map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"name\":\"customer {i}\",\"n\":{}}}\n", i * 7).into_bytes())
+            .flat_map(|i| {
+                format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"name\":\"customer {i}\",\"n\":{}}}\n", i * 7)
+                    .into_bytes()
+            })
             .collect();
         let samples: Vec<Vec<u8>> = vec![
             Vec::new(),
