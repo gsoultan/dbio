@@ -42,7 +42,7 @@ transport. Two front ends run it, with the same methods:
 - **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`): std sockets,
   each call runs to completion on the calling thread.
 - **Async on [kinetio](https://github.com/gsoultan/kinetio)** (feature
-  `kinetio`; Linux, macOS and Windows): `dbio_postgres::kinetio::Conn`,
+  `kinetio`, on by default; Linux, macOS and Windows): `dbio_postgres::kinetio::Conn`,
   `dbio_mysql::kinetio::Conn`, and a per-core pool. kinetio is a
   thread-per-core runtime on io_uring (epoll where io_uring is not allowed),
   kqueue on macOS and I/O completion ports on Windows;
@@ -62,6 +62,10 @@ kinetio::block_on(async {
     Ok::<_, dbio_postgres::Error>(())
 })?;
 ```
+
+The blocking API is always there. To build it alone, without the runtime,
+turn the default features off: `dbio-postgres = { version = "0.1",
+default-features = false }`.
 
 A connection belongs to the kinetio core that opened it; give each core its
 own pool (`dbio_postgres::kinetio::pool`). `Drop` cannot wait, so on the
