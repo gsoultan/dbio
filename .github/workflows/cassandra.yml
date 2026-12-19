@@ -1,0 +1,55 @@
+# dbio-cassandra: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-cassandra
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-cassandra/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/cassandra.yml
+  pull_request:
+    paths:
+    - crates/dbio-cassandra/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/cassandra.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      CASSANDRA_URL: cassandra://dbio:dbio@127.0.0.1:9042/dbio_test
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start Cassandra 5 with password logins
+      run: |
+        docker run -d --name cassandra -p 9042:9042 -e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=256M cassandra:5 \
+          bash -c "sed -i 's/^authenticator:.*/authenticator: PasswordAuthenticator/' /etc/cassandra/cassandra.yaml && exec docker-entrypoint.sh cassandra -f"
+    - name: Wait for Cassandra, then add the test role and keyspace
+      run: |
+        for i in $(seq 1 120); do
+          docker exec cassandra cqlsh -u cassandra -p cassandra -e 'SELECT now() FROM system.local' >/dev/null 2>&1 && break
+          sleep 2
+        done
+        docker exec cassandra cqlsh -u cassandra -p cassandra -e "CREATE ROLE IF NOT EXISTS dbio WITH PASSWORD = 'dbio' AND LOGIN = true AND SUPERUSER = true; CREATE KEYSPACE IF NOT EXISTS dbio_test WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"
+    - run: cargo clippy -p dbio-cassandra --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-cassandra --all-features
+    - run: cargo clippy -p dbio-cassandra --all-targets -- -D warnings
+    - run: cargo test -p dbio-cassandra
+    - run: cargo clippy -p dbio-cassandra --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-cassandra --no-default-features
+    - run: cargo test -p dbio-cassandra --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

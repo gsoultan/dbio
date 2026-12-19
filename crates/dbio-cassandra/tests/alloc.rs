@@ -1,0 +1,198 @@
+//! Once warm, the common operations allocate nothing. Counted with a global
+//! allocator; skipped unless CASSANDRA_URL is set.
+
+use dbio_cassandra::{BatchKind, Config, Conn, List, Row, Uuid};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+struct Counting;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static ON: AtomicBool = AtomicBool::new(false);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// Runs `f` a few times to warm up, then counts what 100 more runs allocate.
+fn allocs(mut f: impl FnMut(i32)) -> u64 {
+    for i in 0..10 {
+        f(i);
+    }
+    ALLOCS.store(0, Ordering::SeqCst);
+    ON.store(true, Ordering::SeqCst);
+    for i in 0..100 {
+        f(i);
+    }
+    ON.store(false, Ordering::SeqCst);
+    ALLOCS.load(Ordering::SeqCst)
+}
+
+fn read(r: &Row<'_>) -> (i32, usize, f64, usize) {
+    let tags: List<&str> = r.get(3).unwrap();
+    (r.get(0).unwrap(), r.get::<&str, _>(1).unwrap().len(), r.get(2).unwrap(), tags.len())
+}
+
+// One test, so the counter sees one thread only.
+#[test]
+fn steady_state_allocates_nothing() {
+    let Some(url) = std::env::var("CASSANDRA_URL").ok().filter(|u| !u.is_empty()) else { return };
+    let mut cfg: Config = url.parse().unwrap();
+    cfg.page_size(300);
+    steady_state(&cfg);
+    cfg.compression(true);
+    steady_state(&cfg);
+    #[cfg(feature = "kinetio")]
+    kinetio_steady_state(&cfg);
+}
+
+fn steady_state(cfg: &Config) {
+    let mut c = Conn::connect_config(cfg).unwrap();
+    let t = format!("alloc_{}", std::process::id());
+    c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
+    c.execute(
+        &format!("CREATE TABLE {t} (p int, id int, name text, amount double, tags list<text>, at timestamp, u uuid, PRIMARY KEY (p, id))"),
+        &(),
+    )
+    .unwrap();
+    let ins = format!("INSERT INTO {t} (p, id, name, amount, tags, at, u) VALUES (?, ?, ?, ?, ?, ?, ?)");
+    let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let u = Uuid::new_v4();
+    let mut b = c.batch(BatchKind::Unlogged);
+    for i in 0..1000 {
+        b.add(&ins, &(1, i, "customer", i as f64 * 1.5, ["a", "b"], at, u));
+    }
+    b.send().unwrap();
+
+    let one = format!("SELECT id, name, amount, tags FROM {t} WHERE p = ? AND id = ?");
+    let n = allocs(|i| {
+        let mut rows = c.query(&one, &(1, i)).unwrap();
+        let r = rows.next().unwrap().unwrap();
+        assert_eq!(read(&r).0, i);
+    });
+    assert_eq!(n, 0, "a row by its key");
+
+    let all = format!("SELECT id, name, amount, tags FROM {t} WHERE p = ?");
+    let n = allocs(|_| {
+        let mut rows = c.query(&all, &(1,)).unwrap();
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            read(&r);
+            k += 1;
+        }
+        assert_eq!(k, 1000);
+    });
+    assert_eq!(n, 0, "1000 rows over 4 pages");
+
+    let unprepared = format!("SELECT id, name, amount, tags FROM {t} WHERE p = 1");
+    let n = allocs(|_| {
+        let mut rows = c.query(&unprepared, &()).unwrap();
+        for _ in 0..500 {
+            read(&rows.next().unwrap().unwrap());
+        }
+    });
+    assert_eq!(n, 0, "an unprepared query over pages, dropped part-way");
+
+    let up = format!("UPDATE {t} SET name = ?, amount = ? WHERE p = ? AND id = ?");
+    let n = allocs(|i| {
+        assert!(c.execute(&up, &("updated", 2.5, 1, i)).unwrap());
+    });
+    assert_eq!(n, 0, "update");
+
+    let scalar = format!("SELECT id FROM {t} WHERE p = ? AND id = ?");
+    let n = allocs(|i| {
+        let v: i32 = c.query_scalar(&scalar, &(1, i)).unwrap();
+        assert_eq!(v, i);
+    });
+    assert_eq!(n, 0, "query_scalar");
+
+    let sink = format!("alloc_sink_{}", std::process::id());
+    c.execute(&format!("DROP TABLE IF EXISTS {sink}"), &()).unwrap();
+    c.execute(&format!("CREATE TABLE {sink} (p int, id int, name text, PRIMARY KEY (p, id))"), &()).unwrap();
+    let ins_sink = format!("INSERT INTO {sink} (p, id, name) VALUES (?, ?, ?)");
+    let del_sink = format!("DELETE FROM {sink} WHERE p = ?");
+    let n = allocs(|i| {
+        let mut b = c.batch(BatchKind::Unlogged);
+        for k in 0..100 {
+            b.add(&ins_sink, &(i, k, "x"));
+        }
+        assert!(b.send().unwrap());
+        c.execute(&del_sink, &(i,)).unwrap();
+    });
+    assert_eq!(n, 0, "a batch of 100 inserts");
+
+    let n = allocs(|_| c.ping().unwrap());
+    assert_eq!(n, 0, "ping");
+
+    c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+    c.execute(&format!("DROP TABLE {sink}"), &()).unwrap();
+}
+
+/// The same paths on the kinetio API, which share the protocol code, and
+/// kinetio's own I/O, which allocates nothing per operation either.
+#[cfg(feature = "kinetio")]
+fn kinetio_steady_state(cfg: &Config) {
+    use dbio_cassandra::kinetio::Conn;
+    kinetio::block_on(async {
+        let mut c = Conn::connect_config(cfg).await.unwrap();
+        let t = format!("kalloc_{}", std::process::id());
+        c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).await.unwrap();
+        c.execute(
+            &format!(
+                "CREATE TABLE {t} (p int, id int, name text, amount double, tags list<text>, PRIMARY KEY (p, id))"
+            ),
+            &(),
+        )
+        .await
+        .unwrap();
+        let ins = format!("INSERT INTO {t} (p, id, name, amount, tags) VALUES (?, ?, ?, ?, ?)");
+        let one = format!("SELECT id, name, amount, tags FROM {t} WHERE p = ? AND id = ?");
+        let all = format!("SELECT id, name, amount, tags FROM {t} WHERE p = ?");
+        // Warm, then count, by hand: the closures of `allocs` cannot await.
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            let mut b = c.batch(BatchKind::Unlogged);
+            for i in 0..1000 {
+                b.add(&ins, &(1, i, "customer", i as f64, ["a", "b"])).await;
+            }
+            b.send().await.unwrap();
+            for i in 0..50 {
+                let mut rows = c.query(&one, &(1, i)).await.unwrap();
+                assert_eq!(read(&rows.next().await.unwrap().unwrap()).0, i);
+                c.execute(&ins, &(1, i, "k", 1.0, ["c"])).await.unwrap();
+            }
+            for _ in 0..5 {
+                let mut rows = c.query(&all, &(1,)).await.unwrap();
+                let mut k = 0;
+                while let Some(r) = rows.next().await.unwrap() {
+                    read(&r);
+                    k += 1;
+                }
+                assert_eq!(k, 1000);
+            }
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+        c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
+    });
+}
