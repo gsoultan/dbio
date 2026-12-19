@@ -1,5 +1,6 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
+use crate::cdc::{Change, PollOptions, PollState};
 use crate::column::Column;
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
@@ -7,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::io::Stream;
 use crate::row::{FromRow, InsertRow, Params, Row};
 use crate::types::FromSql;
+use std::time::{Duration, Instant};
 
 /// A connection to ClickHouse over its native protocol, on a blocking
 /// socket.
@@ -65,4 +67,30 @@ impl Drop for Insert<'_> {
             self.conn.core.close_now();
         }
     }
+}
+
+macro_rules! sleep {
+    ($d:expr) => {
+        std::thread::sleep($d)
+    };
+}
+
+impl Conn {
+    /// Turns the connection into a stream of a table's new rows, found by
+    /// polling; see [`cdc`](crate::cdc).
+    pub fn poll_stream(self, opts: &PollOptions) -> Result<PollStream> {
+        PollStream::open(self, opts)
+    }
+}
+
+/// A table's new rows as changes, found by polling; see
+/// [`cdc`](crate::cdc). It owns its connection.
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: PollState,
+}
+
+impl PollStream {
+    poll_api!(; blocking; now; sleep);
 }

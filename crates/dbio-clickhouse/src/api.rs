@@ -193,3 +193,126 @@ macro_rules! insert_api {
         }
     };
 }
+
+/// A call of the front end's own method: as it is on the blocking API.
+macro_rules! now {
+    ($e:expr) => {
+        $e
+    };
+}
+
+/// A poll stream's methods.
+macro_rules! poll_api {
+    ($($kw:ident)?; $aw:ident; $own:ident; $sleep:ident) => {
+        pub(crate) $($kw)? fn open(mut conn: Conn, opts: &PollOptions) -> Result<Self> {
+            let mut state = PollState::new(opts)?;
+            let q = state.describe_sql();
+            let mut rows = $aw!(conn.core.query(&q, &()))?;
+            let r = state.describe(rows.columns(), opts);
+            $aw!(rows.finish())?;
+            r?;
+            if opts.starts_now() {
+                let q = state.last_sql();
+                let mut rows = $aw!(conn.core.query(&q, &()))?;
+                let r = match $aw!(rows.next())? {
+                    Some(row) => state.start_after(&row),
+                    None => Ok(()),
+                };
+                $aw!(rows.finish())?;
+                r?;
+            }
+            Ok(PollStream { conn, state })
+        }
+
+        /// The next change, polling until one comes.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Change<'_>> {
+            while !$own!(self.fill(None))? {}
+            self.take()
+        }
+
+        /// Waits up to about `timeout` for the next change; `None` if none
+        /// came. A poll under way when the time is up is read on.
+        pub $($kw)? fn next_timeout(&mut self, timeout: Duration) -> Result<Option<Change<'_>>> {
+            let deadline = Instant::now() + timeout;
+            if !$own!(self.fill(Some(deadline)))? {
+                return Ok(None);
+            }
+            self.take().map(Some)
+        }
+
+        fn take(&mut self) -> Result<Change<'_>> {
+            let r = self.state.row;
+            self.state.row += 1;
+            self.state.got += 1;
+            let row = self.conn.core.row(r);
+            self.state.take(row)
+        }
+
+        /// Makes a row ready: true, or false once `deadline` passed.
+        $($kw)? fn fill(&mut self, deadline: Option<Instant>) -> Result<bool> {
+            loop {
+                if self.conn.core.is_closed() {
+                    self.state.open = false;
+                    return Err(Error::Closed);
+                }
+                if self.state.open {
+                    if self.state.row < self.conn.core.result.rows {
+                        return Ok(true);
+                    }
+                    match $aw!(self.conn.core.next_block()) {
+                        Ok(true) => {
+                            self.state.row = 0;
+                            self.state.blocks += 1;
+                        }
+                        Ok(false) => self.state.ended(),
+                        Err(e) => {
+                            self.state.open = false;
+                            return Err(e);
+                        }
+                    }
+                    continue;
+                }
+                let now = Instant::now();
+                if let Some(t) = self.state.idle_until {
+                    if t > now {
+                        let until = deadline.map_or(t, |d| d.min(t));
+                        if until > now {
+                            $sleep!(until - now);
+                        }
+                        let now = Instant::now();
+                        if deadline.is_some_and(|d| now >= d) && now < t {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    self.state.idle_until = None;
+                }
+                if deadline.is_some_and(|d| now >= d) {
+                    return Ok(false);
+                }
+                self.state.build();
+                let rows = $aw!(self.conn.core.query(&self.state.sql, &()))?;
+                let done = rows.done;
+                self.state.started();
+                if done {
+                    self.state.ended();
+                }
+            }
+        }
+
+        /// Whether the connection is closed.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        /// The connection back, the poll under way read to its end.
+        pub $($kw)? fn into_conn(mut self) -> Result<Conn> {
+            if self.state.open {
+                self.state.open = false;
+                $aw!(self.conn.core.drain_result(self.state.blocks))?;
+            }
+            Ok(self.conn)
+        }
+    };
+}

@@ -23,7 +23,7 @@ is still to come for it, is in its crate's README.
 | 14 | Oracle: LogMiner as a CDC source (committed transactions in order, savepoint rollbacks, DDL and TRUNCATE, values read from the redo SQL) | done |
 | 15 | ScyllaDB: CDC log tables as a CDC source (generations and streams, windows behind the present, pre- and post-images) | done |
 | 16 | Redis: streams (`XREAD`, consumer groups) and keyspace notifications as CDC sources | done |
-| 17 | ClickHouse: polling CDC, as caduceus's | next |
+| 17 | ClickHouse: polling CDC on cursor columns, as caduceus's (`ReplacingMergeTree` replaces and deletes, lag, resume from a position) | done |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and

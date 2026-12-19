@@ -374,7 +374,7 @@ impl<S: Connect> Core<S> {
 
     /// Row `r` of the result's block.
     #[inline(always)]
-    fn row(&self, r: usize) -> Row<'_> {
+    pub(crate) fn row(&self, r: usize) -> Row<'_> {
         let b = &self.result;
         Row { data: self.io.buf.get(b.start..b.start + b.len).unwrap_or_default(), cols: b.columns(), row: r }
     }
@@ -571,7 +571,7 @@ impl<S: Connect> Core<S> {
     }
 
     /// Reads the next block of rows into the result: false at the end.
-    async fn next_block(&mut self) -> Result<bool> {
+    pub(crate) async fn next_block(&mut self) -> Result<bool> {
         self.result.rows = 0;
         loop {
             match self.receive(true).await? {

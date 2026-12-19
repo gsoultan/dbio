@@ -145,3 +145,43 @@ fn pool_on_one_core() {
         }
     });
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_clickhouse::cdc::{Op, PollOptions};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let t = format!("dbio_k_poll_{}", std::process::id());
+        c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).await.unwrap();
+        c.execute(&format!("CREATE TABLE {t} (n UInt64, v String) ENGINE = MergeTree ORDER BY n"), &()).await.unwrap();
+        let mut o = PollOptions::new(&t, &["n"]);
+        o.interval(Duration::from_millis(30));
+        let mut s = Conn::connect(&u).await.unwrap().poll_stream(&o).await.unwrap();
+        // A wait dropped part way leaves the stream as it was.
+        assert!(s.next_timeout(Duration::from_millis(10)).await.unwrap().is_none());
+        assert!(kinetio::time::timeout(Duration::from_millis(5), s.next()).await.is_err());
+        c.execute(&format!("INSERT INTO {t} SELECT number, toString(number) FROM numbers(5)"), &()).await.unwrap();
+        for i in 0..5u64 {
+            let ch = s.next_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
+            assert_eq!((ch.op(), ch.get::<u64, _>("n").unwrap()), (Op::Insert, i));
+        }
+        let mut back = s.into_conn().await.unwrap();
+        back.ping().await.unwrap();
+
+        // A poll dropped while the server works on it closes the stream:
+        // where its reply stood is unknown.
+        let slow = format!("{t}_slow");
+        c.execute(&format!("DROP VIEW IF EXISTS {slow}"), &()).await.unwrap();
+        c.execute(&format!("CREATE VIEW {slow} AS SELECT number AS n, sleepEachRow(0.01) AS z FROM numbers(100)"), &())
+            .await
+            .unwrap();
+        let mut o = PollOptions::new(&slow, &["n"]);
+        o.from_beginning();
+        let mut s = Conn::connect(&u).await.unwrap().poll_stream(&o).await.unwrap();
+        assert!(kinetio::time::timeout(Duration::from_millis(50), s.next()).await.is_err());
+        assert!(matches!(s.next_timeout(Duration::from_millis(50)).await, Err(Error::Closed)));
+        assert!(s.is_closed());
+        c.execute(&format!("DROP VIEW {slow}"), &()).await.unwrap();
+        c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
+    });
+}

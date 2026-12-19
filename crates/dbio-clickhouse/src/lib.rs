@@ -73,6 +73,7 @@
 #[macro_use]
 mod api;
 mod blocking;
+pub mod cdc;
 mod cityhash;
 mod column;
 mod config;
@@ -87,7 +88,7 @@ mod proto;
 mod row;
 pub mod types;
 
-pub use blocking::{Conn, Insert, Rows};
+pub use blocking::{Conn, Insert, PollStream, Rows};
 pub use column::Column;
 pub use config::{Config, DEFAULT_MAX_BLOCK_SIZE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};

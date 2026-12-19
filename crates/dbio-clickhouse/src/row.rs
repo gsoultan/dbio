@@ -8,6 +8,7 @@ use crate::types::{Enc, EncCol, FromSql, Kind, Param, ParamOut, ToSql, Value};
 /// One row, borrowing the block the server sent. It lives until the next
 /// row is read, and copies nothing: `&str` and `&[u8]` values point into
 /// the connection's read buffer.
+#[derive(Clone, Copy)]
 pub struct Row<'r> {
     pub(crate) data: &'r [u8],
     pub(crate) cols: &'r [Column],
