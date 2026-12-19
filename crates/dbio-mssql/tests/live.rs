@@ -377,6 +377,18 @@ fn reset_and_cache() {
     assert_eq!(c.query_scalar::<i32, _>("SELECT @p1", &(4i32,)).unwrap(), 4);
 }
 
+#[cfg(not(feature = "tls"))]
+#[test]
+fn login_in_the_clear_without_tls() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.encrypt(Encrypt::Off);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    assert!(!c.is_encrypted());
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 1", &()).unwrap(), 1);
+}
+
+#[cfg(feature = "tls")]
 #[test]
 fn encryption_modes() {
     let Some(u) = url() else { return };

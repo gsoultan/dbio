@@ -49,8 +49,11 @@ fn allocs(mut f: impl FnMut(i32)) -> u64 {
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("MSSQL_URL").ok().filter(|u| !u.is_empty()) else { return };
     // The login alone is encrypted (encrypt=false, the default), so what is
-    // counted is the driver's own path, not rustls's records.
+    // counted is the driver's own path, not rustls's records. Without the
+    // tls feature the URL's encrypt=disable stands.
+    #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
     let mut cfg: dbio_mssql::Config = url.parse().unwrap();
+    #[cfg(feature = "tls")]
     cfg.encrypt(dbio_mssql::Encrypt::Login);
     let mut c = Conn::connect_config(&cfg).unwrap();
     let table = format!("dbio_alloc_{}", std::process::id());
