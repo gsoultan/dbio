@@ -27,7 +27,7 @@
 //! unknown; the client's next request opens another.
 
 use crate::config::Config;
-use crate::conn::{Core, RawRows, Task};
+use crate::conn::{Core, RawRows, Statement, Task};
 use crate::error::{Error, Result};
 use crate::row::{Column, FromRow, Params, Row};
 use crate::value::FromValue;
@@ -89,6 +89,8 @@ impl LocalManage for Manager {
 
     async fn recycle(&self, conn: &mut Conn, idle: Duration) -> bool {
         let c = &mut conn.core;
+        // Context set by the last borrower is not the next one's.
+        c.clear_context();
         if c.owes() && !c.is_closed() {
             // A query whose rows were dropped unread is cancelled now.
             c.settle().await;

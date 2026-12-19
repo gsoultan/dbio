@@ -122,6 +122,68 @@ macro_rules! conn_api {
             $aw!(self.core.wait_task(task_id, timeout))
         }
 
+        /// Submits a statement to the multi-stage engine to run on its own
+        /// (`/druid/v2/sql/statements`, `executionMode` `ASYNC`), with
+        /// parameters for its `?` placeholders, and returns at once with
+        /// its id and state. A `SELECT` keeps its results for
+        /// [`Conn::results`]; an `INSERT` or `REPLACE` ingests.
+        pub $($kw)? fn submit<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<&Statement> {
+            $aw!(self.core.submit(sql, params))
+        }
+
+        /// Where a submitted statement stands, and the size of its results
+        /// once done.
+        pub $($kw)? fn statement(&mut self, id: &str) -> Result<&Statement> {
+            $aw!(self.core.statement(id))
+        }
+
+        /// Waits for a submitted statement to end, `timeout` at most,
+        /// looking at it with growing pauses; one that failed or was
+        /// cancelled is an error.
+        pub $($kw)? fn wait_statement(&mut self, id: &str, timeout: std::time::Duration) -> Result<&Statement> {
+            $aw!(self.core.wait_statement(id, timeout))
+        }
+
+        /// Cancels a submitted statement.
+        pub $($kw)? fn cancel_statement(&mut self, id: &str) -> Result<()> {
+            $aw!(self.core.cancel_statement(id))
+        }
+
+        /// A finished statement's results, all its pages, read as they
+        /// arrive as a query's rows are.
+        pub $($kw)? fn results(&mut self, id: &str) -> Result<Rows<'_>> {
+            Ok(Rows { raw: $aw!(self.core.results(id, None))? })
+        }
+
+        /// One page of a finished statement's results, counted from 0.
+        pub $($kw)? fn results_page(&mut self, id: &str, page: u32) -> Result<Rows<'_>> {
+            Ok(Rows { raw: $aw!(self.core.results(id, Some(page)))? })
+        }
+
+        /// Sets a query context entry for the queries that follow, over
+        /// the configuration's: `true`, `false` and integers are sent as
+        /// such, any other value as a string.
+        pub fn set_context(&mut self, name: &str, value: &str) -> Result<()> {
+            self.core.set_context(name, value)
+        }
+
+        /// Sets a query context entry whose value is JSON as written, such
+        /// as an object; JSON that does not parse is refused.
+        pub fn set_context_json(&mut self, name: &str, json: &str) -> Result<()> {
+            self.core.set_context_json(name, json)
+        }
+
+        /// Takes back a context entry set on this client.
+        pub fn remove_context(&mut self, name: &str) {
+            self.core.remove_context(name)
+        }
+
+        /// Takes back every context entry set on this client: the
+        /// configuration's go on.
+        pub fn clear_context(&mut self) {
+            self.core.clear_context()
+        }
+
         /// The datasources that have segments loaded.
         pub $($kw)? fn datasources(&mut self) -> Result<Vec<String>> {
             $aw!(self.core.datasources())

@@ -228,3 +228,77 @@ fn a_silent_server_times_out() {
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(!c.is_closed());
 }
+
+const DONE: &[u8] = br#"{"queryId":"query-1","state":"SUCCESS","durationMs":12,"schema":[{"name":"x","type":"BIGINT","nativeType":"LONG"},{"name":"j","type":"OTHER","nativeType":"COMPLEX<json>"}],"result":{"numTotalRows":2,"totalSizeInBytes":40,"pages":[{"id":0},{"id":1}]}}"#;
+
+#[test]
+fn statements_read_their_state_and_results() {
+    let failed = br#"{"queryId":"query-2","state":"FAILED","durationMs":3,"errorDetails":{"error":"druidException","errorCode":"invalidInput","category":"INVALID_INPUT","errorMessage":"no such table"}}"#;
+    let port = serve(vec![
+        ok(b"true"),
+        ok(br#"{"queryId":"query-1","state":"ACCEPTED","durationMs":-1}"#),
+        ok(br#"{"queryId":"query-1","state":"RUNNING"}"#),
+        ok(DONE),
+        ok(b"[1,{\"a\":[2]}]\n[2,null]\n\n"),
+        ok(b"[3,{}]\n\n"),
+        ok(failed),
+        ok(br#"{"queryId":"query-3","state":"CANCELED"}"#),
+    ]);
+    let mut c = Conn::connect_config(&config(port)).unwrap();
+    let st = c.submit("SELECT ?", &(1,)).unwrap();
+    assert_eq!((st.id.as_str(), st.state, st.duration_ms), ("query-1", dbio_druid::StatementState::Accepted, None));
+    let st = c.wait_statement("query-1", Duration::from_secs(5)).unwrap();
+    assert_eq!((st.rows, st.bytes, st.pages, st.duration_ms), (2, 40, 2, Some(12)));
+    let mut rows = c.results("query-1").unwrap();
+    assert_eq!(rows.columns()[1].type_name(), "COMPLEX<json>");
+    let r = rows.next().unwrap().unwrap();
+    let j: dbio_druid::Json = r.get(1).unwrap();
+    assert_eq!(j.path("a.0").and_then(|v| v.as_i64()), Some(2));
+    assert!(r.get::<Option<dbio_druid::Json>, _>(1).unwrap().is_some());
+    let r = rows.next().unwrap().unwrap();
+    assert_eq!(r.get::<i64, _>(0).unwrap(), 2);
+    assert!(r.get::<Option<dbio_druid::Json>, _>(1).unwrap().is_none());
+    assert!(rows.next().unwrap().is_none());
+    let mut rows = c.results_page("query-1", 1).unwrap();
+    assert_eq!(rows.next().unwrap().unwrap().get::<i64, _>(0).unwrap(), 3);
+    assert!(rows.next().unwrap().is_none());
+    match c.wait_statement("query-2", Duration::from_secs(5)) {
+        Err(Error::Db(e)) => assert_eq!((e.code.as_str(), e.message.as_str()), ("invalidInput", "no such table")),
+        other => panic!("{other:?}"),
+    }
+    assert!(c.wait_statement("query-3", Duration::from_secs(5)).is_err());
+}
+
+#[test]
+fn broken_statements_are_refused() {
+    for body in [
+        &b"{}"[..],
+        br#"{"queryId":5}"#,
+        br#"{"queryId":"q","state":"SUCCESS","schema":[{"name":1}]}"#,
+        br#"{"queryId":"q","state":"SUCCESS","schema":"x","result":{"pages":"y","numTotalRows":-4}}"#,
+        br#"{"queryId":"q","state":"SUCCESS","result":{"pages":[1,2,]}}"#,
+        br#"{"queryId":"q","state":"FAILED","errorDetails":{"errorMessage":7}}"#,
+        br#"{"queryId":"q","state":"#,
+        b"[1,2]",
+    ] {
+        let port = serve(vec![ok(b"true"), ok(body), ok(b"[1]\n\n")]);
+        let mut c = Conn::connect_config(&config(port)).unwrap();
+        let _ = c.statement("q").map(|s| format!("{s:?}"));
+        let _ = c.wait_statement("q", Duration::from_millis(300)).map(|s| format!("{s:?}"));
+        if let Ok(mut rows) = c.results("q") {
+            while let Ok(Some(_)) = rows.next() {}
+        }
+    }
+    // A statement not done has no results to read.
+    let port = serve(vec![ok(b"true"), ok(br#"{"queryId":"q","state":"RUNNING"}"#)]);
+    let mut c = Conn::connect_config(&config(port)).unwrap();
+    assert!(matches!(c.results("q"), Err(Error::Usage(_))));
+    // Results dropped part-read: nothing is cancelled, the client goes on.
+    let port = serve(vec![ok(b"true"), ok(DONE), ok(b"[1,null]\n[2,null]\n\n"), ok(b"true")]);
+    let mut c = Conn::connect_config(&config(port)).unwrap();
+    {
+        let mut rows = c.results("query-1").unwrap();
+        rows.next().unwrap().unwrap();
+    }
+    c.ping().unwrap();
+}

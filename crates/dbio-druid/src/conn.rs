@@ -53,6 +53,56 @@ pub struct Task {
     pub duration_ms: u64,
 }
 
+/// Where an asynchronous statement of the multi-stage engine stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatementState {
+    /// Taken, not yet running.
+    #[default]
+    Accepted,
+    /// Running.
+    Running,
+    /// Done: its results can be read.
+    Success,
+    /// Failed: [`Statement::error`] says why.
+    Failed,
+    /// Cancelled.
+    Canceled,
+    /// A state this client does not know.
+    Unknown,
+}
+
+/// An asynchronous statement of the multi-stage engine
+/// (`/druid/v2/sql/statements`): its state and, once done, the size of
+/// its results.
+#[derive(Clone, Debug, Default)]
+pub struct Statement {
+    /// The statement's id.
+    pub id: String,
+    /// Where it stands.
+    pub state: StatementState,
+    /// How long it ran, in milliseconds, once it ended.
+    pub duration_ms: Option<u64>,
+    /// Its result's rows, all pages together.
+    pub rows: u64,
+    /// Its result's size in bytes.
+    pub bytes: u64,
+    /// Its result's pages, each read on its own with `results_page`.
+    pub pages: u32,
+    /// Why it failed: the server's error.
+    pub error: Option<Box<DbError>>,
+}
+
+/// What a query's body asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Rows, with their header lines, under a query id of the client's.
+    Rows,
+    /// An ingestion task.
+    Plain,
+    /// An asynchronous statement of the multi-stage engine.
+    Async,
+}
+
 /// A client: its connection, and the query it is reading.
 pub(crate) struct Core<S> {
     config: Config,
@@ -82,6 +132,14 @@ pub(crate) struct Core<S> {
     ncols: usize,
     cells: Vec<Cell>,
     scratch: Vec<u8>,
+    /// Context entries for the queries that follow, over the
+    /// configuration's: names and their JSON.
+    context: Vec<(String, String)>,
+    /// The last asynchronous statement looked at.
+    statement: Statement,
+    /// The rows being read are a finished statement's results: there is
+    /// no query to cancel if they are dropped.
+    stored: bool,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -201,6 +259,9 @@ impl<S: Connect + Pause> Core<S> {
             ncols: 0,
             cells: Vec::new(),
             scratch: Vec::new(),
+            context: Vec::new(),
+            statement: Statement::default(),
+            stored: false,
         })
     }
 
@@ -353,6 +414,10 @@ impl<S: Connect + Pause> Core<S> {
             }
         }
         self.drop_io();
+        if std::mem::take(&mut self.stored) {
+            // A finished statement's results: nothing runs.
+            return;
+        }
         let id = std::mem::take(&mut self.query_id);
         self.write_request("DELETE", "/druid/v2/sql/", &id, "", false);
         self.query_id = id;
@@ -367,10 +432,11 @@ impl<S: Connect + Pause> Core<S> {
     // ---- queries ----------------------------------------------------------------
 
     /// Writes the JSON a query's context and parameters are sent as.
-    fn write_query_body<P: Params + ?Sized>(&mut self, sql: &str, params: &P, rows: bool) -> Result<()> {
+    fn write_query_body<P: Params + ?Sized>(&mut self, sql: &str, params: &P, mode: Mode) -> Result<()> {
+        let rows = mode == Mode::Rows;
         let b = &mut self.body;
         b.clear();
-        let context: usize = self.config.context.iter().map(|(k, v)| k.len() + v.len() + 8).sum();
+        let context: usize = self.config.context.iter().chain(&self.context).map(|(k, v)| k.len() + v.len() + 8).sum();
         reserve(b, sql.len() + sql.len() / 8 + context + 256);
         b.extend_from_slice(b"{\"query\":");
         json_string(b, sql);
@@ -386,7 +452,14 @@ impl<S: Connect + Pause> Core<S> {
             b.extend_from_slice(b"\",\"sqlStringifyArrays\":false");
             first = false;
         }
-        for (k, v) in &self.config.context {
+        if mode == Mode::Async {
+            b.extend_from_slice(b"\"executionMode\":\"ASYNC\",\"sqlStringifyArrays\":false");
+            first = false;
+        }
+        // The client's own entries win over the configuration's.
+        let own = &self.context;
+        let config = self.config.context.iter().filter(|(k, _)| !own.iter().any(|(o, _)| o == k));
+        for (k, v) in config.chain(own) {
             if !first {
                 b.push(b',');
             }
@@ -416,7 +489,8 @@ impl<S: Connect + Pause> Core<S> {
         self.settle().await;
         self.check()?;
         self.ncols = 0;
-        self.write_query_body(sql, params, true)?;
+        self.stored = false;
+        self.write_query_body(sql, params, Mode::Rows)?;
         self.write_request("POST", "/druid/v2/sql", "", "", true);
         let head = self.round().await?;
         if head.status != 200 {
@@ -643,7 +717,7 @@ impl<S: Connect + Pause> Core<S> {
     pub(crate) async fn submit_sql_task<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<String> {
         self.settle().await;
         self.check()?;
-        self.write_query_body(sql, params, false)?;
+        self.write_query_body(sql, params, Mode::Plain)?;
         self.write_request("POST", "/druid/v2/sql/task", "", "", true);
         let r = self.call().await?;
         let b = self.slice(r);
@@ -712,6 +786,217 @@ impl<S: Connect + Pause> Core<S> {
             S::pause(pause).await;
             pause = (pause * 2).min(LONGEST_PAUSE);
         }
+    }
+
+    // ---- context ----------------------------------------------------------------
+
+    /// Sets a context entry for the queries that follow, over the
+    /// configuration's; `json` is its value as JSON.
+    pub(crate) fn set_context_json(&mut self, name: &str, json: &str) -> Result<()> {
+        let b = json.as_bytes();
+        let s = json::ws(b, 0);
+        if s == b.len() || json::value_end(b, s).ok().map(|e| json::ws(b, e)) != Some(b.len()) {
+            return Err(Error::Usage("a context value that is not JSON"));
+        }
+        if name == "sqlQueryId" || name == "executionMode" {
+            return Err(Error::Usage("sqlQueryId and executionMode are the client's to set"));
+        }
+        match self.context.iter_mut().find(|(k, _)| k == name) {
+            Some((_, v)) => {
+                v.clear();
+                v.push_str(json);
+            }
+            None => self.context.push((name.into(), json.into())),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_context(&mut self, name: &str, value: &str) -> Result<()> {
+        let json = crate::config::context_json(value);
+        self.set_context_json(name, &json)
+    }
+
+    pub(crate) fn remove_context(&mut self, name: &str) {
+        self.context.retain(|(k, _)| k != name);
+    }
+
+    pub(crate) fn clear_context(&mut self) {
+        self.context.clear();
+    }
+
+    // ---- asynchronous statements ------------------------------------------------
+
+    /// Submits a statement to the multi-stage engine, to run on its own:
+    /// returns its id at once.
+    pub(crate) async fn submit<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<&Statement> {
+        self.settle().await;
+        self.check()?;
+        self.write_query_body(sql, params, Mode::Async)?;
+        self.write_request("POST", "/druid/v2/sql/statements", "", "", true);
+        let r = self.call().await?;
+        self.read_statement(r)?;
+        Ok(&self.statement)
+    }
+
+    /// Where a statement stands; its columns are kept for its results.
+    pub(crate) async fn statement(&mut self, id: &str) -> Result<&Statement> {
+        self.settle().await;
+        self.check()?;
+        self.write_request("GET", "/druid/v2/sql/statements/", id, "", false);
+        let r = self.call().await?;
+        self.read_statement(r)?;
+        Ok(&self.statement)
+    }
+
+    /// Waits until a statement ends, looking at it with growing pauses:
+    /// its success, its failure as the error, or a timeout.
+    pub(crate) async fn wait_statement(&mut self, id: &str, timeout: Duration) -> Result<&Statement> {
+        let deadline = Instant::now() + timeout;
+        let mut pause = FIRST_PAUSE;
+        loop {
+            match self.statement(id).await?.state {
+                StatementState::Success => return Ok(&self.statement),
+                StatementState::Failed => {
+                    let e = self.statement.error.clone().unwrap_or_else(|| {
+                        Box::new(DbError { message: "the statement failed".into(), ..DbError::default() })
+                    });
+                    return Err(Error::Db(e));
+                }
+                StatementState::Canceled => {
+                    return Err(Error::Db(Box::new(DbError {
+                        code: "Canceled".into(),
+                        message: "the statement was cancelled".into(),
+                        ..DbError::default()
+                    })));
+                }
+                _ => {}
+            }
+            if Instant::now() + pause > deadline {
+                return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
+            }
+            S::pause(pause).await;
+            pause = (pause * 2).min(LONGEST_PAUSE);
+        }
+    }
+
+    /// Cancels a statement that runs.
+    pub(crate) async fn cancel_statement(&mut self, id: &str) -> Result<()> {
+        self.get("DELETE", "/druid/v2/sql/statements/", id, "").await.map(drop)
+    }
+
+    /// A finished statement's results, all pages or one, read as they
+    /// arrive as a query's are.
+    pub(crate) async fn results(&mut self, id: &str, page: Option<u32>) -> Result<RawRows<'_, S>> {
+        if self.statement.id != id || self.ncols == 0 || self.statement.state != StatementState::Success {
+            self.statement(id).await?;
+        }
+        if self.statement.state != StatementState::Success {
+            return Err(Error::Usage("the statement has not succeeded"));
+        }
+        self.settle().await;
+        self.check()?;
+        let mut tail = [0u8; 48];
+        let tail = results_tail(&mut tail, page);
+        self.write_request("GET", "/druid/v2/sql/statements/", id, tail, false);
+        let head = self.round().await?;
+        if head.status != 200 {
+            let r = self.rest(MAX_ERROR).await?;
+            return Err(refused(head.status, self.slice(r)));
+        }
+        self.query_id.clear();
+        self.query_id.push_str(id);
+        self.owes = true;
+        self.stored = true;
+        Ok(RawRows { core: self, count: 0 })
+    }
+
+    /// Reads a statement's JSON into `self.statement`, and its schema
+    /// into the columns.
+    fn read_statement(&mut self, r: (usize, usize)) -> Result<()> {
+        let Core { io, statement: st, cols, ncols, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(r)).unwrap_or_default();
+        st.id.clear();
+        st.state = StatementState::Unknown;
+        st.duration_ms = None;
+        st.rows = 0;
+        st.bytes = 0;
+        st.pages = 0;
+        st.error = None;
+        let uint = |b: &[u8]| json::int(b).and_then(|n| u64::try_from(n).ok());
+        let mut schema = None;
+        json::object(b, json::ws(b, 0), |k, s, e| {
+            let v = b.get(s..e).unwrap_or_default();
+            match k {
+                b"queryId" => json::set_str(b, s, e, &mut st.id)?,
+                b"state" => {
+                    st.state = match v {
+                        b"\"ACCEPTED\"" => StatementState::Accepted,
+                        b"\"RUNNING\"" => StatementState::Running,
+                        b"\"SUCCESS\"" => StatementState::Success,
+                        b"\"FAILED\"" => StatementState::Failed,
+                        b"\"CANCELED\"" | b"\"CANCELLED\"" => StatementState::Canceled,
+                        _ => StatementState::Unknown,
+                    }
+                }
+                b"durationMs" => st.duration_ms = uint(v),
+                b"schema" if v.first() == Some(&b'[') => schema = Some(s),
+                b"result" if v.first() == Some(&b'{') => {
+                    json::object(b, s, |k, s, e| {
+                        let v = b.get(s..e).unwrap_or_default();
+                        match k {
+                            b"numTotalRows" => st.rows = uint(v).unwrap_or(0),
+                            b"totalSizeInBytes" => st.bytes = uint(v).unwrap_or(0),
+                            b"pages" if v.first() == Some(&b'[') => {
+                                let mut n: u32 = 0;
+                                json::array(b, s, |_, _| {
+                                    n = n.saturating_add(1);
+                                    Ok(())
+                                })?;
+                                st.pages = n;
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                }
+                b"errorDetails" if v.first() == Some(&b'{') => {
+                    if let Error::Db(e) = refused(0, v) {
+                        st.error = Some(e);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if st.id.is_empty() {
+            return Err(Error::Protocol("a statement without a queryId"));
+        }
+        if let Some(s) = schema {
+            let mut n = 0;
+            json::array(b, s, |cs, _| {
+                if cols.len() == n {
+                    cols.push(Column::default());
+                }
+                let col = cols.get_mut(n).ok_or(Error::Protocol("a column"))?;
+                col.name.clear();
+                col.type_name.clear();
+                col.sql_type.clear();
+                json::object(b, cs, |k, s, e| {
+                    match k {
+                        b"name" => json::set_str(b, s, e, &mut col.name)?,
+                        b"type" => json::set_str(b, s, e, &mut col.sql_type)?,
+                        b"nativeType" => json::set_str(b, s, e, &mut col.type_name)?,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                col.set_kind();
+                n += 1;
+                Ok(())
+            })?;
+            *ncols = n;
+        }
+        Ok(())
     }
 
     pub(crate) fn query_id(&self) -> &str {
@@ -784,6 +1069,38 @@ impl<S: Connect + Pause> RawRows<'_, S> {
     }
 }
 
+/// `/results?resultFormat=arrayLines`, with `&page=N` for one page.
+fn results_tail(buf: &mut [u8; 48], page: Option<u32>) -> &str {
+    const BASE: &[u8] = b"/results?resultFormat=arrayLines";
+    let mut n = 0;
+    for (d, s) in buf.iter_mut().zip(BASE) {
+        *d = *s;
+        n += 1;
+    }
+    if let Some(p) = page {
+        let mut digits = [0u8; 10];
+        let mut k = 0;
+        let mut v = p;
+        loop {
+            if let Some(d) = digits.get_mut(k) {
+                *d = b'0' + (v % 10) as u8;
+            }
+            k += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for c in b"&page=".iter().chain(digits.iter().take(k).rev()) {
+            if let Some(d) = buf.get_mut(n) {
+                *d = *c;
+                n += 1;
+            }
+        }
+    }
+    std::str::from_utf8(buf.get(..n).unwrap_or_default()).unwrap_or_default()
+}
+
 #[cfg(feature = "tls")]
 async fn start_tls<S: Connect>(config: &Config, host: &str, sock: S) -> Result<S> {
     use dbio_core::tls::{TlsError, TlsMode, TlsOptions};
@@ -807,6 +1124,14 @@ async fn start_tls<S: Connect>(_: &Config, _: &str, _: S) -> Result<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn results_tails() {
+        let mut b = [0u8; 48];
+        assert_eq!(results_tail(&mut b, None), "/results?resultFormat=arrayLines");
+        assert_eq!(results_tail(&mut b, Some(0)), "/results?resultFormat=arrayLines&page=0");
+        assert_eq!(results_tail(&mut b, Some(u32::MAX)), "/results?resultFormat=arrayLines&page=4294967295");
+    }
 
     #[test]
     fn errors() {

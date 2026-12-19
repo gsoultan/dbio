@@ -62,6 +62,14 @@ fn statements_and_rows() {
         let e = c.execute("SELEC 1", &()).await.unwrap_err();
         assert_eq!(e.code(), Some("invalidInput"));
         c.ping().await.unwrap();
+        // An asynchronous statement and its results, with a context entry.
+        c.set_context("sqlTimeZone", "Asia/Jakarta").unwrap();
+        let id = c.submit("SELECT EXTRACT(HOUR FROM MILLIS_TO_TIMESTAMP(0)) AS h", &()).await.unwrap().id.clone();
+        let st = c.wait_statement(&id, std::time::Duration::from_secs(240)).await.unwrap();
+        assert_eq!(st.rows, 1);
+        let mut rows = c.results(&id).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64, _>(0).unwrap(), 7);
+        assert!(rows.next().await.unwrap().is_none());
         c.close().await.unwrap();
     });
 }
