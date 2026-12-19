@@ -72,6 +72,9 @@ jobs:
       # Each driver on its own, so no other crate's features reach it.
       - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-neo4j --all-targets -- -D warnings
       - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-neo4j
+      # The blocking API alone, without the kinetio runtime.
+      - run: cargo clippy -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-neo4j --all-targets --no-default-features -- -D warnings
+      - run: cargo test -p dbio-core -p dbio-postgres -p dbio-mysql -p dbio-neo4j --no-default-features
       # The kinetio API on epoll too, for kernels that refuse io_uring.
       - run: cargo test -p dbio-postgres -p dbio-mysql -p dbio-neo4j --all-features --test kinetio
         env:
