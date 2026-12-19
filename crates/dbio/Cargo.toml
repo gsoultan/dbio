@@ -8,13 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["postgres"]
+default = ["postgres", "kinetio"]
 postgres = ["dep:dbio-postgres"]
 mysql = ["dep:dbio-mysql"]
 clickhouse = ["dep:dbio-clickhouse"]
 # TLS for the enabled drivers (rustls).
 tls = ["dbio-postgres?/tls", "dbio-mysql?/tls", "dbio-clickhouse?/tls"]
-# The async API on the kinetio runtime for the enabled drivers (Linux).
+# The async API on the kinetio runtime for the enabled drivers (Linux,
+# macOS, Windows), on by default.
 kinetio = ["dbio-postgres?/kinetio", "dbio-mysql?/kinetio", "dbio-clickhouse?/kinetio"]
 
 [dependencies]
