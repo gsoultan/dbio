@@ -49,7 +49,7 @@ Still to come for MySQL: MySQL's optional result metadata,
 
 Still to come for SQL Server: cancelling a running statement from another
 thread (a timeout already cancels one), Azure SQL's gateway redirection, Entra ID (Azure AD) and Windows
-logins, Always Encrypted, table-valued parameters, MARS, and `geography`, `geometry`, `hierarchyid` and CLR types as more than
+logins, Always Encrypted, MARS, and `geography`, `geometry`, `hierarchyid` and CLR types as more than
 bytes.
 
 Not planned: Pebble. caduceus's Pebble driver wraps CockroachDB's embedded

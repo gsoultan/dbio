@@ -198,6 +198,19 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "bulk load");
     c.execute(&format!("DROP TABLE {bulk}"), &()).unwrap();
 
+    // A table-valued parameter of 100 rows.
+    let tvp_type = format!("dbo.{table}_tvp");
+    c.execute(&format!("IF TYPE_ID('{tvp_type}') IS NOT NULL DROP TYPE {tvp_type}"), &()).unwrap();
+    c.execute(&format!("CREATE TYPE {tvp_type} AS TABLE (id int, name nvarchar(64))"), &()).unwrap();
+    let rows: Vec<(i32, &str)> = (0..100).map(|i| (i, "customer")).collect();
+    let n = allocs(|_| {
+        let tvp = dbio_mssql::TableValue::new(&tvp_type, &rows);
+        let k: i32 = c.query_scalar("SELECT COUNT(*) FROM @p1", &(tvp,)).unwrap();
+        assert_eq!(k, 100);
+    });
+    assert_eq!(n, 0, "table-valued parameter");
+    c.execute(&format!("DROP TYPE {tvp_type}"), &()).unwrap();
+
     c.execute(&format!("DROP TABLE {table}"), &()).unwrap();
 
     #[cfg(feature = "kinetio")]

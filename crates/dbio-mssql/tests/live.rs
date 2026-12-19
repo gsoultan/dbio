@@ -3,7 +3,7 @@
 
 use dbio_mssql::{
     BulkOptions, Config, Conn, Date, DateTime, DateTimeOffset, Decimal, Encrypt, Error, Guid, IsolationLevel,
-    PoolConfig, Time, ToSql, TxOptions,
+    PoolConfig, TableValue, Time, ToSql, TxOptions,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -734,4 +734,45 @@ fn bulk_insert() {
     assert_eq!(times.2, midnight);
     assert_eq!(times.3.local, DateTime { date: next, time: midnight });
     c.execute(&format!("DROP TABLE {name}; DROP TABLE {other}"), &()).unwrap();
+}
+
+/// Table-valued parameters: rows of several types, NULLs, a long string,
+/// decimals at several scales, an empty table, and the statement cached.
+#[test]
+fn table_valued_parameters() {
+    let mut c = conn!();
+    let ty_name = format!("dbio_tvp_{}", std::process::id());
+    c.execute(&format!("IF TYPE_ID('dbo.{ty_name}') IS NOT NULL DROP TYPE dbo.{ty_name}"), &()).unwrap();
+    c.execute(
+        &format!("CREATE TYPE dbo.{ty_name} AS TABLE (id INT NOT NULL, name NVARCHAR(MAX), price DECIMAL(12,3), code VARCHAR(10))"),
+        &(),
+    )
+    .unwrap();
+    let long = "x".repeat(9000);
+    let full = format!("dbo.{ty_name}");
+    for _ in 0..2 {
+        let rows: Vec<(i32, Option<&str>, Decimal, &str)> = vec![
+            (1, Some("one"), "1.5".parse().unwrap(), "a"),
+            (2, None, "2.125".parse().unwrap(), "b"),
+            (3, Some(&long), "3".parse().unwrap(), "c"),
+        ];
+        let tvp = TableValue::new(&full, &rows);
+        let (n, total, len): (i32, Decimal, i64) = c
+            .query_one(
+                "SELECT COUNT(*), SUM(price), SUM(CAST(LEN(name) AS bigint)) FROM @p1 WHERE id > @p2",
+                &(tvp, 0i32),
+            )
+            .unwrap();
+        assert_eq!((n, total.to_string().as_str(), len), (3, "6.625", 9003));
+        let names: Vec<(i32, Option<String>, String)> =
+            c.query_all("SELECT id, name, code FROM @p1 ORDER BY id", &(tvp,)).unwrap();
+        assert_eq!(names[1], (2, None, "b".to_string()));
+    }
+    let empty: [(i32, &str, Decimal, &str); 0] = [];
+    let n: i32 = c.query_scalar("SELECT COUNT(*) FROM @p1", &(TableValue::new(&full, &empty),)).unwrap();
+    assert_eq!(n, 0);
+    // A NULL in a NOT NULL column is the server's to refuse; the connection goes on.
+    let bad = [(None::<i32>, "x", Decimal::new(1, 0), "y")];
+    assert!(matches!(c.execute("SELECT * FROM @p1", &(TableValue::new(&full, &bad),)), Err(Error::Db(_))));
+    c.execute(&format!("DROP TYPE dbo.{ty_name}"), &()).unwrap();
 }
