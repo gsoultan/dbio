@@ -319,7 +319,8 @@ mod tests {
     #[test]
     fn filters() {
         let kids = [Where::gte(&["year"], 2020), Where::contains_any(&["tags"], &["a\"b", "c"][..])];
-        let w = Where::Or(&[Where::And(&kids), Where::is_null(&["x"], true)]);
+        let either = [Where::And(&kids), Where::is_null(&["x"], true)];
+        let w = Where::Or(&either);
         let mut out = Vec::new();
         w.write(&mut out, false).unwrap();
         assert_eq!(
