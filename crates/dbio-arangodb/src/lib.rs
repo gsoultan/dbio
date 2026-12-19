@@ -86,6 +86,9 @@ pub use config::{Config, MAX_RESPONSE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
 pub use pool::{Manager, Pool, PooledConn, pool};
-pub use result::{CollectionInfo, CollectionOptions, Document, EdgeDefinition, Meta, QueryOptions, WriteOptions};
+pub use result::{
+    Batched, CollectionInfo, CollectionOptions, Document, EdgeDefinition, ImportOptions, ImportStats, Meta,
+    OnDuplicate, QueryOptions, TransactionOptions, ViewInfo, WriteOptions,
+};
 pub use row::{BindVars, Binder, ColumnIndex, FromRow, Row};
 pub use value::{FromValue, Json, ToJson, Value};

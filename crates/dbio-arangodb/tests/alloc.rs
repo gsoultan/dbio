@@ -137,6 +137,34 @@ fn steady_state(url: &str) {
         cur.next().unwrap().unwrap();
     });
     assert_eq!(n, 0, "batches");
+    c.create_collection("many", &dbio_arangodb::CollectionOptions::default()).unwrap();
+    let docs: String =
+        format!("[{}]", (0..20).map(|k| format!(r#"{{"_key":"m{k}","v":{k}}}"#)).collect::<Vec<_>>().join(","));
+    let lines: String = (0..20).map(|k| format!("{{\"_key\":\"l{k}\",\"v\":{k}}}\n")).collect();
+    c.create_documents("many", &docs, &WriteOptions::default()).unwrap();
+    let n = allocs(|_| {
+        let b = c.replace_documents("many", &docs, &WriteOptions::default()).unwrap();
+        assert_eq!(b.errors, 0);
+        let st = c
+            .import(
+                "many",
+                &lines,
+                &dbio_arangodb::ImportOptions {
+                    on_duplicate: dbio_arangodb::OnDuplicate::Replace,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(st.errors, 0);
+    });
+    assert_eq!(n, 0, "many documents and import");
+    let opts = dbio_arangodb::TransactionOptions { write: &["many"], ..Default::default() };
+    let n = allocs(|i| {
+        c.begin_transaction(&opts).unwrap();
+        c.update_document("many", "m1", r#"{"t":1}"#, &WriteOptions::default()).unwrap();
+        if i % 2 == 0 { c.commit().unwrap() } else { c.abort().unwrap() }
+    });
+    assert_eq!(n, 0, "stream transactions");
     c.use_database("_system").unwrap();
     c.drop_database(&f.db).unwrap();
 }

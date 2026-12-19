@@ -4,7 +4,10 @@ use crate::config::Config;
 use crate::conn::{Core, RawCursor};
 use crate::error::{Error, Result};
 use crate::http::Stream;
-use crate::result::{CollectionInfo, CollectionOptions, Document, EdgeDefinition, Meta, QueryOptions, WriteOptions};
+use crate::result::{
+    Batched, CollectionInfo, CollectionOptions, Document, EdgeDefinition, ImportOptions, ImportStats, Meta,
+    QueryOptions, TransactionOptions, ViewInfo, WriteOptions,
+};
 use crate::row::{BindVars, FromRow, Row};
 use crate::value::FromValue;
 

@@ -41,6 +41,24 @@ fn documents_and_queries() {
             .await
             .unwrap();
         assert_eq!((n, sum), (30, 465));
+        // Many at once, a transaction, a view.
+        let b = c.create_documents("n", r#"[{"_key":"y"},{"_key":"x"}]"#, &WriteOptions::default()).await.unwrap();
+        assert_eq!(b.errors, 1);
+        let st = c.import("n", "{\"_key\":\"z\"}\n", &dbio_arangodb::ImportOptions::default()).await.unwrap();
+        assert_eq!(st.created, 1);
+        let opts = dbio_arangodb::TransactionOptions { write: &["n"], ..Default::default() };
+        c.begin_transaction(&opts).await.unwrap();
+        c.execute("INSERT {_key: 't'} INTO n", &()).await.unwrap();
+        c.abort().await.unwrap();
+        c.begin_transaction(&opts).await.unwrap();
+        c.execute("INSERT {_key: 't'} INTO n", &()).await.unwrap();
+        c.commit().await.unwrap();
+        assert_eq!(c.query_scalar::<i64, _>("RETURN LENGTH(n)", &()).await.unwrap(), 34);
+        c.create_view("v", "arangosearch", "").await.unwrap();
+        assert_eq!(c.views().await.unwrap().len(), 1);
+        c.drop_view("v").await.unwrap();
+        let gone = c.remove_documents("n", r#"["y","z","t"]"#, &WriteOptions::default()).await.unwrap();
+        assert_eq!(gone.errors, 0);
         // Batches of 7, and a cursor left part-way: deleted before the next
         // request.
         let opts = QueryOptions { batch_size: 7, count: true, ..Default::default() };

@@ -29,7 +29,10 @@
 use crate::config::Config;
 use crate::conn::{Core, RawCursor};
 use crate::error::{Error, Result};
-use crate::result::{CollectionInfo, CollectionOptions, Document, EdgeDefinition, Meta, QueryOptions, WriteOptions};
+use crate::result::{
+    Batched, CollectionInfo, CollectionOptions, Document, EdgeDefinition, ImportOptions, ImportStats, Meta,
+    QueryOptions, TransactionOptions, ViewInfo, WriteOptions,
+};
 use crate::row::{BindVars, FromRow, Row};
 use crate::value::FromValue;
 use dbio_core::kinetio::KStream;
@@ -95,6 +98,11 @@ impl LocalManage for Manager {
         if c.owes() && !c.is_closed() {
             // A cursor left open is deleted now.
             c.settle().await;
+        }
+        // A transaction left open is not the next borrower's: it is
+        // aborted, or the client let go if that fails.
+        if !conn.transaction_id().is_empty() && conn.abort().await.is_err() {
+            return false;
         }
         !conn.is_closed() && (idle < CHECK_AFTER || conn.check_conn())
     }
