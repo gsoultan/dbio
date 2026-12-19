@@ -1,0 +1,363 @@
+//! Connection settings and their parsing.
+
+use crate::error::{Error, Result};
+use dbio_core::url::percent_decode;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// How much of a connection TLS covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Encrypt {
+    /// The login alone, so the password never crosses the network in the
+    /// clear; the rest of the session is plain. What go-mssqldb's and
+    /// ADO.NET's `encrypt=false` means. Every statement and result after
+    /// the login can be read on the way: across a network not wholly
+    /// trusted, use [`Encrypt::On`] with the certificate verified.
+    #[default]
+    Login,
+    /// The whole session.
+    On,
+    /// No TLS at all. A server that requires encryption refuses it; one
+    /// that does not receives the login, password included, in the clear.
+    Off,
+}
+
+/// Everything a connection needs. Build one with [`Config::new`] and the
+/// setters, or parse a URL (`sqlserver://user:pass@host:1433?database=app`)
+/// or an ADO.NET string (`server=host,1433;user id=...;password=...`) with
+/// `str::parse`.
+///
+/// `Debug` never prints the password.
+#[derive(Clone)]
+pub struct Config {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) password: String,
+    pub(crate) database: String,
+    pub(crate) app_name: String,
+    pub(crate) encrypt: Encrypt,
+    pub(crate) trust_server_certificate: bool,
+    pub(crate) root_cert: Option<PathBuf>,
+    pub(crate) connect_timeout: Option<Duration>,
+    pub(crate) io_timeout: Option<Duration>,
+    pub(crate) packet_size: u16,
+    pub(crate) statement_cache_capacity: usize,
+    pub(crate) max_value_size: usize,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("database", &self.database)
+            .field("encrypt", &self.encrypt)
+            .field("trust_server_certificate", &self.trust_server_certificate)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The statement cache's default size.
+pub const DEFAULT_STATEMENT_CACHE: usize = 256;
+
+impl Config {
+    /// Defaults: `localhost:1433`, the user `sa`, no password, the login's
+    /// default database, the login encrypted.
+    pub fn new() -> Self {
+        Self {
+            host: "localhost".into(),
+            port: 1433,
+            user: "sa".into(),
+            password: String::new(),
+            database: String::new(),
+            app_name: "dbio".into(),
+            encrypt: Encrypt::Login,
+            trust_server_certificate: false,
+            root_cert: None,
+            // A host that never answers cannot hang the caller.
+            connect_timeout: Some(Duration::from_secs(15)),
+            io_timeout: None,
+            packet_size: 32767,
+            statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
+            max_value_size: 256 << 20,
+        }
+    }
+
+    /// The server's host and port.
+    pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
+        self.host = host.trim_start_matches('[').trim_end_matches(']').into();
+        self.port = port;
+        self
+    }
+    /// The login name.
+    pub fn user(&mut self, user: &str) -> &mut Self {
+        self.user = user.into();
+        self
+    }
+    /// The password.
+    pub fn password(&mut self, password: &str) -> &mut Self {
+        self.password = password.into();
+        self
+    }
+    /// The database the session starts in; the login's default if empty.
+    pub fn database(&mut self, database: &str) -> &mut Self {
+        self.database = database.into();
+        self
+    }
+    /// The application name the server records for the session.
+    pub fn app_name(&mut self, name: &str) -> &mut Self {
+        self.app_name = name.into();
+        self
+    }
+    /// How much of the connection TLS covers.
+    pub fn encrypt(&mut self, e: Encrypt) -> &mut Self {
+        self.encrypt = e;
+        self
+    }
+    /// Skips verifying the server's certificate, as a self-signed one
+    /// needs. The connection is still encrypted, but to whoever answers.
+    pub fn trust_server_certificate(&mut self, yes: bool) -> &mut Self {
+        self.trust_server_certificate = yes;
+        self
+    }
+    /// A PEM file of root certificates to verify the server against, in
+    /// place of the Mozilla roots.
+    pub fn root_cert(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.root_cert = Some(path.into());
+        self
+    }
+    /// How long the connect and login may take: 15 seconds unless set, so
+    /// a host that never answers cannot hang the caller.
+    pub fn connect_timeout(&mut self, d: Duration) -> &mut Self {
+        self.connect_timeout = Some(d);
+        self
+    }
+    /// How long one read or write on the socket may block; `None` waits
+    /// for ever. A timeout closes the connection.
+    pub fn io_timeout(&mut self, d: Option<Duration>) -> &mut Self {
+        self.io_timeout = d;
+        self
+    }
+    /// The TDS packet size asked for, 512 to 32767; 32767 by default,
+    /// which saves a packet header and a read for every 4 KiB of a large
+    /// result. The server may grant less.
+    pub fn packet_size(&mut self, n: u16) -> &mut Self {
+        self.packet_size = n.clamp(512, 32767);
+        self
+    }
+    /// How many prepared statements the connection keeps on the server; 0
+    /// keeps none, and a statement with parameters then runs with
+    /// `sp_executesql` every time.
+    pub fn statement_cache_capacity(&mut self, n: usize) -> &mut Self {
+        self.statement_cache_capacity = n;
+        self
+    }
+    /// The largest value read from the server, a `varchar(max)` or
+    /// `varbinary(max)` above all: 256 MiB unless set. It bounds the memory
+    /// a hostile server can make the driver take.
+    pub fn max_value_size(&mut self, n: usize) -> &mut Self {
+        self.max_value_size = n.min(i32::MAX as usize);
+        self
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        let flag = |v: &str| match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err(Error::Config("expected true or false")),
+        };
+        let secs = |v: &str| -> Result<Option<Duration>> {
+            let d = v.parse::<u64>().map_err(|_| Error::Config("a timeout is not a number of seconds"))?;
+            Ok((d != 0).then(|| Duration::from_secs(d)))
+        };
+        let number = |v: &str| v.parse::<usize>().map_err(|_| Error::Config("a setting is not a number"));
+        match key.to_ascii_lowercase().as_str() {
+            "server" | "data source" | "address" | "addr" => self.server(value)?,
+            "port" => self.port = value.parse().map_err(|_| Error::Config("port is not a number"))?,
+            "user id" | "uid" | "user" => self.user = value.into(),
+            "password" | "pwd" => self.password = value.into(),
+            "database" | "initial catalog" => self.database = value.into(),
+            "app name" | "application name" => self.app_name = value.into(),
+            "encrypt" => {
+                self.encrypt = match value.to_ascii_lowercase().as_str() {
+                    "disable" => Encrypt::Off,
+                    "false" | "no" | "optional" => Encrypt::Login,
+                    "true" | "yes" | "mandatory" | "strict" => Encrypt::On,
+                    _ => return Err(Error::Config("unknown encrypt setting")),
+                }
+            }
+            "trustservercertificate" | "trust server certificate" => self.trust_server_certificate = flag(value)?,
+            "certificate" | "rootcert" => self.root_cert = Some(value.into()),
+            "connection timeout" | "connect timeout" | "dial timeout" => self.connect_timeout = secs(value)?,
+            "io timeout" | "io_timeout" => self.io_timeout = secs(value)?,
+            "packet size" => {
+                let n = number(value)?;
+                self.packet_size = n.clamp(512, 32767) as u16;
+            }
+            "statementcachecapacity" | "statement cache capacity" => self.statement_cache_capacity = number(value)?,
+            "maxvaluesize" | "max value size" => self.max_value_size = number(value)?.min(i32::MAX as usize),
+            // go-mssqldb's logging and keepalive, and a name the server only
+            // records: nothing the driver does differently.
+            "log" | "keepalive" | "workstation id" => {}
+            _ => return Err(Error::Config("unknown connection setting")),
+        }
+        Ok(())
+    }
+
+    /// `host`, `host,port` or `host:port`. A named instance, `host\name`,
+    /// needs the browser service, which the driver does not ask.
+    fn server(&mut self, value: &str) -> Result<()> {
+        let value = value.strip_prefix("tcp:").unwrap_or(value);
+        if value.contains('\\') {
+            return Err(Error::Config("a named instance needs its port: give host,port"));
+        }
+        let (host, port) = match value.split_once(',') {
+            Some((h, p)) => (h, Some(p.trim())),
+            None if value.matches(':').count() == 1 => match value.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (value, None),
+            },
+            None => (value, None),
+        };
+        self.host = host.trim().trim_start_matches('[').trim_end_matches(']').into();
+        if let Some(p) = port {
+            self.port = p.parse().map_err(|_| Error::Config("port is not a number"))?;
+        }
+        Ok(())
+    }
+
+    fn parse_url(rest: &str) -> Result<Self> {
+        let mut cfg = Config::new();
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                let (user, pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+                cfg.user = dec(user)?.into_owned();
+                cfg.password = dec(pass)?.into_owned();
+                host
+            }
+            None => authority,
+        };
+        if !host.is_empty() {
+            let (h, p) = split_host_port(host)?;
+            cfg.host(&dec(h)?, p.unwrap_or(1433));
+        }
+        if !path.trim_matches('/').is_empty() {
+            return Err(Error::Config("a named instance in the URL path needs its port instead"));
+        }
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = percent_decode(k, true).map_err(|_| Error::Config("bad percent-encoding"))?;
+            let v = percent_decode(v, true).map_err(|_| Error::Config("bad percent-encoding"))?;
+            cfg.set(&k, &v)?;
+        }
+        Ok(cfg)
+    }
+
+    fn parse_ado(s: &str) -> Result<Self> {
+        let mut cfg = Config::new();
+        for part in s.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                if part.trim().is_empty() {
+                    continue;
+                }
+                return Err(Error::Config("a connection string setting has no ="));
+            };
+            cfg.set(k.trim(), v.trim())?;
+        }
+        Ok(cfg)
+    }
+}
+
+fn dec(v: &str) -> Result<std::borrow::Cow<'_, str>> {
+    percent_decode(v, false).map_err(|_| Error::Config("bad percent-encoding"))
+}
+
+impl std::str::FromStr for Config {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.strip_prefix("sqlserver://").or_else(|| s.strip_prefix("mssql://")) {
+            Some(rest) => Self::parse_url(rest),
+            None => Self::parse_ado(s),
+        }
+    }
+}
+
+fn split_host_port(s: &str) -> Result<(&str, Option<u16>)> {
+    let parse = |p: &str| p.parse::<u16>().map(Some).map_err(|_| Error::Config("port is not a number"));
+    if let Some(rest) = s.strip_prefix('[') {
+        let (h, after) = rest.split_once(']').ok_or_else(|| Error::Config("unclosed [ in host"))?;
+        return match after.strip_prefix(':') {
+            Some(p) => Ok((h, parse(p)?)),
+            None if after.is_empty() => Ok((h, None)),
+            None => Err(Error::Config("junk after ] in host")),
+        };
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) => Ok((h, parse(p)?)),
+        None => Ok((s, None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url() {
+        let c: Config = "sqlserver://s%40a:p%3Ass@db1:1444?database=shop&encrypt=true&TrustServerCertificate=true&statementCacheCapacity=8"
+            .parse()
+            .unwrap();
+        assert_eq!(c.user, "s@a");
+        assert_eq!(c.password, "p:ss");
+        assert_eq!((c.host.as_str(), c.port), ("db1", 1444));
+        assert_eq!(c.database, "shop");
+        assert_eq!(c.encrypt, Encrypt::On);
+        assert!(c.trust_server_certificate);
+        assert_eq!(c.statement_cache_capacity, 8);
+        assert!(!format!("{c:?}").contains("p:ss"));
+    }
+
+    #[test]
+    fn ado() {
+        let c: Config =
+            "Server=tcp:db2,1500;User ID=app;Password=a;b=c;Initial Catalog=shop;Encrypt=disable;Connection Timeout=5"
+                .parse()
+                .unwrap_or_else(|_| Config::new());
+        // A password with ; needs quoting ADO.NET-style, which is not
+        // supported: the string above has an unknown setting `b`.
+        assert_eq!(c.host, "localhost");
+        let c: Config =
+            "Server=tcp:db2,1500;User ID=app;Password=pw;Initial Catalog=shop;Encrypt=disable;Connection Timeout=5"
+                .parse()
+                .unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("db2", 1500));
+        assert_eq!(c.user, "app");
+        assert_eq!(c.database, "shop");
+        assert_eq!(c.encrypt, Encrypt::Off);
+        assert_eq!(c.connect_timeout, Some(Duration::from_secs(5)));
+        let c: Config = "server=h:1600".parse().unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("h", 1600));
+    }
+
+    #[test]
+    fn refusals_never_quote_the_string() {
+        let e = "sqlserver://u:hunter2@h?bogus=1".parse::<Config>().unwrap_err();
+        assert!(!e.to_string().contains("hunter2"));
+        assert!("sqlserver://u:p@h:notaport".parse::<Config>().is_err());
+        assert!("sqlserver://u:p@h/instance".parse::<Config>().is_err());
+        assert!("server=h\\inst".parse::<Config>().is_err());
+    }
+}

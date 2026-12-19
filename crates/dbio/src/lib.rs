@@ -6,12 +6,12 @@
 //! | :--- | :--- | :--- |
 //! | `postgres` (default) | [`dbio-postgres`](postgres) | PostgreSQL, and servers that speak its protocol |
 //! | `mysql` | [`dbio-mysql`](mysql) | MySQL and MariaDB |
-//! | `arangodb` | [`dbio-arangodb`](arangodb) | ArangoDB |
+//! | `mssql` | [`dbio-mssql`](mssql) | SQL Server and Azure SQL |
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "arangodb")]
-pub use dbio_arangodb as arangodb;
 pub use dbio_core as core;
+#[cfg(feature = "mssql")]
+pub use dbio_mssql as mssql;
 #[cfg(feature = "mysql")]
 pub use dbio_mysql as mysql;
 #[cfg(feature = "postgres")]

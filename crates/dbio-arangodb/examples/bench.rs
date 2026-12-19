@@ -3,8 +3,11 @@
 //! documents; a document read by key, a replace, a query for one document by
 //! a bind variable, a query reading all 1000 in one batch, and in batches of
 //! 100, on the blocking API and on kinetio's.
+//!
+//!     ARANGO_URL=... cargo run --release -p dbio-arangodb --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_arangodb::{CollectionOptions, Conn, QueryOptions, Row, WriteOptions};
 
 const ONE: &str = "FOR d IN bench FILTER d._key == @k RETURN d";
@@ -89,7 +92,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_arangodb::kinetio::Conn::connect(url).await.unwrap();
         let k = |i: i64| (i % 1000) as usize;
         let none = WriteOptions::default();
@@ -135,4 +138,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool, f: &Fixture) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("ARANGO_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set ARANGO_URL to the server to measure"),
+    }
 }
