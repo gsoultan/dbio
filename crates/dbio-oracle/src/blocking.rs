@@ -4,6 +4,10 @@ use crate::config::Config;
 use crate::conn::{Core, RawRows};
 use crate::error::{Error, Result};
 use crate::io::Stream;
+use crate::logminer::{
+    ADD_FIRST_SQL, ADD_MORE_SQL, COLS_SQL, Charsets, ColumnMeta, END_SQL, Event, KEY_SQL, LOGS_SQL, LogMinerOptions,
+    MineState, MinedRow, SESSION_SQL, START_SQL, Start, TableMeta, contents_sql,
+};
 use crate::row::{Column, FromRow, Params, Row};
 use crate::tx::TxOptions;
 use crate::types::FromSql;
@@ -98,5 +102,30 @@ impl Drop for Transaction<'_> {
             // Whatever state the session is in is unknown now: never reuse it.
             self.conn.core.broken = true;
         }
+    }
+}
+
+/// Committed changes read from the redo log with LogMiner: see
+/// [`logminer`](crate::logminer).
+#[derive(Debug)]
+pub struct LogMinerStream {
+    conn: Conn,
+    state: MineState,
+    opts: LogMinerOptions,
+    contents: String,
+    pdb_mode: bool,
+    logs: String,
+    log_ends: Vec<usize>,
+}
+
+impl LogMinerStream {
+    logminer_api!(; now);
+}
+
+impl Conn {
+    /// Turns the connection into a [`LogMinerStream`] that reads committed
+    /// changes from the redo log: see [`logminer`](crate::logminer).
+    pub fn logminer_stream(self, opts: &LogMinerOptions) -> Result<LogMinerStream> {
+        LogMinerStream::open(self, opts)
     }
 }

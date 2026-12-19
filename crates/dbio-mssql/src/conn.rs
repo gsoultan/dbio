@@ -59,6 +59,8 @@ pub(crate) fn negotiate(want: Encrypt, server: u8) -> Result<(bool, bool)> {
 /// over kinetio's.
 pub(crate) struct Core<S> {
     pub(crate) io: Io<S>,
+    /// The configured I/O timeout, put back after a longer wait.
+    pub(crate) io_timeout: Option<std::time::Duration>,
     pub(crate) cache: Cache,
     pub(crate) spans: Vec<Span>,
     /// Values sent in chunks, gathered.
@@ -225,6 +227,7 @@ impl<S: Connect> Core<S> {
         stream.set_timeout(config.connect_timeout)?;
         let mut conn = Core {
             io: Io::new(Wire::Plain(stream)),
+            io_timeout: config.io_timeout,
             cache: Cache::new(config.statement_cache_capacity),
             spans: Vec::with_capacity(16),
             arena: Vec::new(),

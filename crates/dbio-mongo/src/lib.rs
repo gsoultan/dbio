@@ -50,6 +50,14 @@
 //! server takes. Once a connection is warm, commands, cursors and writes
 //! allocate nothing.
 //!
+//! # Change data capture
+//!
+//! [`Conn::watch`] (and `watch_database`, `watch_cluster`) turns a
+//! connection into a [`ChangeStream`]: events read in place, each with the
+//! resume token to save, and a stream that resumes on its own after a
+//! resumable error. See [`watch`]. A replica set or a sharded cluster is
+//! needed.
+//!
 //! # Safety
 //!
 //! Every length the server sends is checked before it is used, and no
@@ -87,8 +95,9 @@ mod options;
 mod pool;
 mod saslprep;
 mod saslprep_tables;
+pub mod watch;
 
-pub use blocking::{Collection, Conn, Cursor};
+pub use blocking::{ChangeStream, Collection, Conn, Cursor};
 pub use config::{Config, DEFAULT_MAX_MESSAGE_SIZE, Mechanism, Tls, W};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, WriteError, code};

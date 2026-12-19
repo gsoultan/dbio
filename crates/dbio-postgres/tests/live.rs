@@ -780,3 +780,64 @@ fn base_hosts(u: &str) -> Option<u16> {
     let hostport = after.split('/').next()?;
     hostport.rsplit_once(':')?.1.parse().ok()
 }
+
+#[test]
+fn row_stream_owns_its_connection() {
+    let c = conn!();
+    let mut s = c.query_stream("SELECT g FROM generate_series(1, 5000) g", &()).unwrap();
+    assert_eq!(s.columns().len(), 1);
+    let mut n = 0i64;
+    while let Some(r) = s.next().unwrap() {
+        n += i64::from(r.get::<i32, _>(0).unwrap());
+    }
+    assert!(s.is_done());
+    assert_eq!(n, 5000 * 5001 / 2);
+    assert_eq!(s.rows_affected(), 5000);
+    let mut c = s.into_conn().unwrap();
+    assert_eq!(c.query_scalar::<i32, _, _>("SELECT 1", &()).unwrap(), 1);
+
+    // A bounded wait for a row that has not come yet leaves the stream
+    // usable. The server sends rows as its buffer fills, so the first ones
+    // come long before the last, which waits half a second.
+    let mut s = c
+        .query_stream(
+            "SELECT g, CASE WHEN g = 20000 THEN pg_sleep(0.5)::text END FROM generate_series(1, 20000) g",
+            &(),
+        )
+        .unwrap();
+    let (mut rows, mut waited) = (0, false);
+    loop {
+        let t = std::time::Instant::now();
+        let got = s.next_timeout(Duration::from_millis(100)).unwrap().is_some();
+        match got {
+            true => rows += 1,
+            false if s.is_done() => break,
+            false => {
+                assert!(t.elapsed() < Duration::from_millis(400));
+                waited = true;
+            }
+        }
+    }
+    assert!(waited);
+    assert_eq!(rows, 20000);
+    let c = s.into_conn().unwrap();
+
+    // Closing a stream part way ends the query with the connection.
+    let mut s = c.query_stream("SELECT g FROM generate_series(1, 10000000) g", &()).unwrap();
+    assert!(s.next().unwrap().is_some());
+    assert!(s.into_conn().is_none());
+    let mut s = conn!().query_stream("SELECT g FROM generate_series(1, 10000000) g", &()).unwrap();
+    assert!(s.next().unwrap().is_some());
+    s.close().unwrap();
+
+    // An error mid-result.
+    let mut s = conn!().query_stream("SELECT 1 / (g - 3) FROM generate_series(1, 5) g", &()).unwrap();
+    let mut r = Ok(None);
+    for _ in 0..5 {
+        r = s.next().map(|o| o.map(|_| ()));
+        if r.is_err() {
+            break;
+        }
+    }
+    assert!(matches!(r, Err(Error::Db(ref e)) if e.code == "22012"), "{r:?}");
+}

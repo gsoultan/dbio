@@ -38,12 +38,14 @@
 use crate::batch::RawBatch;
 use crate::cache::Statement;
 use crate::config::Config;
-use crate::conn::{CancelToken, Core, Notification, RawRows, ToStatement};
+use crate::conn::{CancelToken, Core, Notification, RawRows, StreamState, ToStatement};
 use crate::copy::RawCopyIn;
 use crate::error::{DbError, Error, Result};
+use crate::replication::{Commit, Event, Lsn, Relation, ReplState, ReplicationOptions, SlotInfo, SystemIdentity};
 use crate::row::{Column, FromRow, Params, Row};
 use crate::tx::TxOptions;
 use crate::types::FromSql;
+use crate::types::Oid;
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
 use dbio_core::pool::PoolConfig;
@@ -71,6 +73,18 @@ impl CancelToken {
     pub async fn cancel_async(&self) -> Result<()> {
         self.send::<KStream>().await
     }
+}
+
+/// The rows of a query that owns its connection: see
+/// [`Conn::query_stream`].
+#[derive(Debug)]
+pub struct RowStream {
+    conn: Conn,
+    state: StreamState,
+}
+
+impl RowStream {
+    row_stream_api!(async; awaiting);
 }
 
 /// The rows of a query, read from the socket as they are asked for.
@@ -179,6 +193,24 @@ impl Drop for CopyIn<'_> {
     }
 }
 
+/// A logical replication slot streamed through `pgoutput`, from
+/// [`Conn::start_replication`]: a change data capture source.
+///
+/// Changes come a transaction at a time, in commit order:
+/// [`Event::Begin`], each row's [`Event::Change`], then [`Event::Commit`],
+/// whose [`position`](Commit::position) is what to save and
+/// [`ack`](Self::ack). Until a position is acknowledged, a restart reads
+/// again from the last one that was. Rows are decoded in place from the
+/// read buffer: once each table has been seen, a change allocates nothing.
+pub struct ReplicationStream {
+    conn: Conn,
+    state: ReplState,
+}
+
+impl ReplicationStream {
+    replication_api!(async; awaiting);
+}
+
 /// Opens and readies connections for a kinetio [`Pool`].
 pub struct Manager {
     config: Config,
@@ -231,4 +263,4 @@ pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
 }
 
 #[allow(unused_imports)]
-use {DbError as _, FromSql as _, Notification as _, Statement as _};
+use {Commit as _, DbError as _, FromSql as _, Notification as _, Statement as _};

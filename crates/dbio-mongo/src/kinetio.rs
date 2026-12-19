@@ -36,6 +36,7 @@ use crate::config::Config;
 use crate::conn::{Core, RawCursor};
 use crate::error::{Error, Result};
 use crate::options::{FindOptions, ServerInfo, UpdateOptions, UpdateResult};
+use crate::watch::{ChangeEvent, ChangeStreamOptions, ResumeToken, Target, WatchState};
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
 use dbio_core::pool::PoolConfig;
@@ -124,4 +125,19 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+/// A change stream, from [`Conn::watch`]: a change data capture source.
+///
+/// Each event is read in place from the server's reply; its resume token
+/// (and the stream's, [`resume_token`](Self::resume_token)) is what to save
+/// to start a new stream after it. Once warm, reading events allocates
+/// nothing.
+pub struct ChangeStream {
+    conn: Conn,
+    state: WatchState,
+}
+
+impl ChangeStream {
+    watch_api!(async; awaiting);
 }

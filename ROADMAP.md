@@ -10,13 +10,18 @@ is still to come for it, is in its crate's README.
 | 1 | PostgreSQL: core protocol, statement cache, transactions, batch, COPY, LISTEN/NOTIFY, cancel, pool, TLS | done |
 | 2 | MySQL and MariaDB: text and binary protocols, caching_sha2 and native auth, statement cache, transactions, batch, pool, TLS | done |
 | 3 | PostgreSQL and MySQL: async front ends on kinetio over the same protocol code, per-core pools; no third-party crates but cryptography and TLS | done |
-| 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | |
-| 5 | MySQL binlog and CDC | |
+| 4 | PostgreSQL: logical replication (pgoutput) as a CDC source, slots, and the shared CDC shape in `dbio-core` (`BASE_BACKUP` still to come) | done |
+| 5 | MySQL and MariaDB: the binary log as a CDC source (positions and GTIDs, row images typed in place, checksums, heartbeats) | done |
 | 6 | SQL Server (TDS 7.4): SQL login, TLS, statement cache on `sp_prepexec`/`sp_execute`, transactions, batch, multiple results, pool, blocking and kinetio | done |
 | 7 | Redis (RESP3, client-side caching) | next |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
 | 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases | |
+| 11 | MongoDB: change streams as a CDC source (collection, database and cluster; resume tokens, automatic resume, pre- and post-images) | done |
+| 12 | SQL Server: change data capture from the CDC tables (every capture instance, merged in commit order; DDL; resume from an LSN) | done |
+| 13 | CockroachDB: changefeeds as a CDC source (commit order from resolved timestamps, column families, restarts) | done |
+| 14 | Oracle: LogMiner as a CDC source (committed transactions in order, savepoint rollbacks, DDL and TRUNCATE, values read from the redo SQL) | done |
+| 15 | CDC for the rest caduceus covers: Cassandra/ScyllaDB, Redis, ClickHouse | next |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and

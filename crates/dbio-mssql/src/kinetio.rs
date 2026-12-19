@@ -35,6 +35,7 @@
 //! is unknown.
 
 use crate::batch::RawBatch;
+use crate::cdc::{CdcOptions, CdcState, Event, Lsn};
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
 use crate::error::{Error, Result};
@@ -196,4 +197,19 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+/// A change data capture stream, from [`Conn::cdc_stream`].
+///
+/// Changes come a transaction at a time, in commit order: each
+/// [`Event::Change`] with its row before and after, read with
+/// [`Row::get`](crate::Row::get), then [`Event::Commit`], whose position is
+/// what to save. Once warm, a poll and its changes allocate nothing.
+pub struct CdcStream {
+    conn: Conn,
+    state: CdcState,
+}
+
+impl CdcStream {
+    cdc_api!(async; awaiting);
 }

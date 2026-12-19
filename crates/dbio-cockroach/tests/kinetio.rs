@@ -91,3 +91,46 @@ fn a_cancelled_transaction_is_rolled_back() {
         assert_eq!(n, 0);
     });
 }
+
+mod fake;
+
+#[test]
+fn changefeed_stream() {
+    use dbio_cockroach::changefeed::{ChangefeedOptions, Event};
+    use dbio_cockroach::kinetio::ChangefeedStream;
+    use fake::{Step, change, resolved};
+    let ins = |id: i64, at: &str| {
+        change(
+            "db.public.t",
+            &format!("[{id}]"),
+            &format!(r#"{{"after": {{"id": {id}}}, "before": null, "updated": "{at}"}}"#),
+        )
+    };
+    let f = fake::serve(
+        vec![
+            vec![
+                Step::Rows(vec![ins(1, "10.0000000000"), resolved("15.0000000000")]),
+                Step::Sleep(Duration::from_millis(300)),
+                Step::Rows(vec![ins(2, "20.0000000000"), resolved("25.0000000000")]),
+            ],
+            vec![Step::Rows(vec![ins(2, "20.0000000000"), resolved("25.0000000000")])],
+        ],
+        false,
+    );
+    kinetio::block_on(async {
+        let mut o = ChangefeedOptions::new(&["t"]);
+        o.resolved(Duration::from_millis(100)).server_timeout(Duration::from_secs(2));
+        let mut s = ChangefeedStream::connect(&fake::url(f.port), &o).await.unwrap();
+        assert!(matches!(s.next().await.unwrap(), Event::Change(c) if c.updated().wall == 10));
+        assert!(matches!(s.next().await.unwrap(), Event::Resolved(h) if h.wall == 15));
+        // A wait dropped part way closes the feed's connection; the next
+        // call starts the feed again after the last resolved timestamp.
+        assert!(kinetio::time::timeout(Duration::from_millis(50), s.next()).await.is_err());
+        assert!(matches!(s.next().await.unwrap(), Event::Change(c) if c.updated().wall == 20));
+        assert!(matches!(s.next().await.unwrap(), Event::Resolved(h) if h.wall == 25));
+        s.close().await.unwrap();
+    });
+    assert_eq!(f.feeds.lock().unwrap().len(), 2);
+    assert!(f.feeds.lock().unwrap()[1].contains("cursor = '15.0000000000'"));
+    f.handle.join().unwrap();
+}

@@ -54,7 +54,7 @@ pub enum Head {
 /// `KILL QUERY` over a connection of its own.
 #[derive(Clone, Debug)]
 pub struct CancelToken {
-    config: Arc<Config>,
+    pub(crate) config: Arc<Config>,
     connection_id: u32,
 }
 
@@ -115,7 +115,7 @@ pub(crate) struct Core<S> {
     connection_id: u32,
     server_version: String,
     mariadb: bool,
-    config: Arc<Config>,
+    pub(crate) config: Arc<Config>,
     pub(crate) batch_buf: Vec<u8>,
     pub(crate) batch_slots: Vec<(Source, u8)>,
     /// Where each queued statement's packets end in `batch_buf`.

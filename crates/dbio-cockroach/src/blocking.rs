@@ -1,9 +1,14 @@
 //! Retried transactions and reads in the past on blocking connections.
 
 use crate::as_of::{AsOf, StackStr};
+use crate::changefeed::{
+    ChangefeedOptions, Event, FeedState, Hlc, KEY_SQL, Start, TABLE_SQL, TableInfo, create_sql, first_family,
+    quote_name,
+};
 use crate::retry::{
     RELEASE, ROLLBACK_TO, Retrier, SAVEPOINT, SqlState, TxError, backoff, is_retryable, release_failed,
 };
+use dbio_postgres::{Config, Error, Result, RowStream};
 use dbio_postgres::{Conn, Transaction, TxOptions};
 
 macro_rules! sleep {
@@ -44,4 +49,19 @@ where
     F: FnOnce(&mut Transaction<'_>) -> Result<T, E>,
 {
     read_as_of_body!(conn, at, f, now)
+}
+
+/// A CockroachDB changefeed read as a stream of changes in commit order: see
+/// [`changefeed`](crate::changefeed).
+#[derive(Debug)]
+pub struct ChangefeedStream {
+    rows: Option<dbio_postgres::RowStream>,
+    state: FeedState,
+    config: dbio_postgres::Config,
+    opts: ChangefeedOptions,
+    last_recv: std::time::Instant,
+}
+
+impl ChangefeedStream {
+    changefeed_api!(; now);
 }

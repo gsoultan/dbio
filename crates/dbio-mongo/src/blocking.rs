@@ -6,6 +6,7 @@ use crate::conn::{Core, RawCursor};
 use crate::error::Result;
 use crate::io::Stream;
 use crate::options::{FindOptions, ServerInfo, UpdateOptions, UpdateResult};
+use crate::watch::{ChangeEvent, ChangeStreamOptions, ResumeToken, Target, WatchState};
 
 /// A connection to MongoDB, on a blocking socket.
 #[derive(Debug)]
@@ -50,4 +51,19 @@ impl Drop for Cursor<'_> {
     fn drop(&mut self) {
         self.raw.abandon();
     }
+}
+
+/// A change stream, from [`Conn::watch`]: a change data capture source.
+///
+/// Each event is read in place from the server's reply; its resume token
+/// (and the stream's, [`resume_token`](Self::resume_token)) is what to save
+/// to start a new stream after it. Once warm, reading events allocates
+/// nothing.
+pub struct ChangeStream {
+    conn: Conn,
+    state: WatchState,
+}
+
+impl ChangeStream {
+    watch_api!(; blocking);
 }

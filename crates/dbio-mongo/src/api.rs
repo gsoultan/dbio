@@ -81,6 +81,28 @@ macro_rules! conn_api {
             $aw!(self.core.ping())
         }
 
+        /// Turns the connection into a change stream over collection `coll`
+        /// of database `db`: a change data capture source. Needs a replica
+        /// set or a sharded cluster.
+        pub $($kw)? fn watch(mut self, db: &str, coll: &str, opts: &ChangeStreamOptions) -> Result<ChangeStream> {
+            let target = Target::Collection(db.into(), coll.into());
+            let state = $aw!(WatchState::start(&mut self.core, target, opts))?;
+            Ok(ChangeStream { conn: self, state })
+        }
+
+        /// A change stream over every collection of database `db`.
+        pub $($kw)? fn watch_database(mut self, db: &str, opts: &ChangeStreamOptions) -> Result<ChangeStream> {
+            let state = $aw!(WatchState::start(&mut self.core, Target::Database(db.into()), opts))?;
+            Ok(ChangeStream { conn: self, state })
+        }
+
+        /// A change stream over the whole cluster, but for the `admin`,
+        /// `local` and `config` databases.
+        pub $($kw)? fn watch_cluster(mut self, opts: &ChangeStreamOptions) -> Result<ChangeStream> {
+            let state = $aw!(WatchState::start(&mut self.core, Target::Cluster, opts))?;
+            Ok(ChangeStream { conn: self, state })
+        }
+
         /// Closes the connection. The server ends its session and cursors
         /// when the socket closes.
         pub fn close(mut self) -> Result<()> {
@@ -317,6 +339,54 @@ macro_rules! cursor_api {
         /// batch.
         pub fn id(&self) -> i64 {
             self.raw.id()
+        }
+    };
+}
+
+macro_rules! watch_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Waits for the next change, asking the server again each await
+        /// time; `None` once the stream has ended, after an `invalidate`.
+        /// A resumable failure (a primary stepping down, a lost connection)
+        /// resumes the stream once, on a new connection if need be, after
+        /// the last event delivered. The event is read in place: it
+        /// borrows the stream until the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Option<ChangeEvent<'_>>> {
+            $aw!(self.state.next(&mut self.conn.core, None))
+        }
+
+        /// Waits up to `timeout` for the next change; `None` if none came
+        /// (or the stream has ended: see [`is_ended`](Self::is_ended)).
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<ChangeEvent<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            $aw!(self.state.next(&mut self.conn.core, Some(deadline)))
+        }
+
+        /// The token to resume after: the last event delivered, or the last
+        /// batch read, which may be past it when nothing in it matched.
+        pub fn resume_token(&self) -> Option<ResumeToken> {
+            self.state.resume_token()
+        }
+
+        /// The same token, read in place: no copy.
+        pub fn resume_token_doc(&self) -> Option<Doc<'_>> {
+            self.state.token_doc()
+        }
+
+        /// Whether the stream has ended: invalidated, or failed.
+        pub fn is_ended(&self) -> bool {
+            self.state.is_ended()
+        }
+
+        /// Whether the connection can no longer be used.
+        pub fn is_closed(&self) -> bool {
+            self.conn.core.is_closed()
+        }
+
+        /// Ends the stream and its connection.
+        pub fn close(self) -> Result<()> {
+            self.conn.close()
         }
     };
 }

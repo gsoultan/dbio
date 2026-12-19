@@ -140,3 +140,40 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn change_stream() {
+    use dbio_mongo::watch::{ChangeStreamOptions, Op};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        if c.server_info().set_name.is_empty() && !c.server_info().is_mongos {
+            return;
+        }
+        let name = coll_name();
+        let mut o = ChangeStreamOptions::new();
+        o.max_await_time(Duration::from_millis(100));
+        let mut s = Conn::connect(&u).await.unwrap().watch(DB, &name, &o).await.unwrap();
+        c.collection(DB, &name).insert_many((1..=3).map(|i| doc! { "_id": i })).await.unwrap();
+        let mut ids = Vec::new();
+        while ids.len() < 3 {
+            let ev = s.next().await.unwrap().unwrap();
+            assert_eq!(ev.op(), Some(Op::Insert));
+            ids.push(ev.document_key().unwrap().get::<i32>("_id").unwrap());
+        }
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(s.next_timeout(Duration::from_millis(50)).await.unwrap().is_none());
+
+        // A wait dropped part-way leaves the stream closed, not half-read.
+        {
+            let fut = s.next();
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(s.next_timeout(Duration::from_millis(10)).await.is_err());
+        assert!(s.is_closed());
+        drop(s);
+        c.collection(DB, &name).drop().await.unwrap();
+    });
+}

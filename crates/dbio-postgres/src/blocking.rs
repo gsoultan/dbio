@@ -3,13 +3,15 @@
 use crate::batch::RawBatch;
 use crate::cache::Statement;
 use crate::config::Config;
-use crate::conn::{CancelToken, Core, Notification, RawRows, ToStatement};
+use crate::conn::{CancelToken, Core, Notification, RawRows, StreamState, ToStatement};
 use crate::copy::RawCopyIn;
 use crate::error::{DbError, Error, Result};
 use crate::io::Stream;
+use crate::replication::{Commit, Event, Lsn, Relation, ReplState, ReplicationOptions, SlotInfo, SystemIdentity};
 use crate::row::{Column, FromRow, Params, Row};
 use crate::tx::TxOptions;
 use crate::types::FromSql;
+use crate::types::Oid;
 use std::ops::{Deref, DerefMut};
 
 /// A connection to a PostgreSQL server, over a blocking socket.
@@ -47,6 +49,18 @@ impl Drop for Conn {
     fn drop(&mut self) {
         self.core.close_now();
     }
+}
+
+/// The rows of a query that owns its connection: see
+/// [`Conn::query_stream`].
+#[derive(Debug)]
+pub struct RowStream {
+    conn: Conn,
+    state: StreamState,
+}
+
+impl RowStream {
+    row_stream_api!(; blocking);
 }
 
 /// The rows of a query, read from the socket as they are asked for.
@@ -181,6 +195,24 @@ impl Drop for CopyIn<'_> {
     }
 }
 
+/// A logical replication slot streamed through `pgoutput`, from
+/// [`Conn::start_replication`]: a change data capture source.
+///
+/// Changes come a transaction at a time, in commit order:
+/// [`Event::Begin`], each row's [`Event::Change`], then [`Event::Commit`],
+/// whose [`position`](Commit::position) is what to save and
+/// [`ack`](Self::ack). Until a position is acknowledged, a restart reads
+/// again from the last one that was. Rows are decoded in place from the
+/// read buffer: once each table has been seen, a change allocates nothing.
+pub struct ReplicationStream {
+    conn: Conn,
+    state: ReplState,
+}
+
+impl ReplicationStream {
+    replication_api!(; blocking);
+}
+
 // Keep the imports the macros use visible to the compiler as used.
 #[allow(unused_imports)]
-use {DbError as _, FromSql as _, Notification as _, Statement as _};
+use {Commit as _, DbError as _, FromSql as _, Notification as _, Statement as _};

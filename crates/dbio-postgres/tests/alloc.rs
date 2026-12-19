@@ -5,6 +5,7 @@ use dbio_postgres::Conn;
 use dbio_postgres::types::Timestamp;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
@@ -146,6 +147,21 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "copy_in_rows");
 
     c.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+
+    // A stream that owns the connection, given back at the end.
+    let mut held = Some(c);
+    let n = allocs(|_| {
+        let Some(c) = held.take() else { return };
+        let mut s = c.query_stream("SELECT g, 'x' FROM generate_series(1, 100) g", &()).unwrap();
+        let mut k = 0;
+        while let Some(r) = s.next_timeout(Duration::from_secs(5)).unwrap() {
+            k += r.get::<i32, _>(0).unwrap();
+        }
+        assert_eq!(k, 5050);
+        held = s.into_conn();
+    });
+    assert_eq!(n, 0, "query_stream");
+    assert!(held.is_some());
 
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);
