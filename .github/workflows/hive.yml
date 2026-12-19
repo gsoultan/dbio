@@ -36,8 +36,10 @@ jobs:
     - name: Start HiveServer2
       run: |
         docker run -d --name hive -p 10000:10000 -e SERVICE_NAME=hiveserver2 apache/hive:4.0.1
-        for i in $(seq 120); do
-          (exec 3<>/dev/tcp/127.0.0.1/10000) 2>/dev/null && exit 0
+        # The port opens before the service takes sessions: wait for a
+        # query to answer, not for the port.
+        for i in $(seq 90); do
+          docker exec hive beeline -u 'jdbc:hive2://localhost:10000/' -n hive -e 'SELECT 1' >/dev/null 2>&1 && exit 0
           sleep 2
         done
         docker logs hive
