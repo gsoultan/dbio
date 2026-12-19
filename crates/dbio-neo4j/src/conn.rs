@@ -2,6 +2,7 @@
 
 use crate::config::{Config, MAX_MESSAGE, Tls};
 use crate::error::{DbError, Error, Result};
+use crate::info::{self as info, Notification, Plan, RoutingTable};
 use crate::io::{self, Io};
 use crate::packstream::{Map, Reader, Value, Writer};
 use crate::row::{Columns, FromRow, Params, Row};
@@ -20,6 +21,8 @@ const ROLLBACK: u8 = 0x13;
 const DISCARD: u8 = 0x2F;
 const PULL: u8 = 0x3F;
 const LOGON: u8 = 0x6A;
+const LOGOFF: u8 = 0x6B;
+const ROUTE: u8 = 0x66;
 // Replies.
 const SUCCESS: u8 = 0x70;
 const RECORD: u8 = 0x71;
@@ -181,6 +184,68 @@ pub(crate) struct Core<S> {
     /// A FAILURE left the server ignoring everything until a RESET: one is
     /// sent ahead of the next request.
     need_reset: bool,
+    /// The last query's notifications: empty, and nothing allocated, for
+    /// most queries.
+    notes: Vec<Notification>,
+    /// The last query's plan or profile, from `EXPLAIN` or `PROFILE`.
+    plan: Option<Box<Plan>>,
+    /// The routing context a `ROUTE` sends: the URL's, or the address.
+    routing: Vec<(String, String)>,
+    /// `host:port`, as connected to.
+    pub(crate) address: String,
+}
+
+/// Who a connection logs in as.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Auth<'a> {
+    None,
+    Basic { user: &'a str, password: &'a str, realm: &'a str },
+    Bearer(&'a str),
+}
+
+impl<'a> Auth<'a> {
+    pub(crate) fn of(config: &'a Config) -> Self {
+        if !config.bearer.is_empty() {
+            Auth::Bearer(&config.bearer)
+        } else if config.user.is_empty() {
+            Auth::None
+        } else {
+            Auth::Basic { user: &config.user, password: &config.password, realm: &config.realm }
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Auth::None => 1,
+            Auth::Bearer(_) => 2,
+            Auth::Basic { realm, .. } => 3 + !realm.is_empty() as usize,
+        }
+    }
+
+    /// The token's entries (not its map header).
+    fn write(self, w: &mut Writer<'_>) -> Result<()> {
+        w.key("scheme")?;
+        match self {
+            Auth::None => w.string("none"),
+            Auth::Bearer(t) => {
+                w.string("bearer")?;
+                w.key("credentials")?;
+                w.string(t)
+            }
+            Auth::Basic { user, password, realm } => {
+                w.string("basic")?;
+                w.key("principal")?;
+                w.string(user)?;
+                w.key("credentials")?;
+                w.string(password)?;
+                if !realm.is_empty() {
+                    w.key("realm")?;
+                    w.string(realm)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -222,6 +287,17 @@ impl<S: Connect> Core<S> {
             summary: Summary::default(),
             skip: 0,
             need_reset: false,
+            notes: Vec::new(),
+            plan: None,
+            address: if config.host.contains(':') {
+                format!("[{}]:{}", config.host, config.port)
+            } else {
+                format!("{}:{}", config.host, config.port)
+            },
+            routing: match &config.routing {
+                Some(r) => r.clone(),
+                None => vec![("address".to_string(), format!("{}:{}", config.host, config.port))],
+            },
         };
         let r = async {
             c.handshake().await?;
@@ -239,16 +315,16 @@ impl<S: Connect> Core<S> {
         }
     }
 
-    /// Agrees on a Bolt version: 5.4 to 5.0, or 4.4.
+    /// Agrees on a Bolt version: 5.8 to 5.0, or 4.4.
     async fn handshake(&mut self) -> Result<()> {
-        self.io.send_raw(&[0x60, 0x60, 0xB0, 0x17, 0, 4, 4, 5, 0, 0, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0]).await?;
+        self.io.send_raw(&[0x60, 0x60, 0xB0, 0x17, 0, 8, 8, 5, 0, 0, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0]).await?;
         let mut v = [0u8; 4];
         self.io.read_raw(&mut v).await?;
         let [_, _, minor, major] = v;
         self.major = major;
         self.minor = minor;
         self.utc = match (major, minor) {
-            (5, 0..=4) => true,
+            (5, 0..=8) => true,
             (4, 4) => false,
             (0, 0) => return Err(Error::Protocol("the server speaks no Bolt version this driver does")),
             _ => return Err(Error::Protocol("the server chose a Bolt version that was not offered")),
@@ -257,51 +333,115 @@ impl<S: Connect> Core<S> {
     }
 
     fn at_least(&self, major: u8, minor: u8) -> bool {
-        (self.major, self.minor) >= (major, minor)
+        minor_at_least(self.major, self.minor, major, minor)
+    }
+
+    fn write_logon(&mut self, auth: Auth<'_>) -> Result<()> {
+        let at = io::begin(&mut self.io.wbuf);
+        let mut w = self.writer();
+        w.structure(1, LOGON);
+        w.map(auth.len())?;
+        auth.write(&mut w)?;
+        io::end(&mut self.io.wbuf, at);
+        Ok(())
+    }
+
+    /// Logs in again as someone else, on the same connection: LOGOFF and
+    /// LOGON in one write (Bolt 5.1 on).
+    pub(crate) async fn reauth(&mut self, auth: Auth<'_>) -> Result<()> {
+        if !self.at_least(5, 1) {
+            return Err(Error::Usage("logging in again needs Bolt 5.1, from Neo4j 5.5 on"));
+        }
+        if self.tx != Tx::None {
+            return Err(Error::Usage("logging in again inside a transaction"));
+        }
+        let r = async {
+            self.settle().await?;
+            let mark = self.io.wbuf.len();
+            self.simple(LOGOFF);
+            if let Err(e) = self.write_logon(auth) {
+                self.io.wbuf.truncate(mark);
+                return Err(e);
+            }
+            self.send().await?;
+            let off = self.reply().await;
+            // LOGON's reply comes after a failed LOGOFF too: IGNORED.
+            let on = self.reply().await;
+            off?;
+            on
+        }
+        .await;
+        match r {
+            Ok(()) => Ok(()),
+            // A refused login leaves the connection logged in as nobody.
+            Err(e) => {
+                self.close_now();
+                Err(e)
+            }
+        }
+    }
+
+    /// Asks the server for the routing table of `database` (empty: the
+    /// user's home database).
+    pub(crate) async fn route(&mut self, database: &str, bookmarks: &[&str]) -> Result<RoutingTable> {
+        if self.tx != Tx::None {
+            return Err(Error::Usage("ROUTE inside a transaction"));
+        }
+        if !self.at_least(4, 4) {
+            return Err(Error::Usage("ROUTE needs Bolt 4.4"));
+        }
+        let r = async {
+            self.settle().await?;
+            let at = io::begin(&mut self.io.wbuf);
+            let routing = std::mem::take(&mut self.routing);
+            let mut w = Writer { buf: &mut self.io.wbuf, utc: self.utc };
+            let written = (|| {
+                w.structure(3, ROUTE);
+                w.map(routing.len())?;
+                for (k, v) in &routing {
+                    w.key(k)?;
+                    w.string(v)?;
+                }
+                w.list(bookmarks.len())?;
+                for b in bookmarks {
+                    w.string(b)?;
+                }
+                w.map(!database.is_empty() as usize)?;
+                if !database.is_empty() {
+                    w.key("db")?;
+                    w.string(database)?;
+                }
+                Ok(())
+            })();
+            self.routing = routing;
+            if let Err(e) = written {
+                self.io.wbuf.truncate(at);
+                return Err(e);
+            }
+            io::end(&mut self.io.wbuf, at);
+            self.send().await?;
+            self.reply().await?;
+            match meta_in(&self.io.buf, self.msg)?.value("rt")? {
+                Some(Value::Map(rt)) => info::routing_table(rt),
+                _ => Err(Error::Protocol("a ROUTE reply without its table")),
+            }
+        }
+        .await;
+        r.map_err(|e| self.fatal(e))
+    }
+
+    /// The last query's notifications.
+    pub(crate) fn notifications(&self) -> &[Notification] {
+        &self.notes
+    }
+
+    /// The last query's plan or profile.
+    pub(crate) fn plan(&self) -> Option<&Plan> {
+        self.plan.as_deref()
     }
 
     fn writer(&mut self) -> Writer<'_> {
         Writer { buf: &mut self.io.wbuf, utc: self.utc }
-    }
-
-    /// Writes an authentication token's entries (not its map header).
-    fn auth_entries(w: &mut Writer<'_>, config: &Config) -> Result<usize> {
-        if !config.bearer.is_empty() {
-            w.key("scheme")?;
-            w.string("bearer")?;
-            w.key("credentials")?;
-            w.string(&config.bearer)?;
-            return Ok(2);
-        }
-        if config.user.is_empty() {
-            w.key("scheme")?;
-            w.string("none")?;
-            return Ok(1);
-        }
-        w.key("scheme")?;
-        w.string("basic")?;
-        w.key("principal")?;
-        w.string(&config.user)?;
-        w.key("credentials")?;
-        w.string(&config.password)?;
-        if !config.realm.is_empty() {
-            w.key("realm")?;
-            w.string(&config.realm)?;
-            return Ok(4);
-        }
-        Ok(3)
-    }
-
-    fn auth_len(config: &Config) -> usize {
-        if !config.bearer.is_empty() {
-            2
-        } else if config.user.is_empty() {
-            1
-        } else if config.realm.is_empty() {
-            3
-        } else {
-            4
-        }
     }
 
     /// HELLO, and LOGON from Bolt 5.1, in one write.
@@ -309,9 +449,24 @@ impl<S: Connect> Core<S> {
         let logon = self.at_least(5, 1);
         let bolt_agent = self.at_least(5, 3);
         let patch = self.major == 4;
-        let mut n = 1 + config.routing.is_some() as usize + bolt_agent as usize + patch as usize;
+        let auth = Auth::of(config);
+        let filters = self.at_least(5, 2);
+        let severity = config.min_severity.filter(|_| filters);
+        let disabled = filters && !config.disabled_classifications.is_empty();
+        // Renamed in Bolt 5.6.
+        let disabled_key = if self.at_least(5, 6) {
+            "notifications_disabled_classifications"
+        } else {
+            "notifications_disabled_categories"
+        };
+        let mut n = 1
+            + config.routing.is_some() as usize
+            + bolt_agent as usize
+            + patch as usize
+            + severity.is_some() as usize
+            + disabled as usize;
         if !logon {
-            n += Self::auth_len(config);
+            n += auth.len();
         }
         let at = io::begin(&mut self.io.wbuf);
         let mut w = self.writer();
@@ -342,17 +497,23 @@ impl<S: Connect> Core<S> {
             w.list(1)?;
             w.string("utc")?;
         }
+        if let Some(sev) = severity {
+            w.key("notifications_minimum_severity")?;
+            w.string(sev.as_str())?;
+        }
+        if disabled {
+            w.key(disabled_key)?;
+            w.list(config.disabled_classifications.len())?;
+            for c in &config.disabled_classifications {
+                w.string(c)?;
+            }
+        }
         if !logon {
-            Self::auth_entries(&mut w, config)?;
+            auth.write(&mut w)?;
         }
         io::end(&mut self.io.wbuf, at);
         if logon {
-            let at = io::begin(&mut self.io.wbuf);
-            let mut w = self.writer();
-            w.structure(1, LOGON);
-            w.map(Self::auth_len(config))?;
-            Self::auth_entries(&mut w, config)?;
-            io::end(&mut self.io.wbuf, at);
+            self.write_logon(auth)?;
         }
         self.io.flush().await?;
         let hello = self.reply().await;
@@ -553,6 +714,7 @@ impl<S: Connect> Core<S> {
                 match k {
                     "code" | "neo4j_code" => e.code = String::from_bolt(v).unwrap_or_default(),
                     "message" => e.message = String::from_bolt(v).unwrap_or_default(),
+                    "gql_status" => e.gql_status = String::from_bolt(v).unwrap_or_default(),
                     _ => {}
                 }
             }
@@ -719,6 +881,8 @@ impl<S: Connect> Core<S> {
                 }
             }
             self.summary = Summary::default();
+            self.notes.clear();
+            self.plan = None;
             self.names.clear();
             self.keys.clear();
             let meta = meta_in(&self.io.buf, self.msg)?;
@@ -834,6 +998,16 @@ impl<S: Connect> Core<S> {
                 "has_more" => more = bool::from_bolt(v)?,
                 "bookmark" => bookmark = Some(<&str>::from_bolt(v)?),
                 "t_last" => summary.consumed_after_ms = int_or_zero(v),
+                "statuses" | "notifications" => {
+                    if let Value::List(l) = v {
+                        info::notifications(l, &mut self.notes)?;
+                    }
+                }
+                "plan" | "profile" => {
+                    if let Value::Map(m) = v {
+                        self.plan = Some(Box::new(info::plan(m, 0)?));
+                    }
+                }
                 "type" => {
                     summary.query_type = match <&str>::from_bolt(v)? {
                         "r" => Some(QueryType::Read),
@@ -1091,6 +1265,10 @@ impl<S: Connect> Core<S> {
         .await;
         r.map_err(|e| self.fatal(e))
     }
+}
+
+fn minor_at_least(major: u8, minor: u8, want_major: u8, want_minor: u8) -> bool {
+    (major, minor) >= (want_major, want_minor)
 }
 
 /// The metadata map of the SUCCESS or FAILURE at `msg` in `buf`. A free

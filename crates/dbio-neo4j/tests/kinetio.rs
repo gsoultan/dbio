@@ -65,6 +65,7 @@ fn queries_batches_and_transactions() {
                     return Err(Error::Db(Box::new(DbError {
                         code: "Neo.TransientError.Transaction.DeadlockDetected".into(),
                         message: String::new(),
+                        ..DbError::default()
                     })));
                 }
                 tx.query_scalar::<i64, _>(&format!("MATCH (n:{l}) RETURN count(n)"), &()).await
@@ -160,5 +161,35 @@ fn a_pool_per_core() {
         let mut cfg: Config = u.parse().unwrap();
         cfg.host("127.0.0.1", 1).connect_timeout(Some(Duration::from_secs(1)));
         assert!(Conn::connect_config(&cfg).await.is_err());
+    });
+}
+
+#[test]
+fn cluster_notifications_and_reauth() {
+    run(|u| async move {
+        let mut cl = dbio_neo4j::kinetio::Cluster::connect(&u.replacen("bolt", "neo4j", 1)).await.unwrap();
+        let l = label();
+        cl.execute_write("", async |tx| tx.execute(&format!("CREATE (:{l})"), &()).await).await.unwrap();
+        let n: i64 = cl
+            .execute_read("", async |tx| tx.query_scalar(&format!("MATCH (n:{l}) RETURN count(n)"), &()).await)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let mut c = cl.acquire(dbio_neo4j::AccessMode::Write, "").await.unwrap();
+        c.query("MATCH (a), (b) RETURN count(*) AS n", &()).await.unwrap().finish().await.unwrap();
+        assert!(c.notifications().iter().any(|n| n.code.ends_with("CartesianProduct")));
+        c.query("PROFILE RETURN 1", &()).await.unwrap().finish().await.unwrap();
+        assert!(c.plan().is_some_and(|p| p.profile.is_some()));
+        assert!(!c.route("").await.unwrap().writers.is_empty());
+        if c.protocol_version() >= (5, 1) {
+            // Same user again: the round trip, not a change of user.
+            let pass = u.split_once(':').and_then(|(_, r)| r.split_once(':')).and_then(|(_, r)| r.split_once('@'));
+            if let Some((pass, _)) = pass {
+                let user = u.split("//").nth(1).and_then(|r| r.split(':').next()).unwrap_or("neo4j");
+                c.reauth(user, pass).await.unwrap();
+                c.ping().await.unwrap();
+            }
+        }
+        cl.release(c);
     });
 }

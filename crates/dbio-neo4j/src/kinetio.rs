@@ -31,9 +31,11 @@
 //! connection closed: where its exchange stood is unknown, and the server
 //! rolls back the transaction it was in.
 
+use crate::cluster::{AccessMode, Routing};
 use crate::config::Config;
 use crate::conn::{Core, Summary, TxConfig};
 use crate::error::{Error, Result};
+use crate::info::RoutingTable;
 use crate::row::{Columns, FromRow, Params, Row};
 use crate::types::FromBolt;
 use dbio_core::kinetio::KStream;
@@ -159,4 +161,46 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+/// A driver for a Neo4j cluster: it reads each database's routing table
+/// from the routers, sends writes to the leader and spreads reads over the
+/// followers, keeps idle connections to each member, and chains its
+/// transactions with bookmarks so each sees the writes before it. A
+/// member that does not answer leaves the table; a leader that changed
+/// makes it read again.
+pub struct Cluster {
+    routing: Routing<Conn>,
+}
+
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster").field("idle", &self.routing.idle.len()).finish_non_exhaustive()
+    }
+}
+
+impl Cluster {
+    cluster_api!(async; awaiting);
+
+    /// Runs `f` in a write transaction on `database`'s leader (empty: the
+    /// home database) and commits it. After a transient error, a leader
+    /// that changed, or a member that went away, it runs `f` again in a new
+    /// transaction on the member the table now names, waiting a second and
+    /// then twice as long each time (with jitter), until
+    /// [`Config::max_retry_time`] has passed. `f` may run more than once.
+    pub async fn execute_write<T, F>(&mut self, database: &str, mut f: F) -> Result<T>
+    where
+        F: AsyncFnMut(&mut Transaction<'_>) -> Result<T>,
+    {
+        cluster_retry_body!(self, AccessMode::Write, database, f, awaiting, sleep)
+    }
+
+    /// [`Cluster::execute_write`] in a read-only transaction, on a
+    /// follower when the cluster has one.
+    pub async fn execute_read<T, F>(&mut self, database: &str, mut f: F) -> Result<T>
+    where
+        F: AsyncFnMut(&mut Transaction<'_>) -> Result<T>,
+    {
+        cluster_retry_body!(self, AccessMode::Read, database, f, awaiting, sleep)
+    }
 }

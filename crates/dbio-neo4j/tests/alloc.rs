@@ -142,6 +142,17 @@ fn steady_state(cfg: &Config) {
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
 
+    let mut seed = cfg.clone();
+    seed.fetch_size(300);
+    let mut cl = dbio_neo4j::Cluster::connect_config(&seed).unwrap();
+    let n = allocs(|i| {
+        let v = cl.execute_write("", |tx| tx.query_scalar::<i64, _>(&scalar, &(("id", i),))).unwrap();
+        assert_eq!(v, i);
+        let v = cl.execute_read("", |tx| tx.query_scalar::<i64, _>(&scalar, &(("id", i),))).unwrap();
+        assert_eq!(v, i);
+    });
+    assert_eq!(n, 0, "a cluster's execute_write and execute_read");
+
     c.execute(&format!("DROP INDEX alloc_{l} IF EXISTS"), &()).unwrap();
     c.execute(&format!("MATCH (n:{l}) DELETE n"), &()).unwrap();
 }
@@ -166,6 +177,8 @@ fn kinetio_steady_state(cfg: &Config) {
         let one = format!("MATCH (n:{l}) WHERE n.id = $id RETURN n");
         let all = format!("MATCH (n:{l}) RETURN n");
         let up = format!("MATCH (n:{l}) WHERE n.id = $id SET n.amount = $amount");
+        let scalar = format!("MATCH (n:{l}) WHERE n.id = $id RETURN n.id");
+        let mut cl = dbio_neo4j::kinetio::Cluster::connect_config(cfg).await.unwrap();
         // Warm, then count, by hand: the closures of `allocs` cannot await.
         for round in 0..2 {
             if round == 1 {
@@ -179,6 +192,12 @@ fn kinetio_steady_state(cfg: &Config) {
                 let mut tx = c.begin().await.unwrap();
                 tx.execute(&up, &(("id", i), ("amount", 2.0))).await.unwrap();
                 tx.commit().await.unwrap();
+                cl.execute_write("", async |tx| tx.execute(&up, &(("id", i), ("amount", 3.0))).await).await.unwrap();
+                let v = cl
+                    .execute_read("", async |tx| tx.query_scalar::<i64, _>(&scalar, &(("id", i),)).await)
+                    .await
+                    .unwrap();
+                assert_eq!(v, i);
             }
             for _ in 0..5 {
                 let mut rows = c.query(&all, &()).await.unwrap();

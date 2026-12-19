@@ -413,3 +413,115 @@ fn a_silent_server_times_out() {
     assert!(Conn::connect_config(&cfg).is_err());
     assert!(start.elapsed() < StdDuration::from_secs(3));
 }
+
+/// A ROUTE reply, then a result whose summary carries GQL statuses, an old
+/// style notification and a profile.
+fn routed_summary() -> Vec<u8> {
+    let mut rt = vec![0xB1, 0x70, 0xA1];
+    s(&mut rt, "rt");
+    rt.push(0xA3);
+    s(&mut rt, "ttl");
+    rt.push(0x7F);
+    s(&mut rt, "db");
+    s(&mut rt, "neo4j");
+    s(&mut rt, "servers");
+    rt.push(0x93);
+    for role in ["WRITE", "READ", "ROUTE"] {
+        rt.push(0xA2);
+        s(&mut rt, "addresses");
+        rt.push(0x91);
+        s(&mut rt, "h:7687");
+        s(&mut rt, "role");
+        s(&mut rt, role);
+    }
+    let mut out = msg(&rt);
+    let mut run = vec![0xB1, 0x70, 0xA1];
+    s(&mut run, "fields");
+    run.push(0x91);
+    s(&mut run, "n");
+    out.extend(msg(&run));
+    out.extend(msg(&[0xB1, 0x71, 0x91, 0x01]));
+    let mut end = vec![0xB1, 0x70, 0xA3];
+    s(&mut end, "statuses");
+    end.push(0x92);
+    end.push(0xA1);
+    s(&mut end, "gql_status");
+    s(&mut end, "00000");
+    end.push(0xA3);
+    s(&mut end, "neo4j_code");
+    s(&mut end, "Neo.X.Y.Z");
+    s(&mut end, "gql_status");
+    s(&mut end, "03N90");
+    end.push(0xD0);
+    end.push(17);
+    end.extend_from_slice(b"diagnostic_record");
+    end.push(0xA2);
+    s(&mut end, "_severity");
+    s(&mut end, "WARNING");
+    s(&mut end, "_position");
+    end.push(0xA1);
+    s(&mut end, "line");
+    end.push(0x02);
+    s(&mut end, "notifications");
+    end.push(0x91);
+    end.push(0xA2);
+    s(&mut end, "code");
+    s(&mut end, "Neo.Old");
+    s(&mut end, "category");
+    s(&mut end, "HINT");
+    s(&mut end, "profile");
+    end.push(0xA4);
+    s(&mut end, "operatorType");
+    s(&mut end, "Top");
+    s(&mut end, "rows");
+    end.push(0x03);
+    s(&mut end, "args");
+    end.push(0xA1);
+    s(&mut end, "l");
+    end.extend([0x92, 0x01]);
+    s(&mut end, "x");
+    s(&mut end, "children");
+    end.push(0x91);
+    end.push(0xA1);
+    s(&mut end, "operatorType");
+    s(&mut end, "Leaf");
+    out.extend(msg(&end));
+    out
+}
+
+fn exercise_routed(port: u16) {
+    let Ok(mut c) = Conn::connect_config(&config(port)) else { return };
+    let _ = c.route("").map(|t| format!("{t:?}"));
+    if let Ok(rows) = c.query("RETURN 1", &()) {
+        let _ = rows.finish();
+    }
+    let _ = format!("{:?} {:?}", c.notifications(), c.plan());
+    let _ = c.ping();
+}
+
+#[test]
+fn routes_notifications_and_plans_read_and_break_safely() {
+    let mut script = login();
+    script.extend(routed_summary());
+    let mut c = Conn::connect_config(&config(serve([0, 0, 8, 5], script))).unwrap();
+    let t = c.route("").unwrap();
+    assert_eq!((t.writers.len(), t.readers.len(), t.routers.len(), t.database.as_str()), (1, 1, 1, "neo4j"));
+    assert_eq!(t.ttl, StdDuration::from_secs(127));
+    c.query("RETURN 1", &()).unwrap().finish().unwrap();
+    let n = c.notifications();
+    assert_eq!(n.len(), 2, "{n:?}");
+    assert_eq!((n[0].code.as_str(), n[0].severity.as_str()), ("Neo.X.Y.Z", "WARNING"));
+    assert_eq!(n[0].position.map(|p| p.line), Some(2));
+    assert_eq!(n[1].classification, "HINT");
+    let p = c.plan().unwrap();
+    assert_eq!((p.operator.as_str(), p.children.len()), ("Top", 1));
+    assert_eq!(p.profile.map(|p| p.rows), Some(3));
+
+    let mut rng = Rng(0x7a7a_0000_1111_2222);
+    let good = routed_summary();
+    for _ in 0..400 {
+        let mut script = login();
+        script.extend(mutate(&mut rng, good.clone()));
+        exercise_routed(serve([0, 0, 8, 5], script));
+    }
+}

@@ -59,6 +59,8 @@ pub struct DbError {
     pub code: String,
     /// The server's message.
     pub message: String,
+    /// The GQL status, such as `42001`, from Bolt 5.7 on; else empty.
+    pub gql_status: String,
 }
 
 impl DbError {
@@ -156,7 +158,7 @@ mod tests {
 
     #[test]
     fn classifications() {
-        let e = |c: &str| DbError { code: c.into(), message: String::new() };
+        let e = |c: &str| DbError { code: c.into(), ..DbError::default() };
         assert!(e("Neo.TransientError.Transaction.DeadlockDetected").is_retryable());
         assert!(!e("Neo.TransientError.Transaction.Terminated").is_retryable());
         assert!(e("Neo.ClientError.Cluster.NotALeader").is_retryable());

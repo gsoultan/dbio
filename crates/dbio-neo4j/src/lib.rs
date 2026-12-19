@@ -76,9 +76,11 @@
 #[macro_use]
 mod api;
 mod blocking;
+mod cluster;
 mod config;
 mod conn;
 mod error;
+mod info;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
@@ -88,11 +90,13 @@ mod retry;
 mod row;
 mod types;
 
-pub use blocking::{Conn, Rows, Transaction};
+pub use blocking::{Cluster, Conn, Rows, Transaction};
+pub use cluster::AccessMode;
 pub use config::{Config, DEFAULT_PORT, MAX_MESSAGE, Tls};
 pub use conn::{QueryType, Summary, TxConfig};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
+pub use info::{Notification, Plan, PlanArg, Position, Profile, RoutingTable, Severity};
 pub use packstream::{List, ListIter, Map, MapIter, Struct, Value, Writer};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{ColumnIndex, Columns, FromRow, Params, Row};

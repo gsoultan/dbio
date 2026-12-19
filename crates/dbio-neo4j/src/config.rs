@@ -1,6 +1,7 @@
 //! Connection settings and URLs.
 
 use crate::error::{Error, Result};
+use crate::info::Severity;
 use dbio_core::url::percent_decode;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -44,6 +45,8 @@ pub struct Config {
     pub(crate) fetch_size: i64,
     pub(crate) user_agent: String,
     pub(crate) max_retry_time: Duration,
+    pub(crate) min_severity: Option<Severity>,
+    pub(crate) disabled_classifications: Vec<String>,
 }
 
 impl Default for Config {
@@ -73,6 +76,8 @@ impl Config {
             fetch_size: 1000,
             user_agent: concat!("dbio-neo4j/", env!("CARGO_PKG_VERSION")).into(),
             max_retry_time: Duration::from_secs(30),
+            min_severity: None,
+            disabled_classifications: Vec::new(),
         }
     }
 
@@ -151,6 +156,19 @@ impl Config {
     /// transaction again after transient errors.
     pub fn max_retry_time(&mut self, d: Duration) -> &mut Self {
         self.max_retry_time = d;
+        self
+    }
+}
+
+impl Config {
+    /// Which notifications the server sends (Bolt 5.2 on): none below
+    /// `min_severity`, none of the classifications named (`HINT`,
+    /// `UNRECOGNIZED`, `UNSUPPORTED`, `PERFORMANCE`, `DEPRECATION`,
+    /// `SECURITY`, `TOPOLOGY`, `SCHEMA`, `GENERIC`). `None` and an empty
+    /// list leave the server's defaults.
+    pub fn notifications(&mut self, min_severity: Option<Severity>, disabled_classifications: &[&str]) -> &mut Self {
+        self.min_severity = min_severity;
+        self.disabled_classifications = disabled_classifications.iter().map(|c| c.to_ascii_uppercase()).collect();
         self
     }
 }
@@ -242,6 +260,18 @@ impl std::str::FromStr for Config {
                 "user_agent" => c.user_agent = v,
                 "tls_ca" | "sslrootcert" => c.tls_ca = Some(PathBuf::from(v)),
                 "max_retry_time" => c.max_retry_time = duration(&v)?,
+                "notifications_minimum_severity" => {
+                    c.min_severity = Some(match v.to_ascii_uppercase().as_str() {
+                        "INFORMATION" => Severity::Information,
+                        "WARNING" => Severity::Warning,
+                        "OFF" => Severity::Off,
+                        _ => return Err(Error::Config("an invalid notifications_minimum_severity")),
+                    })
+                }
+                "notifications_disabled_classifications" | "notifications_disabled_categories" => {
+                    c.disabled_classifications =
+                        v.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().to_ascii_uppercase()).collect()
+                }
                 // The pool's settings, which the pool takes apart.
                 "pool_max_conns" | "pool_min_conns" | "pool_max_conn_lifetime" | "pool_max_conn_idle_time" => {}
                 "address" if routing => {
@@ -288,6 +318,13 @@ mod tests {
         let c: Config = "bolt://[::1]".parse().unwrap();
         assert_eq!((c.host.as_str(), c.port, c.tls), ("::1", DEFAULT_PORT, Tls::Off));
         assert!(c.routing.is_none());
+        let c: Config =
+            "bolt://h?notifications_minimum_severity=warning&notifications_disabled_classifications=hint,generic"
+                .parse()
+                .unwrap();
+        assert_eq!(c.min_severity, Some(Severity::Warning));
+        assert_eq!(c.disabled_classifications, ["HINT", "GENERIC"]);
+        assert!("bolt://h?notifications_minimum_severity=loud".parse::<Config>().is_err());
         let c: Config = "bolt+ssc://h?fetch_size=-1&timeout=5s".parse().unwrap();
         assert_eq!((c.fetch_size, c.tls, c.io_timeout), (-1, Tls::Insecure, Some(Duration::from_secs(5))));
         for bad in [
