@@ -388,10 +388,19 @@ macro_rules! logminer_api {
             }
             let start = self.state.scn + 1;
             let end = current.min(self.state.scn.saturating_add(self.opts.window));
-            if !self.pdb_mode {
-                $aw!(self.add_logs(start))?;
+            // A log switch between listing the logs and starting can leave
+            // the range without its file (ORA-01291): list them again.
+            let mut tries = 0;
+            loop {
+                if !self.pdb_mode {
+                    $aw!(self.add_logs(start))?;
+                }
+                match $aw!(self.conn.execute(START_SQL, &(start, end))) {
+                    Ok(_) => break,
+                    Err(Error::Db(e)) if e.code == 1291 && !self.pdb_mode && tries < 3 => tries += 1,
+                    Err(e) => return Err(e),
+                }
             }
-            $aw!(self.conn.execute(START_SQL, &(start, end)))?;
             let state = &mut self.state;
             let r = $aw!(self.conn.for_each(&self.contents, &(start, end), |row| {
                 let csf: i32 = row.get(6)?;

@@ -198,7 +198,11 @@ fn authentication() {
     let mut cfg: Config = u.parse().unwrap();
     cfg.password("wrong");
     let e = Conn::connect_config(&cfg).unwrap_err();
-    assert_eq!(e.code(), Some("28P01"), "{e}");
+    // A PostgreSQL server on Windows can close the socket with a reset that
+    // throws away its unread FATAL message: the client sees only the reset.
+    let reset =
+        cfg!(windows) && matches!(&e, dbio_postgres::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionReset);
+    assert!(reset || e.code() == Some("28P01"), "{e}");
     assert!(!e.to_string().contains("wrong"));
     // MD5, where the test server has an md5 user.
     let mut cfg: Config = u.parse().unwrap();
