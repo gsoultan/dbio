@@ -1,128 +1,25 @@
 //! The dbio drivers on the workloads of caduceus/benchmarks (driver_test.go
-//! for PostgreSQL, mysql_test.go for MySQL): one connection, one caller, the
+//! for PostgreSQL, mysql_test.go for MySQL, mssql_test.go for SQL Server): one connection, one caller, the
 //! same SQL. Reports wall ns/op, client CPU ns/op (user + system, from
 //! /proc/self/task/*/schedstat) and heap allocations per op, as caduceus's benchmarks do.
 //!
 //!     DATABASE_URL=postgres://user:pass@127.0.0.1:5432/db cargo run --release -p dbio-bench [filter]
 //!     MYSQL_URL=mysql://user:pass@127.0.0.1:3306/db cargo run --release -p dbio-bench [filter]
-//!     HIVE_URL=hive://127.0.0.1:10000/default cargo run --release -p dbio-bench [filter]
+//!     MSSQL_URL=sqlserver://sa:pass@127.0.0.1:1433?database=db&TrustServerCertificate=true cargo run --release -p dbio-bench [filter]
 //!
 //! Each driver runs when its variable is set, on its blocking API and then on
 //! its kinetio API (one core; KINETIO_SPIN_US sets kinetio's idle spin).
 use dbio_postgres::Conn;
 use dbio_postgres::types::Timestamp;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
-struct Counting;
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(l.size() as u64, Ordering::Relaxed);
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(n as u64, Ordering::Relaxed);
-        unsafe { System.realloc(p, l, n) }
-    }
-}
-#[global_allocator]
-static A: Counting = Counting;
-
-/// CPU time of every thread of this process, in nanoseconds, from the
-/// kernel's scheduler statistics (no libc needed).
-fn cpu_ns() -> i64 {
-    let mut total = 0;
-    for task in std::fs::read_dir("/proc/self/task").expect("/proc/self/task").flatten() {
-        if let Ok(s) = std::fs::read_to_string(task.path().join("schedstat")) {
-            total += s.split_whitespace().next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        }
-    }
-    total
-}
-
-pub(crate) fn secs() -> u64 {
-    std::env::var("BENCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(2)
-}
-
-pub(crate) fn bench(name: &str, mut f: impl FnMut(i64)) {
-    for i in 0..200 {
-        f(i);
-    }
-    let mut n: i64 = 0;
-    let start = Start::now();
-    while start.t.elapsed() < Duration::from_secs(secs()) {
-        for _ in 0..50 {
-            f(n);
-            n += 1;
-        }
-    }
-    start.report(name, n);
-}
-
-/// [`bench`] for a body that awaits: `bench_async!("Name", |i| { ... })`.
-macro_rules! bench_async {
-    ($name:expr, |$i:ident| $body:block) => {{
-        for $i in 0..200i64 {
-            $body
-        }
-        let mut n: i64 = 0;
-        let start = $crate::Start::now();
-        while start.t.elapsed() < std::time::Duration::from_secs($crate::secs()) {
-            for _ in 0..50 {
-                let $i = n;
-                $body
-                n += 1;
-            }
-        }
-        start.report($name, n);
-    }};
-}
-
-pub(crate) struct Start {
-    a: u64,
-    b: u64,
-    c: i64,
-    pub(crate) t: Instant,
-}
-
-impl Start {
-    pub(crate) fn now() -> Self {
-        Self { a: ALLOCS.load(Ordering::Relaxed), b: BYTES.load(Ordering::Relaxed), c: cpu_ns(), t: Instant::now() }
-    }
-
-    pub(crate) fn report(self, name: &str, n: i64) {
-        let (a0, b0, c0, t0) = (self.a, self.b, self.c, self.t);
-        report(name, n, a0, b0, c0, t0);
-    }
-}
-
-fn report(name: &str, n: i64, a0: u64, b0: u64, c0: i64, t0: Instant) {
-    let el = t0.elapsed().as_nanos() as f64;
-    let (a1, b1, c1) = (ALLOCS.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed), cpu_ns());
-    let nf = n as f64;
-    println!(
-        "{:<36} {:>9} {:>12.0} ns/op {:>12.0} cpu-ns/op {:>9.0} B/op {:>7.1} allocs/op",
-        name,
-        n,
-        el / nf,
-        (c1 - c0) as f64 / nf,
-        (b1 - b0) as f64 / nf,
-        (a1 - a0) as f64 / nf
-    );
-}
+#[macro_use]
+extern crate dbio_bench_harness;
+pub(crate) use dbio_bench_harness::bench;
 
 const ROWS_SQL: &str = "SELECT g, 'customer-' || g, now(), g * 1.5 FROM generate_series(1, $1::int4) AS g";
 
-mod hive;
 mod kinetio_bench;
+mod mssql;
 mod mysql;
 
 fn main() {
@@ -136,8 +33,8 @@ fn main() {
         mysql::run(&url, &want);
         kinetio_bench::mysql(&url, &want);
     }
-    if let Ok(url) = std::env::var("HIVE_URL") {
-        hive::run(&url, &want);
+    if let Ok(url) = std::env::var("MSSQL_URL") {
+        mssql::run(&url, &want);
     }
 }
 
