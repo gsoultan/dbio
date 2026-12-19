@@ -101,5 +101,6 @@ pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
 pub use tx::{IsolationLevel, TxOptions};
 pub use types::{
-    FromSql, IntervalDs, IntervalYm, Number, Out, Param, RefCursor, Timestamp, TimestampTz, ToSql, TypeInfo,
+    FromSql, IntervalDs, IntervalYm, Number, Out, Param, RefCursor, Timestamp, TimestampTz, ToSql, TypeInfo, Vector,
+    VectorElement, VectorElements, VectorRef,
 };

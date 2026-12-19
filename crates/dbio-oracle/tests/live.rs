@@ -725,3 +725,65 @@ fn array_dml_and_batch_errors() {
     assert_eq!(c.query_scalar::<i64, _>("SELECT 3 FROM dual", &()).unwrap(), 3);
     drop_table(&mut c, &t);
 }
+
+#[test]
+fn vectors() {
+    use dbio_oracle::{Vector, VectorRef};
+    let mut c = conn!();
+    if c.server_version().0 < 23 {
+        return;
+    }
+    let t = table(
+        &mut c,
+        "id NUMBER, v VECTOR(3, FLOAT32), w VECTOR(*, INT8), d VECTOR(*, FLOAT64), big VECTOR(*, FLOAT32)",
+    );
+    let ins = format!("INSERT INTO {t} VALUES (:1, :2, :3, :4, :5)");
+    let big: Vec<f32> = (0..2000).map(|i| i as f32 * 0.5).collect();
+    c.execute(
+        &ins,
+        &(1i32, Vector([1.5f32, 2.0, -3.25]), Vector(vec![1i8, -2, 127]), Vector(&[1e100f64, 0.1][..]), Vector(&big)),
+    )
+    .unwrap();
+    c.execute(
+        &ins,
+        &(2i32, None::<Vector<[f32; 3]>>, None::<Vector<Vec<i8>>>, None::<Vector<Vec<f64>>>, None::<Vector>),
+    )
+    .unwrap();
+    // A wrong number of dimensions is the server's error.
+    assert!(
+        c.execute(&ins, &(3i32, Vector([1f32]), None::<Vector>, None::<Vector>, None::<Vector>))
+            .unwrap_err()
+            .as_db()
+            .is_some()
+    );
+    assert!(
+        c.execute(&ins, &(3i32, Vector([f32::NAN, 1., 2.]), None::<Vector>, None::<Vector>, None::<Vector>)).is_err()
+    );
+    let q = format!("SELECT v, w, d, big FROM {t} ORDER BY id");
+    for _ in 0..3 {
+        let mut rows = c.query(&q, &()).unwrap();
+        assert_eq!(rows.columns()[0].type_name(), "VECTOR");
+        let r = rows.next().unwrap().unwrap();
+        assert_eq!(r.get::<Vector, _>(0).unwrap(), Vector(vec![1.5, 2.0, -3.25]));
+        assert_eq!(r.get::<Vector<Vec<i8>>, _>(1).unwrap().0, vec![1, -2, 127]);
+        assert_eq!(r.get::<Vector<Vec<f64>>, _>(2).unwrap().0, vec![1e100, 0.1]);
+        let b: VectorRef<'_> = r.get(3).unwrap();
+        assert_eq!(b.len(), 2000);
+        assert!(b.iter::<f32>().eq(big.iter().copied()));
+        let text: &str = r.get(0).unwrap();
+        assert!(text.starts_with('['), "{text}");
+        let r = rows.next().unwrap().unwrap();
+        assert!(r.is_null(0));
+        assert_eq!(r.get::<Option<Vector>, _>(0).unwrap(), None);
+        assert!(rows.next().unwrap().is_none());
+    }
+    // Similarity search, with the vector as a bind.
+    let id: i64 = c
+        .query_scalar(
+            &format!("SELECT id FROM {t} WHERE v IS NOT NULL ORDER BY VECTOR_DISTANCE(v, TO_VECTOR(:1), COSINE) FETCH FIRST 1 ROWS ONLY"),
+            &(Vector([1.5f32, 2.0, -3.0]),),
+        )
+        .unwrap();
+    assert_eq!(id, 1);
+    drop_table(&mut c, &t);
+}

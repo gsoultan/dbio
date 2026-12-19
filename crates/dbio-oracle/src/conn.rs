@@ -951,6 +951,8 @@ impl<S: Connect> Core<S> {
             for col in cols.iter_mut() {
                 col.define = match col.info.ty {
                     ty::CLOB => ty::LONG_VARCHAR,
+                    // The server writes a vector out as text.
+                    ty::VECTOR => ty::LONG,
                     ty::BLOB => ty::LONG_RAW,
                     t => t,
                 };
@@ -1487,11 +1489,11 @@ impl<S: Connect> Core<S> {
 /// Whether a column of the type is fetched as a `LONG` value, which a
 /// define asks for.
 fn needs_define(t: u8) -> bool {
-    matches!(t, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW)
+    matches!(t, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW | ty::VECTOR)
 }
 
 fn unsupported(t: u8) -> bool {
-    matches!(t, ty::BFILE | ty::OBJECT | ty::JSON | ty::VECTOR | ty::CURSOR)
+    matches!(t, ty::BFILE | ty::OBJECT | ty::JSON | ty::CURSOR)
 }
 
 /// Whether text in `charset` is converted to UTF-8.
@@ -1910,9 +1912,16 @@ fn column(r: &mut Rd<'_>, col: &mut Column, caps: &Caps) -> Parse<()> {
     r.u8()?; // flags
     let precision = r.u8()?;
     let scale = match typ {
-        ty::NUMBER | ty::TIMESTAMP | ty::TIMESTAMP_TZ | ty::INTERVAL_DS | ty::TIMESTAMP_LTZ | 187 | 188 | 190 | 232 => {
-            r.sb()?
-        }
+        ty::NUMBER
+        | ty::TIMESTAMP
+        | ty::TIMESTAMP_TZ
+        | ty::INTERVAL_DS
+        | ty::TIMESTAMP_LTZ
+        | ty::VECTOR
+        | 187
+        | 188
+        | 190
+        | 232 => r.sb()?,
         _ => r.u8()? as i64,
     };
     let size = r.sb()?;
@@ -2018,7 +2027,7 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
                     }
                 }
             }
-            ty::CLOB | ty::BLOB | ty::BFILE if col.define == 0 => {
+            ty::CLOB | ty::BLOB | ty::BFILE | ty::JSON | ty::VECTOR if col.define == 0 => {
                 // A locator, which comes only in the reply to a statement
                 // described again on its cached cursor: run afresh.
                 if r.ub()? > 0 {

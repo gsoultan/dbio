@@ -198,6 +198,21 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "execute_many_with_errors");
 
+    if c.server_version().0 >= 23 {
+        let v = [1.5f32, 2.0, -3.25];
+        let n = allocs(|_| {
+            let k: i64 = c
+                .query_scalar("SELECT VECTOR_DIMENSION_COUNT(TO_VECTOR(:1)) FROM dual", &(dbio_oracle::Vector(&v[..]),))
+                .unwrap();
+            assert_eq!(k, 3);
+            let mut rows = c.query("SELECT TO_VECTOR('[1.5, 2, -3.25]', 3, FLOAT32) FROM dual", &()).unwrap();
+            let r = rows.next().unwrap().unwrap();
+            let got: dbio_oracle::VectorRef<'_> = r.get(0).unwrap();
+            assert!(got.iter::<f32>().eq(v.iter().copied()));
+        });
+        assert_eq!(n, 0, "VECTOR");
+    }
+
     let n = allocs(|i| {
         let e = c.execute(&update, &("not a number", i % 100 + 1)).unwrap_err();
         assert!(e.as_db().is_some());
