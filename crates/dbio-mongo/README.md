@@ -1,0 +1,91 @@
+# dbio-mongo
+
+MongoDB, part of [dbio](../../README.md): written from the wire protocol up, on the blocking API and on [kinetio](https://github.com/gsoultan/kinetio)'s, from one protocol implementation.
+
+## What it does
+
+```rust
+use dbio_mongo::{Conn, doc};
+
+let mut conn = Conn::connect("mongodb://app:secret@db:27017/shop?authSource=admin")?;
+let mut items = conn.collection("shop", "items");
+items.insert_one(&doc! { "_id": 1, "name": "widget", "tags": ["a", "b"] })?;
+let mut cur = items.find(&doc! { "tags": "a" })?;
+while let Some(d) = cur.next()? {
+    let name: &str = d.get("name")?; // points into the read buffer: no copy
+}
+```
+
+| | |
+| :--- | :--- |
+| **Connect** | `mongodb://` URLs with one or more hosts (the connection goes to the writable primary, and checks `replicaSet`), connect and socket timeouts, `appName`, `directConnection`. SCRAM-SHA-256 (with SASLprep), SCRAM-SHA-1, PLAIN and X.509, `authSource`, `authMechanism`. TLS with the `tls` feature: `tls`/`ssl`, `tlsCAFile`, `tlsCertificateKeyFile`, `tlsInsecure`. MongoDB 4.2 and newer |
+| **Commands** | OP_MSG, one write and one read each. `find`, `find_one`, cursors with `getMore` (a dropped cursor's `killCursors` rides ahead of the next request in the same write), `insert_one`, `insert_many` (document sequences, split by the server's message and batch limits), `update_one`/`update_many`/`replace_one` with upsert, `delete_one`/`delete_many`, `find_one_and_*`, `count`, `distinct`, `aggregate`, `create_index`, `drop`, and `run_command` for anything else. Write and read concern from the URL |
+| **BSON** | read in place: a `Doc` is a view of the reply's bytes, and a string, a binary or a nested document is a slice of it. Every BSON type: doubles, strings, documents, arrays, binaries, `ObjectId`, booleans, dates, null, regexes, JavaScript, `int32`, timestamps, `int64`, `Decimal128`, min and max keys. Written straight into the request by the `doc!` and `arr!` macros (built on the stack) or a `Document` impl of your own; read with `FromDoc` |
+| **More** | `ping`, `server_info`, write errors with their index and code, `is_retryable`, `is_duplicate_key`, `check_conn`, a pool |
+
+### Performance
+
+On the workloads of caduceus's `mongo/bench_live_test.go`, one connection,
+one caller, MongoDB 8.3 on the same 4-core machine. Medians of three
+rounds; details in [BENCHMARKS.md](#benchmarks).
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| FindOne | 165 µs | **116 µs** | 118 µs | 77.7 µs | **20.5 µs** (−74%) | 22.1 µs | 49 / **0** |
+| Find1000 | 2.55 ms | **1.03 ms** | 1.08 ms | 1.86 ms | **313 µs** (−83%) | 338 µs | 3079 / **0** |
+| InsertMany1000 | 8.98 ms | **8.60 ms** | 8.66 ms | 1.71 ms | 198 µs | **196 µs** (−89%) | 3099 / **0** |
+
+The row workloads read strings as `&str`, borrowed from the read buffer;
+copied out into `String`s as Go does, FindOne costs 4 allocations and the
+same time.
+
+## Benchmarks
+
+The workloads of caduceus's `mongo/bench_live_test.go`, on its fixture: the
+collection `bench.docs` of `{_id: int32, name: string, amount: double,
+tags: [string, string]}`.
+
+| workload | what |
+| :--- | :--- |
+| FindOne | `find_one` by `_id`, every field decoded |
+| Find1000 | `find` over 1000 documents, every field of each decoded; one `find` and the `getMore`s its batches need |
+| InsertMany1000 | `insert_many` of 1000 documents, then a `delete_many` to reset, as caduceus does |
+
+MongoDB 8.3.18 (a single `mongod`) on the same 4-core Linux machine, over
+127.0.0.1 without TLS, SCRAM-SHA-256. caduceus e297ee3's `mongo` package on
+Go 1.27.5; dbio-mongo from this repository, blocking and on kinetio
+(`KINETIO_SPIN_US=0`). In turn, three rounds; each cell is the median. The
+dbio workloads read `name` and the tags as `&str`, borrowed from the read
+buffer; caduceus decodes into its `benchDoc` struct.
+
+| workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| FindOne | 165 µs | **116 µs** | 118 µs | 77.7 µs | **20.5 µs** (−74%) | 22.1 µs | 49 / **0** |
+| Find1000 | 2.55 ms | **1.03 ms** | 1.08 ms | 1.86 ms | **313 µs** (−83%) | 338 µs | 3079 / **0** |
+| InsertMany1000 | 8.98 ms | **8.60 ms** | 8.66 ms | 1.71 ms | 198 µs | **196 µs** (−89%) | 3099 / **0** |
+
+FindOneOwned and Find1000Owned decode into `String`s and `Vec<String>`s as
+Go's struct does: 117 µs wall and 21 µs CPU with 4 allocations for one
+document, 4 per document for the thousand. The copies cost allocations, not
+time worth measuring.
+
+InsertMany1000's wall time is the server's: it writes a thousand documents
+and their index entries. The client's share is the 0.2 ms of CPU.
+
+### Running it
+
+    # dbio
+    MONGO_URL='mongodb://user:pass@127.0.0.1:27017/?authSource=admin' \
+        KINETIO_SPIN_US=0 cargo run --release -p dbio-mongo --example bench Mongo
+
+    # caduceus, from its repository
+    cd mongo && MONGO_URL='mongodb://user:pass@127.0.0.1:27017/?authSource=admin' \
+        go test -run x -bench 'Live(FindOne|Find1000|InsertMany1000)' -benchmem -benchtime 2s .
+
+## Still to come
+
+Server discovery and monitoring across a replica set (today a connection
+finds the primary once, at connect), `mongodb+srv` URLs, wire compression
+(zstd, snappy, zlib), sessions and transactions, retryable writes and reads,
+change streams, read preferences other than the primary, GridFS, and client-
+side field-level encryption.

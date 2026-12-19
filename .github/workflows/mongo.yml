@@ -1,0 +1,53 @@
+# dbio-mongo: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-mongo
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-mongo/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/mongo.yml
+  pull_request:
+    paths:
+    - crates/dbio-mongo/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/mongo.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8
+        env:
+          MONGO_INITDB_ROOT_USERNAME: dbio
+          MONGO_INITDB_ROOT_PASSWORD: dbio
+        ports:
+        - 27017:27017
+        options: '--health-cmd "mongosh --quiet --eval ''db.runCommand({ping: 1}).ok''" --health-interval 2s --health-timeout 5s --health-retries 30'
+    env:
+      MONGO_URL: mongodb://dbio:dbio@127.0.0.1:27017/dbio_test?authSource=admin
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - run: cargo clippy -p dbio-mongo --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-mongo --all-features
+    - run: cargo clippy -p dbio-mongo --all-targets -- -D warnings
+    - run: cargo test -p dbio-mongo
+    - run: cargo clippy -p dbio-mongo --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-mongo --no-default-features
+    - run: cargo test -p dbio-mongo --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

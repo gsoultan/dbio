@@ -10,12 +10,15 @@ benchmarks.
 | :--- | :--- |
 | [`dbio-postgres`](crates/dbio-postgres) | PostgreSQL |
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
-| [`dbio-mongo`](crates/dbio-mongo) | MongoDB |
+| [`dbio-mssql`](crates/dbio-mssql) | SQL Server and Azure SQL |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
 | [`dbio`](crates/dbio) | re-exports the drivers behind features |
 
-More drivers follow caduceus's: SQL Server, ClickHouse, Redis, Cassandra,
-Oracle and the rest. See [ROADMAP.md](ROADMAP.md).
+More drivers follow caduceus's: Redis, Oracle, ClickHouse, MongoDB,
+Cassandra and the rest, in the order of [ROADMAP.md](ROADMAP.md). Each is a
+crate of its own under [`crates/`](crates), and its README, beside its
+code, says what it supports, how it measures against caduceus and what is
+still to come.
 
 ```rust
 use dbio_postgres::Conn;
@@ -39,11 +42,11 @@ tx.commit()?;
 Each driver's protocol is written once, as async code generic over its
 transport. Two front ends run it, with the same methods:
 
-- **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`): std sockets,
+- **Blocking** (`dbio_postgres::Conn`, `dbio_mysql::Conn`, `dbio_mssql::Conn`): std sockets,
   each call runs to completion on the calling thread.
 - **Async on [kinetio](https://github.com/gsoultan/kinetio)** (feature
   `kinetio`, on by default; Linux, macOS and Windows): `dbio_postgres::kinetio::Conn`,
-  `dbio_mysql::kinetio::Conn`, and a per-core pool. kinetio is a
+  `dbio_mysql::kinetio::Conn`, `dbio_mssql::kinetio::Conn`, and a per-core pool. kinetio is a
   thread-per-core runtime on io_uring (epoll where io_uring is not allowed),
   kqueue on macOS and I/O completion ports on Windows;
   sockets are read straight into the connection's buffers, with no copy and
@@ -165,42 +168,31 @@ rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 | Exec | 105.1 µs | 107.8 µs | **101.9 µs** | 34.8 µs | 16.4 µs | **16.3 µs** (−53%) | 1 / **0** |
 | Transaction | 226.5 µs | 241.3 µs | **195.5 µs** | 105.5 µs | 54.6 µs | **47.1 µs** (−55%) | 4 / **0** |
 
-## MongoDB
-
-```rust
-use dbio_mongo::{Conn, doc};
-
-let mut conn = Conn::connect("mongodb://app:secret@db:27017/shop?authSource=admin")?;
-let mut items = conn.collection("shop", "items");
-items.insert_one(&doc! { "_id": 1, "name": "widget", "tags": ["a", "b"] })?;
-let mut cur = items.find(&doc! { "tags": "a" })?;
-while let Some(d) = cur.next()? {
-    let name: &str = d.get("name")?; // points into the read buffer: no copy
-}
-```
+## SQL Server and Azure SQL
 
 | | |
 | :--- | :--- |
-| **Connect** | `mongodb://` URLs with one or more hosts (the connection goes to the writable primary, and checks `replicaSet`), connect and socket timeouts, `appName`, `directConnection`. SCRAM-SHA-256 (with SASLprep), SCRAM-SHA-1, PLAIN and X.509, `authSource`, `authMechanism`. TLS with the `tls` feature: `tls`/`ssl`, `tlsCAFile`, `tlsCertificateKeyFile`, `tlsInsecure`. MongoDB 4.2 and newer |
-| **Commands** | OP_MSG, one write and one read each. `find`, `find_one`, cursors with `getMore` (a dropped cursor's `killCursors` rides ahead of the next request in the same write), `insert_one`, `insert_many` (document sequences, split by the server's message and batch limits), `update_one`/`update_many`/`replace_one` with upsert, `delete_one`/`delete_many`, `find_one_and_*`, `count`, `distinct`, `aggregate`, `create_index`, `drop`, and `run_command` for anything else. Write and read concern from the URL |
-| **BSON** | read in place: a `Doc` is a view of the reply's bytes, and a string, a binary or a nested document is a slice of it. Every BSON type: doubles, strings, documents, arrays, binaries, `ObjectId`, booleans, dates, null, regexes, JavaScript, `int32`, timestamps, `int64`, `Decimal128`, min and max keys. Written straight into the request by the `doc!` and `arr!` macros (built on the stack) or a `Document` impl of your own; read with `FromDoc` |
-| **More** | `ping`, `server_info`, write errors with their index and code, `is_retryable`, `is_duplicate_key`, `check_conn`, a pool |
+| **Connect** | `sqlserver://` URLs or ADO.NET strings (`Server=tcp:host,1433;User ID=...;Initial Catalog=...`), connect and I/O timeouts, packet size. TDS 7.4, SQL Server login. TLS with the `tls` feature: `encrypt=false` (the login alone, as ADO.NET), `true` or `strict` (everything, the certificate verified), `disable`; `TrustServerCertificate`, `certificate` |
+| **Statements** | the same API as PostgreSQL and MySQL: `execute`, `query` (streamed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, tuples or `&[&dyn ToSql]`, parameters `@p1`, `@p2`, ... A statement with parameters is prepared once with `sp_prepexec`, cached by its SQL and its parameters' types (LRU, 64 by default) and run with `sp_execute` on its handle; one without goes as a SQL batch. A handle the server lost is prepared again and retried once. Multiple result sets with `next_result` |
+| **Transactions** | `transaction`, `transaction_with` (every isolation level, `SNAPSHOT` included, put back to `READ COMMITTED` after), savepoints for nested ones. `BEGIN TRANSACTION` rides at the head of the first statement when that is a SQL batch; a transaction committed before any statement ran sends nothing. A dropped transaction is rolled back at once; one the server rolled back on its own gives `TxAborted` |
+| **Batch** | any number of statements as RPC calls in one request and one round trip, in 32 KiB windows; each runs on its own, so wrap them in a transaction to commit them together (`pipeline()` is the same). SQL Server reads one request at a time, so windows follow one another |
+| **Types** | integers (checked narrowing), `bit`, `real`/`float`, `decimal`/`numeric`/`money` (exact `Decimal`, `f64`, or an integer), `char`/`varchar` (ASCII, UTF-8 and Windows-1252 collations), `nchar`/`nvarchar`/`ntext`/`xml` (UTF-16 converted to UTF-8 into a reused buffer, no allocation), `binary`/`varbinary`/`image`, `uniqueidentifier`, `date`, `time`, `datetime`/`smalldatetime`/`datetime2`, `datetimeoffset`, `sql_variant`, `(max)` values in chunks, `Option` for NULL |
+| **More** | `affected_rows`, `ping`, `reset` (the reset-connection flag, on an empty request), `check_conn`, server messages as `DbError` with number, state, class, procedure and line, a pool |
 
 ### Performance
 
-On the workloads of caduceus's `mongo/bench_live_test.go`, one connection,
-one caller, MongoDB 8.3 on the same 4-core machine. Medians of three
+On the workloads of caduceus's `benchmarks/mssql_test.go`, one connection,
+one caller, SQL Server 2022 on the same 4-core machine. Medians of three
 rounds; details in [BENCHMARKS.md](BENCHMARKS.md).
 
 | workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| FindOne | 165 µs | **116 µs** | 118 µs | 77.7 µs | **20.5 µs** (−74%) | 22.1 µs | 49 / **0** |
-| Find1000 | 2.55 ms | **1.03 ms** | 1.08 ms | 1.86 ms | **313 µs** (−83%) | 338 µs | 3079 / **0** |
-| InsertMany1000 | 8.98 ms | **8.60 ms** | 8.66 ms | 1.71 ms | 198 µs | **196 µs** (−89%) | 3099 / **0** |
-
-The row workloads read strings as `&str`, borrowed from the read buffer;
-copied out into `String`s as Go does, FindOne costs 4 allocations and the
-same time.
+| QueryRow | 162.9 µs | **147.0 µs** | 152.0 µs | 38.6 µs | **16.3 µs** (−58%) | 17.6 µs | 2 / **1** (the caller's `String`) |
+| Rows10 | 148.5 µs | 149.0 µs | 149.2 µs | 35.4 µs | **17.2 µs** (−51%) | 18.4 µs | 11 / **0** |
+| Rows1000Batch | 517.4 µs | **395.7 µs** | 408.4 µs | 155.5 µs | **117.1 µs** (−25%) | 117.8 µs | 1001 / **0** |
+| Rows1000RPC | 714.4 µs | **387.0 µs** | 398.5 µs | 183.9 µs | **117.2 µs** (−36%) | 119.6 µs | 1001 / **0** |
+| Exec | 380.1 µs | 382.4 µs | **330.9 µs** | 41.7 µs | 18.0 µs | **17.5 µs** (−58%) | 2 / **0** |
+| Transaction | 1035.2 µs | 859.3 µs | **785.2 µs** | 170.2 µs | 66.7 µs | **65.2 µs** (−62%) | 6 / **0** |
 
 ## Safety
 
@@ -208,7 +200,7 @@ No `unsafe` code (`#![forbid(unsafe_code)]`). Every length the server sends
 is checked before it is used, and no count it sends sizes an allocation the
 bytes could not fill: a broken or hostile server gets an error, not a panic
 or an out-of-memory. Messages are capped before login (1 MiB for
-PostgreSQL, 64 KiB for MySQL) and at 1 GiB after, and the read buffer grows
+PostgreSQL, 64 KiB for MySQL and SQL Server) and at 1 GiB after, and the read buffer grows
 as bytes arrive, not to the length a message claims.
 
 Library code denies `unwrap`, `expect`, `panic!`, `unreachable!` and
@@ -218,6 +210,25 @@ and replies: bit flips, truncation, forged lengths, junk, silence. Every
 case must end in an error, never a panic, within a bound. Connecting times
 out after 10 seconds by default, and every other wait can be bounded with
 an I/O timeout.
+
+## Adding a driver
+
+A driver touches nothing outside its own folder and its own CI workflow,
+so driver pull requests merge in any order without conflicts:
+
+- `crates/dbio-<name>/`: the crate (the workspace takes every crate under
+  `crates/`), its `README.md` (what it supports, its benchmark, what is
+  still to come), its tests (`live.rs`, `kinetio.rs`, `alloc.rs`,
+  `fuzz.rs`) and its benchmark, `examples/bench.rs`, on the shared timing
+  loop and counting allocator of `dbio-bench-harness` (`bench/harness`).
+  Run it with `cargo run --release -p dbio-<name> --example bench`.
+- `.github/workflows/<name>.yml`: its servers and its test runs, with the
+  blocking API alone (`--no-default-features`) and with all features.
+  `ci.yml` builds, lints and tests the whole workspace as well, where a
+  driver's live tests skip without its URL.
+
+`Cargo.lock`, the top-level documents and the `dbio` facade change in a
+pull request of their own, once a driver has landed.
 
 ## Licence
 

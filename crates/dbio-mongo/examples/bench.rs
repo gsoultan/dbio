@@ -1,8 +1,11 @@
 //! dbio-mongo on the workloads of caduceus/mongo/bench_live_test.go: the
 //! same collection (bench.docs), documents and counts, on the blocking API
 //! and on kinetio's.
+//!
+//!     MONGO_URL=... cargo run --release -p dbio-mongo --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_mongo::bson::{Array, Doc, Document, FromDoc, Writer};
 use dbio_mongo::{Conn, doc};
 
@@ -115,7 +118,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_mongo::kinetio::Conn::connect(url).await.unwrap();
         if want("MongoFindOne") {
             let mut t = c.collection("bench", "docs");
@@ -156,4 +159,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("MONGO_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set MONGO_URL to the server to measure"),
+    }
 }
