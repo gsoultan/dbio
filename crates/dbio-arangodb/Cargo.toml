@@ -1,0 +1,31 @@
+[package]
+name = "dbio-arangodb"
+description = "An ArangoDB client written from the HTTP API up: its own HTTP/1.1 and JSON, AQL with bind parameters and cursors read in place, documents, collections, databases and graphs, zero allocations per query once warm, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["arangodb", "aql", "graph", "database", "document"]
+categories = ["database"]
+
+[features]
+default = ["kinetio"]
+# TLS through rustls (https).
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows), on by
+# default. `default-features = false` builds the blocking API alone.
+kinetio = ["dbio-core/kinetio", "dep:kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+kinetio = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The shared timing loop and counting allocator, for examples/bench.rs.
+dbio-bench-harness.workspace = true
+kinetio = { workspace = true, default-features = true }
+
+[[example]]
+name = "bench"
+required-features = ["kinetio"]

@@ -1,0 +1,53 @@
+# dbio-arangodb: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-arangodb
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-arangodb/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/arangodb.yml
+  pull_request:
+    paths:
+    - crates/dbio-arangodb/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/arangodb.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      ARANGO_URL: arangodb://root:dbio-secret@127.0.0.1:8529
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start ArangoDB
+      run: |
+        docker run -d --name arango -p 8529:8529 -e ARANGO_ROOT_PASSWORD=dbio-secret arangodb:3.12
+        for i in $(seq 60); do
+          curl -sf -u root:dbio-secret http://127.0.0.1:8529/_api/version >/dev/null && exit 0
+          sleep 2
+        done
+        docker logs arango
+        exit 1
+    - run: cargo clippy -p dbio-arangodb --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-arangodb --all-features
+    - run: cargo clippy -p dbio-arangodb --all-targets -- -D warnings
+    - run: cargo test -p dbio-arangodb
+    - run: cargo clippy -p dbio-arangodb --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-arangodb --no-default-features
+    - run: cargo test -p dbio-arangodb --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll
