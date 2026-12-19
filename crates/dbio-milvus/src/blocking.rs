@@ -1,11 +1,13 @@
 //! The blocking API: [`Conn`], over std sockets.
 
+use crate::admin::{Grant, Grants, Members};
 use crate::config::Config;
 use crate::conn::Nap;
 use crate::conn::{Core, Query, Search};
 use crate::data::{Column, Hits, Mutation, Results};
 use crate::error::Result;
 use crate::h2::Stream;
+use crate::iter::{HybridSearch, QueryIterator, SearchIterator};
 use crate::schema::{CollectionInfo, CollectionOptions, Index, Indexes, LoadState, Names, Schema};
 use std::time::Duration;
 

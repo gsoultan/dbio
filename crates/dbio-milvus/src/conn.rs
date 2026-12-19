@@ -5,15 +5,18 @@
 //! response message is read whole into the connection's buffer and parsed
 //! where it lies, what the client returns borrowing it until the next call.
 
+use crate::admin::{Grant, Grants, Members};
 use crate::config::{Config, Tls};
 use crate::data::{Column, Hits, Mutation, Results, SparseVector, write_sparse};
 use crate::error::{DbError, Error, Result};
 use crate::h2::{Bufs, H2};
 use crate::hpack;
+use crate::iter::{HybridSearch, QueryIterator, Ranker, SearchIterator};
 use crate::json;
 use crate::proto::{self, Fields, decimal};
 use crate::schema::{CollectionInfo, CollectionOptions, ConsistencyLevel, Index, Indexes, LoadState, Names, Schema};
 use dbio_core::connect::Connect;
+use std::fmt::Write;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -90,6 +93,8 @@ pub(crate) struct Core<S> {
     req: Vec<u8>,
     /// Where a sparse vector is put in order.
     scratch: Vec<(u32, f32)>,
+    /// Text built for a request: a ranker's parameters, a password.
+    text: String,
     /// The response message of the last call.
     page: (usize, usize),
 }
@@ -148,6 +153,110 @@ fn status_in(b: &[u8]) -> Result<()> {
         Some(v) => status(v.bytes()?),
         None => Ok(()),
     }
+}
+
+/// `common.ConsistencyLevel.Customized`: read at the guarantee timestamp
+/// sent.
+const CUSTOMIZED: i64 = 4;
+
+/// Checks a search before anything is written.
+fn check_search(s: &Search<'_>) -> Result<()> {
+    if s.limit == 0 {
+        return Err(Error::Usage("a search needs a limit"));
+    }
+    let nq = s.vectors.len() + s.sparse.len();
+    if nq == 0 || (!s.vectors.is_empty() && !s.sparse.is_empty()) {
+        return Err(Error::Usage("a search needs dense or sparse query vectors"));
+    }
+    object(s.params)?;
+    Ok(())
+}
+
+/// A `SearchRequest`'s fields from `dsl` on, for a search `check_search`
+/// passed: the expression, the query
+/// vectors, the output fields and the search parameters with `topk`;
+/// `extra` adds parameters.
+fn search_body(
+    r: &mut Vec<u8>,
+    scratch: &mut Vec<(u32, f32)>,
+    s: &Search<'_>,
+    topk: u64,
+    extra: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    // Validated by `check_search`.
+    let params: &[u8] = if s.params.is_empty() { b"{}" } else { s.params.as_bytes() };
+    proto::bytes(r, 5, s.filter.as_bytes());
+    proto::message(r, 6, |b| {
+        proto::message(b, 1, |b| {
+            proto::bytes(b, 1, b"$0");
+            if s.sparse.is_empty() {
+                proto::uint(b, 2, 101);
+                for v in s.vectors {
+                    proto::floats(b, 3, v);
+                }
+            } else {
+                proto::uint(b, 2, 104);
+                for v in s.sparse {
+                    write_sparse(b, 3, v, scratch)?;
+                }
+            }
+            Ok(())
+        })
+    })?;
+    proto::uint(r, 7, 1); // BoolExprV1
+    for f in s.output_fields {
+        proto::bytes(r, 8, f.as_bytes());
+    }
+    if !s.field.is_empty() {
+        proto::kv(r, 9, "anns_field", s.field.as_bytes())?;
+    }
+    kv_num(r, "topk", topk)?;
+    if !s.metric.is_empty() {
+        proto::kv(r, 9, "metric_type", s.metric.as_bytes())?;
+    }
+    proto::kv(r, 9, "params", params)?;
+    proto::kv(r, 9, "round_decimal", b"-1")?;
+    extra(r)?;
+    proto::int(r, 12, (s.vectors.len() + s.sparse.len()) as i64);
+    Ok(())
+}
+
+/// The hits of a `SearchResults`.
+fn hits(b: &[u8]) -> Result<Hits<'_>> {
+    match Fields::new(b).find(2)? {
+        Some(v) => Hits::read(v.bytes()?),
+        None => Ok(Hits::empty()),
+    }
+}
+
+/// A finite float in the shortest text that reads back the same.
+fn float_text(d: &mut [u8; 32], x: f32) -> &[u8] {
+    use std::io::Write;
+    let mut c = std::io::Cursor::new(&mut d[..]);
+    let _ = write!(c, "{x:?}");
+    let n = c.position() as usize;
+    d.get(..n).unwrap_or_default()
+}
+
+/// `text` as base64, into `out`.
+fn b64(out: &mut String, text: &str) {
+    out.clear();
+    dbio_core::base64::encode(text.as_bytes(), out);
+}
+
+/// A `RoleEntity`, `UserEntity` and the like: a message with a name.
+fn entity(b: &mut Vec<u8>, field: u32, name: &str) -> Result<()> {
+    proto::message(b, field, |b| {
+        proto::bytes(b, 1, name.as_bytes());
+        Ok(())
+    })
+}
+
+fn non_empty(s: &str) -> Result<()> {
+    if s.is_empty() {
+        return Err(Error::Usage("a collection name is needed"));
+    }
+    Ok(())
 }
 
 /// A JSON object's text, `{}` for none.
@@ -219,6 +328,7 @@ impl<S: Connect + Nap> Core<S> {
             fixed,
             req: Vec::with_capacity(1024),
             scratch: Vec::new(),
+            text: String::new(),
             page: (0, 0),
         })
     }
@@ -386,7 +496,7 @@ impl<S: Connect + Nap> Core<S> {
         self.ready()?;
         self.db();
         let b = self.checked(method!("ShowCollections")).await?;
-        Ok(Names { fields: Fields::new(b) })
+        Ok(Names { fields: Fields::new(b), field: 2 })
     }
 
     pub(crate) async fn describe_collection<'a>(&'a mut self, name: &'a str) -> Result<CollectionInfo<'a>> {
@@ -529,7 +639,7 @@ impl<S: Connect + Nap> Core<S> {
     pub(crate) async fn databases(&mut self) -> Result<Names<'_>> {
         self.ready()?;
         let b = self.checked(method!("ListDatabases")).await?;
-        Ok(Names { fields: Fields::new(b) })
+        Ok(Names { fields: Fields::new(b), field: 2 })
     }
 
     async fn mutate(
@@ -626,64 +736,362 @@ impl<S: Connect + Nap> Core<S> {
     }
 
     pub(crate) async fn search(&mut self, collection: &str, s: &Search<'_>) -> Result<Hits<'_>> {
-        if s.limit == 0 {
-            return Err(Error::Usage("a search needs a limit"));
-        }
-        let nq = s.vectors.len() + s.sparse.len();
-        if nq == 0 || (!s.vectors.is_empty() && !s.sparse.is_empty()) {
-            return Err(Error::Usage("a search needs dense or sparse query vectors"));
-        }
-        let params = object(s.params)?;
+        check_search(s)?;
         self.ready()?;
         self.collection_req(collection);
         let Core { req: r, scratch, .. } = self;
         for p in s.partitions {
             proto::bytes(r, 4, p.as_bytes());
         }
-        proto::bytes(r, 5, s.filter.as_bytes());
-        proto::message(r, 6, |b| {
-            proto::message(b, 1, |b| {
-                proto::bytes(b, 1, b"$0");
-                if s.sparse.is_empty() {
-                    proto::uint(b, 2, 101);
-                    for v in s.vectors {
-                        proto::floats(b, 3, v);
-                    }
-                } else {
-                    proto::uint(b, 2, 104);
-                    for v in s.sparse {
-                        write_sparse(b, 3, v, scratch)?;
-                    }
-                }
-                Ok(())
-            })
-        })?;
-        proto::uint(r, 7, 1); // BoolExprV1
-        for f in s.output_fields {
-            proto::bytes(r, 8, f.as_bytes());
-        }
-        if !s.field.is_empty() {
-            proto::kv(r, 9, "anns_field", s.field.as_bytes())?;
-        }
-        kv_num(r, "topk", s.limit)?;
-        if !s.metric.is_empty() {
-            proto::kv(r, 9, "metric_type", s.metric.as_bytes())?;
-        }
-        proto::kv(r, 9, "params", params)?;
-        proto::kv(r, 9, "round_decimal", b"-1")?;
+        search_body(r, scratch, s, s.limit, |_| Ok(()))?;
         if s.offset > 0 {
             kv_num(r, "offset", s.offset)?;
         }
         if !s.group_by.is_empty() {
             proto::kv(r, 9, "group_by_field", s.group_by.as_bytes())?;
         }
-        proto::int(r, 12, nq as i64);
         consistency(r, s.consistency, 14, 15);
         let b = self.checked(method!("Search")).await?;
-        match Fields::new(b).find(2)? {
-            Some(v) => Hits::read(v.bytes()?),
-            None => Ok(Hits::empty()),
+        hits(b)
+    }
+
+    /// One page of a search iterator.
+    pub(crate) async fn search_next(
+        &mut self,
+        collection: &str,
+        s: &Search<'_>,
+        it: &mut SearchIterator,
+    ) -> Result<Option<Hits<'_>>> {
+        if it.done {
+            return Ok(None);
         }
+        if s.vectors.len() + s.sparse.len() != 1 {
+            return Err(Error::Usage("a search iterator takes one query vector"));
+        }
+        if s.offset > 0 || !s.group_by.is_empty() {
+            return Err(Error::Usage("a search iterator takes no offset and no grouping"));
+        }
+        let page = it.page();
+        let mut probe = *s;
+        probe.limit = page;
+        check_search(&probe)?;
+        self.ready()?;
+        self.collection_req(collection);
+        let Core { req: r, scratch, .. } = self;
+        for p in s.partitions {
+            proto::bytes(r, 4, p.as_bytes());
+        }
+        search_body(r, scratch, s, page, |r| {
+            proto::kv(r, 9, "iterator", b"True")?;
+            proto::kv(r, 9, "search_iter_v2", b"True")?;
+            kv_num(r, "search_iter_batch_size", page)?;
+            if !it.token.is_empty() {
+                proto::kv(r, 9, "search_iter_id", it.token.as_bytes())?;
+            }
+            if let Some(bound) = it.bound {
+                let mut d = [0; 32];
+                proto::kv(r, 9, "search_iter_last_bound", float_text(&mut d, bound))?;
+            }
+            Ok(())
+        })?;
+        // Later pages read the snapshot the first one did, with no wait.
+        if it.ts > 0 {
+            proto::uint(r, 11, it.ts);
+            proto::int(r, 14, CUSTOMIZED);
+        } else {
+            consistency(r, s.consistency, 14, 15);
+        }
+        let b = self.checked(method!("Search")).await?;
+        let ts = match Fields::new(b).find(4)? {
+            Some(v) => v.u64()?,
+            None => 0,
+        };
+        let h = hits(b)?;
+        let Some((token, bound)) = h.iterator() else {
+            return Err(Error::Protocol("a server without search iterators (Milvus 2.5.8 or later)"));
+        };
+        it.advance(h.len() as u64, token, bound, ts);
+        if h.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(h))
+    }
+
+    /// One page of a query iterator.
+    pub(crate) async fn query_next(
+        &mut self,
+        collection: &str,
+        q: &Query<'_>,
+        it: &mut QueryIterator,
+    ) -> Result<Option<Results<'_>>> {
+        if it.done {
+            return Ok(None);
+        }
+        if q.offset > 0 {
+            return Err(Error::Usage("a query iterator takes no offset"));
+        }
+        let page = it.page();
+        it.write_expr(q.filter);
+        self.ready()?;
+        self.collection_req(collection);
+        let r = &mut self.req;
+        proto::bytes(r, 4, it.expr.as_bytes());
+        for f in q.output_fields {
+            proto::bytes(r, 5, f.as_bytes());
+        }
+        if !q.output_fields.is_empty() && !q.output_fields.contains(&it.pk.as_str()) && !q.output_fields.contains(&"*")
+        {
+            proto::bytes(r, 5, it.pk.as_bytes());
+        }
+        for p in q.partitions {
+            proto::bytes(r, 6, p.as_bytes());
+        }
+        kv_num(r, "limit", page)?;
+        proto::kv(r, 9, "iterator", b"True")?;
+        proto::kv(r, 9, "reduce_stop_for_best", b"False")?;
+        if it.ts > 0 {
+            proto::uint(r, 8, it.ts);
+            proto::int(r, 11, CUSTOMIZED);
+        } else {
+            consistency(r, q.consistency, 11, 12);
+        }
+        let b = self.checked(method!("Query")).await?;
+        if it.ts == 0 {
+            if let Some(v) = Fields::new(b).find(5)? {
+                it.ts = v.u64()?;
+            }
+        }
+        let res = Results::read(b, 2)?;
+        let n = res.len();
+        if n > 0 {
+            let last = res.row(n - 1).value(&it.pk)?;
+            it.set_last(last)?;
+        }
+        it.advance(n as u64, page);
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(res))
+    }
+
+    /// A search over several vector fields at once, its hits reranked.
+    pub(crate) async fn hybrid_search(&mut self, collection: &str, h: &HybridSearch<'_>) -> Result<Hits<'_>> {
+        if h.limit == 0 {
+            return Err(Error::Usage("a search needs a limit"));
+        }
+        if h.requests.is_empty() {
+            return Err(Error::Usage("a hybrid search needs searches"));
+        }
+        if let Ranker::Weighted(w) = h.ranker {
+            if w.len() != h.requests.len() {
+                return Err(Error::Usage("a weight for each search"));
+            }
+            if w.iter().any(|x| !x.is_finite()) {
+                return Err(Error::Usage("weights are finite numbers"));
+            }
+        }
+        for s in h.requests {
+            check_search(s)?;
+            if s.vectors.len() + s.sparse.len() != 1 {
+                return Err(Error::Usage("each search of a hybrid search takes one query vector"));
+            }
+        }
+        self.ready()?;
+        self.collection_req(collection);
+        let Core { req: r, scratch, config, text, .. } = self;
+        for p in h.partitions {
+            proto::bytes(r, 4, p.as_bytes());
+        }
+        for s in h.requests {
+            proto::message(r, 5, |b| {
+                if !config.database.is_empty() {
+                    proto::bytes(b, 2, config.database.as_bytes());
+                }
+                proto::bytes(b, 3, collection.as_bytes());
+                for p in s.partitions {
+                    proto::bytes(b, 4, p.as_bytes());
+                }
+                search_body(b, scratch, s, s.limit, |_| Ok(()))
+            })?;
+        }
+        text.clear();
+        match h.ranker {
+            Ranker::Rrf(k) => {
+                proto::kv(r, 6, "strategy", b"rrf")?;
+                let _ = write!(text, "{{\"k\":{k}}}");
+            }
+            Ranker::Weighted(w) => {
+                proto::kv(r, 6, "strategy", b"weighted")?;
+                text.push_str("{\"weights\":[");
+                for (i, x) in w.iter().enumerate() {
+                    if i > 0 {
+                        text.push(',');
+                    }
+                    let _ = write!(text, "{x:?}");
+                }
+                text.push_str("]}");
+            }
+        }
+        proto::kv(r, 6, "params", text.as_bytes())?;
+        let mut d = [0; 20];
+        proto::kv(r, 6, "limit", decimal(&mut d, h.limit))?;
+        proto::kv(r, 6, "round_decimal", b"-1")?;
+        if h.offset > 0 {
+            proto::kv(r, 6, "offset", decimal(&mut d, h.offset))?;
+        }
+        for f in h.output_fields {
+            proto::bytes(r, 10, f.as_bytes());
+        }
+        consistency(r, h.consistency, 11, 12);
+        let b = self.checked(method!("HybridSearch")).await?;
+        hits(b)
+    }
+
+    // ---- aliases ----------------------------------------------------------------
+
+    pub(crate) async fn alias(&mut self, method: &[u8], collection: &str, alias: &str) -> Result<()> {
+        self.ready()?;
+        self.db();
+        let r = &mut self.req;
+        if collection.is_empty() {
+            proto::bytes(r, 3, alias.as_bytes());
+        } else {
+            proto::bytes(r, 3, collection.as_bytes());
+            proto::bytes(r, 4, alias.as_bytes());
+        }
+        self.done(method).await
+    }
+
+    pub(crate) async fn create_alias(&mut self, collection: &str, alias: &str) -> Result<()> {
+        non_empty(collection)?;
+        self.alias(method!("CreateAlias"), collection, alias).await
+    }
+
+    pub(crate) async fn alter_alias(&mut self, collection: &str, alias: &str) -> Result<()> {
+        non_empty(collection)?;
+        self.alias(method!("AlterAlias"), collection, alias).await
+    }
+
+    pub(crate) async fn drop_alias(&mut self, alias: &str) -> Result<()> {
+        self.alias(method!("DropAlias"), "", alias).await
+    }
+
+    pub(crate) async fn describe_alias(&mut self, alias: &str) -> Result<&str> {
+        self.ready()?;
+        self.db();
+        proto::bytes(&mut self.req, 3, alias.as_bytes());
+        let b = self.checked(method!("DescribeAlias")).await?;
+        match Fields::new(b).find(4)? {
+            Some(v) => v.str(),
+            None => Ok(""),
+        }
+    }
+
+    pub(crate) async fn aliases(&mut self, collection: &str) -> Result<Names<'_>> {
+        self.ready()?;
+        self.db();
+        if !collection.is_empty() {
+            proto::bytes(&mut self.req, 3, collection.as_bytes());
+        }
+        let b = self.checked(method!("ListAliases")).await?;
+        Ok(Names { fields: Fields::new(b), field: 4 })
+    }
+
+    // ---- users, roles and privileges ----------------------------------------------
+
+    pub(crate) async fn create_user(&mut self, user: &str, password: &str) -> Result<()> {
+        self.ready()?;
+        let Core { req: r, text, .. } = self;
+        proto::bytes(r, 2, user.as_bytes());
+        b64(text, password);
+        proto::bytes(r, 3, text.as_bytes());
+        self.done(method!("CreateCredential")).await
+    }
+
+    pub(crate) async fn update_password(&mut self, user: &str, old: &str, new: &str) -> Result<()> {
+        self.ready()?;
+        let Core { req: r, text, .. } = self;
+        proto::bytes(r, 2, user.as_bytes());
+        b64(text, old);
+        proto::bytes(r, 3, text.as_bytes());
+        b64(text, new);
+        proto::bytes(r, 4, text.as_bytes());
+        self.done(method!("UpdateCredential")).await
+    }
+
+    pub(crate) async fn drop_user(&mut self, user: &str) -> Result<()> {
+        self.ready()?;
+        proto::bytes(&mut self.req, 2, user.as_bytes());
+        self.done(method!("DeleteCredential")).await
+    }
+
+    pub(crate) async fn users(&mut self) -> Result<Names<'_>> {
+        self.ready()?;
+        let b = self.checked(method!("ListCredUsers")).await?;
+        Ok(Names { fields: Fields::new(b), field: 2 })
+    }
+
+    pub(crate) async fn create_role(&mut self, role: &str) -> Result<()> {
+        self.ready()?;
+        entity(&mut self.req, 2, role)?;
+        self.done(method!("CreateRole")).await
+    }
+
+    pub(crate) async fn drop_role(&mut self, role: &str, force: bool) -> Result<()> {
+        self.ready()?;
+        proto::bytes(&mut self.req, 2, role.as_bytes());
+        if force {
+            proto::boolean(&mut self.req, 3, true);
+        }
+        self.done(method!("DropRole")).await
+    }
+
+    pub(crate) async fn user_role(&mut self, user: &str, role: &str, remove: bool) -> Result<()> {
+        self.ready()?;
+        let r = &mut self.req;
+        proto::bytes(r, 2, user.as_bytes());
+        proto::bytes(r, 3, role.as_bytes());
+        if remove {
+            proto::uint(r, 4, 1);
+        }
+        self.done(method!("OperateUserRole")).await
+    }
+
+    /// `SelectRole` (users of roles) or `SelectUser` (roles of users).
+    pub(crate) async fn members(&mut self, of_user: bool, name: &str) -> Result<Members<'_>> {
+        self.ready()?;
+        let r = &mut self.req;
+        if !name.is_empty() {
+            entity(r, 2, name)?;
+        }
+        proto::boolean(r, 3, true);
+        let b = if of_user {
+            self.checked(method!("SelectUser")).await?
+        } else {
+            self.checked(method!("SelectRole")).await?
+        };
+        Ok(Members::new(b))
+    }
+
+    pub(crate) async fn privilege(&mut self, g: &Grant<'_>, revoke: bool) -> Result<()> {
+        if g.role.is_empty() || g.object.is_empty() || g.privilege.is_empty() {
+            return Err(Error::Usage("a grant names a role, an object type and a privilege"));
+        }
+        self.ready()?;
+        let r = &mut self.req;
+        proto::message(r, 2, |b| g.write(b))?;
+        if revoke {
+            proto::uint(r, 3, 1);
+        }
+        self.done(method!("OperatePrivilege")).await
+    }
+
+    pub(crate) async fn grants(&mut self, role: &str, object: &str, object_name: &str) -> Result<Grants<'_>> {
+        self.ready()?;
+        let g = Grant { role, object, object_name, ..Default::default() };
+        proto::message(&mut self.req, 2, |b| g.write(b))?;
+        let b = self.checked(method!("SelectGrant")).await?;
+        Ok(Grants::new(b))
     }
 
     // ---- the client -------------------------------------------------------------

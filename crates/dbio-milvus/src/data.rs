@@ -1212,6 +1212,8 @@ pub struct Hits<'a> {
     at: usize,
     query: usize,
     left: u64,
+    /// A search iterator's token and last bound.
+    iterator: Option<(&'a str, f32)>,
 }
 
 impl<'a> Hits<'a> {
@@ -1226,6 +1228,7 @@ impl<'a> Hits<'a> {
             at: 0,
             query: 0,
             left: 0,
+            iterator: None,
         }
     }
 
@@ -1234,9 +1237,22 @@ impl<'a> Hits<'a> {
         let mut scores = Repeated::EMPTY;
         let mut topks = Repeated::EMPTY;
         let mut ids = Ids::EMPTY;
+        let mut iterator = None;
         let mut f = Fields::new(b);
         while let Some((n, v)) = f.next()? {
             match n {
+                11 => {
+                    let (mut token, mut bound) = ("", 0.0);
+                    let mut f = Fields::new(v.bytes()?);
+                    while let Some((n, v)) = f.next()? {
+                        match n {
+                            1 => token = v.str()?,
+                            2 => bound = v.f32()?,
+                            _ => {}
+                        }
+                    }
+                    iterator = Some((token, bound));
+                }
                 4 => scores = Repeated::new(b, 4, Kind::Fixed32)?,
                 5 => ids = Ids::read(v.bytes()?)?,
                 6 => topks = Repeated::new(b, 6, Kind::Varint)?,
@@ -1268,7 +1284,13 @@ impl<'a> Hits<'a> {
             at: 0,
             query: 0,
             left: 0,
+            iterator,
         })
+    }
+
+    /// A search iterator's token and the last hit's score.
+    pub(crate) fn iterator(&self) -> Option<(&'a str, f32)> {
+        self.iterator
     }
 
     /// The number of query vectors answered.

@@ -232,8 +232,54 @@ func itoa(i int) string {
 }
 ```
 
+## Hybrid search, iterators, aliases, users and roles
+
+`hybrid_search` runs several searches (a dense and a sparse field, say)
+and merges their hits with a ranker: `Ranker::Rrf(k)` or
+`Ranker::Weighted(&[..])`.
+
+```rust,no_run
+use dbio_milvus::{Conn, HybridSearch, Ranker, Search, SparseVector};
+# fn main() -> dbio_milvus::Result<()> {
+let mut c = Conn::connect("milvus://root:Milvus@127.0.0.1:19530")?;
+let dense: [&[f32]; 1] = [&[0.1, 0.2]];
+let sparse = [SparseVector { indices: &[3, 17], values: &[0.5, 0.2] }];
+let reqs = [
+    Search { field: "dense", vectors: &dense, limit: 20, ..Default::default() },
+    Search { field: "sparse", sparse: &sparse, limit: 20, ..Default::default() },
+];
+let mut hits = c.hybrid_search("docs", &HybridSearch { requests: &reqs, ranker: Ranker::Rrf(60), limit: 10, ..Default::default() })?;
+while let Some(h) = hits.next() {
+    println!("{} {}", h.id, h.score);
+}
+# Ok(()) }
+```
+
+Iterators page through results of any size. A `QueryIterator` reads the
+rows a query matches in primary-key order; a `SearchIterator` (Milvus 2.5.8
+or later) reads a search's hits best first. Both are plain state the caller
+keeps, passed to `query_next` and `search_next` for each page; later pages
+read the snapshot of the first, with no wait for the consistency level.
+
+```rust,no_run
+# use dbio_milvus::{Conn, Query, QueryIterator};
+# fn main() -> dbio_milvus::Result<()> {
+# let mut c = Conn::connect("milvus://127.0.0.1:19530")?;
+let mut it = QueryIterator::new("id", 1000);
+while let Some(page) = c.query_next("docs", &Query { filter: "year > 2000", ..Default::default() }, &mut it)? {
+    for i in 0..page.len() {
+        let _id: i64 = page.row(i).get("id")?;
+    }
+}
+# Ok(()) }
+```
+
+Aliases: `create_alias`, `alter_alias`, `drop_alias`, `describe_alias`,
+`aliases`. Users and roles: `create_user`, `update_password`, `drop_user`,
+`users`, `create_role`, `drop_role`, `grant_role`, `revoke_role`, `roles`,
+`user_roles`, `grant_privilege`, `revoke_privilege` and `grants`.
+
 ## Still to come
 
-Hybrid search across vector fields with rerankers, search and query
-iterators, aliases, users and roles, resource groups, bulk import, `int8`
-vectors, gRPC compression and several calls in flight on one connection.
+Resource groups, bulk import, `int8` vectors, gRPC compression and several
+calls in flight on one connection.

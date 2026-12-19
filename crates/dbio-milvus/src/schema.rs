@@ -519,6 +519,8 @@ impl<'a> Indexes<'a> {
 #[derive(Debug)]
 pub struct Names<'a> {
     pub(crate) fields: Fields<'a>,
+    /// The field the names are at.
+    pub(crate) field: u32,
 }
 
 impl<'a> Names<'a> {
@@ -526,7 +528,7 @@ impl<'a> Names<'a> {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<&'a str>> {
         while let Some((n, v)) = self.fields.next()? {
-            if n == 2 {
+            if n == self.field {
                 return v.str().map(Some);
             }
         }
