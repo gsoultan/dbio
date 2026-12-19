@@ -307,6 +307,22 @@ fn transactions() {
     // A transaction that runs nothing sends nothing.
     c.transaction().unwrap().commit().unwrap();
 
+    // One its own statements ended needs no COMMIT or ROLLBACK after:
+    // `RELEASE ...; COMMIT` in one round trip, as CockroachDB's retries use.
+    let mut tx = c.transaction().unwrap();
+    tx.batch_execute("SAVEPOINT x").unwrap();
+    tx.execute(ins.as_str(), &(10i64, "j")).unwrap();
+    tx.batch_execute("RELEASE SAVEPOINT x; COMMIT").unwrap();
+    assert_eq!(tx.transaction_status(), b'I');
+    tx.commit().unwrap();
+    let mut tx = c.transaction().unwrap();
+    tx.execute(ins.as_str(), &(11i64, "k")).unwrap();
+    tx.batch_execute("ROLLBACK").unwrap();
+    drop(tx);
+    assert_eq!(c.query_scalar::<i64, _, _>("SELECT 1::int8", &()).unwrap(), 1);
+    assert_eq!(c.query_scalar::<i64, _, _>(count.as_str(), &()).unwrap(), 2);
+    c.execute(format!("DELETE FROM {t} WHERE id = 10").as_str(), &()).unwrap();
+
     // Savepoints.
     let mut tx = c.transaction().unwrap();
     tx.execute(ins.as_str(), &(4i64, "d")).unwrap();

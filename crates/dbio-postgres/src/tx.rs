@@ -84,6 +84,12 @@ impl<S: Connect> Core<S> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
+        if self.status == b'I' {
+            // The server says no transaction is open: a statement of the
+            // transaction's own, such as `RELEASE SAVEPOINT ...; COMMIT`,
+            // already ended it. Nothing is left to commit, and no round trip.
+            return Ok(());
+        }
         proto::query(&mut self.io.wbuf, &["COMMIT"]);
         self.flush().await?;
         let (tag, s, e) = self.recv().await?;
@@ -137,6 +143,9 @@ impl<S: Connect> Core<S> {
         }
         if self.is_closed() {
             return Err(Error::Closed);
+        }
+        if self.status == b'I' {
+            return Ok(None); // already ended, as for a commit
         }
         Ok(Some(Cow::Borrowed("ROLLBACK")))
     }
