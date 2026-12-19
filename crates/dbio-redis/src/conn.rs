@@ -30,6 +30,8 @@ pub(crate) struct Core<S> {
     pub(crate) version: String,
     pub(crate) io_timeout: Option<Duration>,
     cur_timeout: Option<Duration>,
+    /// The database selected at login.
+    pub(crate) db: u32,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -99,6 +101,7 @@ impl<S: Connect> Core<S> {
             version: String::new(),
             io_timeout: config.io_timeout,
             cur_timeout: config.connect_timeout,
+            db: config.db,
         };
         c.login(config).await?;
         c.io.max_reply = config.max_reply;

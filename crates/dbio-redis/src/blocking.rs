@@ -1,5 +1,6 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
+use crate::cdc::{EntryId, EntryOptions, EntryState, Event, KeyChange, KeyspaceOptions, Start};
 use crate::config::Config;
 use crate::conn::{Core, Message, RawReplies, SUB_CHANNELS, SUB_PATTERNS, SUB_SHARDS};
 use crate::error::{Error, Result};
@@ -89,6 +90,54 @@ impl Drop for Subscriber<'_> {
             self.conn.core.broken = true;
         }
     }
+}
+
+impl Conn {
+    /// Turns the connection into a stream of the entries added to Redis
+    /// streams: `XREAD`, or `XREADGROUP` in a consumer group. See
+    /// [`crate::cdc`].
+    pub fn entry_stream(self, opts: &EntryOptions) -> Result<EntryStream> {
+        EntryStream::open(self, opts)
+    }
+
+    /// Turns the connection into a stream of keyspace events: which key
+    /// changed and how. See [`crate::cdc`].
+    pub fn keyspace_stream(self, opts: &KeyspaceOptions) -> Result<KeyspaceStream> {
+        KeyspaceStream::open(self, opts)
+    }
+}
+
+/// The entries added to Redis streams, as change events, from
+/// [`Conn::entry_stream`]. It owns its connection.
+#[derive(Debug)]
+pub struct EntryStream {
+    conn: Conn,
+    state: EntryState,
+    block: Duration,
+}
+
+impl EntryStream {
+    entry_api!(; blocking; now);
+
+    /// The connection back, for other commands.
+    pub fn into_conn(self) -> Conn {
+        self.conn
+    }
+}
+
+/// Keyspace events, as change events, from [`Conn::keyspace_stream`]. It
+/// owns its connection, subscribed.
+#[derive(Debug)]
+pub struct KeyspaceStream {
+    conn: Conn,
+    prefix: String,
+    db: String,
+    last: (usize, usize),
+    pinged: bool,
+}
+
+impl KeyspaceStream {
+    keyspace_api!(; blocking; now);
 }
 
 #[allow(unused_imports)]

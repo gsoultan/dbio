@@ -11,6 +11,7 @@ Redis and Valkey, part of [dbio](../../README.md): written from the wire protoco
 | **Replies** | every RESP3 type (maps, sets, doubles, booleans, big numbers, verbatim strings, attributes, pushes) and RESP2's, read in place: `Reply` walks arrays and maps, `pairs()` reads RESP3 maps and RESP2's flat arrays alike |
 | **Pipelines** | `pipeline()`: any number of commands in one write and one round trip, replies read in order, an error reply failing only its own command. `transaction()`: the same between `MULTI` and `EXEC`, all or none (`TxAborted` on a refused command or a changed `WATCH`ed key) |
 | **Pub/sub** | `subscriber()`: `SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE` and their opposites, messages read in place, `recv_timeout` that leaves the connection as it was; dropped, it unsubscribes (RESP3) |
+| **Change data capture** | `entry_stream()`: the entries added to streams as change events, with `XREAD` waiting on the server, or as a consumer of a consumer group with `XREADGROUP` (unacknowledged entries first, `ack()` sent with the next read, the group created on request); a commit after each read carries a position (`stream=ms-seq,...`) to resume after. `keyspace_stream()`: keyspace notifications, which key changed and how, with a `PING` to a silent server. Entries and events read in place, allocating nothing once warm |
 | **More** | `check_conn` (no round trip), a pool (`Pool`, and one per core on kinetio) that settles replies or a subscriber dropped half-way before lending a connection again |
 
 ### Performance
@@ -87,6 +88,5 @@ smaller.
 
 Client-side caching (`CLIENT TRACKING` and its invalidation pushes), Cluster
 (slot routing, `MOVED` and `ASK`), Sentinel, auto-pipelining of commands
-from many tasks on one connection, streams and keyspace notifications as a
-CDC source, Redis Stack's search and vector commands as typed calls, and
+from many tasks on one connection, Redis Stack's search and vector commands as typed calls, and
 `CLIENT KILL`-style cancellation of a blocking command.

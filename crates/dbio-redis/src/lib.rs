@@ -67,6 +67,7 @@
 #[macro_use]
 mod api;
 mod blocking;
+pub mod cdc;
 mod config;
 mod conn;
 mod error;
@@ -76,7 +77,7 @@ pub mod kinetio;
 mod pool;
 pub mod resp;
 
-pub use blocking::{Conn, Pipeline, Replies, Subscriber};
+pub use blocking::{Conn, EntryStream, KeyspaceStream, Pipeline, Replies, Subscriber};
 pub use config::{Config, DEFAULT_MAX_REPLY, Host, Tls};
 pub use conn::{Message, MessageKind};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};

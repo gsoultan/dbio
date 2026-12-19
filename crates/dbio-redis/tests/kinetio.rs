@@ -142,3 +142,49 @@ fn pool_on_one_core() {
         }
     });
 }
+
+#[test]
+fn cdc_streams() {
+    use dbio_redis::cdc::{EntryOptions, Event, KeyspaceOptions, Op};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let k = "dbio:k:cdc";
+        c.del(&(k,)).await.unwrap();
+        let mut opts = EntryOptions::new(&[k]);
+        opts.group("g", "c").create_group().block(Duration::from_millis(100));
+        let mut s = Conn::connect(&u).await.unwrap().entry_stream(&opts).await.unwrap();
+        for i in 0..3 {
+            let _: &str = c.cmd(&("XADD", k, "*", "n", i)).await.unwrap();
+        }
+        let mut n = 0;
+        while n < 3 {
+            if let Event::Change(e) = s.next_timeout(Duration::from_secs(5)).await.unwrap().unwrap() {
+                assert_eq!(e.field("n").and_then(|v| v.as_str()), Some(n.to_string().as_str()));
+                n += 1;
+            }
+        }
+        s.ack();
+        while s.next_timeout(Duration::from_millis(150)).await.unwrap().is_some() {}
+        let pending: Reply = c.cmd(&("XPENDING", k, "g")).await.unwrap();
+        assert_eq!(pending.get(0).and_then(|p| p.as_i64()), Some(0));
+        // A read dropped while the server blocks closes the stream: where
+        // its exchange stood is unknown.
+        assert!(kinetio::time::timeout(Duration::from_millis(30), s.next()).await.is_err());
+        assert!(matches!(s.next_timeout(Duration::from_millis(50)).await, Err(Error::Closed)));
+        assert!(s.is_closed());
+
+        let mut ko = KeyspaceOptions::new();
+        ko.pattern("dbio:k:cdc:ks").configure("KA");
+        let mut ks = Conn::connect(&u).await.unwrap().keyspace_stream(&ko).await.unwrap();
+        c.set("dbio:k:cdc:ks", 1).await.unwrap();
+        c.del(&("dbio:k:cdc:ks",)).await.unwrap();
+        let e = ks.next().await.unwrap();
+        assert_eq!((e.event(), e.op()), ("set", Op::Update));
+        let e = ks.next().await.unwrap();
+        assert_eq!((e.event(), e.op()), ("del", Op::Delete));
+        assert!(ks.next_timeout(Duration::from_millis(50)).await.unwrap().is_none());
+        assert!(kinetio::time::timeout(Duration::from_millis(30), ks.next()).await.is_err());
+        assert!(ks.next_timeout(Duration::from_millis(50)).await.is_err());
+        c.del(&(k,)).await.unwrap();
+    });
+}

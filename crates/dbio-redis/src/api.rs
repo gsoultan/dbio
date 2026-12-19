@@ -290,3 +290,206 @@ macro_rules! subscriber_api {
         }
     };
 }
+
+/// A call of the front end's own method: as it is on the blocking API.
+macro_rules! now {
+    ($e:expr) => {
+        $e
+    };
+}
+
+/// An entry stream's methods.
+macro_rules! entry_api {
+    ($($kw:ident)?; $aw:ident; $own:ident) => {
+        pub(crate) $($kw)? fn open(mut conn: Conn, opts: &EntryOptions) -> Result<Self> {
+            opts.check()?;
+            let mut state = EntryState::new(opts, conn.core.db);
+            if let Some((group, _)) = &opts.group {
+                if opts.create_group {
+                    let from = if opts.start == Start::Beginning { "0" } else { "$" };
+                    for s in &opts.streams {
+                        match $aw!(conn.core.cmd::<(), _>(&("XGROUP", "CREATE", s.as_str(), group.as_str(), from, "MKSTREAM"))) {
+                            Ok(()) => {}
+                            Err(Error::Server(e)) if e.kind == "BUSYGROUP" => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            } else if opts.start == Start::Now {
+                // The ID of each stream's last entry now, so that reading
+                // again after an empty read does not pass over what came
+                // between.
+                for (s, last) in opts.streams.iter().zip(state.last.iter_mut()) {
+                    let r: Reply<'_> = $aw!(conn.core.cmd(&("XREVRANGE", s.as_str(), "+", "-", "COUNT", 1u32)))?;
+                    let id = r.get(0).and_then(|e| e.get(0)).and_then(|id| id.as_bytes()).and_then(EntryId::parse);
+                    *last = id.unwrap_or_default();
+                }
+            }
+            Ok(EntryStream { conn, state, block: opts.block })
+        }
+
+        /// The next entry or end of a read, waiting on the server while
+        /// there is none. The event borrows the stream until the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Event<'_>> {
+            while !$own!(self.fill(None))? {}
+            let (s, e) = self.state.reply;
+            self.state.pop(self.conn.core.io.body(s, e)).ok_or(Error::Protocol("a stream entry went missing"))
+        }
+
+        /// Waits up to about `timeout` for the next event; `None` if none
+        /// came.
+        pub $($kw)? fn next_timeout(&mut self, timeout: Duration) -> Result<Option<Event<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            if !$own!(self.fill(Some(deadline)))? {
+                return Ok(None);
+            }
+            let (s, e) = self.state.reply;
+            Ok(self.state.pop(self.conn.core.io.body(s, e)))
+        }
+
+        $($kw)? fn fill(&mut self, deadline: Option<std::time::Instant>) -> Result<bool> {
+            loop {
+                if self.state.has_ready() {
+                    return Ok(true);
+                }
+                let block = match deadline {
+                    None => self.block,
+                    Some(d) => {
+                        let now = std::time::Instant::now();
+                        if now >= d && !self.state.in_history() {
+                            return Ok(false);
+                        }
+                        d.saturating_duration_since(now).min(self.block)
+                    }
+                };
+                let ms = (block.as_millis() as u64).max(1);
+                $aw!(self.conn.core.entry_read(&mut self.state, Some(ms)))?;
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) && !self.state.has_ready() {
+                    return Ok(false);
+                }
+            }
+        }
+
+        /// Acknowledges, in a consumer group, every entry handed on so far:
+        /// `XACK` goes out with the next read, or with
+        /// [`close`](Self::close). Without a group it does nothing.
+        pub fn ack(&mut self) {
+            self.state.ack();
+        }
+
+        /// Sends the acknowledgements owed, then closes the connection.
+        pub $($kw)? fn close(mut self) -> Result<()> {
+            if self.state.acks_owed() {
+                $aw!(self.conn.core.entry_read(&mut self.state, Some(1)))?;
+            }
+            $own!(self.conn.close())
+        }
+
+        /// Whether the connection is closed.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+    };
+}
+
+/// A keyspace stream's methods.
+macro_rules! keyspace_api {
+    ($($kw:ident)?; $aw:ident; $own:ident) => {
+        pub(crate) $($kw)? fn open(mut conn: Conn, opts: &KeyspaceOptions) -> Result<Self> {
+            match &opts.configure {
+                Some(flags) => {
+                    $aw!(conn.core.cmd::<(), _>(&("CONFIG", "SET", "notify-keyspace-events", flags.as_str())))?;
+                }
+                None => {
+                    // Where CONFIG is allowed, say plainly that nothing
+                    // would come; where it is not, trust the server's setup.
+                    let r: Result<Reply<'_>> = $aw!(conn.core.cmd(&("CONFIG", "GET", "notify-keyspace-events")));
+                    if let Ok(r) = r {
+                        let flags = r.field("notify-keyspace-events").and_then(|f| f.as_bytes());
+                        if flags.is_some_and(|f| !f.contains(&b'K')) {
+                            return Err(Error::Usage(
+                                "keyspace notifications are off: set notify-keyspace-events with K (KeyspaceOptions::configure)",
+                            ));
+                        }
+                    }
+                }
+            }
+            let prefix = format!("__keyspace@{}__:", conn.core.db);
+            let channel = format!("{prefix}{}", opts.pattern);
+            $aw!(conn.core.sub_send("PSUBSCRIBE", &(channel.as_str(),), SUB_PATTERNS, true))?;
+            let db = conn.core.db.to_string();
+            let mut s = KeyspaceStream { conn, prefix, db, last: (0, 0), pinged: false };
+            // The subscription's confirmation, within the I/O timeout.
+            loop {
+                let Some((a, b)) = $aw!(s.conn.core.next_message(None))? else { return Err(Error::Closed) };
+                if Message::parse(s.conn.core.io.body(a, b))?.kind == MessageKind::Subscribe {
+                    break;
+                }
+            }
+            Ok(s)
+        }
+
+        /// The next change to a key, waiting for it. A server silent for
+        /// 30 seconds is sent a `PING`; one that does not answer within as
+        /// long again ends the stream with [`Error::Closed`].
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<KeyChange<'_>> {
+            loop {
+                if $own!(self.wait(Duration::from_secs(30)))? {
+                    break;
+                }
+                if self.pinged {
+                    // Asked, and no answer in time: the server is gone.
+                    self.conn.core.broken = true;
+                    return Err(Error::Closed);
+                }
+                $aw!(self.conn.core.sub_send("PING", &(), 0, false))?;
+                self.pinged = true;
+            }
+            self.current().ok_or(Error::Protocol("a keyspace event went missing"))
+        }
+
+        /// Waits up to `timeout` for the next change to a key; `None` if
+        /// none came.
+        pub $($kw)? fn next_timeout(&mut self, timeout: Duration) -> Result<Option<KeyChange<'_>>> {
+            if !$own!(self.wait(timeout))? {
+                return Ok(None);
+            }
+            Ok(self.current())
+        }
+
+        /// Reads messages until a keyspace event, for up to `timeout`.
+        $($kw)? fn wait(&mut self, timeout: Duration) -> Result<bool> {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Ok(false);
+                }
+                let Some(span) = $aw!(self.conn.core.next_message(Some(left)))? else { return Ok(false) };
+                self.last = span;
+                let m = Message::parse(self.conn.core.io.body(span.0, span.1))?;
+                match m.kind {
+                    MessageKind::PMessage if m.channel.starts_with(self.prefix.as_bytes()) => return Ok(true),
+                    MessageKind::Pong => self.pinged = false,
+                    _ => {}
+                }
+            }
+        }
+
+        /// The event of the last message read.
+        fn current(&self) -> Option<KeyChange<'_>> {
+            let (a, b) = self.last;
+            let m = Message::parse(self.conn.core.io.body(a, b)).ok()?;
+            let key = m.channel.get(self.prefix.len()..)?;
+            let event = std::str::from_utf8(m.payload).ok()?;
+            Some(KeyChange::new(key, event, &self.db))
+        }
+
+        /// Whether the connection is closed.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+    };
+}
