@@ -12,9 +12,19 @@ struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// Set on the test's own thread: libtest's notice that a test has run
+    /// over 60 seconds allocates on its main thread, and is not ours.
+    static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn counting() -> bool {
+    ON.load(Ordering::Relaxed) && MINE.try_with(|m| m.get()).unwrap_or(false)
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
+        if counting() {
             counted(l.size());
         }
         unsafe { System.alloc(l) }
@@ -23,7 +33,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
+        if counting() {
             counted(n);
         }
         unsafe { System.realloc(p, l, n) }
@@ -172,10 +182,11 @@ fn q_of(flat: &[f32], i: usize) -> &[f32] {
     &flat[i * 4..i * 4 + 4]
 }
 
-// One test, so the counter sees one thread only.
+// One test, counted on its own thread only.
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("MILVUS_URL").ok().filter(|u| !u.is_empty()) else { return };
+    MINE.with(|m| m.set(true));
     let mut c = Conn::connect(&url).unwrap();
     let f = fixture(&mut c);
     let coll = f.coll.as_str();

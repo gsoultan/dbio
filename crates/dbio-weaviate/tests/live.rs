@@ -418,7 +418,13 @@ fn references_generate_and_rerank() {
         assert_eq!(n, 0);
     }
 
-    // The dummy generative and reranker modules.
+    // The dummy generative and reranker modules, when the server has them.
+    let modules = c.meta().unwrap().modules;
+    if !(modules.contains("generative-dummy") && modules.contains("reranker-dummy")) {
+        c.delete_class(&books).unwrap();
+        c.delete_class(&authors).unwrap();
+        return;
+    }
     let req = GetRequest {
         class: &books,
         properties: &["title"],
