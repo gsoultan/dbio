@@ -89,7 +89,7 @@ mod tls;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, Conn, CopyIn, ReplicationStream, RowStream, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, Conn, CopyIn, LargeObject, ReplicationStream, RowStream, Rows, Transaction};
 pub use cache::Statement;
 pub use config::{Config, Host, SslMode, TargetSessionAttrs};
 pub use conn::{CancelToken, Notification, StatementRef, ToStatement};
@@ -98,5 +98,5 @@ pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
-pub use tx::{IsolationLevel, TxOptions};
+pub use tx::{IsolationLevel, LoMode, TxOptions};
 pub use types::{FromSql, ToSql, Uuid};

@@ -34,6 +34,7 @@ use dbio_core::buf::BufMut;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod array;
+mod ext;
 mod geo;
 mod net;
 mod range;
@@ -41,6 +42,7 @@ mod text;
 mod time;
 
 pub use array::{Array, MultiArray};
+pub use ext::{Hstore, HstoreIter, HstoreRef, MAX_VECTOR_DIMENSIONS, SparseVector, SparseVectorRef, Vector, VectorRef};
 pub use geo::{Circle, Line, LineSegment, Path, PgBox, Point, Points, Polygon};
 pub use net::{Inet, MacAddr, MacAddr8};
 pub use range::{Multirange, Range, RangeElem};

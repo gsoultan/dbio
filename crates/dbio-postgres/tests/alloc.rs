@@ -177,6 +177,38 @@ fn steady_state_allocates_nothing() {
 
     c.batch_execute(&format!("DROP TABLE {table}")).unwrap();
 
+    // hstore sent from pairs and read in place, where the server has it.
+    if c.batch_execute("CREATE EXTENSION IF NOT EXISTS hstore").is_ok() {
+        let pairs = dbio_postgres::types::Hstore(&[("a", Some("1")), ("b", None)]);
+        let n = allocs(|_| {
+            c.for_each("SELECT $1::hstore", &(pairs,), |r| {
+                let h: dbio_postgres::types::HstoreRef<'_> = r.get(0)?;
+                assert_eq!(h.len(), 2);
+                assert!(h.iter().all(|(k, _)| matches!(k, std::borrow::Cow::Borrowed(_))));
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(n, 0, "hstore");
+    }
+
+    // A large object written and read back in a transaction.
+    let mut tx = c.transaction().unwrap();
+    let oid = tx.lo_create(0).unwrap();
+    let mut buf = [0u8; 4096];
+    let n = {
+        let mut lo = tx.lo_open(oid, dbio_postgres::LoMode::ReadWrite).unwrap();
+        allocs(|i| {
+            buf.fill(i as u8);
+            lo.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(lo.write(&buf).unwrap(), buf.len());
+            lo.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(lo.read(&mut buf).unwrap(), buf.len());
+        })
+    };
+    assert_eq!(n, 0, "large object");
+    tx.rollback().unwrap();
+
     // A stream that owns the connection, given back at the end.
     let mut held = Some(c);
     let n = allocs(|_| {

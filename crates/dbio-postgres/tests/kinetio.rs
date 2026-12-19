@@ -303,3 +303,26 @@ fn replication_stream() {
         c.batch_execute(&format!("DROP PUBLICATION {t}_pub; DROP TABLE {t}")).await.unwrap();
     });
 }
+
+#[test]
+fn large_objects() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let data: Vec<u8> = (0..(1 << 20) + 5).map(|i| (i % 253) as u8).collect();
+        let mut tx = c.transaction().await.unwrap();
+        let oid = tx.lo_create(0).await.unwrap();
+        let mut lo = tx.lo_open(oid, dbio_postgres::LoMode::ReadWrite).await.unwrap();
+        assert_eq!(lo.write(&data).await.unwrap(), data.len());
+        assert_eq!(lo.seek(std::io::SeekFrom::Current(-5)).await.unwrap(), 1 << 20);
+        let mut back = vec![0; data.len()];
+        assert_eq!(lo.read(&mut back).await.unwrap(), 5);
+        assert_eq!(lo.tell().await.unwrap(), data.len() as u64);
+        lo.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+        assert_eq!(lo.read(&mut back).await.unwrap(), data.len());
+        assert_eq!(back, data);
+        lo.truncate(3).await.unwrap();
+        lo.close().await.unwrap();
+        tx.lo_unlink(oid).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+}

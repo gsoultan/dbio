@@ -6,6 +6,32 @@ use crate::proto;
 use dbio_core::connect::Connect;
 use std::borrow::Cow;
 
+/// How a large object is opened, as `lo_open`'s mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoMode {
+    /// Reading, as of the transaction's snapshot.
+    Read,
+    /// Writing; reads see what was written.
+    Write,
+    /// Both.
+    ReadWrite,
+}
+
+impl LoMode {
+    pub(crate) fn flags(self) -> i32 {
+        match self {
+            LoMode::Read => 0x40000,
+            LoMode::Write => 0x20000,
+            LoMode::ReadWrite => 0x60000,
+        }
+    }
+}
+
+/// What one statement of a large object reads or writes at most, so that a
+/// large read or write is a series of statements of a megabyte, not one
+/// that holds it all in memory on both ends.
+pub(crate) const LO_CHUNK: usize = 1 << 20;
+
 /// An isolation level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsolationLevel {

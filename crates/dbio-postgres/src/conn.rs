@@ -8,7 +8,7 @@ use crate::io::Io;
 use crate::proto;
 use crate::row::{Column, FromRow, Params, Row, Span, split_data_row};
 use crate::tx::TxOptions;
-use crate::types::{Format, binary_result};
+use crate::types::{Format, FromSql, binary_result};
 use dbio_core::buf::{BufMut, Reader};
 use dbio_core::connect::Connect;
 use std::collections::VecDeque;
@@ -805,6 +805,18 @@ impl<S: Connect> Core<S> {
             return Err(Error::TooManyRows);
         }
         first.transpose()
+    }
+
+    /// One row of one column, for the driver's own statements.
+    pub(crate) async fn scalar<R: for<'a> FromSql<'a>, P: Params + ?Sized>(
+        &mut self,
+        sql: &str,
+        params: &P,
+    ) -> Result<R> {
+        match self.query_opt::<(R,), P>(sql.statement(), params).await? {
+            Some((v,)) => Ok(v),
+            None => Err(Error::NoRows),
+        }
     }
 
     pub(crate) async fn for_each<P: Params + ?Sized, F>(

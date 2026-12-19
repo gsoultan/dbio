@@ -9,7 +9,7 @@ use crate::error::{DbError, Error, Result};
 use crate::io::Stream;
 use crate::replication::{Commit, Event, Lsn, Relation, ReplState, ReplicationOptions, SlotInfo, SystemIdentity};
 use crate::row::{Column, FromRow, Params, Row};
-use crate::tx::TxOptions;
+use crate::tx::{LoMode, TxOptions};
 use crate::types::FromSql;
 use crate::types::Oid;
 use std::ops::{Deref, DerefMut};
@@ -104,6 +104,24 @@ pub struct Transaction<'c> {
 
 impl Transaction<'_> {
     tx_api!(; blocking);
+}
+
+/// A large object opened in a transaction with
+/// [`Transaction::lo_open`]: each call is a statement in that transaction.
+pub struct LargeObject<'c> {
+    conn: &'c mut Conn,
+    fd: i32,
+    closed: bool,
+}
+
+impl LargeObject<'_> {
+    lo_api!(; blocking);
+}
+
+impl std::fmt::Debug for LargeObject<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LargeObject").field("fd", &self.fd).field("closed", &self.closed).finish()
+    }
 }
 
 impl Deref for Transaction<'_> {
@@ -216,3 +234,24 @@ impl ReplicationStream {
 // Keep the imports the macros use visible to the compiler as used.
 #[allow(unused_imports)]
 use {Commit as _, DbError as _, FromSql as _, Notification as _, Statement as _};
+
+impl std::io::Read for LargeObject<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        LargeObject::read(self, buf).map_err(std::io::Error::other)
+    }
+}
+
+impl std::io::Write for LargeObject<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LargeObject::write(self, buf).map_err(std::io::Error::other)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for LargeObject<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        LargeObject::seek(self, pos).map_err(std::io::Error::other)
+    }
+}

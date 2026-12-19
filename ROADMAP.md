@@ -28,12 +28,13 @@ is still to come for it, is in its crate's README.
 
 Done for PostgreSQL in this round: every built-in type in binary (network,
 time, geometry, ranges, multiranges, arrays of any dimension, numeric),
-`target_session_attrs` and `load_balance_hosts` over several hosts, and
-SASLprep of non-ASCII passwords (in `dbio-core`, shared with MongoDB).
+`target_session_attrs` and `load_balance_hosts` over several hosts,
+SASLprep of non-ASCII passwords (in `dbio-core`, shared with MongoDB),
+pgvector (`vector`, `halfvec`, `sparsevec`) and `hstore`, and large
+objects.
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, channel
-binding (SCRAM-SHA-256-PLUS), Kerberos and OAuth, pgvector and hstore,
-large objects, an allocation-free
+binding (SCRAM-SHA-256-PLUS), Kerberos and OAuth, an allocation-free
 TLS path on rustls's unbuffered API, and a `database/sql`-style generic
 interface.
 

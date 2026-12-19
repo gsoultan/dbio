@@ -43,7 +43,7 @@ use crate::copy::RawCopyIn;
 use crate::error::{DbError, Error, Result};
 use crate::replication::{Commit, Event, Lsn, Relation, ReplState, ReplicationOptions, SlotInfo, SystemIdentity};
 use crate::row::{Column, FromRow, Params, Row};
-use crate::tx::TxOptions;
+use crate::tx::{LoMode, TxOptions};
 use crate::types::FromSql;
 use crate::types::Oid;
 use dbio_core::kinetio::KStream;
@@ -115,6 +115,24 @@ pub struct Transaction<'c> {
 
 impl Transaction<'_> {
     tx_api!(async; awaiting);
+}
+
+/// A large object opened in a transaction with
+/// [`Transaction::lo_open`]: each call is a statement in that transaction.
+pub struct LargeObject<'c> {
+    conn: &'c mut Conn,
+    fd: i32,
+    closed: bool,
+}
+
+impl LargeObject<'_> {
+    lo_api!(async; awaiting);
+}
+
+impl std::fmt::Debug for LargeObject<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LargeObject").field("fd", &self.fd).field("closed", &self.closed).finish()
+    }
 }
 
 impl Deref for Transaction<'_> {

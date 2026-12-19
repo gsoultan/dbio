@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: pgvector/pgvector:pg17  # postgres:17 with pgvector
         env:
           POSTGRES_USER: dbio
           POSTGRES_PASSWORD: dbio

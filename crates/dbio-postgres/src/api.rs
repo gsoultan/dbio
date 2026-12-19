@@ -404,6 +404,95 @@ macro_rules! tx_api {
             let depth = $aw!(self.conn.core.begin(TxOptions::default()))?;
             Ok(Transaction { conn: &mut *self.conn, depth, done: false })
         }
+
+        /// Creates an empty large object and returns its OID; with `oid` 0
+        /// the server chooses one.
+        pub $($kw)? fn lo_create(&mut self, oid: u32) -> Result<u32> {
+            $aw!(self.conn.core.scalar("SELECT lo_create($1)", &(oid,)))
+        }
+
+        /// Opens the large object `oid`. It is closed when the transaction
+        /// ends, if not before.
+        pub $($kw)? fn lo_open(&mut self, oid: u32, mode: LoMode) -> Result<LargeObject<'_>> {
+            let fd: i32 = $aw!(self.conn.core.scalar("SELECT lo_open($1, $2)", &(oid, mode.flags())))?;
+            Ok(LargeObject { conn: &mut *self.conn, fd, closed: false })
+        }
+
+        /// Deletes the large object `oid`.
+        pub $($kw)? fn lo_unlink(&mut self, oid: u32) -> Result<()> {
+            $aw!(self.conn.core.scalar::<i32, _>("SELECT lo_unlink($1)", &(oid,))).map(drop)
+        }
+    };
+}
+
+macro_rules! lo_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Reads up to `buf.len()` bytes from the current position, and
+        /// returns how many: fewer only at the end of the object.
+        pub $($kw)? fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let mut n = 0;
+            while n < buf.len() {
+                let want = (buf.len() - n).min(crate::tx::LO_CHUNK);
+                let dst = buf.get_mut(n..).unwrap_or_default();
+                let mut got = 0;
+                $aw!(self.conn.core.for_each("SELECT loread($1, $2)".statement(), &(self.fd, i32::try_from(want).unwrap_or(i32::MAX)), |row| {
+                    let chunk: &[u8] = row.get(0)?;
+                    got = chunk.len().min(dst.len());
+                    if let (Some(d), Some(c)) = (dst.get_mut(..got), chunk.get(..got)) {
+                        d.copy_from_slice(c);
+                    }
+                    Ok(())
+                }))?;
+                n += got;
+                if got < want {
+                    break;
+                }
+            }
+            Ok(n)
+        }
+
+        /// Writes `buf` at the current position.
+        pub $($kw)? fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let mut n = 0;
+            for piece in buf.chunks(crate::tx::LO_CHUNK) {
+                let w: i32 = $aw!(self.conn.core.scalar("SELECT lowrite($1, $2)", &(self.fd, piece)))?;
+                let w = usize::try_from(w).unwrap_or(0);
+                n += w;
+                if w < piece.len() {
+                    return Err(Error::Protocol("the server wrote less of the large object than it was sent"));
+                }
+            }
+            Ok(n)
+        }
+
+        /// Moves the current position and returns the new one.
+        pub $($kw)? fn seek(&mut self, pos: std::io::SeekFrom) -> Result<u64> {
+            let (off, whence) = match pos {
+                std::io::SeekFrom::Start(o) => (i64::try_from(o).map_err(|_| Error::Config("a seek past 2^63"))?, 0),
+                std::io::SeekFrom::Current(o) => (o, 1),
+                std::io::SeekFrom::End(o) => (o, 2),
+            };
+            let at: i64 = $aw!(self.conn.core.scalar("SELECT lo_lseek64($1, $2, $3)", &(self.fd, off, whence)))?;
+            Ok(u64::try_from(at).unwrap_or(0))
+        }
+
+        /// The current position.
+        pub $($kw)? fn tell(&mut self) -> Result<u64> {
+            let at: i64 = $aw!(self.conn.core.scalar("SELECT lo_tell64($1)", &(self.fd,)))?;
+            Ok(u64::try_from(at).unwrap_or(0))
+        }
+
+        /// Cuts or extends the object to `len` bytes.
+        pub $($kw)? fn truncate(&mut self, len: u64) -> Result<()> {
+            let len = i64::try_from(len).map_err(|_| Error::Config("a length past 2^63"))?;
+            $aw!(self.conn.core.scalar::<i32, _>("SELECT lo_truncate64($1, $2)", &(self.fd, len))).map(drop)
+        }
+
+        /// Closes it; the transaction's end closes it too.
+        pub $($kw)? fn close(mut self) -> Result<()> {
+            self.closed = true;
+            $aw!(self.conn.core.scalar::<i32, _>("SELECT lo_close($1)", &(self.fd,))).map(drop)
+        }
     };
 }
 
