@@ -327,16 +327,23 @@ fn a_dropped_connection_signs_out() {
     let Some(mut admin) = conn() else { return };
     let c = conn().unwrap();
     let id = c.session_id();
-    let listed = |admin: &mut Conn| {
-        admin.execute("SHOW SESSIONS", &()).unwrap().rows().any(|r| r.get::<i64, _>("SessionId").ok() == Some(id))
+    // SHOW SESSIONS fails now and then when a session of another test goes
+    // away while it lists them: such a listing says nothing, and is tried
+    // again.
+    let listed = |admin: &mut Conn| -> Option<bool> {
+        let rs = admin.execute("SHOW SESSIONS", &()).ok()?;
+        Some(rs.rows().any(|r| r.get::<i64, _>("SessionId").ok() == Some(id)))
     };
-    assert!(listed(&mut admin));
+    let until = |admin: &mut Conn, want: bool, what: &str| {
+        let start = Instant::now();
+        while listed(admin) != Some(want) {
+            assert!(start.elapsed() < StdDuration::from_secs(10), "{what}");
+            std::thread::sleep(StdDuration::from_millis(100));
+        }
+    };
+    until(&mut admin, true, "the session is not listed");
     drop(c);
-    let start = Instant::now();
-    while listed(&mut admin) {
-        assert!(start.elapsed() < StdDuration::from_secs(10), "the session is still there");
-        std::thread::sleep(StdDuration::from_millis(100));
-    }
+    until(&mut admin, false, "the session is still there");
 }
 
 #[test]
