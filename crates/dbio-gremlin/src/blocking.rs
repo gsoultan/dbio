@@ -1,7 +1,8 @@
 //! The blocking API: [`Conn`] over std sockets.
 
+use crate::bytecode::Bytecode;
 use crate::config::Config;
-use crate::conn::Core;
+use crate::conn::{Core, Req};
 use crate::error::{Error, Result};
 use crate::graphson::{Bindings, FromValue, Value};
 use crate::io::Stream;

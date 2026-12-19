@@ -132,6 +132,38 @@ fn a_silent_server_hits_the_io_timeout() {
 }
 
 #[test]
+fn bytecode_and_sessions() {
+    run(|u| async move {
+        use dbio_gremlin::{Bytecode, P};
+        let mut c = Conn::connect(&u).await.unwrap();
+        let mut t = Bytecode::new();
+        t.step("inject", &[&1, &5, &9]).step("is", &[&P::gt(&2)]);
+        let all: Vec<i64> = c.traverse_all(&t).await.unwrap();
+        assert_eq!(all, [5, 9]);
+        let mut r = c.traverse(&t).await.unwrap();
+        assert_eq!(r.next_as::<i64>().await.unwrap(), Some(5));
+        // Let go of part-way, then a session.
+        c.begin_session(true).unwrap();
+        c.execute("z = 3", &()).await.unwrap();
+        assert_eq!(c.query_one::<i64, _>("z * 2", &()).await.unwrap(), 6);
+        assert_eq!(c.traverse_one::<i64>(t.clear().step("inject", &[&4])).await.unwrap(), 4);
+        c.end_session().await.unwrap();
+        assert!(c.query_one::<i64, _>("z", &()).await.is_err());
+        assert!(matches!(c.rollback().await, Err(Error::Usage(_))));
+        // A pooled connection let go of in a session is not lent again.
+        let p = pool(&u, PoolConfig { max_size: 1, ..Default::default() }).unwrap();
+        {
+            let mut c = p.get().await.unwrap();
+            c.begin_session(true).unwrap();
+            c.execute("w = 1", &()).await.unwrap();
+        }
+        let mut c = p.get().await.unwrap();
+        assert!(!c.in_session());
+        assert!(c.query_one::<i64, _>("w", &()).await.is_err());
+    });
+}
+
+#[test]
 fn a_pool_per_core() {
     run(|u| async move {
         let p = pool(&u, PoolConfig { max_size: 2, ..Default::default() }).unwrap();

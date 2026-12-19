@@ -385,3 +385,71 @@ fn broken_values_never_panic() {
     }
     assert!(fatal > 100, "{fatal}");
 }
+
+/// What a bytecode request, a session's requests and its close look like
+/// on the wire, and a close the server refuses.
+#[test]
+fn bytecode_and_session_requests() {
+    use std::sync::{Arc, Mutex};
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s = seen.clone();
+    let cfg = serve(move |id, op, p| {
+        let json = String::from_utf8_lossy(&p[34..]).into_owned();
+        let mut s = s.lock().unwrap();
+        s.push(json);
+        let closes = s.iter().filter(|r| r.contains(r#""op":"close""#)).count();
+        match op {
+            // The second close is refused.
+            "close" if closes > 1 => reply(id, 500, "null"),
+            "close" => reply(id, 204, "null"),
+            _ => reply(id, 200, r#"{"@type":"g:List","@value":[{"@type":"g:Int64","@value":1}]}"#),
+        }
+    });
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let mut t = dbio_gremlin::Bytecode::new();
+    t.step("V", &[]).step("has", &[&"k", &dbio_gremlin::P::within(&[1, 2])]);
+    assert_eq!(c.traverse_one::<i64>(&t).unwrap(), 1);
+    c.begin_session(false).unwrap();
+    assert_eq!(c.query_one::<i64, _>("1", &()).unwrap(), 1);
+    c.commit().unwrap();
+    c.end_session().unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].contains(r#""op":"bytecode","processor":"traversal","args":{"gremlin":{"@type":"g:Bytecode","@value":{"step":[["V"],["has","k",{"@type":"g:P","@value":{"predicate":"within","value":{"@type":"g:List","@value":[{"@type":"g:Int32","@value":1},{"@type":"g:Int32","@value":2}]}}}]]}},"aliases":{"g":"g"}}"#), "{}", seen[0]);
+        let session = seen[1].split(r#""session":""#).nth(1).unwrap()[..36].to_string();
+        assert!(
+            seen[1].contains(r#""processor":"session""#) && seen[1].contains(r#""manageTransaction":false"#),
+            "{}",
+            seen[1]
+        );
+        assert!(seen[2].contains(r#""op":"bytecode","processor":"session""#) && seen[2].contains(r#"["tx","commit"]"#));
+        assert!(seen[2].contains(&session));
+        assert!(seen[3].contains(r#""op":"close","processor":"session","args":{"session":""#), "{}", seen[3]);
+        assert!(seen[3].contains(&session) && seen[3].ends_with(r#""}}"#), "{}", seen[3]);
+    }
+    // A close the server refuses closes the connection, which ends the
+    // session there too.
+    c.begin_session(true).unwrap();
+    c.execute("1", &()).unwrap();
+    assert!(matches!(c.end_session(), Err(Error::Server(_))));
+    assert!(!c.in_session());
+    assert!(c.is_closed());
+}
+
+/// Bytecode that cannot be written is refused before anything is sent.
+#[test]
+fn bad_bytecode_is_refused() {
+    struct Unwritable;
+    impl dbio_gremlin::ToValue for Unwritable {
+        fn to_value(&self, _: &mut Vec<u8>) -> dbio_gremlin::Result<()> {
+            Err(Error::Usage("not this one"))
+        }
+    }
+    let cfg = serve(|id, _, _| reply(id, 200, "null"));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let mut t = dbio_gremlin::Bytecode::new();
+    t.step("V", &[]).step("is", &[&Unwritable]);
+    assert!(matches!(c.traverse_execute(&t), Err(Error::Usage("not this one"))));
+    assert!(!c.is_closed());
+    assert_eq!(c.traverse_execute(t.clear().step("V", &[])).unwrap(), 0);
+}

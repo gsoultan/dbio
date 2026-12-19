@@ -30,6 +30,21 @@
 //! A server that asks for a login is answered with SASL PLAIN, from the
 //! URL's user and password.
 //!
+//! # Traversals, sessions and Neptune
+//!
+//! [`Bytecode`] sends a traversal's steps as data, as TinkerPop's own
+//! language variants do: [`Conn::traverse`] and its shortcuts. Arguments
+//! are any value, a predicate ([`P`]), an enum ([`Enum`]) or another
+//! `Bytecode` as an anonymous traversal.
+//!
+//! [`Conn::begin_session`] runs the requests after it in one session on the
+//! server, with [`Conn::commit`] and [`Conn::rollback`], until
+//! [`Conn::end_session`].
+//!
+//! [`Config::neptune_iam`] signs the WebSocket upgrade with AWS Signature
+//! Version 4, for Amazon Neptune's IAM authentication;
+//! [`Config::sign_upgrade`] takes a signer of your own.
+//!
 //! # Blocking and async
 //!
 //! [`Conn`] blocks the calling thread. With the `kinetio` feature,
@@ -69,6 +84,7 @@
 #[macro_use]
 mod api;
 mod blocking;
+mod bytecode;
 mod config;
 mod conn;
 mod error;
@@ -78,8 +94,10 @@ mod json;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 mod pool;
+mod sigv4;
 
 pub use blocking::{Conn, Results};
+pub use bytecode::{Bytecode, Enum, P};
 pub use config::{Config, DEFAULT_PORT, MAX_MESSAGE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, Error, Result, ServerError, status};
