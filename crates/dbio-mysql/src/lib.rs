@@ -78,6 +78,7 @@ mod blocking;
 mod cache;
 mod config;
 mod conn;
+mod ed25519;
 mod error;
 mod io;
 #[cfg(feature = "kinetio")]

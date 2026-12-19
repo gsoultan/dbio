@@ -41,6 +41,7 @@ pub mod column_type {
     pub const NEWDATE: u8 = 0x0e;
     pub const VARCHAR: u8 = 0x0f;
     pub const BIT: u8 = 0x10;
+    pub const VECTOR: u8 = 0xf2;
     pub const JSON: u8 = 0xf5;
     pub const NEWDECIMAL: u8 = 0xf6;
     pub const ENUM: u8 = 0xf7;
@@ -54,6 +55,9 @@ pub mod column_type {
     pub const GEOMETRY: u8 = 0xff;
 }
 use column_type as ct;
+
+mod spatial;
+pub use spatial::{Geometry, GeometryBuf, Vector, VectorRef};
 
 /// The column flag that marks an integer column `UNSIGNED`.
 pub const UNSIGNED_FLAG: u16 = 0x20;

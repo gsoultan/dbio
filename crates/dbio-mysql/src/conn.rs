@@ -23,7 +23,9 @@ const WANTED: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_PS_MULTI_RESULTS
     | CLIENT_PLUGIN_AUTH
     | CLIENT_PLUGIN_AUTH_LENENC
-    | CLIENT_DEPRECATE_EOF;
+    | CLIENT_DEPRECATE_EOF
+    | CLIENT_CONNECT_ATTRS
+    | CLIENT_LOCAL_FILES;
 
 /// The largest packet the client says it will send, as the server caps it.
 const MAX_PACKET: u32 = 1 << 30;
@@ -176,6 +178,25 @@ struct Handshake {
 }
 
 /// `b` without its trailing NULs.
+/// The connection attributes: dbio's own, then the caller's.
+fn write_attributes(w: &mut Vec<u8>, config: &Config) {
+    let pid = std::process::id().to_string();
+    let own = [
+        ("_client_name", "dbio"),
+        ("_client_version", env!("CARGO_PKG_VERSION")),
+        ("_os", std::env::consts::OS),
+        ("_platform", std::env::consts::ARCH),
+        ("_pid", pid.as_str()),
+    ];
+    let pairs = own.into_iter().chain(config.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let mut body = Vec::new();
+    for (k, v) in pairs {
+        put_lenenc_bytes(&mut body, k.as_bytes());
+        put_lenenc_bytes(&mut body, v.as_bytes());
+    }
+    put_lenenc_bytes(w, &body);
+}
+
 fn trim_nuls(b: &[u8]) -> &[u8] {
     b.get(..b.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1)).unwrap_or_default()
 }
@@ -356,6 +377,9 @@ impl<S: Connect> Core<S> {
             w.extend_from_slice(plugin.as_bytes());
             w.push(0);
         }
+        if self.caps & CLIENT_CONNECT_ATTRS != 0 {
+            write_attributes(w, config);
+        }
         self.io.finish(at, seq);
         self.io.flush().await?;
         self.authenticate(config, plugin, nonce, secure, key_asked).await
@@ -385,6 +409,9 @@ impl<S: Connect> Core<S> {
             auth::SHA256 => {
                 return self.full_answer(config, nonce, secure, true, key_asked).map(Option::unwrap_or_default);
             }
+            auth::ED25519 => auth::sign_ed25519(nonce, &config.password, &mut out)?,
+            // The salt is asked for with an empty packet; the answer follows it.
+            auth::PARSEC => {}
             auth::CLEARTEXT => {
                 if !config.allow_cleartext_passwords {
                     return Err(Error::Auth(
@@ -457,7 +484,9 @@ impl<S: Connect> Core<S> {
                         rest.iter().position(|&b| b == 0).ok_or_else(|| Error::Protocol("malformed auth switch"))?;
                     let (name, n) = rest.split_at(end);
                     plugin = String::from_utf8_lossy(name).into_owned();
-                    nonce = trim_nuls(n.get(1..).unwrap_or_default()).to_vec();
+                    // Kept whole: an Ed25519 or parsec nonce is random bytes,
+                    // and a last one can be zero.
+                    nonce = n.get(1..).unwrap_or_default().to_vec();
                     self.auth_answer(config, &plugin, &nonce, secure, &mut key_asked)?
                 }
                 Some(&AUTH_MORE) => {
@@ -467,6 +496,7 @@ impl<S: Connect> Core<S> {
                         (auth::CACHING_SHA2, [4]) => {
                             self.full_answer(config, &nonce, secure, false, &mut key_asked)?.unwrap_or_else(|| vec![2])
                         }
+                        (auth::PARSEC, salt) => auth::parsec(&nonce, salt, &config.password)?,
                         (auth::CACHING_SHA2 | auth::SHA256, key) => {
                             // A key the client did not ask for is refused: whoever
                             // stands between the two could send their own and read
@@ -782,6 +812,77 @@ impl<S: Connect> Core<S> {
         Self::write_query(&mut self.io, sql.as_bytes());
         self.send(begins).await?;
         self.read_head(Source::Text).await
+    }
+
+    /// Runs a `LOAD DATA LOCAL INFILE` and sends `data` as the file, whatever
+    /// file the statement names: the server reads nothing but what the
+    /// caller hands over. Returns the rows loaded.
+    pub(crate) async fn load_local(&mut self, sql: &str, data: &mut dyn std::io::Read) -> Result<u64> {
+        /// What one packet of the file carries.
+        const CHUNK: usize = 256 * 1024;
+        self.check().await?;
+        let begins = self.write_begin();
+        Self::write_query(&mut self.io, sql.as_bytes());
+        self.send(begins).await?;
+        let (s, e) = self.recv().await?;
+        let p = self.io.body(s, e);
+        match p.first() {
+            Some(&LOCAL_INFILE) => {}
+            Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
+            Some(&OK) => {
+                let ok = parse_ok(p).map_err(|e| self.fatal(e))?;
+                self.set_ok(ok);
+                return Err(Error::Config("the statement is not a LOAD DATA LOCAL INFILE"));
+            }
+            _ => return Err(self.fatal(Error::Protocol("a result where LOAD DATA LOCAL INFILE was expected"))),
+        }
+        // The file, in packets, then an empty one. A read that fails still
+        // ends the file, so that the server answers and the connection
+        // stays in step; the error is returned after.
+        let mut failed = None;
+        loop {
+            let at = self.io.begin();
+            let start = self.io.wbuf.len();
+            self.io.wbuf.resize(start + CHUNK, 0);
+            let n = if failed.is_some() {
+                0
+            } else {
+                loop {
+                    match data.read(self.io.wbuf.get_mut(start..).unwrap_or_default()) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            failed = Some(e);
+                            break 0;
+                        }
+                    }
+                }
+            };
+            self.io.wbuf.truncate(start + n);
+            let seq = self.io.seq;
+            self.io.finish(at, seq);
+            if let Err(e) = self.io.flush().await {
+                return Err(self.fatal(e));
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let (s, e) = self.recv().await?;
+        let p = self.io.body(s, e);
+        let rows = match p.first() {
+            Some(&OK) => {
+                let ok = parse_ok(p).map_err(|e| self.fatal(e))?;
+                self.set_ok(ok);
+                ok.affected_rows
+            }
+            Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
+            _ => return Err(self.fatal(Error::Protocol("unexpected reply to LOAD DATA LOCAL INFILE"))),
+        };
+        match failed {
+            Some(e) => Err(Error::Io(e)),
+            None => Ok(rows),
+        }
     }
 
     /// The cache slot for `sql`, prepared if it is not cached.

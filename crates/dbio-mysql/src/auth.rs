@@ -8,6 +8,49 @@ pub(crate) const NATIVE: &str = "mysql_native_password";
 pub(crate) const CACHING_SHA2: &str = "caching_sha2_password";
 pub(crate) const SHA256: &str = "sha256_password";
 pub(crate) const CLEARTEXT: &str = "mysql_clear_password";
+pub(crate) const ED25519: &str = "client_ed25519";
+pub(crate) const PARSEC: &str = "parsec";
+
+/// MariaDB's client_ed25519: the nonce signed with Ed25519, under a key
+/// whose secret is the password.
+pub(crate) fn sign_ed25519(nonce: &[u8], password: &str, out: &mut Vec<u8>) -> Result<()> {
+    let nonce = nonce.get(..32).ok_or(Error::Protocol("client_ed25519 needs a 32-byte nonce"))?;
+    out.extend_from_slice(&crate::ed25519::sign(password.as_bytes(), nonce));
+    Ok(())
+}
+
+/// MariaDB's parsec, once the server has sent its salt (`P`, the iteration
+/// factor, the salt): a client scramble and the Ed25519 signature of both
+/// scrambles under the key PBKDF2-SHA512 derives from the password.
+pub(crate) fn parsec(server_scramble: &[u8], ext_salt: &[u8], password: &str) -> Result<Vec<u8>> {
+    use hmac::{Hmac, KeyInit, Mac};
+    let server_scramble = server_scramble.get(..32).ok_or(Error::Protocol("parsec needs a 32-byte scramble"))?;
+    let (&[kind, factor], salt) = ext_salt.split_first_chunk::<2>().ok_or(Error::Protocol("malformed parsec salt"))?;
+    if kind != b'P' || factor > 3 || salt.is_empty() {
+        return Err(Error::Auth("parsec salt of an unknown kind"));
+    }
+    let iterations = 1024u32 << factor;
+    // PBKDF2-HMAC-SHA512, one block, of which 32 bytes are the key.
+    let prf = <Hmac<sha2::Sha512> as KeyInit>::new_from_slice(password.as_bytes())
+        .map_err(|_| Error::Auth("cannot key HMAC"))?;
+    let mut u = prf.clone().chain_update(salt).chain_update(1u32.to_be_bytes()).finalize().into_bytes();
+    let mut key = u;
+    for _ in 1..iterations {
+        u = prf.clone().chain_update(u).finalize().into_bytes();
+        key.iter_mut().zip(u.iter()).for_each(|(k, x)| *k ^= x);
+    }
+    let mut client = [0u8; 32];
+    dbio_core::random::fill_random(&mut client).map_err(|_| Error::Auth("no random source for the client scramble"))?;
+    let mut msg = [0u8; 64];
+    let (a, b) = msg.split_at_mut(32);
+    a.copy_from_slice(server_scramble);
+    b.copy_from_slice(&client);
+    let sig = crate::ed25519::sign(key.get(..32).unwrap_or_default(), &msg);
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(&client);
+    out.extend_from_slice(&sig);
+    Ok(out)
+}
 
 /// mysql_native_password: SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password))).
 pub(crate) fn scramble_native(nonce: &[u8], password: &str, out: &mut Vec<u8>) {

@@ -54,6 +54,7 @@ pub struct Config {
     pub(crate) allow_public_key_retrieval: bool,
     pub(crate) server_public_key: Option<PathBuf>,
     pub(crate) found_rows: bool,
+    pub(crate) attributes: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for Config {
@@ -103,6 +104,7 @@ impl Config {
             allow_public_key_retrieval: false,
             server_public_key: None,
             found_rows: false,
+            attributes: Vec::new(),
         }
     }
 
@@ -197,6 +199,15 @@ impl Config {
         self
     }
 
+    /// A connection attribute, which the server shows in
+    /// `performance_schema.session_connect_attrs`, beside those dbio sends
+    /// itself (`_client_name`, `_client_version`, `_os`, `_platform`,
+    /// `_pid`). `program_name` is the one tools show.
+    pub fn connection_attribute(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
+        self.attributes.push((key.into(), value.into()));
+        self
+    }
+
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
         let flag = |v: &str| match v {
             "true" | "1" | "TRUE" | "True" => Ok(true),
@@ -248,6 +259,13 @@ impl Config {
             "allow-public-key-retrieval" | "allowPublicKeyRetrieval" => self.allow_public_key_retrieval = flag(value)?,
             "server-public-key" | "serverPubKey" => self.server_public_key = Some(value.into()),
             "found-rows" | "clientFoundRows" => self.found_rows = flag(value)?,
+            // key:value pairs separated by commas, as the Go driver has them.
+            "connection-attributes" | "connectionAttributes" => {
+                for pair in value.split(',').filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once(':').ok_or(Error::Config("a connection attribute is key:value"))?;
+                    self.connection_attribute(k.trim(), v.trim());
+                }
+            }
             "collation" => {
                 self.collation = match value {
                     "utf8mb4_general_ci" => 45,

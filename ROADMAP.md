@@ -38,11 +38,13 @@ binding (SCRAM-SHA-256-PLUS), Kerberos and OAuth, an allocation-free
 TLS path on rustls's unbuffered API, and a `database/sql`-style generic
 interface.
 
-Still to come for MySQL: `LOAD DATA LOCAL INFILE` for bulk loads, MariaDB's
-result-metadata cache and MySQL's optional result metadata (both save the
-column definitions each execution resends), `ed25519` and other MariaDB
-plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
-compression, and `GEOMETRY` and `VECTOR` types.
+Done for MySQL in this round: `LOAD DATA LOCAL INFILE` from any reader,
+MariaDB's `client_ed25519` and `parsec` logins, connection attributes, and
+`GEOMETRY` and `VECTOR` types.
+
+Still to come for MySQL: MariaDB's result-metadata cache and MySQL's
+optional result metadata (both save the column definitions each execution
+resends), `COM_STMT_SEND_LONG_DATA`, cursors, and compression.
 
 Still to come for SQL Server: cancelling a running statement (an ATTENTION
 packet), named instances through the browser service, Azure SQL's gateway

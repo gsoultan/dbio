@@ -42,6 +42,16 @@ macro_rules! conn_api {
             $aw!(self.core.execute(stmt.statement(), params))
         }
 
+        /// Runs a `LOAD DATA LOCAL INFILE ...` and sends what `data` reads as
+        /// the file, whichever file the statement names, so that the server
+        /// gets nothing but what is handed over. Returns the rows loaded.
+        /// The server must allow it (`local_infile`, off by default on MySQL
+        /// 8). A server that asks for a file during any other statement
+        /// gets nothing and the connection is closed.
+        pub $($kw)? fn load_data_local(&mut self, sql: &str, data: &mut impl std::io::Read) -> Result<u64> {
+            $aw!(self.core.load_local(sql, data))
+        }
+
         /// Runs a query and returns its rows, read from the socket as they
         /// are asked for.
         #[inline]

@@ -64,6 +64,7 @@ jobs:
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
       MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
+      DBIO_MARIADB_PLUGINS: "1"
       # The login alone is encrypted (encrypt=false); the server's own
       # certificate is self-signed.
       MSSQL_URL: sqlserver://sa:Dbio_test1!@127.0.0.1:1433?database=dbio_test&TrustServerCertificate=true
@@ -93,6 +94,16 @@ jobs:
           for port in 3306 3307; do
             mysql -h 127.0.0.1 -P $port -uroot -proot -e "SET GLOBAL max_allowed_packet = 67108864"
           done
+      - name: LOAD DATA LOCAL, connection attributes, and MariaDB's ed25519 and parsec users
+        run: |
+          for port in 3306 3307; do
+            mysql -h 127.0.0.1 -P $port -uroot -proot -e "SET GLOBAL local_infile = 1; GRANT SELECT ON performance_schema.* TO 'dbio'@'%'"
+          done
+          mysql -h 127.0.0.1 -P 3306 -uroot -proot -e "
+            INSTALL SONAME 'auth_ed25519'; INSTALL SONAME 'auth_parsec';
+            CREATE USER dbio_ed@'%' IDENTIFIED VIA ed25519 USING PASSWORD('sécret ed');
+            CREATE USER dbio_parsec@'%' IDENTIFIED VIA parsec USING PASSWORD('pässec');
+            GRANT ALL ON dbio_test.* TO dbio_ed@'%', dbio_parsec@'%'"
       - name: Create the SQL Server test database
         run: |
           docker exec "$(docker ps -qf ancestor=mcr.microsoft.com/mssql/server:2022-latest)" \
