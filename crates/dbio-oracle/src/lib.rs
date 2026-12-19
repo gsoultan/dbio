@@ -43,6 +43,13 @@
 //! and 12c verifiers. TLS (`tls=verify`, the `tls` feature) wraps the whole
 //! session; Oracle's own native network encryption is not supported.
 //!
+//! # Change data capture
+//!
+//! [`Conn::logminer_stream`] turns a connection into a [`LogMinerStream`]
+//! that reads committed changes from the redo log with LogMiner, a
+//! transaction at a time, each ending with the position to save. See
+//! [`logminer`].
+//!
 //! # Safety
 //!
 //! Parameters are always bound on the server, never interpolated. Every
@@ -77,6 +84,7 @@ mod error;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+pub mod logminer;
 mod nego;
 mod pool;
 mod proto;
@@ -85,7 +93,7 @@ mod tx;
 mod typerep;
 pub mod types;
 
-pub use blocking::{Conn, Rows, Transaction};
+pub use blocking::{Conn, LogMinerStream, Rows, Transaction};
 pub use config::{Config, DEFAULT_PREFETCH_ROWS, DEFAULT_STATEMENT_CACHE, Role, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, code};

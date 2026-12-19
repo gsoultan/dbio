@@ -119,6 +119,8 @@ struct Reply {
 /// over kinetio's.
 pub(crate) struct Core<S> {
     pub(crate) io: Io<S>,
+    /// The configured I/O timeout, put back after a longer wait.
+    pub(crate) io_timeout: Option<std::time::Duration>,
     pub(crate) caps: Caps,
     pub(crate) acfl: (u8, u8),
     pub(crate) cache: Cache,
@@ -228,6 +230,7 @@ impl<S: Connect> Core<S> {
         let max_value = config.max_value_size;
         Core {
             io: Io::new(stream, max_value.saturating_add(64 * 1024)),
+            io_timeout: config.io_timeout,
             caps: Caps::default(),
             acfl: (0, 0),
             cache: Cache::new(config.statement_cache_capacity),

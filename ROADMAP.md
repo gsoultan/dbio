@@ -20,7 +20,8 @@ is still to come for it, is in its crate's README.
 | 11 | MongoDB: change streams as a CDC source (collection, database and cluster; resume tokens, automatic resume, pre- and post-images) | done |
 | 12 | SQL Server: change data capture from the CDC tables (every capture instance, merged in commit order; DDL; resume from an LSN) | done |
 | 13 | CockroachDB: changefeeds as a CDC source (commit order from resolved timestamps, column families, restarts) | done |
-| 14 | CDC for the rest caduceus covers: Oracle LogMiner, Cassandra/ScyllaDB, Redis, ClickHouse | next |
+| 14 | Oracle: LogMiner as a CDC source (committed transactions in order, savepoint rollbacks, DDL and TRUNCATE, values read from the redo SQL) | done |
+| 15 | CDC for the rest caduceus covers: Cassandra/ScyllaDB, Redis, ClickHouse | next |
 
 Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
 non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and

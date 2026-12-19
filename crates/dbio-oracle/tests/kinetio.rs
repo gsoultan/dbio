@@ -183,3 +183,23 @@ fn pool_on_one_core() {
         }
     });
 }
+
+#[test]
+fn logminer_stream() {
+    let Some(mine_url) = std::env::var("ORACLE_LOGMINER_URL").ok().filter(|u| !u.is_empty()) else { return };
+    kinetio::block_on(async {
+        let mut o = dbio_oracle::logminer::LogMinerOptions::new();
+        o.tables(&["NOBODY.NOTHING"]).poll_interval(Duration::from_millis(100));
+        let mut s = Conn::connect(&mine_url).await.unwrap().logminer_stream(&o).await.unwrap();
+        let t = std::time::Instant::now();
+        assert!(s.next_timeout(Duration::from_millis(500)).await.unwrap().is_none());
+        assert!(t.elapsed() < Duration::from_secs(20));
+        assert!(s.scn() > 0);
+        // A wait dropped part way closes the connection.
+        let r = kinetio::time::timeout(Duration::from_millis(30), s.next()).await;
+        if r.is_err() {
+            assert!(s.is_closed());
+            assert!(s.next().await.is_err());
+        }
+    });
+}
