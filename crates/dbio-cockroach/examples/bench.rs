@@ -1,8 +1,11 @@
 //! dbio-cockroach against caduceus's cockroach package: a retried
 //! transaction (a read and an update by key) and a read in the past, on the
 //! blocking API and on kinetio's.
+//!
+//!     COCKROACH_URL=... cargo run --release -p dbio-cockroach --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_cockroach::{AsOf, Conn, Error, TxOptions};
 use std::time::{Duration, SystemTime};
 
@@ -36,7 +39,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
         });
     }
     drop(c);
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_cockroach::kinetio::Conn::connect(url).await.unwrap();
         if want("CrdbExecuteTx") {
             bench_async!("CrdbExecuteTx/dbio-kinetio", |i| {
@@ -60,4 +63,12 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("COCKROACH_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set COCKROACH_URL to the server to measure"),
+    }
 }

@@ -1,5 +1,9 @@
 # Benchmarks
 
+PostgreSQL, MySQL and SQL Server are measured here. Every other driver keeps
+its numbers in its own crate's README, and its benchmark in its crate:
+`cargo run --release -p dbio-<driver> --example bench`.
+
 ## PostgreSQL
 
 The workloads of caduceus's `benchmarks/driver_test.go`, the same SQL on one
@@ -132,122 +136,56 @@ the write, `COMMIT`); its wall time is mostly the server's.
     cd benchmarks && MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/db' go test -run x \
         -bench 'MySQL(QueryRow|Rows|Exec|Transaction)/caduceus' -benchtime 2s .
 
-## CockroachDB
+## SQL Server
 
-caduceus's `cockroach` package has no benchmark of its own, so the same two
-workloads run against its public API, from a Go benchmark kept outside its
-repository (below). The table: `(k INT8 PRIMARY KEY, v INT8)`, 1000 rows.
+The workloads of caduceus's `benchmarks/mssql_test.go`, on its fixture: a
+table of `(id int PRIMARY KEY, name nvarchar(64), created datetime2(6),
+amount float)`, 1000 rows (10 for Rows10).
 
 | workload | what |
 | :--- | :--- |
-| ExecuteTx | a retried transaction: a read by key and an update of it (`ExecuteTx` / `execute_tx`) |
-| ReadAsOf | a read by key in a read-only transaction at a fixed past time (`ReadAsOf` / `read_as_of` with `At`) |
+| QueryRow | one row by primary key, every column decoded, `name` into a `String` as Go's `Scan` does |
+| Rows10 | `WHERE id > @p1` over 10 rows: prepared, `sp_execute` |
+| Rows1000RPC | `WHERE id > @p1` over 1000 rows: prepared, `sp_execute` |
+| Rows1000Batch | the same 1000 rows with no parameter: a SQL batch |
+| Exec | `UPDATE … SET amount = @p1 WHERE id = @p2` |
+| Transaction | `BEGIN TRANSACTION`, a read, a write, `COMMIT` |
 
-CockroachDB v26.4.3 (`start-single-node --insecure`) on the same 4-core
-Linux machine. caduceus e297ee3 on Go 1.27.5, connected with
-`cockroach.Connect`; dbio-cockroach from this repository, blocking and on
-kinetio (`KINETIO_SPIN_US=0`). In turn, three rounds; each cell is the
-median.
+SQL Server 2022 (16.0.4335.5, the `mcr.microsoft.com/mssql/server:2022-latest`
+image) on the same 4-core Linux machine, over 127.0.0.1 with the login
+encrypted and the rest in the clear (`encrypt=false` for both). caduceus
+v0.3's native `mssql.Conn` on Go 1.27.5; dbio-mssql from this repository,
+blocking and on kinetio (`KINETIO_SPIN_US=0`). The two ran alternately, three
+rounds of three seconds a workload; each cell is the median. The row
+workloads read `name` as `&str`: TDS sends it as UTF-16, and dbio converts it
+into a buffer the connection reuses.
 
 | workload | caduceus wall | dbio wall | dbio-kinetio wall | caduceus CPU | dbio CPU | dbio-kinetio CPU | allocs: caduceus / dbio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| ExecuteTx | 2.43 ms | **2.23 ms** | 2.38 ms | 350 µs | **125 µs** (−64%) | 148 µs | 8 / **0** |
-| ReadAsOf | **1.11 ms** | 1.14 ms | 1.12 ms | 197 µs | **85.8 µs** (−56%) | 91.6 µs | 12 / **0** |
+| QueryRow | 162.9 µs | **147.0 µs** | 152.0 µs | 38.6 µs | **16.3 µs** (−58%) | 17.6 µs | 2 / **1** (the caller's `String`) |
+| Rows10 | 148.5 µs | 149.0 µs | 149.2 µs | 35.4 µs | **17.2 µs** (−51%) | 18.4 µs | 11 / **0** |
+| Rows1000Batch | 517.4 µs | **395.7 µs** | 408.4 µs | 155.5 µs | **117.1 µs** (−25%) | 117.8 µs | 1001 / **0** |
+| Rows1000RPC | 714.4 µs | **387.0 µs** | 398.5 µs | 183.9 µs | **117.2 µs** (−36%) | 119.6 µs | 1001 / **0** |
+| Exec | 380.1 µs | 382.4 µs | **330.9 µs** | 41.7 µs | 18.0 µs | **17.5 µs** (−58%) | 2 / **0** |
+| Transaction | 1035.2 µs | 859.3 µs | **785.2 µs** | 170.2 µs | 66.7 µs | **65.2 µs** (−62%) | 6 / **0** |
 
-Both drivers make the same round trips for a read in the past (`BEGIN` with
-`SET TRANSACTION AS OF SYSTEM TIME`, the read, `COMMIT`), and its wall time
-differs between rounds by more than between them. A retried transaction is
-one round trip fewer with dbio, which sends `RELEASE SAVEPOINT` and
-`COMMIT` together; most of its wall time is the node's consensus write.
+SQL Server's own time is most of every round trip here, and it moved by
+±15% from round to round for both drivers; the client's CPU did not. For
+reference, microsoft/go-mssqldb in the same runs took 270 µs wall and 108 µs
+CPU for Rows10, 1.04 ms and 1.08 ms for Rows1000RPC (prepared), and 1.10 ms
+and 345 µs for Transaction, with 161 to 7837 allocations an operation.
+
+A transaction is four round trips for both drivers: SQL Server takes one
+request at a time and an RPC cannot carry `BEGIN TRANSACTION`, so it goes
+alone before a first statement that has parameters, then the read, the
+write and `COMMIT`.
 
 ### Running it
 
     # dbio
-    COCKROACH_URL='postgres://root@127.0.0.1:26257/db?sslmode=disable' \
-        KINETIO_SPIN_US=0 cargo run --release -p dbio-bench Crdb
+    MSSQL_URL='sqlserver://sa:pass@127.0.0.1:1433?database=db&TrustServerCertificate=true' \
+        cargo run --release -p dbio-bench MSSQL
 
-    # caduceus: save the file below as cockroach/zz_bench_test.go in its
-    # repository, then
-    cd cockroach && COCKROACH_URL='postgres://root@127.0.0.1:26257/db?sslmode=disable' \
-        go test -run x -bench ZZCrdb -benchtime 2s .
-
-```go
-package cockroach
-
-import (
-	"context"
-	"os"
-	"syscall"
-	"testing"
-	"time"
-
-	"github.com/gsoultan/caduceus"
-)
-
-func zzCPU() int64 {
-	var u syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
-	return u.Utime.Nano() + u.Stime.Nano()
-}
-
-func zzRun(b *testing.B, f func(i int)) {
-	b.ReportAllocs()
-	for i := 0; i < 200; i++ {
-		f(i)
-	}
-	b.ResetTimer()
-	c0 := zzCPU()
-	for i := 0; i < b.N; i++ {
-		f(i)
-	}
-	b.ReportMetric(float64(zzCPU()-c0)/float64(b.N), "cpu-ns/op")
-}
-
-func BenchmarkZZCrdb(b *testing.B) {
-	ctx := context.Background()
-	conn, err := Connect(ctx, os.Getenv("COCKROACH_URL"), caduceus.Options{})
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer conn.Close(ctx)
-	for _, q := range []string{
-		"DROP TABLE IF EXISTS zzbench",
-		"CREATE TABLE zzbench (k INT8 PRIMARY KEY, v INT8)",
-		"INSERT INTO zzbench SELECT g, 0 FROM generate_series(0, 999) g",
-	} {
-		if _, err := conn.Exec(ctx, q); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.Run("ExecuteTx", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			k := int64(i % 1000)
-			err := ExecuteTx(ctx, conn, caduceus.TxOptions{}, func(tx *caduceus.Tx) error {
-				var v int64
-				if err := tx.QueryRow(ctx, "SELECT v FROM zzbench WHERE k = $1", k).Scan(&v); err != nil {
-					return err
-				}
-				_, err := tx.Exec(ctx, "UPDATE zzbench SET v = $1 WHERE k = $2", v+1, k)
-				return err
-			})
-			if err != nil {
-				b.Fatal(err)
-			}
-		})
-	})
-	time.Sleep(20 * time.Millisecond)
-	then := time.Now()
-	b.Run("ReadAsOf", func(b *testing.B) {
-		zzRun(b, func(i int) {
-			k := int64(i % 1000)
-			err := ReadAsOf(ctx, conn, At(then), func(tx *caduceus.Tx) error {
-				var v int64
-				return tx.QueryRow(ctx, "SELECT v FROM zzbench WHERE k = $1", k).Scan(&v)
-			})
-			if err != nil {
-				b.Fatal(err)
-			}
-		})
-	})
-}
-```
+    # caduceus, from its repository
+    cd benchmarks && MSSQL_DSN='sqlserver://sa:pass@127.0.0.1:1433?database=db&encrypt=false&TrustServerCertificate=true' \
+        go test -run x -bench 'MSSQL(QueryRow|Rows|Exec|Transaction)/caduceus$' -benchtime 3s .

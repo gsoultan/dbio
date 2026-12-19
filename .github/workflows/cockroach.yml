@@ -1,0 +1,51 @@
+# dbio-cockroach: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-cockroach
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-cockroach/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/cockroach.yml
+  pull_request:
+    paths:
+    - crates/dbio-cockroach/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/cockroach.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      COCKROACH_URL: postgres://root@127.0.0.1:26257/dbio_test?sslmode=disable
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start CockroachDB
+      run: |
+        docker run -d --name cockroach -p 26257:26257 cockroachdb/cockroach:latest start-single-node --insecure
+        for i in $(seq 1 60); do
+          docker exec cockroach ./cockroach sql --insecure -e 'CREATE DATABASE IF NOT EXISTS dbio_test' && break
+          sleep 2
+        done
+    - run: cargo clippy -p dbio-cockroach --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-cockroach --all-features
+    - run: cargo clippy -p dbio-cockroach --all-targets -- -D warnings
+    - run: cargo test -p dbio-cockroach
+    - run: cargo clippy -p dbio-cockroach --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-cockroach --no-default-features
+    - run: cargo test -p dbio-cockroach --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll
