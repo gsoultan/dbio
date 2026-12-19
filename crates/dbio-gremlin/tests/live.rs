@@ -1,0 +1,297 @@
+//! Tests against a running Gremlin Server with a TinkerGraph bound to `g`.
+//! They are skipped unless GREMLIN_URL is set, e.g.
+//! `gremlin://127.0.0.1:8182/gremlin`. Each test uses labels of its own.
+
+use dbio_gremlin::{
+    ByteBuffer, Bytes, Config, Conn, Edge, Error, List, Map, Path, PoolConfig, Props, RawJson, Uuid, Value, Vertex,
+    status,
+};
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn url() -> Option<String> {
+    std::env::var("GREMLIN_URL").ok().filter(|u| !u.is_empty())
+}
+
+fn conn() -> Option<Conn> {
+    let u = url().or_else(|| {
+        eprintln!("GREMLIN_URL not set; skipping");
+        None
+    })?;
+    Some(Conn::connect(&u).unwrap())
+}
+
+/// A label of the test's own.
+fn label(name: &str) -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    format!("{name}{}_{}", std::process::id() % 100_000, N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+#[test]
+fn connects_and_pings() {
+    let Some(mut c) = conn() else { return };
+    c.ping().unwrap();
+    assert_eq!(c.query_one::<i64, _>("1 + 1", &()).unwrap(), 2);
+    c.ping().unwrap();
+    assert!(c.check_conn());
+    c.close().unwrap();
+}
+
+#[test]
+fn scalars_round_trip() {
+    let Some(mut c) = conn() else { return };
+    macro_rules! same {
+        ($t:ty, $v:expr) => {{
+            let v: $t = $v;
+            let got: $t = c.query_one("x", &(("x", v.clone()),)).unwrap();
+            assert_eq!(got, v, stringify!($t));
+        }};
+    }
+    same!(bool, true);
+    same!(i8, -7);
+    same!(i16, -300);
+    same!(i32, i32::MIN);
+    same!(i64, i64::MAX);
+    same!(u32, u32::MAX);
+    same!(u64, u64::MAX);
+    same!(f64, 1.5e300);
+    same!(f64, 3.0);
+    same!(f32, -2.25);
+    same!(String, "a \"quoted\" \\ line\nwith ünïcödé, 日本, and 🦀".to_owned());
+    same!(String, String::new());
+    same!(Option<i64>, None);
+    // A list a script returns is sent item by item: wrapped, it is one.
+    let l: Vec<i64> = c.query_one("[x]", &(("x", vec![1i64, 2, 3]),)).unwrap();
+    assert_eq!(l, [1, 2, 3]);
+    let l: Vec<String> = c.query_one("[x]", &(("x", ["a", "b"]),)).unwrap();
+    assert_eq!(l, ["a", "b"]);
+    assert_eq!(c.execute("x", &(("x", [1, 2, 3, 4]),)).unwrap(), 4);
+    let nan: f64 = c.query_one("x", &(("x", f64::NAN),)).unwrap();
+    assert!(nan.is_nan());
+    let inf: f64 = c.query_one("x", &(("x", f64::NEG_INFINITY),)).unwrap();
+    assert_eq!(inf, f64::NEG_INFINITY);
+    let t = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+    same!(SystemTime, t);
+    let b: Bytes = c.query_one("x", &(("x", ByteBuffer(&[0, 1, 2, 250, 255])),)).unwrap();
+    assert_eq!(b.0, [0, 1, 2, 250, 255]);
+    let u: String = c.query_one("x.toString()", &(("x", Uuid("41d2e28a-20a4-4ab0-b379-d810dede3786")),)).unwrap();
+    assert_eq!(u, "41d2e28a-20a4-4ab0-b379-d810dede3786");
+    let big: String = c.query_one("(x * 10).toString()", &(("x", u64::MAX),)).unwrap();
+    assert_eq!(big, "184467440737095516150");
+    let m: BTreeMap<String, i64> = c.query_one("[[a: 1, b: 2]]", &()).unwrap();
+    assert_eq!(m, BTreeMap::from([("a".into(), 1), ("b".into(), 2)]));
+    let m: BTreeMap<String, String> = c.query_one("[x]", &(("x", Props(&[("k", &"v"), ("é", &"ü")])),)).unwrap();
+    assert_eq!(m, BTreeMap::from([("k".into(), "v".into()), ("é".into(), "ü".into())]));
+    let d: f64 = c.query_one("0.1G", &()).unwrap();
+    assert_eq!(d, 0.1);
+    assert_eq!(c.query_one::<Option<i64>, _>("null", &()).unwrap(), None);
+    assert!(c.query_opt::<i64, _>("[]", &()).unwrap().is_none());
+}
+
+#[test]
+fn values_are_lent() {
+    let Some(mut c) = conn() else { return };
+    let mut r = c.submit("['x\\ty', 'plain', [1, 'two', [three: 3]], 2.5d]", &()).unwrap();
+    let v = r.next().unwrap().unwrap();
+    assert_eq!(v.get::<&str>().unwrap(), "x\ty");
+    let v = r.next().unwrap().unwrap();
+    assert_eq!(v.get::<&str>().unwrap(), "plain");
+    {
+        let l: List = r.next_as().unwrap().unwrap();
+        let mut it = l.iter();
+        assert_eq!(it.next().unwrap().unwrap().get::<i64>().unwrap(), 1);
+        assert_eq!(it.next().unwrap().unwrap().get::<&str>().unwrap(), "two");
+        let m: Map = it.next().unwrap().unwrap().get().unwrap();
+        assert_eq!(m.get::<i64>("three").unwrap(), 3);
+    }
+    assert!(matches!(r.next().unwrap(), Some(Value::Float(2.5))));
+    assert!(r.next().unwrap().is_none());
+    assert!(r.next().unwrap().is_none());
+}
+
+#[test]
+fn graph_elements() {
+    let Some(mut c) = conn() else { return };
+    let l = label("person");
+    let e = label("knows");
+    let script = "a = g.addV(l).property('name', 'ada').property('age', 36).next(); \
+                  b = g.addV(l).property('name', 'bob').property('nick', 'b1').property('nick', 'b2').next(); \
+                  g.V(a).addE(e).to(b).property('weight', 0.5d).property('since', 2020).iterate(); a.id()";
+    let a: i64 = c.query_one(script, &(("l", l.as_str()), ("e", e.as_str()))).unwrap();
+
+    let mut r = c.submit("g.V().hasLabel(l).order().by('name')", &(("l", l.as_str()),)).unwrap();
+    let v: Vertex = r.next_as().unwrap().unwrap();
+    assert_eq!(v.label(), l);
+    assert_eq!(v.id().unwrap().get::<i64>().unwrap(), a);
+    assert_eq!(v.value::<&str>("name").unwrap(), "ada");
+    assert_eq!(v.value::<i32>("age").unwrap(), 36);
+    assert_eq!(v.value::<Option<i32>>("missing").unwrap(), None);
+    let v: Vertex = r.next_as().unwrap().unwrap();
+    let nicks: Vec<&str> = v
+        .properties()
+        .filter_map(|p| p.ok())
+        .filter(|p| p.label() == "nick")
+        .map(|p| p.value().unwrap().get().unwrap())
+        .collect();
+    assert_eq!(nicks, ["b1", "b2"]);
+    assert!(r.next().unwrap().is_none());
+
+    let mut r = c.submit("g.E().hasLabel(e)", &(("e", e.as_str()),)).unwrap();
+    let ed: Edge = r.next_as().unwrap().unwrap();
+    assert_eq!(ed.label(), e);
+    assert_eq!(ed.out_v().unwrap().get::<i64>().unwrap(), a);
+    assert_eq!((ed.out_v_label(), ed.in_v_label()), (l.as_str(), l.as_str()));
+    assert_eq!(ed.value::<f64>("weight").unwrap(), 0.5);
+    assert_eq!(ed.value::<i32>("since").unwrap(), 2020);
+
+    // An element's id goes back as a binding as it came.
+    let mut r = c.submit("g.V(a).outE().inV().path()", &(("a", a),)).unwrap();
+    let p: Path = r.next_as().unwrap().unwrap();
+    let objs: Vec<Value> = p.objects().unwrap().iter().map(|v| v.unwrap()).collect();
+    assert_eq!(objs.len(), 3);
+    assert!(matches!(objs[0], Value::Vertex(_)));
+    assert!(matches!(objs[1], Value::Edge(_)));
+    let b = match objs[2] {
+        Value::Vertex(b) => b,
+        v => panic!("{v:?}"),
+    };
+    let id = b.id_json().as_str().to_owned();
+    let name: String = c.query_one("g.V(vid).values('name')", &(("vid", RawJson::new(&id).unwrap()),)).unwrap();
+    assert_eq!(name, "bob");
+
+    let mut r = c.submit("g.V(a).valueMap()", &(("a", a),)).unwrap();
+    let m: Map = r.next_as().unwrap().unwrap();
+    assert_eq!(m.get::<Vec<i64>>("age").unwrap(), [36]);
+    let names: Vec<String> = c.query_all("g.V().hasLabel(l).values('name')", &(("l", l.as_str()),)).unwrap();
+    assert_eq!(names.len(), 2);
+    c.execute("g.V().hasLabel(l).drop()", &(("l", l.as_str()),)).unwrap();
+}
+
+#[test]
+fn results_come_in_batches() {
+    let Some(mut c) = conn() else { return };
+    // The server sends 64 results a message by default.
+    let n = c.execute("(1..1000)", &()).unwrap();
+    assert_eq!(n, 1000);
+    let mut sum = 0;
+    let n = c
+        .for_each("(1..1000)", &(), |v| {
+            sum += v.get::<i64>()?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((n, sum), (1000, 500_500));
+    let all: Vec<i64> = c.query_all("(1..1000)", &()).unwrap();
+    assert_eq!(all.len(), 1000);
+    assert_eq!(all[999], 1000);
+
+    // Results let go of part-way are read off before the next script.
+    let mut r = c.submit("(1..1000)", &()).unwrap();
+    assert_eq!(r.next_as::<i64>().unwrap(), Some(1));
+    assert_eq!(c.query_one::<i64, _>("7", &()).unwrap(), 7);
+    let mut r = c.submit("(1..1000)", &()).unwrap();
+    for _ in 0..100 {
+        r.next().unwrap().unwrap();
+    }
+    c.ping().unwrap();
+    assert_eq!(c.query_one::<i64, _>("8", &()).unwrap(), 8);
+
+    // An error from the closure ends the calls, and the connection goes on.
+    let mut seen = 0;
+    let e = c
+        .for_each("(1..1000)", &(), |_| {
+            seen += 1;
+            if seen == 10 { Err(Error::Usage("stop")) } else { Ok(()) }
+        })
+        .unwrap_err();
+    assert!(matches!(e, Error::Usage("stop")));
+    assert_eq!(c.query_one::<i64, _>("9", &()).unwrap(), 9);
+}
+
+#[test]
+fn no_and_too_many_results() {
+    let Some(mut c) = conn() else { return };
+    assert!(matches!(c.query_one::<i64, _>("[]", &()), Err(Error::NoRows)));
+    assert!(matches!(c.query_one::<i64, _>("[1, 2]", &()), Err(Error::TooManyRows)));
+    assert_eq!(c.execute("g.V().hasLabel('nothing_here').drop()", &()).unwrap(), 0);
+    assert_eq!(c.query_one::<i64, _>("3", &()).unwrap(), 3);
+}
+
+#[test]
+fn server_errors_keep_the_connection() {
+    let Some(mut c) = conn() else { return };
+    let e = c.execute("this is not groovy (", &()).unwrap_err();
+    let s = e.as_server().unwrap_or_else(|| panic!("{e:?}"));
+    assert_eq!(s.code, status::SCRIPT_EVALUATION_ERROR);
+    assert!(!s.message.is_empty());
+    let e = c.execute("throw new IllegalStateException('boom')", &()).unwrap_err();
+    let s = e.as_server().unwrap();
+    assert!(s.message.contains("boom"), "{s:?}");
+    assert!(s.exceptions.iter().any(|x| x.contains("IllegalStateException")), "{s:?}");
+    assert!(!c.is_closed());
+    assert_eq!(c.query_one::<i64, _>("4", &()).unwrap(), 4);
+}
+
+#[test]
+fn evaluation_timeout() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.evaluation_timeout(Some(Duration::from_millis(200)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let e = c.execute("Thread.sleep(3000); 1", &()).unwrap_err();
+    assert_eq!(e.code(), Some(status::SERVER_TIMEOUT), "{e:?}");
+    assert_eq!(c.query_one::<i64, _>("5", &()).unwrap(), 5);
+}
+
+#[test]
+fn io_timeout_closes() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.io_timeout(Some(Duration::from_millis(300)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let e = c.execute("Thread.sleep(1500); 1", &()).unwrap_err();
+    assert!(matches!(e, Error::Io(_)), "{e:?}");
+    assert!(c.is_closed());
+    assert!(matches!(c.ping(), Err(Error::Closed)));
+}
+
+#[test]
+fn connect_failures() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.path("/nothing-here");
+    assert!(matches!(Conn::connect_config(&cfg), Err(Error::Upgrade(_)) | Err(Error::Io(_))));
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1", 1).connect_timeout(Some(Duration::from_secs(2)));
+    assert!(matches!(Conn::connect_config(&cfg), Err(Error::Io(_))));
+}
+
+#[test]
+fn traversal_source_alias() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.traversal_source("g");
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    assert_eq!(c.query_one::<i64, _>("g.inject(6)", &()).unwrap(), 6);
+    cfg.traversal_source("no_such_source");
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    assert!(c.execute("g.inject(1)", &()).unwrap_err().as_server().is_some());
+}
+
+#[test]
+fn pool() {
+    let Some(u) = url() else { return };
+    let p = dbio_gremlin::pool(&u, PoolConfig::default()).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let p = &p;
+            s.spawn(move || {
+                for i in 0..20i64 {
+                    let mut c = p.get().unwrap();
+                    let v: i64 = c.query_one("x + 1", &(("x", i * t),)).unwrap();
+                    assert_eq!(v, i * t + 1);
+                }
+            });
+        }
+    });
+}

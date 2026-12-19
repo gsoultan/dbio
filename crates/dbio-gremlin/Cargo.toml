@@ -1,0 +1,33 @@
+[package]
+name = "dbio-gremlin"
+description = "A Gremlin driver (TinkerPop Gremlin Server, JanusGraph, Neptune) written from the WebSocket and GraphSON 3 wire format up: results read in place, zero allocations per request once warm, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["gremlin", "tinkerpop", "janusgraph", "graph", "database"]
+categories = ["database"]
+
+[features]
+default = ["kinetio"]
+# TLS through rustls (gremlins://, wss://).
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows), on by
+# default. `default-features = false` builds the blocking API alone.
+kinetio = ["dbio-core/kinetio", "dep:kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+# The WebSocket handshake's accept key.
+sha1 = "0.11"
+kinetio = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The shared timing loop and counting allocator, for examples/bench.rs.
+dbio-bench-harness.workspace = true
+kinetio = { workspace = true, default-features = true }
+
+[[example]]
+name = "bench"
+required-features = ["kinetio"]
