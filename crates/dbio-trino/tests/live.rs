@@ -1,0 +1,224 @@
+//! Tests against a running Trino. They are skipped unless TRINO_URL is set,
+//! e.g. `http://dbio@127.0.0.1:8080/memory/default`.
+
+use dbio_trino::{Config, Conn, Date, Decimal, Error, PoolConfig, Timestamp, TimestampTz, ToSql, Value};
+
+fn url() -> Option<String> {
+    std::env::var("TRINO_URL").ok().filter(|u| !u.is_empty())
+}
+
+fn conn() -> Option<Conn> {
+    let u = url().or_else(|| {
+        eprintln!("TRINO_URL not set; skipping");
+        None
+    })?;
+    Some(Conn::connect(&u).unwrap())
+}
+
+/// A table name of the test's own.
+fn table(name: &str) -> String {
+    format!("dbio_{name}_{}", std::process::id())
+}
+
+#[test]
+fn connects_and_pings() {
+    let Some(mut c) = conn() else { return };
+    c.ping().unwrap();
+    let v = c.server_version().unwrap();
+    assert!(v.chars().next().is_some_and(|c| c.is_ascii_digit()), "{v}");
+    let one: i32 = c.query_scalar("SELECT 1", &()).unwrap();
+    assert_eq!(one, 1);
+    assert!(!c.query_id().is_empty());
+    assert!(c.check_conn());
+    c.close().unwrap();
+}
+
+#[test]
+fn reads_every_type() {
+    let Some(mut c) = conn() else { return };
+    let mut rows = c
+        .query(
+            "SELECT true, TINYINT '-5', SMALLINT '300', 70000, BIGINT '9223372036854775807', REAL '1.5', \
+             DOUBLE '2.25', DECIMAL '12345678901234567890.123', 'tab\there \"q\" é', X'00ff', \
+             DATE '2024-02-29', TIMESTAMP '2024-01-02 03:04:05.123456789', \
+             TIMESTAMP '2001-08-22 03:04:05.321 America/Los_Angeles', ARRAY[1, 2], MAP(ARRAY['a'], ARRAY[1]), \
+             CAST(ROW(1, 'x') AS ROW(a INTEGER, b VARCHAR)), nan(), infinity(), NULL, JSON '{\"k\":[1]}', \
+             UUID '12151fd2-7586-11e9-8f9e-2a86e4085a59'",
+            &(),
+        )
+        .unwrap();
+    let names: Vec<&str> = rows.columns().iter().map(|c| c.type_name()).collect();
+    assert_eq!(names[0], "boolean");
+    assert_eq!(names[7], "decimal(23, 3)");
+    let r = rows.next().unwrap().unwrap();
+    assert!(r.get::<bool, _>(0).unwrap());
+    assert_eq!(r.get::<i8, _>(1).unwrap(), -5);
+    assert_eq!(r.get::<i16, _>(2).unwrap(), 300);
+    assert_eq!(r.get::<i32, _>(3).unwrap(), 70000);
+    assert_eq!(r.get::<i64, _>(4).unwrap(), i64::MAX);
+    assert_eq!(r.get::<f32, _>(5).unwrap(), 1.5);
+    assert_eq!(r.get::<f64, _>(6).unwrap(), 2.25);
+    assert_eq!(r.get::<&str, _>(7).unwrap(), "12345678901234567890.123");
+    assert_eq!(r.get::<&str, _>(8).unwrap(), "tab\there \"q\" é");
+    assert_eq!(r.get::<&[u8], _>(9).unwrap(), [0, 255]);
+    assert_eq!(r.get::<Date, _>(10).unwrap(), Date::new(2024, 2, 29).unwrap());
+    let t: Timestamp = r.get(11).unwrap();
+    assert_eq!((t.second, t.nanosecond), (5, 123_456_789));
+    let tz: TimestampTz = r.get(12).unwrap();
+    assert_eq!((tz.timestamp.hour, tz.zone), (3, "America/Los_Angeles"));
+    assert_eq!(r.value(13).unwrap(), Value::Json("[1,2]"));
+    assert_eq!(r.get::<&str, _>(14).unwrap(), "{\"a\":1}");
+    assert_eq!(r.value(15).unwrap(), Value::Json("[1,\"x\"]"));
+    assert!(r.get::<f64, _>(16).unwrap().is_nan());
+    assert_eq!(r.get::<f64, _>(17).unwrap(), f64::INFINITY);
+    assert!(r.is_null(18));
+    assert_eq!(r.get::<Option<i32>, _>(18).unwrap(), None);
+    assert_eq!(r.get::<&str, _>(19).unwrap(), "{\"k\":[1]}");
+    assert_eq!(r.get::<&str, _>(20).unwrap(), "12151fd2-7586-11e9-8f9e-2a86e4085a59");
+    assert!(r.get::<i32, _>(8).is_err());
+    assert!(r.get::<i32, _>("nope").is_err());
+    assert!(rows.next().unwrap().is_none());
+}
+
+#[test]
+fn binds_parameters() {
+    let Some(mut c) = conn() else { return };
+    let (a, b, s, d): (i64, f64, String, String) = c
+        .query_one("SELECT ? + 1, ? * 2, ?, CAST(? AS VARCHAR)", &(41i64, 1.25f64, "it's", Decimal("-12.50")))
+        .unwrap();
+    assert_eq!((a, b, s.as_str(), d.as_str()), (42, 2.5, "it's", "-12.50"));
+    let n: Option<i32> = c.query_scalar("SELECT ?", &(None::<i32>,)).unwrap();
+    assert_eq!(n, None);
+    let v: i64 = c.query_scalar("SELECT ?", &(i64::MIN,)).unwrap();
+    assert_eq!(v, i64::MIN);
+    let bytes: Vec<u8> = c.query_scalar("SELECT ?", &(&[1u8, 2, 3][..],)).unwrap();
+    assert_eq!(bytes, [1, 2, 3]);
+    let d: Date = c.query_scalar("SELECT ?", &(Date::new(2020, 1, 31).unwrap(),)).unwrap();
+    assert_eq!(d.day, 31);
+    let params: [&(dyn ToSql + Sync); 2] = [&1i32, &"two"];
+    let (x, y): (i32, String) = c.query_one("SELECT ?, ?", &params).unwrap();
+    assert_eq!((x, y.as_str()), (1, "two"));
+    // A placeholder inside a string is not one.
+    let q: String = c.query_scalar("SELECT '?' || ?", &("!",)).unwrap();
+    assert_eq!(q, "?!");
+}
+
+#[test]
+fn writes_and_reads_a_table() {
+    let Some(mut c) = conn() else { return };
+    let t = table("rw");
+    c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
+    assert_eq!(c.execute(&format!("CREATE TABLE {t} (id INTEGER, name VARCHAR, amount DOUBLE)"), &()).unwrap(), None);
+    assert_eq!(c.update_type(), "CREATE TABLE");
+    let n = c.execute(&format!("INSERT INTO {t} VALUES (?, ?, ?), (2, 'b', NULL)"), &(1, "a", 1.5)).unwrap();
+    assert_eq!(n, Some(2));
+    let all: Vec<(i32, String, Option<f64>)> = c.query_all(&format!("SELECT * FROM {t} ORDER BY id"), &()).unwrap();
+    assert_eq!(all, [(1, "a".into(), Some(1.5)), (2, "b".into(), None)]);
+    let mut seen = 0;
+    let n = c
+        .for_each(&format!("SELECT name FROM {t}"), &(), |r| {
+            seen += r.get::<&str, _>("name")?.len();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((n, seen), (2, 2));
+    c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+}
+
+#[test]
+fn rows_span_pages_and_drops_cancel() {
+    let Some(mut c) = conn() else { return };
+    let mut rows = c
+        .query(
+            "SELECT x, 'row ' || CAST(x AS VARCHAR) FROM (SELECT a * 1000 + b AS x \
+             FROM UNNEST(sequence(0, 199)) AS s(a) CROSS JOIN UNNEST(sequence(1, 1000)) AS t(b))",
+            &(),
+        )
+        .unwrap();
+    let mut n = 0i64;
+    let mut sum = 0i64;
+    while let Some(r) = rows.next().unwrap() {
+        sum += r.get::<i64, _>(0).unwrap();
+        n += 1;
+    }
+    assert_eq!((n, sum), (200_000, 200_000 * 200_001 / 2));
+    // Dropped part-way: cancelled, and the client goes on.
+    let mut rows = c
+        .query("SELECT a FROM UNNEST(sequence(0, 9999)) AS s(a) CROSS JOIN UNNEST(sequence(1, 1000)) AS t(b)", &())
+        .unwrap();
+    assert!(rows.next().unwrap().is_some());
+    let id = rows.query_id().to_owned();
+    let v: i32 = c.query_scalar("SELECT 7", &()).unwrap();
+    assert_eq!(v, 7);
+    let (state, code): (String, Option<String>) = c
+        .query_one("SELECT state, error_code FROM system.runtime.queries WHERE query_id = ?", &(id.as_str(),))
+        .unwrap();
+    assert_eq!((state.as_str(), code.as_deref()), ("FAILED", Some("USER_CANCELED")));
+}
+
+#[test]
+fn errors_keep_the_client() {
+    let Some(mut c) = conn() else { return };
+    let e = c.query("SELECT * FROM no_such_table_here", &()).err().unwrap();
+    assert_eq!(e.name(), Some("TABLE_NOT_FOUND"));
+    let db = e.as_db().unwrap();
+    assert_eq!((db.line, db.error_type.as_str()), (1, "USER_ERROR"));
+    assert!(!e.is_fatal());
+    let e = c.query_scalar::<i32, _>("SELECT 1/0", &()).err().unwrap();
+    assert_eq!(e.name(), Some("DIVISION_BY_ZERO"));
+    let e = c.query_scalar::<i32, _>("SELEC 1", &()).err().unwrap();
+    assert_eq!(e.name(), Some("SYNTAX_ERROR"));
+    assert!(matches!(c.query_one::<(i32,), _>("SELECT 1 WHERE false", &()), Err(Error::NoRows)));
+    assert!(matches!(c.query_opt::<(i32,), _>("SELECT * FROM (VALUES 1, 2)", &()), Err(Error::TooManyRows)));
+    assert!(c.query_one::<(i32,), _>("SELECT ?", &(1, 2)).is_err());
+    let v: i32 = c.query_scalar("SELECT 3", &()).unwrap();
+    assert_eq!(v, 3);
+}
+
+#[test]
+fn sessions_follow_the_coordinator() {
+    let Some(u) = url() else { return };
+    let mut config: Config = u.parse().unwrap();
+    config.session("query_max_run_time", "1h");
+    let mut c = Conn::connect_config(&config).unwrap();
+    assert_eq!(c.session_property("query_max_run_time"), Some("1h"));
+    c.execute("USE system.runtime", &()).unwrap();
+    assert_eq!((c.catalog(), c.schema()), ("system", "runtime"));
+    let n: i64 = c.query_scalar("SELECT count(*) FROM nodes", &()).unwrap();
+    assert!(n >= 1);
+    c.execute("SET SESSION join_distribution_type = 'BROADCAST'", &()).unwrap();
+    assert_eq!(c.session_property("join_distribution_type"), Some("BROADCAST"));
+    let v: String =
+        c.query_scalar("SELECT value FROM (SHOW SESSION LIKE 'join_distribution_type')", &()).unwrap_or_default();
+    let _ = v;
+    c.execute("PREPARE dbio_p FROM SELECT ? * 2", &()).unwrap();
+    let x: i32 = c.query_scalar("EXECUTE dbio_p USING 21", &()).unwrap();
+    assert_eq!(x, 42);
+    c.execute("DEALLOCATE PREPARE dbio_p", &()).unwrap();
+    assert!(c.query_scalar::<i32, _>("EXECUTE dbio_p USING 21", &()).is_err());
+    c.execute("START TRANSACTION", &()).unwrap();
+    let one: i32 = c.query_scalar("SELECT 1", &()).unwrap();
+    assert_eq!(one, 1);
+    c.execute("COMMIT", &()).unwrap();
+}
+
+#[test]
+fn pools() {
+    let Some(u) = url() else { return };
+    let pool = dbio_trino::pool(&u, PoolConfig::default()).unwrap();
+    for i in 0..5i64 {
+        let mut c = pool.get().unwrap();
+        let v: i64 = c.query_scalar("SELECT ?", &(i,)).unwrap();
+        assert_eq!(v, i);
+    }
+}
+
+#[test]
+fn closed_clients_say_so() {
+    let Some(u) = url() else { return };
+    let c = Conn::connect(&u).unwrap();
+    c.close().unwrap();
+    let mut config: Config = u.parse().unwrap();
+    config.host("127.0.0.1", 1).connect_timeout(Some(std::time::Duration::from_secs(2)));
+    assert!(Conn::connect_config(&config).is_err());
+}
