@@ -278,6 +278,7 @@ impl<S: Connect> Core<S> {
             return Err(e);
         }
         conn.io.stream.set_timeout(config.io_timeout)?;
+        conn.io.cancel_on_timeout = true;
         Ok(conn)
     }
 
@@ -443,6 +444,10 @@ impl<S: Connect> Core<S> {
     /// unknown state.
     #[cold]
     pub(crate) fn fatal(&mut self, e: Error) -> Error {
+        if self.io.cancelled {
+            // The reply was cut short by a cancel: nothing more to read.
+            self.ended = true;
+        }
         if e.is_fatal() {
             self.broken = true;
             self.io.stream.shutdown();
@@ -460,6 +465,9 @@ impl<S: Connect> Core<S> {
         }
         if self.broken {
             return Err(Error::Closed);
+        }
+        if self.io.cancelled {
+            self.after_cancel().await?;
         }
         if self.owed_rest || self.owed_replies > 0 || self.owed_rollback.is_some() {
             self.settle().await?;
@@ -502,6 +510,43 @@ impl<S: Connect> Core<S> {
             }
         }
         Ok(())
+    }
+
+    /// Forgets a cancelled request, and rolls back a transaction it may
+    /// have left: what ran before the cancel is unknown, so one open at the
+    /// time ends, and its end reports it.
+    #[cold]
+    async fn after_cancel(&mut self) -> Result<()> {
+        self.io.cancelled = false;
+        self.owed_rest = false;
+        self.owed_replies = 0;
+        self.owed_rollback = None;
+        self.reset_reply();
+        self.pending_begin = false;
+        // The descriptor the dropped replies gave, else the one held, else
+        // none: a wrong one is refused, and the next is tried.
+        let held = self.tx;
+        let tries = [self.io.cancel_tx.take().unwrap_or(held), held, [0; 8]];
+        let sql = self.rollback_sql(1);
+        let mut r = Ok(0);
+        for (i, d) in tries.iter().enumerate() {
+            if tries.get(..i).is_some_and(|t| t.contains(d)) {
+                continue;
+            }
+            self.tx = *d;
+            r = self.batch_sql(&sql).await;
+            if !matches!(r, Err(Error::Db(_))) {
+                break;
+            }
+        }
+        self.scratch = sql;
+        self.tx = [0; 8];
+        self.aborted = self.tx_depth > 0;
+        if r.is_err() {
+            self.broken = true;
+            self.io.stream.shutdown();
+        }
+        r.map(drop)
     }
 
     /// Whether the connection can no longer be used.
@@ -771,7 +816,7 @@ impl<S: Connect> Core<S> {
     }
 
     async fn advance_inner(&mut self) -> Result<Tok> {
-        while !self.ended {
+        while !self.ended && !self.io.cancelled {
             self.io.mark = self.io.r;
             let t = self.io.u8().await?;
             match t {
@@ -833,7 +878,7 @@ impl<S: Connect> Core<S> {
 
     /// Whether the reply has been read to its end.
     pub(crate) fn ended(&self) -> bool {
-        self.ended
+        self.ended || self.io.cancelled
     }
 
     async fn other_token(&mut self, t: u8) -> Result<()> {

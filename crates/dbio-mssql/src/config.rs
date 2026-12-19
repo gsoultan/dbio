@@ -159,7 +159,13 @@ impl Config {
         self
     }
     /// How long one read or write on the socket may block; `None` waits
-    /// for ever. A timeout closes the connection.
+    /// for ever. A statement whose reply does not come in time is
+    /// cancelled with an ATTENTION and fails with [`Error::Timeout`]; the
+    /// connection stays usable, and a transaction open at the time is
+    /// rolled back. The wait for the server to acknowledge the cancel has
+    /// the same bound; any other timeout closes the connection.
+    ///
+    /// [`Error::Timeout`]: crate::Error::Timeout
     pub fn io_timeout(&mut self, d: Option<Duration>) -> &mut Self {
         self.io_timeout = d;
         self

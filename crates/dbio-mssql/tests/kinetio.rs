@@ -200,16 +200,17 @@ fn cancelled_futures_close_the_connection() {
 }
 
 #[test]
-fn io_timeout_bounds_a_silent_server() {
+fn io_timeout_cancels_the_statement() {
     run(|u| async move {
         let mut cfg: dbio_mssql::Config = u.parse().unwrap();
         cfg.io_timeout(Some(Duration::from_millis(300)));
         let mut c = Conn::connect_config(&cfg).await.unwrap();
         let t = std::time::Instant::now();
         let r = c.execute("WAITFOR DELAY '00:00:05'", &()).await;
-        assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
+        assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
         assert!(t.elapsed() < Duration::from_secs(3));
-        assert!(c.is_closed());
+        assert!(!c.is_closed());
+        assert_eq!(c.query_scalar::<i32, _>("SELECT @@TRANCOUNT + 7", &()).await.unwrap(), 7);
     });
 }
 

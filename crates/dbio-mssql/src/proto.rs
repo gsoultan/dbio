@@ -4,6 +4,7 @@
 pub(crate) const PKT_SQL_BATCH: u8 = 0x01;
 pub(crate) const PKT_RPC: u8 = 0x03;
 pub(crate) const PKT_REPLY: u8 = 0x04;
+pub(crate) const PKT_ATTENTION: u8 = 0x06;
 pub(crate) const PKT_LOGIN7: u8 = 0x10;
 pub(crate) const PKT_PRELOGIN: u8 = 0x12;
 

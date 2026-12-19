@@ -107,6 +107,22 @@ impl<S: Transport> Transport for Wire<S> {
     }
 }
 
+/// Finds, in `b`, the ENVCHANGE tokens that begin or end a transaction,
+/// starting before `starts`, and notes the last one's descriptor in `tx`:
+/// what the replies a cancel drops would have told the connection.
+fn scan_tx(b: &[u8], starts: usize, tx: &mut Option<[u8; 8]>) {
+    for (i, w) in b.windows(14).enumerate() {
+        if i >= starts {
+            break;
+        }
+        match *w {
+            [0xe3, 0x0b, 0x00, 0x08, 0x08, a, b, c, d, e, f, g, h, 0x00] => *tx = Some([a, b, c, d, e, f, g, h]),
+            [0xe3, 0x0b, 0x00, 0x09 | 0x0a | 0x0c, 0x00, 0x08, ..] => *tx = Some([0; 8]),
+            _ => {}
+        }
+    }
+}
+
 /// Writes a packet header.
 #[inline(always)]
 pub(crate) fn header(typ: u8, status: u8, len: usize, id: u8) -> [u8; HEADER] {
@@ -138,6 +154,15 @@ pub(crate) struct Io<S> {
     /// A request was written whole and its reply not read to its end: the
     /// server may still be running it.
     pub(crate) awaiting: bool,
+    /// Whether a timeout waiting on a reply cancels the request (an
+    /// ATTENTION) rather than closing the connection: set once logged in.
+    pub(crate) cancel_on_timeout: bool,
+    /// A request was cancelled and its reply read to the server's
+    /// acknowledgement; the connection has yet to forget it.
+    pub(crate) cancelled: bool,
+    /// What the replies dropped by a cancel said of the transaction: the
+    /// descriptor of one begun, or zeros for one ended.
+    pub(crate) cancel_tx: Option<[u8; 8]>,
 }
 
 impl<S: Transport> Io<S> {
@@ -158,6 +183,9 @@ impl<S: Transport> Io<S> {
             reset: false,
             interrupted: false,
             awaiting: false,
+            cancel_on_timeout: false,
+            cancelled: false,
+            cancel_tx: None,
         }
     }
 
@@ -292,8 +320,23 @@ impl<S: Transport> Io<S> {
         }
     }
 
-    /// Reads from the socket until `inb[ir..iw]` holds `n` bytes.
+    /// Reads from the socket until `inb[ir..iw]` holds `n` bytes. A
+    /// timeout while a reply is awaited cancels the request.
     async fn fill_in(&mut self, n: usize) -> Result<()> {
+        match self.fill_raw(n).await {
+            Ok(()) => Ok(()),
+            Err(e)
+                if self.cancel_on_timeout
+                    && self.awaiting
+                    && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) =>
+            {
+                Err(self.attention().await)
+            }
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    async fn fill_raw(&mut self, n: usize) -> io::Result<()> {
         if self.iw - self.ir >= n {
             return Ok(());
         }
@@ -311,14 +354,90 @@ impl<S: Transport> Io<S> {
         self.interrupted = true;
         while self.iw - self.ir < n {
             let room = self.inb.get_mut(self.iw..).unwrap_or_default();
-            match transport::read(&mut self.stream, room).await {
-                Ok(0) => return Err(Error::Io(io::ErrorKind::UnexpectedEof.into())),
-                Ok(k) => self.iw += k,
-                Err(e) => return Err(Error::Io(e)),
+            match transport::read(&mut self.stream, room).await? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                k => self.iw += k,
             }
         }
         self.interrupted = false;
         Ok(())
+    }
+
+    /// Cancels the request being answered: sends an ATTENTION and drops
+    /// what the server sends until it acknowledges, a message that ends in
+    /// a DONE marked DONE_ATTN. Returns [`Error::Timeout`] once it has, so
+    /// the connection can go on; the wait for it is bounded by the same
+    /// timeout, and failing it is fatal.
+    #[cold]
+    async fn attention(&mut self) -> Error {
+        self.interrupted = true;
+        let pkt = header(PKT_ATTENTION, STATUS_EOM, HEADER, 1);
+        if let Err(e) = transport::write_all(&mut self.stream, &pkt).await {
+            return Error::Io(e);
+        }
+        self.r = 0;
+        self.w = 0;
+        self.mark = 0;
+        // The last bytes of the message read so far: at its end, its final
+        // token, a DONE; before, what an ENVCHANGE (14 bytes) split across
+        // packets began with.
+        let mut carry = [0u8; 13];
+        let mut carried = 0;
+        self.cancel_tx = None;
+        loop {
+            if let Err(e) = self.fill_raw(HEADER).await {
+                return Error::Io(e);
+            }
+            let Some(&[typ, status, l0, l1, ..]) = self.inb.get(self.ir..self.ir + HEADER) else {
+                return Error::Protocol("packet header missing");
+            };
+            let len = u16::from_be_bytes([l0, l1]) as usize;
+            if len < HEADER || typ != PKT_REPLY {
+                return Error::Protocol("a packet that is not a reply");
+            }
+            if let Err(e) = self.fill_raw(len).await {
+                return Error::Io(e);
+            }
+            let payload = self.inb.get(self.ir + HEADER..self.ir + len).unwrap_or_default();
+            let mut joint = [0u8; 26];
+            let head = payload.get(..13).unwrap_or(payload);
+            if let (Some(a), Some(b)) = (joint.get_mut(..carried), carry.get(13 - carried..)) {
+                a.copy_from_slice(b);
+            }
+            if let Some(b) = joint.get_mut(carried..carried + head.len()) {
+                b.copy_from_slice(head);
+            }
+            let joint = joint.get(..carried + head.len()).unwrap_or_default();
+            scan_tx(joint, carried, &mut self.cancel_tx);
+            scan_tx(payload, payload.len(), &mut self.cancel_tx);
+            let k = payload.len();
+            if k >= carry.len() {
+                if let Some(t) = payload.get(k - carry.len()..) {
+                    carry.copy_from_slice(t);
+                }
+                carried = carry.len();
+            } else {
+                carry.rotate_left(k);
+                if let Some(t) = carry.get_mut(13 - k..) {
+                    t.copy_from_slice(payload);
+                }
+                carried = (carried + k).min(carry.len());
+            }
+            self.ir += len;
+            if status & STATUS_EOM != 0 {
+                if let (13, [TOK_DONE, s0, s1, ..]) = (carried, carry) {
+                    if u16::from_le_bytes([s0, s1]) & DONE_ATTN != 0 {
+                        break;
+                    }
+                }
+                carried = 0;
+            }
+        }
+        self.eom = true;
+        self.awaiting = false;
+        self.interrupted = false;
+        self.cancelled = true;
+        Error::Timeout
     }
 
     /// Reads a whole reply of at most `limit` bytes, for the short replies
@@ -465,6 +584,30 @@ pub(crate) async fn read_exact<T: Transport + ?Sized>(t: &mut T, mut buf: &mut [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_transactions_in_dropped_replies() {
+        let begin = [0xe3, 0x0b, 0, 8, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+        let commit = [0xe3, 0x0b, 0, 9, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut tx = None;
+        scan_tx(&[0xd1, 1, 2], 3, &mut tx);
+        assert_eq!(tx, None);
+        let mut b = vec![0xfd, 0, 0];
+        b.extend_from_slice(&begin);
+        scan_tx(&b, b.len(), &mut tx);
+        assert_eq!(tx, Some([1, 2, 3, 4, 5, 6, 7, 8]));
+        b.extend_from_slice(&commit);
+        scan_tx(&b, b.len(), &mut tx);
+        assert_eq!(tx, Some([0; 8]));
+        // Only matches that start before `starts`: the rest are another's.
+        let mut tx = None;
+        scan_tx(&begin, 0, &mut tx);
+        assert_eq!(tx, None);
+        // Short or broken input finds nothing and does not panic.
+        scan_tx(&begin[..13], 13, &mut tx);
+        scan_tx(&[], 5, &mut tx);
+        assert_eq!(tx, None);
+    }
 
     #[test]
     fn compares_utf16() {

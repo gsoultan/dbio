@@ -43,6 +43,11 @@ pub enum Error {
     TxAborted,
     /// An error earlier in a batch ended it before this statement ran.
     BatchAborted,
+    /// The server sent nothing within the I/O timeout while a statement
+    /// ran, so the statement was cancelled (an ATTENTION). The connection
+    /// stays usable; a transaction open at the time is rolled back, and
+    /// its end reports [`Error::TxAborted`].
+    Timeout,
 }
 
 /// Why a conversion failed.
@@ -108,6 +113,7 @@ impl fmt::Display for Error {
             Error::NoRows => f.write_str("no rows in result"),
             Error::TooManyRows => f.write_str("more than one row in result"),
             Error::Closed => f.write_str("the connection is closed"),
+            Error::Timeout => f.write_str("the statement timed out and was cancelled"),
             Error::BatchAborted => f.write_str("an earlier error ended the batch before this statement ran"),
             Error::TxAborted => f.write_str("the server rolled the transaction back"),
         }

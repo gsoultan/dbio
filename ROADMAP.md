@@ -47,8 +47,8 @@ compressed protocol (zlib, inflated in `dbio-core`).
 Still to come for MySQL: MySQL's optional result metadata,
 `COM_STMT_SEND_LONG_DATA`, cursors, and zstd compression.
 
-Still to come for SQL Server: cancelling a running statement (an ATTENTION
-packet), Azure SQL's gateway redirection, Entra ID (Azure AD) and Windows
+Still to come for SQL Server: cancelling a running statement from another
+thread (a timeout already cancels one), Azure SQL's gateway redirection, Entra ID (Azure AD) and Windows
 logins, Always Encrypted, table-valued parameters, bulk copy (`INSERT BULK`),
 MARS, and `geography`, `geometry`, `hierarchyid` and CLR types as more than
 bytes.

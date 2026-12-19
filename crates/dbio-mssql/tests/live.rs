@@ -502,3 +502,85 @@ fn named_instance_through_the_browser() {
     assert!(Conn::connect_config(&cfg).is_err());
     assert!(t.elapsed() < Duration::from_secs(5));
 }
+
+/// A statement that outlasts the I/O timeout is cancelled with an
+/// ATTENTION, and the connection goes on: alone, with rows half read, in a
+/// transaction (which is rolled back), and after a batch that began one.
+#[test]
+fn io_timeout_cancels_the_statement() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.io_timeout(Some(Duration::from_millis(400)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let wait = "WAITFOR DELAY '00:00:03'";
+
+    let t = std::time::Instant::now();
+    let r = c.execute(wait, &());
+    assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+    assert!(!c.is_closed());
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 1", &()).unwrap(), 1);
+    // A parameterized statement, then the same one again on its handle.
+    for _ in 0..2 {
+        let r = c.execute("WAITFOR DELAY @p1", &("00:00:03",));
+        assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    }
+    assert_eq!(c.query_scalar::<i64, _>("SELECT @p1 + 1", &(1i64,)).unwrap(), 2);
+
+    // Rows: the first arrives, the wait for the rest times out.
+    {
+        let mut rows = c.query(&format!("SELECT 1 AS a FROM {}; {wait}; SELECT 2", tally!()), &()).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        let mut err = None;
+        loop {
+            match rows.next() {
+                Ok(Some(_)) => {}
+                Ok(None) => match rows.next_result() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                },
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(matches!(err, Some(Error::Timeout)), "{err:?}");
+    }
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 3", &()).unwrap(), 3);
+
+    // In a transaction: rolled back, and its commit says so.
+    let name = table(&mut c, "id INT");
+    {
+        let mut tx = c.transaction().unwrap();
+        tx.execute(&format!("INSERT INTO {name} VALUES (1)"), &()).unwrap();
+        assert!(matches!(tx.execute(wait, &()), Err(Error::Timeout)));
+        assert!(matches!(tx.execute("SELECT 1", &()), Err(Error::TxAborted)));
+        assert!(matches!(tx.commit(), Err(Error::TxAborted)));
+    }
+    assert_eq!(c.query_scalar::<i32, _>("SELECT @@TRANCOUNT", &()).unwrap(), 0);
+    assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 0);
+    // Rolled back by hand instead.
+    {
+        let mut tx = c.transaction().unwrap();
+        tx.execute(&format!("INSERT INTO {name} VALUES (1)"), &()).unwrap();
+        assert!(matches!(tx.execute(wait, &()), Err(Error::Timeout)));
+        tx.rollback().unwrap();
+    }
+    assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 0);
+
+    // A batch that began a transaction of its own before the wait.
+    let r = c.execute(&format!("BEGIN TRANSACTION; INSERT INTO {name} VALUES (2); {wait}"), &());
+    assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    assert_eq!(c.query_scalar::<i32, _>("SELECT @@TRANCOUNT", &()).unwrap(), 0);
+    assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 0);
+    // And one that committed it before.
+    let r = c.execute(&format!("BEGIN TRANSACTION; INSERT INTO {name} VALUES (3); COMMIT; {wait}"), &());
+    assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 1);
+    c.execute(&format!("DROP TABLE {name}"), &()).unwrap();
+}
