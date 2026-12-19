@@ -10,10 +10,11 @@ keywords = ["cockroachdb", "cockroach", "postgres", "database", "driver"]
 categories = ["database"]
 
 [features]
-default = []
+default = ["kinetio"]
 # TLS through rustls (dbio-postgres's).
 tls = ["dbio-postgres/tls"]
-# The async API on the kinetio runtime (Linux, macOS, Windows).
+# The async API on the kinetio runtime (Linux, macOS, Windows), on by
+# default. `default-features = false` builds the blocking API alone.
 kinetio = ["dbio-postgres/kinetio", "dep:kinetio"]
 
 [dependencies]
