@@ -867,11 +867,8 @@ fn native_json() {
 fn lob_streaming() {
     let mut c = conn!();
     let t = table(&mut c, "id NUMBER, b BLOB, t CLOB, n NCLOB");
-    c.execute(
-        &format!("INSERT INTO {t} VALUES (1, HEXTORAW('0102030405'), 'héllo wörld €', N'ñandú €')"),
-        &(),
-    )
-    .unwrap();
+    c.execute(&format!("INSERT INTO {t} VALUES (1, HEXTORAW('0102030405'), 'héllo wörld €', N'ñandú €')"), &())
+        .unwrap();
     c.execute(&format!("INSERT INTO {t} VALUES (2, EMPTY_BLOB(), EMPTY_CLOB(), EMPTY_CLOB())"), &()).unwrap();
     c.execute(&format!("INSERT INTO {t} VALUES (3, NULL, NULL, NULL)"), &()).unwrap();
 

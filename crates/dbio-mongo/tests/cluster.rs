@@ -82,10 +82,12 @@ fn transactions_commit_abort_and_drop() {
     assert_eq!(c.collection(DB, &name).count(&doc! {}).unwrap(), 6);
 
     // A cursor read in pieces inside a transaction.
-    let mut tx = c.transaction_with(&TransactionOptions { read_concern: Some("snapshot"), ..Default::default() }).unwrap();
+    let mut tx =
+        c.transaction_with(&TransactionOptions { read_concern: Some("snapshot"), ..Default::default() }).unwrap();
     {
         let mut coll = tx.collection(DB, &name);
-        let mut cur = coll.find_with(&doc! {}, &dbio_mongo::FindOptions { batch_size: 2, ..Default::default() }).unwrap();
+        let mut cur =
+            coll.find_with(&doc! {}, &dbio_mongo::FindOptions { batch_size: 2, ..Default::default() }).unwrap();
         let mut n = 0;
         while cur.next().unwrap().is_some() {
             n += 1;
@@ -159,7 +161,8 @@ fn read_preferences_and_the_server_search() {
         // Reads go to it; a write is refused there.
         let mut found = None;
         for _ in 0..50 {
-            found = s.collection(DB, &name).find_one(&doc! { "_id": 1 }).unwrap().map(|d| d.get::<String>("x").unwrap());
+            found =
+                s.collection(DB, &name).find_one(&doc! { "_id": 1 }).unwrap().map(|d| d.get::<String>("x").unwrap());
             if found.is_some() {
                 break;
             }
@@ -299,7 +302,8 @@ fn compressed_wire() {
         let docs: Vec<_> = (0..200).map(|i| doc! { "_id": i, "s": "abc".repeat(i as usize) }).collect();
         coll.insert_many(docs.iter()).unwrap();
         coll.insert_one(&doc! { "_id": 1000, "big": big.as_str() }).unwrap();
-        let mut cur = coll.find_with(&doc! {}, &dbio_mongo::FindOptions { batch_size: 7, ..Default::default() }).unwrap();
+        let mut cur =
+            coll.find_with(&doc! {}, &dbio_mongo::FindOptions { batch_size: 7, ..Default::default() }).unwrap();
         let mut n = 0;
         while let Some(d) = cur.next().unwrap() {
             let id: i32 = d.get("_id").unwrap();

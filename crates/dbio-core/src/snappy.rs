@@ -237,7 +237,8 @@ mod tests {
         assert!(z.len() < text.len() / 10, "{}", z.len());
         let noise: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         round(&noise);
-        let mixed: Vec<u8> = (0..150_000u32).map(|i| if i % 1000 < 500 { (i % 7) as u8 } else { (i >> 3) as u8 }).collect();
+        let mixed: Vec<u8> =
+            (0..150_000u32).map(|i| if i % 1000 < 500 { (i % 7) as u8 } else { (i >> 3) as u8 }).collect();
         round(&mixed);
         let long_lit: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(40503) >> 7) as u8).collect();
         round(&long_lit);

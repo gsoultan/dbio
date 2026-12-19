@@ -51,8 +51,8 @@ impl Hello {
         }
         self.primary = d.get::<Option<&str>>("primary")?.and_then(host_port);
         self.secondary = d.get::<Option<bool>>("secondary")?.unwrap_or(false);
-        self.unreadable = d.get::<Option<bool>>("hidden")?.unwrap_or(false)
-            || d.get::<Option<bool>>("arbiterOnly")?.unwrap_or(false);
+        self.unreadable =
+            d.get::<Option<bool>>("hidden")?.unwrap_or(false) || d.get::<Option<bool>>("arbiterOnly")?.unwrap_or(false);
         self.tags.clear();
         if let Some(t) = d.get::<Option<Doc>>("tags")? {
             for f in t.iter() {
@@ -210,7 +210,8 @@ fn choose<S>(found: &[Core<S>], rp: &ReadPreference, threshold: Duration) -> Opt
             return v;
         }
         for set in &rp.tag_sets {
-            let m: Vec<usize> = v.iter().copied().filter(|&k| found.get(k).is_some_and(|c| matches(&c.topo.tags, set))).collect();
+            let m: Vec<usize> =
+                v.iter().copied().filter(|&k| found.get(k).is_some_and(|c| matches(&c.topo.tags, set))).collect();
             if !m.is_empty() {
                 return m;
             }

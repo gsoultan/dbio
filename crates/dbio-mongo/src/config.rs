@@ -518,7 +518,8 @@ impl Config {
             "readpreferencetags" => {
                 let mut set = Vec::new();
                 for pair in value.split(',').filter(|p| !p.is_empty()) {
-                    let (k, v) = pair.split_once(':').ok_or(Error::Config("a read preference tag is not name:value"))?;
+                    let (k, v) =
+                        pair.split_once(':').ok_or(Error::Config("a read preference tag is not name:value"))?;
                     set.push((k.into(), v.into()));
                 }
                 self.read_preference.tag_sets.push(set);

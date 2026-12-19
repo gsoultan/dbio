@@ -256,7 +256,10 @@ fn kinetio_steady_state(cfg: &Config) {
             if rs {
                 for i in 0..10 {
                     let mut tx = c.transaction().unwrap();
-                    tx.collection(DB, &name).update_one(&doc! { "_id": i }, &doc! { "$set": { "tx": i } }).await.unwrap();
+                    tx.collection(DB, &name)
+                        .update_one(&doc! { "_id": i }, &doc! { "$set": { "tx": i } })
+                        .await
+                        .unwrap();
                     tx.commit().await.unwrap();
                 }
             }

@@ -1368,8 +1368,7 @@ impl<S: Connect> Core<S> {
     /// Whether the LOB's text travels as UTF-16: an NCLOB, or a CLOB of a
     /// database whose character set varies in width.
     fn lob_utf16(&self) -> bool {
-        self.lob_ty.0 == ty::CLOB
-            && (self.lob_ty.1 == 2 || self.reply.lob_loc.get(6).is_some_and(|&f| f & 0x80 != 0))
+        self.lob_ty.0 == ty::CLOB && (self.lob_ty.1 == 2 || self.reply.lob_loc.get(6).is_some_and(|&f| f & 0x80 != 0))
     }
 
     /// The LOB's length: bytes of a BLOB, characters of a CLOB.
@@ -2292,11 +2291,7 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
             }
             ty::CLOB | ty::BLOB if col.define == col.info.ty => {
                 // A locator: its length, size, chunk size, then itself.
-                if r.ub()? == 0 {
-                    Raw::Null
-                } else {
-                    Raw::Clr(r.clr(max)?)
-                }
+                if r.ub()? == 0 { Raw::Null } else { Raw::Clr(r.clr(max)?) }
             }
             ty::JSON if col.define == ty::JSON => {
                 // Its length, then (if any) its size, chunk size, OSON

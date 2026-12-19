@@ -279,7 +279,10 @@ fn array_dml() {
         let r = kinetio::time::timeout(Duration::from_millis(1), c.execute_many(&ins, &more)).await;
         assert!(r.is_err());
         assert!(c.is_closed());
+        // The server may still be ending the dropped session's statement:
+        // wait for its lock rather than fail.
         let mut d = Conn::connect(&u).await.unwrap();
+        d.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 60", &()).await.unwrap();
         d.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
     });
 }
@@ -320,7 +323,10 @@ fn lob_streaming() {
             }
         }
         assert!(c.is_closed());
+        // The server may still be ending the dropped session's statement:
+        // wait for its lock rather than fail.
         let mut d = Conn::connect(&u).await.unwrap();
+        d.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 60", &()).await.unwrap();
         d.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
     });
 }

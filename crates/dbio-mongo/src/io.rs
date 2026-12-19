@@ -54,9 +54,8 @@ const OP_COMPRESSED: i32 = 2012;
 /// code, its length, the compressor.
 const COMPRESSED_HEADER: usize = HEADER + 9;
 /// Commands never compressed: those of the hello and the login.
-const NOT_COMPRESSED: [&[u8]; 8] = [
-    b"hello", b"isMaster", b"ismaster", b"saslStart", b"saslContinue", b"getnonce", b"authenticate", b"createUser",
-];
+const NOT_COMPRESSED: [&[u8]; 8] =
+    [b"hello", b"isMaster", b"ismaster", b"saslStart", b"saslContinue", b"getnonce", b"authenticate", b"createUser"];
 
 impl<S: Connect> Io<S> {
     pub(crate) fn new(stream: S, max_msg: usize) -> Self {
@@ -107,7 +106,8 @@ impl<S: Connect> Io<S> {
         let mut p = 0;
         while p < self.wbuf.len() {
             let w = &self.wbuf;
-            let field = |at: usize| w.get(at..at + 4).and_then(|b| b.try_into().ok()).map(i32::from_le_bytes).unwrap_or(0);
+            let field =
+                |at: usize| w.get(at..at + 4).and_then(|b| b.try_into().ok()).map(i32::from_le_bytes).unwrap_or(0);
             let len = usize::try_from(field(p)).map_err(|_| Error::Protocol("a request of a negative length"))?;
             let msg = w.get(p..p + len).ok_or(Error::Protocol("a request longer than its buffer"))?;
             p += len;
@@ -206,7 +206,8 @@ impl<S: Connect> Io<S> {
         let b = self.buf.get(..len).unwrap_or_default();
         let field = |at: usize| b.get(at..at + 4).and_then(|x| x.try_into().ok()).map(i32::from_le_bytes).unwrap_or(0);
         let original = field(16);
-        let size = usize::try_from(field(20)).map_err(|_| Error::Protocol("a compressed reply of a negative length"))?;
+        let size =
+            usize::try_from(field(20)).map_err(|_| Error::Protocol("a compressed reply of a negative length"))?;
         if size < 5 || size > self.max_msg.saturating_sub(HEADER) {
             return Err(Error::Protocol("a compressed reply whose length is out of bounds"));
         }
@@ -226,7 +227,8 @@ impl<S: Connect> Io<S> {
             1 => dbio_core::snappy::decompress(data, size, &mut self.zbuf)
                 .map_err(|_| Error::Protocol("a corrupt snappy reply"))?,
             2 => {
-                dbio_core::zlib::inflate(data, size, &mut self.zraw).map_err(|_| Error::Protocol("a corrupt zlib reply"))?;
+                dbio_core::zlib::inflate(data, size, &mut self.zraw)
+                    .map_err(|_| Error::Protocol("a corrupt zlib reply"))?;
                 self.zbuf.extend_from_slice(&self.zraw);
                 if self.zraw.capacity() > BUF_KEEP {
                     self.zraw = Vec::new();

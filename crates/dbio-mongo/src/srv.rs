@@ -38,7 +38,8 @@ pub(crate) fn resolve(cfg: &mut Config) -> Result<()> {
     }
     if cfg.srv_max_hosts > 0 && hosts.len() > cfg.srv_max_hosts {
         // A random choice of hosts, so clients spread over them.
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let seed =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let mut x = seed as u64 | 1;
         for i in (1..hosts.len()).rev() {
             x ^= x << 13;
@@ -356,7 +357,8 @@ mod tests {
             |q| {
                 let kind = u16::from_be_bytes([q[q.len() - 4], q[q.len() - 3]]);
                 if kind == SRV {
-                    let rs: Vec<(u16, Vec<u8>)> = (0..5).map(|i| (SRV, srv_data(1000 + i, &format!("h{i}.example.com")))).collect();
+                    let rs: Vec<(u16, Vec<u8>)> =
+                        (0..5).map(|i| (SRV, srv_data(1000 + i, &format!("h{i}.example.com")))).collect();
                     answer(q, 0, &rs)
                 } else {
                     answer(q, 0, &[])

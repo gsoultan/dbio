@@ -347,7 +347,8 @@ fn kinetio_steady_state(cfg: &dbio_oracle::Config) {
         count!("kinetio LOB", |i| {
             let mut tx = c.transaction().await.unwrap();
             {
-                let mut lob = tx.lob("SELECT b FROM dbio_alloc_klob WHERE id = 1 FOR UPDATE", &()).await.unwrap().unwrap();
+                let mut lob =
+                    tx.lob("SELECT b FROM dbio_alloc_klob WHERE id = 1 FOR UPDATE", &()).await.unwrap().unwrap();
                 lob.write(0, &data).await.unwrap();
                 out.clear();
                 assert_eq!(lob.read(0, data.len() as u64, &mut out).await.unwrap(), data.len() as u64);

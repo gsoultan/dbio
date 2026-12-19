@@ -1,10 +1,10 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
 use crate::bson::{Array, Doc, Document, FromDoc, ObjectId, ToBson};
-use crate::gridfs::{RawDownload, UploadState};
 use crate::config::Config;
 use crate::conn::{Core, RawCursor};
 use crate::error::Result;
+use crate::gridfs::{RawDownload, UploadState};
 use crate::io::Stream;
 use crate::options::{FindOptions, ServerInfo, TransactionOptions, UpdateOptions, UpdateResult};
 use crate::watch::{ChangeEvent, ChangeStreamOptions, ResumeToken, Target, WatchState};

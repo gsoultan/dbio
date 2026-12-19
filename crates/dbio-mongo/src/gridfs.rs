@@ -228,10 +228,20 @@ impl<S: Connect> Core<S> {
 
     /// The id of the newest file named `filename`, or of revision
     /// `revision`: 0 the first, -1 the newest, -2 the one before.
-    pub(crate) async fn grid_find_name(&mut self, db: &str, bucket: &str, filename: &str, revision: i32) -> Result<Option<ObjectId>> {
+    pub(crate) async fn grid_find_name(
+        &mut self,
+        db: &str,
+        bucket: &str,
+        filename: &str,
+        revision: i32,
+    ) -> Result<Option<ObjectId>> {
         let n = names(self, bucket);
         let filter = crate::doc! { "filename": filename };
-        let sort = if revision < 0 { crate::doc! { "uploadDate": -1 } } else { crate::doc! { "uploadDate": 1 } };
+        let sort = if revision < 0 {
+            crate::doc! { "uploadDate": -1 }
+        } else {
+            crate::doc! { "uploadDate": 1 }
+        };
         let skip = if revision < 0 { u64::from((-(revision as i64) - 1) as u32) } else { revision as u64 };
         let projection = crate::doc! { "_id": 1 };
         let opts = FindOptions { sort: Some(&sort), skip, projection: Some(&projection), ..Default::default() };

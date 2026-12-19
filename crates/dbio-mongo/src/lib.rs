@@ -102,9 +102,9 @@ mod topology;
 pub mod watch;
 
 pub use blocking::{ChangeStream, Collection, Conn, Cursor, Download, GridFs, Transaction, Upload};
-pub use gridfs::DEFAULT_CHUNK_SIZE;
 pub use config::{Compressor, Config, DEFAULT_MAX_MESSAGE_SIZE, Mechanism, ReadMode, ReadPreference, Tls, W};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Labels, Result, WriteError, code};
+pub use gridfs::DEFAULT_CHUNK_SIZE;
 pub use options::{FindOptions, ServerInfo, TransactionOptions, UpdateOptions, UpdateResult};
 pub use pool::{Manager, Pool, PooledConn, pool};

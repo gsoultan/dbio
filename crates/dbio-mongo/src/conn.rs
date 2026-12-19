@@ -422,7 +422,9 @@ impl<S: Connect> Core<S> {
             d.get::<Option<i64>>("logicalSessionTimeoutMinutes")?.map(|m| Duration::from_secs(m.max(0) as u64 * 60));
         self.sessions = s.logical_session_timeout.is_some();
         self.agreed = match d.get::<Option<Array>>("compression")? {
-            Some(a) => config.compressors.iter().copied().find(|c| a.iter_as::<&str>().any(|n| n.ok() == Some(c.name()))),
+            Some(a) => {
+                config.compressors.iter().copied().find(|c| a.iter_as::<&str>().any(|n| n.ok() == Some(c.name())))
+            }
             None => None,
         };
         // The replica set as this member sees it, for the server search.
@@ -899,7 +901,9 @@ impl<S: Connect> Core<S> {
         self.check()?;
         let start = self.write_end("commitTransaction", false)?;
         match self.exchange(start).await {
-            Err(e) if self.config.is_some() && (retryable_write(&e, self.server.max_wire_version) || e.is_retryable()) => {
+            Err(e)
+                if self.config.is_some() && (retryable_write(&e, self.server.max_wire_version) || e.is_retryable()) =>
+            {
                 Box::pin(self.commit_again(e)).await
             }
             r => r,

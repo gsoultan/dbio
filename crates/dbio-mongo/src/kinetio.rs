@@ -32,10 +32,10 @@
 //! where its exchange stood is unknown.
 
 use crate::bson::{Array, Doc, Document, FromDoc, ObjectId, ToBson};
-use crate::gridfs::{RawDownload, UploadState};
 use crate::config::Config;
 use crate::conn::{Core, RawCursor};
 use crate::error::{Error, Result};
+use crate::gridfs::{RawDownload, UploadState};
 use crate::options::{FindOptions, ServerInfo, TransactionOptions, UpdateOptions, UpdateResult};
 use crate::watch::{ChangeEvent, ChangeStreamOptions, ResumeToken, Target, WatchState};
 use dbio_core::kinetio::KStream;
