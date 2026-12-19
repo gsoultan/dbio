@@ -91,6 +91,14 @@ macro_rules! conn_api {
             $aw!(self.core.query_all(stmt, params))
         }
 
+        /// Runs a statement and returns its results as the server writes
+        /// them in JSON (`executeJson`), borrowed until the next call. A
+        /// failed statement is not an error here: the JSON's `errors` says.
+        #[inline]
+        pub $($kw)? fn execute_json<P: Params + ?Sized>(&mut self, stmt: &str, params: &P) -> Result<&str> {
+            $aw!(self.core.execute_json(stmt, params))
+        }
+
         /// The last statement's results, again.
         pub fn last_result(&self) -> ResultSet<'_> {
             self.core.result()
@@ -135,6 +143,93 @@ macro_rules! conn_api {
         pub $($kw)? fn close(mut self) -> Result<()> {
             $aw!(self.core.close());
             Ok(())
+        }
+    };
+}
+
+macro_rules! meta_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Connects to the meta service with a URL whose hosts are meta
+        /// servers, such as `nebula://meta1:9559,meta2:9559`; the user,
+        /// password and space are not used.
+        pub $($kw)? fn connect(params: &str) -> Result<Meta> {
+            let config: Config = params.parse()?;
+            Ok(Meta { core: $aw!(MetaCore::connect_config(&config))?, config })
+        }
+
+        /// Connects to the meta service with a [`Config`] whose hosts are
+        /// meta servers.
+        pub $($kw)? fn connect_config(config: &Config) -> Result<Meta> {
+            Ok(Meta { core: $aw!(MetaCore::connect_config(config))?, config: config.clone() })
+        }
+
+        /// The graph spaces: each one's id and name.
+        pub $($kw)? fn spaces(&mut self) -> Result<Vec<(i32, String)>> {
+            $aw!(self.core.spaces())
+        }
+
+        /// The space `name`.
+        pub $($kw)? fn space(&mut self, name: &str) -> Result<SpaceInfo> {
+            $aw!(self.core.space(name))
+        }
+
+        /// The tags of the space `space_id`, with their schemas.
+        pub $($kw)? fn tags(&mut self, space_id: i32) -> Result<Vec<SchemaInfo>> {
+            $aw!(self.core.schemas(space_id, false))
+        }
+
+        /// The edge types of the space `space_id`, with their schemas.
+        pub $($kw)? fn edges(&mut self, space_id: i32) -> Result<Vec<SchemaInfo>> {
+            $aw!(self.core.schemas(space_id, true))
+        }
+
+        /// The hosts of a kind: the storage hosts, the graph services or
+        /// the meta servers.
+        pub $($kw)? fn hosts(&mut self, which: HostKind) -> Result<Vec<HostInfo>> {
+            $aw!(self.core.hosts(which))
+        }
+
+        /// The partitions of the space `space_id` and the hosts holding
+        /// each, by partition id.
+        pub $($kw)? fn parts(&mut self, space_id: i32) -> Result<Vec<PartInfo>> {
+            $aw!(self.core.parts(space_id))
+        }
+
+        /// Reads every vertex of `space` that has the tag `tag`, straight
+        /// from the storage hosts, a page at a time. Each row is the
+        /// vertex's id (`_vid`), then the properties asked for.
+        pub $($kw)? fn scan_vertices(&mut self, space: &str, tag: &str, opts: ScanOptions) -> Result<Scan> {
+            Ok(Scan { core: $aw!(ScanCore::new(&mut self.core, &self.config, space, tag, false, opts))? })
+        }
+
+        /// Reads every edge of `space` of the type `edge`, a page at a
+        /// time. Each row is `_src`, `_type`, `_rank` and `_dst`, then the
+        /// properties asked for. An edge is read once, from its source's
+        /// partition.
+        pub $($kw)? fn scan_edges(&mut self, space: &str, edge: &str, opts: ScanOptions) -> Result<Scan> {
+            Ok(Scan { core: $aw!(ScanCore::new(&mut self.core, &self.config, space, edge, true, opts))? })
+        }
+
+        /// Whether the connection is closed.
+        pub fn is_closed(&self) -> bool {
+            self.core.is_closed()
+        }
+    };
+}
+
+macro_rules! scan_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The next page of rows, or `None` after the last partition. It
+        /// borrows the reply until the next call.
+        #[inline]
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Option<ResultSet<'_>>> {
+            $aw!(self.core.next())
+        }
+
+        /// The rows read so far.
+        pub fn rows(&self) -> u64 {
+            self.core.rows()
         }
     };
 }

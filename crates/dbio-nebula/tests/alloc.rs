@@ -114,6 +114,33 @@ fn steady_state(cfg: &Config, id: &str) {
     assert_eq!(n, 0, "for_each");
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
+    let n = allocs(|i| {
+        let j = c.execute_json("YIELD $i AS i", &(("i", i),)).unwrap();
+        assert!(j.contains("\"i\""));
+    });
+    assert_eq!(n, 0, "execute_json");
+    if let Some(meta) = std::env::var("NEBULA_META_URL").ok().filter(|u| !u.is_empty()) {
+        for i in 0..60 {
+            c.execute(&format!("INSERT VERTEX person(name, age) VALUES 'alloc_scan{i}':('n', {i})"), &()).unwrap();
+        }
+        let mut m = dbio_nebula::Meta::connect(&meta).unwrap();
+        let mut opts = dbio_nebula::ScanOptions::new();
+        opts.limit = 5;
+        let mut s = m.scan_vertices(c.space(), "person", opts).unwrap();
+        for _ in 0..3 {
+            s.next().unwrap().unwrap();
+        }
+        ALLOCS.store(0, Ordering::SeqCst);
+        ON.store(true, Ordering::SeqCst);
+        let mut pages = 0;
+        while let Some(p) = s.next().unwrap() {
+            pages += 1;
+            assert!(p.rows().all(|r| r.get::<&str, _>(0).is_ok()));
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert!(pages >= 9, "{pages}");
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "scan pages");
+    }
     c.execute(&format!("DELETE VERTEX '{id}'"), &()).unwrap();
 }
 
@@ -138,6 +165,7 @@ fn kinetio_steady_state(cfg: &Config, _id: &str) {
                 }
                 assert_eq!(k, 300 * 301 / 2);
                 c.ping().await.unwrap();
+                assert!(c.execute_json("YIELD $i AS i", &(("i", i),)).await.unwrap().contains("\"i\""));
             }
             ON.store(false, Ordering::SeqCst);
         }

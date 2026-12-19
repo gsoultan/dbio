@@ -81,6 +81,9 @@ impl<S: Connect> Core<S> {
         };
         c.io.deadline = deadline;
         let r = async {
+            if let Some(v) = &config.client_version {
+                c.verify_client_version(v).await?;
+            }
             c.authenticate(config).await?;
             if !config.space.is_empty() {
                 let mut stmt = String::with_capacity(config.space.len() + 6);
@@ -109,6 +112,61 @@ impl<S: Connect> Core<S> {
         let mut w = Writer { buf: &mut self.io.wbuf };
         w.message(method, kind, self.seq);
         w
+    }
+
+    /// Tells the server the client's version, for a server that lets only
+    /// versions it lists in (`--enable_client_white_list`).
+    async fn verify_client_version(&mut self, version: &str) -> Result<()> {
+        let mut w = self.call("verifyClientVersion", CALL);
+        w.field(STRUCT, 1);
+        w.field(STRING, 1);
+        w.bytes(version.as_bytes())?;
+        w.stop();
+        w.stop();
+        self.io.round_trip().await?;
+        let seq = self.seq;
+        let mut r = reply(self.io.payload(), "verifyClientVersion", seq)?;
+        let (mut code, mut msg) = (0, &[][..]);
+        while let Some((kind, id)) = r.field()? {
+            match (id, kind) {
+                (1, I32) => code = r.i32()?,
+                (2, STRING) => msg = r.bytes()?,
+                _ => r.skip(kind, 1)?,
+            }
+        }
+        if code != 0 {
+            return Err(db_error(code, msg));
+        }
+        Ok(())
+    }
+
+    /// Runs a statement and returns its results as the server writes them
+    /// in JSON, borrowed from the reply.
+    pub(crate) async fn execute_json<P: Params + ?Sized>(&mut self, stmt: &str, params: &P) -> Result<&str> {
+        self.check()?;
+        self.res.clear();
+        let with = params.count() > 0;
+        let method = if with { "executeJsonWithParameter" } else { "executeJson" };
+        let session = self.session;
+        let mut w = self.call(method, CALL);
+        w.field(I64, 1);
+        w.i64(session);
+        w.field(STRING, 2);
+        w.bytes(stmt.as_bytes())?;
+        if with {
+            w.field(MAP, 3);
+            params.encode(&mut w)?;
+        }
+        w.stop();
+        w.stop();
+        if let Err(e) = self.io.round_trip().await {
+            return Err(self.fatal(e));
+        }
+        let seq = self.seq;
+        match json_reply(self.io.payload(), method, seq) {
+            Ok((s, e)) => Ok(std::str::from_utf8(self.io.payload().get(s..e).unwrap_or_default()).unwrap_or_default()),
+            Err(e) => Err(self.fatal(e)),
+        }
     }
 
     /// Logs in. The server names a session by the microsecond it opens in,
@@ -302,13 +360,13 @@ impl<S: Connect> Core<S> {
     }
 }
 
-fn db_error(code: i32, msg: &[u8]) -> Error {
+pub(crate) fn db_error(code: i32, msg: &[u8]) -> Error {
     Error::Db(Box::new(DbError { code, message: String::from_utf8_lossy(msg).into_owned() }))
 }
 
 /// Reads a reply's header and returns a reader at its result struct's
 /// fields.
-fn reply<'a>(payload: &'a [u8], method: &str, seq: i32) -> Result<Reader<'a>> {
+pub(crate) fn reply<'a>(payload: &'a [u8], method: &str, seq: i32) -> Result<Reader<'a>> {
     let mut r = Reader::new(payload);
     let v = r.i32()? as u32;
     if v & 0xFFFF_0000 != VERSION_1 {
@@ -344,9 +402,45 @@ fn reply<'a>(payload: &'a [u8], method: &str, seq: i32) -> Result<Reader<'a>> {
     Err(Error::Protocol("a reply without a result"))
 }
 
+/// Reads a reply whose result is a string: executeJson's.
+fn json_reply(payload: &[u8], method: &str, seq: i32) -> Result<(usize, usize)> {
+    let mut r = Reader::new(payload);
+    let v = r.i32()? as u32;
+    if v & 0xFFFF_0000 != VERSION_1 {
+        return Err(Error::Protocol("a reply in another Thrift protocol"));
+    }
+    let kind = (v & 0xFF) as u8;
+    let name = r.bytes()?;
+    let s = r.i32()?;
+    if kind == EXCEPTION {
+        let mut msg = &[][..];
+        while let Some((k, id)) = r.field()? {
+            if id == 1 && k == STRING {
+                msg = r.bytes()?;
+            } else {
+                r.skip(k, 1)?;
+            }
+        }
+        return Err(Error::Application(String::from_utf8_lossy(msg).into()));
+    }
+    if kind != REPLY || name != method.as_bytes() || s != seq {
+        return Err(Error::Protocol("a reply to another call"));
+    }
+    while let Some((k, id)) = r.field()? {
+        if id == 0 && k == STRING {
+            let s = at(payload, &r) as usize + 4;
+            let b = r.bytes()?;
+            std::str::from_utf8(b).map_err(|_| Error::Protocol("JSON not in UTF-8"))?;
+            return Ok((s, s + b.len()));
+        }
+        r.skip(k, 1)?;
+    }
+    Err(Error::Protocol("a reply without a result"))
+}
+
 /// The offset of what `r` has left in `all`.
 #[inline]
-fn at(all: &[u8], r: &Reader<'_>) -> u32 {
+pub(crate) fn at(all: &[u8], r: &Reader<'_>) -> u32 {
     (all.len() - r.buf.len()) as u32
 }
 
@@ -378,6 +472,11 @@ fn response(payload: &[u8], method: &str, seq: i32, res: &mut Res, space: &mut S
                 r.skip(STRUCT, 1)?;
                 res.plan = (s, at(payload, &r));
             }
+            (7, STRING) => {
+                let s = at(payload, &r) + 4;
+                let b = r.bytes()?;
+                res.comment = (s, s + b.len() as u32);
+            }
             _ => r.skip(kind, 1)?,
         }
     }
@@ -394,7 +493,7 @@ fn response(payload: &[u8], method: &str, seq: i32, res: &mut Res, space: &mut S
 }
 
 /// Reads a DataSet{1: list<binary> column_names, 2: list<Row{1: list<Value>}>}.
-fn data_set(all: &[u8], r: &mut Reader<'_>, res: &mut Res) -> Result<()> {
+pub(crate) fn data_set(all: &[u8], r: &mut Reader<'_>, res: &mut Res) -> Result<()> {
     let mut width = None;
     while let Some((kind, id)) = r.field()? {
         match (id, kind) {
@@ -451,7 +550,7 @@ fn data_set(all: &[u8], r: &mut Reader<'_>, res: &mut Res) -> Result<()> {
 }
 
 #[cfg(feature = "tls")]
-async fn start_tls<S: Connect>(config: &Config, host: &str, sock: S) -> Result<S> {
+pub(crate) async fn start_tls<S: Connect>(config: &Config, host: &str, sock: S) -> Result<S> {
     use dbio_core::tls::{TlsError, TlsMode, TlsOptions};
     let mode = match config.tls {
         Tls::Verify => TlsMode::VerifyFull,
@@ -466,6 +565,6 @@ async fn start_tls<S: Connect>(config: &Config, host: &str, sock: S) -> Result<S
 }
 
 #[cfg(not(feature = "tls"))]
-async fn start_tls<S: Connect>(_: &Config, _: &str, _: S) -> Result<S> {
+pub(crate) async fn start_tls<S: Connect>(_: &Config, _: &str, _: S) -> Result<S> {
     Err(Error::Config("TLS needs this crate's tls feature"))
 }

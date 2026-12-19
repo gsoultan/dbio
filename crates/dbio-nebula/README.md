@@ -20,6 +20,8 @@ for row in rs.rows() {
 | **Connect** | `nebula://user:pass@host1,host2/space` and `nebulas://` for TLS; the hosts are tried in turn, each connection starting at the next; connect and I/O timeouts, a bound on the reply's size. TLS with the `tls` feature |
 | **Statements** | `execute` (one write, one reply read whole; the `ResultSet` borrows it), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`; latency, space, partial success and its warning. Parameters as tuples of `(name, value)`, a slice of `(&str, &dyn ToValue)`, `Props` or a map |
 | **Types** | null (with its reason), booleans, integers (checked into narrower ones), floats, strings, lists, sets, maps; vertices with their tags, edges and paths; date, time, date-time, duration; geography points, line strings and polygons; nested data sets. All read in place, as they are asked for |
+| **JSON and plans** | `execute_json` (`executeJson`, with parameters too), the server's JSON borrowed from the reply; an EXPLAIN's or a PROFILE's plan as a value (`ResultSet::plan`: nodes, descriptions, profiles, branches, dependencies), the server's comment on a statement; `client_version` (`verifyClientVersion`) for servers that let only listed versions in |
+| **Meta and storage** | `Meta`, the meta service's own API: `spaces`, `space`, `tags` and `edges` with their schemas, `hosts`, `parts` (each partition's hosts), following a moved leader; `scan_vertices` and `scan_edges` read a space straight from its storage hosts, partition by partition, a page at a time, following a moved partition leader, allocation-free once warm |
 | **More** | `ping`, the server's error codes (`code`), the session's space and time zone, a lost session closing its connection, sign-out on close and on drop, `check_conn`, a pool |
 
 ### Performance
@@ -183,10 +185,3 @@ func BenchmarkZZNebula(b *testing.B) {
 	})
 }
 ```
-
-## Still to come
-
-`verifyClientVersion` for servers that insist on it, JSON results
-(`executeJson`), the plan of an EXPLAIN or PROFILE as a value (it is kept in
-the reply; `has_plan` says it is there), and the meta and storage services'
-own APIs.

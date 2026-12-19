@@ -21,6 +21,8 @@ pub(crate) struct Res {
     pub(crate) warning: (u32, u32),
     /// The plan's bytes, for EXPLAIN and PROFILE.
     pub(crate) plan: (u32, u32),
+    /// The server's comment on the statement.
+    pub(crate) comment: (u32, u32),
 }
 
 impl Res {
@@ -32,6 +34,7 @@ impl Res {
         self.partial = false;
         self.warning = (0, 0);
         self.plan = (0, 0);
+        self.comment = (0, 0);
     }
 }
 
@@ -113,6 +116,21 @@ impl<'c> ResultSet<'c> {
     /// Whether the reply has a plan: an EXPLAIN's or a PROFILE's.
     pub fn has_plan(&self) -> bool {
         self.res.plan.1 > self.res.plan.0
+    }
+
+    /// The plan of an EXPLAIN or a PROFILE, read from the reply now; `None`
+    /// for other statements.
+    pub fn plan(&self) -> Result<Option<crate::Plan>> {
+        if !self.has_plan() {
+            return Ok(None);
+        }
+        crate::Plan::parse(span(self.buf, self.res.plan)).map(Some)
+    }
+
+    /// What the server adds about the statement, such as a hint; empty if
+    /// nothing.
+    pub fn comment(&self) -> &'c str {
+        std::str::from_utf8(span(self.buf, self.res.comment)).unwrap_or_default()
     }
 
     /// The rows converted to `R`.

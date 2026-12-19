@@ -72,17 +72,23 @@ mod error;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+mod meta;
+mod plan;
 mod pool;
 mod row;
+mod scan;
 mod thrift;
 mod value;
 
-pub use blocking::Conn;
+pub use blocking::{Conn, Meta, Scan};
 pub use config::{Config, DEFAULT_PORT, MAX_MESSAGE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, code};
+pub use meta::{ColumnInfo, HostInfo, HostKind, META_PORT, PartInfo, PropType, SchemaInfo, SpaceInfo};
+pub use plan::{Plan, PlanNode, Profile};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{ColumnIndex, Columns, FromRow, Params, ResultSet, Row};
+pub use scan::ScanOptions;
 pub use thrift::Writer;
 pub use value::{
     Coordinate, Coordinates, DataSet, Date, DateTime, Duration, Edge, FromValue, Geography, List, ListIter, Map,
