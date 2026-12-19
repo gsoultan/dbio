@@ -1,0 +1,31 @@
+[package]
+name = "dbio-clickhouse"
+description = "A ClickHouse driver written from the native TCP protocol up: blocks read in place, LZ4 compression, block inserts, zero allocations per query once warm, and a pool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["clickhouse", "database", "driver", "olap", "columnar"]
+categories = ["database"]
+
+[features]
+default = ["kinetio"]
+# TLS through rustls, for the server's secure native port.
+tls = ["dbio-core/tls"]
+# The async API on the kinetio runtime (Linux, macOS, Windows), on by
+# default. `default-features = false` builds the blocking API alone.
+kinetio = ["dbio-core/kinetio"]
+
+[dependencies]
+dbio-core.workspace = true
+
+[dev-dependencies]
+# The shared timing loop and counting allocator, for examples/bench.rs.
+dbio-bench-harness.workspace = true
+# The kinetio runtime, for the async tests.
+kinetio = { workspace = true, default-features = true }
+
+[[example]]
+name = "bench"
+required-features = ["kinetio"]

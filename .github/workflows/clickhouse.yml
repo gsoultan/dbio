@@ -1,0 +1,55 @@
+# dbio-clickhouse: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-clickhouse
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-clickhouse/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/clickhouse.yml
+  pull_request:
+    paths:
+    - crates/dbio-clickhouse/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/clickhouse.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_DB: dbio_test
+          CLICKHOUSE_USER: dbio
+          CLICKHOUSE_PASSWORD: dbio
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: '1'
+        ports:
+        - 9000:9000
+        options: --health-cmd "clickhouse-client --user dbio --password dbio -q 'SELECT 1'" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      CLICKHOUSE_URL: clickhouse://dbio:dbio@127.0.0.1:9000/dbio_test
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - run: cargo clippy -p dbio-clickhouse --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-clickhouse --all-features
+    - run: cargo clippy -p dbio-clickhouse --all-targets -- -D warnings
+    - run: cargo test -p dbio-clickhouse
+    - run: cargo clippy -p dbio-clickhouse --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-clickhouse --no-default-features
+    - run: cargo test -p dbio-clickhouse --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

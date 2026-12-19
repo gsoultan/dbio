@@ -1,0 +1,979 @@
+//! Column types, parsed into a flat tree of nodes, and the reading of a
+//! column's data from a block.
+//!
+//! A type such as `Array(Nullable(String))` becomes the nodes `Array`,
+//! `Nullable`, `String` in pre-order, which is the order their streams
+//! come in: an array's offsets, then the null map of its elements, then
+//! their strings. A block is read whole before its rows are served, so a
+//! node notes only where its values lie, as offsets from the block's
+//! start, and a value is decoded when it is asked for.
+//!
+//! Reading resumes where it stopped: when the bytes run out part-way
+//! through a column, the caller reads more from the socket and calls again,
+//! and nothing already read is looked at twice.
+
+use crate::error::{Error, Result};
+use crate::proto::uvarint;
+
+/// A node's type: the leaves, which hold values, and the wrappers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ty {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    Int128,
+    Int256,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    UInt128,
+    UInt256,
+    Float32,
+    Float64,
+    BFloat16,
+    Bool,
+    String,
+    /// JSON, which the driver asks for as its text.
+    Json,
+    FixedString,
+    Date,
+    Date32,
+    DateTime,
+    DateTime64,
+    Time,
+    Time64,
+    Decimal32,
+    Decimal64,
+    Decimal128,
+    Decimal256,
+    Uuid,
+    Ipv4,
+    Ipv6,
+    Enum8,
+    Enum16,
+    /// The type of a bare NULL: one byte a row, always NULL.
+    Nothing,
+    Nullable,
+    Array,
+    Map,
+    Tuple,
+    /// A dictionary of distinct values (the next node) and each row's
+    /// index in it (the subtree's last node, `LcIdx`).
+    LowCard,
+    LcIdx,
+}
+
+impl Ty {
+    /// The type's name, for errors.
+    pub(crate) fn name(self) -> &'static str {
+        use Ty::*;
+        match self {
+            Int8 => "Int8",
+            Int16 => "Int16",
+            Int32 => "Int32",
+            Int64 => "Int64",
+            Int128 => "Int128",
+            Int256 => "Int256",
+            UInt8 => "UInt8",
+            UInt16 => "UInt16",
+            UInt32 => "UInt32",
+            UInt64 => "UInt64",
+            UInt128 => "UInt128",
+            UInt256 => "UInt256",
+            Float32 => "Float32",
+            Float64 => "Float64",
+            BFloat16 => "BFloat16",
+            Bool => "Bool",
+            String => "String",
+            Json => "JSON",
+            FixedString => "FixedString",
+            Date => "Date",
+            Date32 => "Date32",
+            DateTime => "DateTime",
+            DateTime64 => "DateTime64",
+            Time => "Time",
+            Time64 => "Time64",
+            Decimal32 => "Decimal32",
+            Decimal64 => "Decimal64",
+            Decimal128 => "Decimal128",
+            Decimal256 => "Decimal256",
+            Uuid => "UUID",
+            Ipv4 => "IPv4",
+            Ipv6 => "IPv6",
+            Enum8 => "Enum8",
+            Enum16 => "Enum16",
+            Nothing => "Nothing",
+            Nullable => "Nullable",
+            Array => "Array",
+            Map => "Map",
+            Tuple => "Tuple",
+            LowCard => "LowCardinality",
+            LcIdx => "LowCardinality",
+        }
+    }
+
+    /// The bytes of one value of a fixed-size type, or 0.
+    fn width(self) -> usize {
+        use Ty::*;
+        match self {
+            Int8 | UInt8 | Bool | Enum8 | Nothing => 1,
+            Int16 | UInt16 | Date | Enum16 | BFloat16 => 2,
+            Int32 | UInt32 | Float32 | Date32 | DateTime | Time | Decimal32 | Ipv4 => 4,
+            Int64 | UInt64 | Float64 | DateTime64 | Time64 | Decimal64 => 8,
+            Int128 | UInt128 | Decimal128 | Uuid | Ipv6 => 16,
+            Int256 | UInt256 | Decimal256 => 32,
+            _ => 0,
+        }
+    }
+}
+
+/// One node of a column's type, and where its data lies in the block
+/// being read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Node {
+    pub(crate) ty: Ty,
+    /// A fixed-size value's bytes; for `LcIdx`, an index's, set by each
+    /// block.
+    pub(crate) width: usize,
+    /// A decimal's scale, or a `DateTime64`'s or `Time64`'s precision.
+    pub(crate) scale: u8,
+    /// A `LowCardinality` of a `Nullable`: index 0 is NULL.
+    pub(crate) nullable: bool,
+    pub(crate) parent: usize,
+    /// One past the subtree's last node.
+    pub(crate) end: usize,
+    /// An enum's values, a range of [`Column::enums`].
+    pub(crate) enums: (usize, usize),
+    // What the block being read holds.
+    /// How many values.
+    pub(crate) count: usize,
+    /// Where the node's stream starts, from the block's start; for strings,
+    /// the first of the column's string spans.
+    pub(crate) off: usize,
+    /// An array's or a map's elements in all; a `LowCardinality`'s keys.
+    pub(crate) aux: usize,
+    /// Strings read so far.
+    pub(crate) done: usize,
+}
+
+impl Node {
+    fn new(ty: Ty, parent: usize) -> Self {
+        Node {
+            ty,
+            width: ty.width(),
+            scale: 0,
+            nullable: false,
+            parent,
+            end: 0,
+            enums: (0, 0),
+            count: 0,
+            off: 0,
+            aux: 0,
+            done: 0,
+        }
+    }
+}
+
+/// How deep a type may nest, and how many nodes it may have: a hostile
+/// server cannot make the parser recurse without end.
+const MAX_DEPTH: u32 = 32;
+const MAX_NODES: usize = 1024;
+
+/// A result column, as the server described it.
+#[derive(Clone, Debug, Default)]
+pub struct Column {
+    pub(crate) name: String,
+    pub(crate) type_name: String,
+    pub(crate) nodes: Vec<Node>,
+    /// Where each string value lies, from the block's start, and its length.
+    pub(crate) strs: Vec<(u32, u32)>,
+    /// An enum's values and where their names lie in `enum_names`.
+    pub(crate) enums: Vec<(i16, u32, u32)>,
+    pub(crate) enum_names: String,
+    /// The next node to read, and whether its prefix has been read.
+    cur: usize,
+    prefixed: bool,
+}
+
+impl Column {
+    /// The column's name, or its alias.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// The column's type, as the server names it: `Int64`,
+    /// `Nullable(String)`, `DateTime64(6, 'UTC')` and so on.
+    pub fn type_name(&self) -> &str {
+        &self.type_name
+    }
+    /// Whether the column may hold NULL.
+    pub fn nullable(&self) -> bool {
+        match self.nodes.first() {
+            Some(n) => n.ty == Ty::Nullable || n.ty == Ty::Nothing || (n.ty == Ty::LowCard && n.nullable),
+            None => false,
+        }
+    }
+
+    /// Sets the column's type, parsing it into nodes. For an insert,
+    /// `LowCardinality` is left out: its values are sent as the type inside,
+    /// which the server converts.
+    pub(crate) fn set_type(&mut self, text: &str, insert: bool) -> Result<()> {
+        self.nodes.clear();
+        self.enums.clear();
+        self.enum_names.clear();
+        self.type_name.clear();
+        self.type_name.push_str(text);
+        let r = Parser { col: self, insert }.push(text, usize::MAX, 0);
+        if r.is_err() {
+            // A half-built tree must not be taken for the type next time.
+            self.nodes.clear();
+            self.type_name.clear();
+        }
+        r
+    }
+
+    /// Readies the column for a new block.
+    pub(crate) fn begin(&mut self) {
+        self.strs.clear();
+        self.cur = 0;
+        self.prefixed = false;
+        if let Some(n) = self.nodes.first_mut() {
+            n.done = 0;
+        }
+    }
+
+    /// Reads the column's prefix and data for a block of `rows` rows from
+    /// `data[*pos..]`, `data` being the block's bytes so far. Returns 0
+    /// when the column is read, or how many more bytes it needs at the
+    /// least, having read all it could.
+    pub(crate) fn read(&mut self, data: &[u8], pos: &mut usize, rows: usize, max: usize) -> Result<usize> {
+        if rows == 0 {
+            return Ok(0);
+        }
+        if !self.prefixed {
+            // Every LowCardinality and JSON node's serialization version.
+            while let Some(n) = self.nodes.get(self.cur) {
+                if matches!(n.ty, Ty::LowCard | Ty::Json) {
+                    let Some(b) = data.get(*pos..*pos + 8) else {
+                        return Ok(*pos + 8 - data.len());
+                    };
+                    if u64_le(b) != 1 {
+                        return Err(Error::Protocol(
+                            "a LowCardinality or JSON column in a serialization the driver does not read",
+                        ));
+                    }
+                    *pos += 8;
+                }
+                self.cur += 1;
+            }
+            self.prefixed = true;
+            self.cur = 0;
+            self.start_node(rows)?;
+        }
+        while self.cur < self.nodes.len() {
+            let need = self.read_node(data, pos, max)?;
+            if need > 0 {
+                return Ok(need);
+            }
+            self.cur += 1;
+            if self.cur < self.nodes.len() {
+                self.start_node(rows)?;
+            }
+        }
+        Ok(0)
+    }
+
+    /// Sets the count of the node about to be read from its parent's.
+    fn start_node(&mut self, rows: usize) -> Result<()> {
+        let k = self.cur;
+        let Some(n) = self.nodes.get(k) else { return Ok(()) };
+        let count = match self.nodes.get(n.parent) {
+            None => rows,
+            Some(p) => match p.ty {
+                Ty::Nullable | Ty::Tuple => p.count,
+                Ty::Array | Ty::Map => p.aux,
+                Ty::LowCard if n.ty == Ty::LcIdx => p.count,
+                Ty::LowCard => p.aux,
+                _ => return Err(Error::Protocol("a malformed column type")),
+            },
+        };
+        if let Some(n) = self.nodes.get_mut(k) {
+            n.count = count;
+            n.done = 0;
+            n.off = 0;
+        }
+        Ok(())
+    }
+
+    /// Reads node `cur`'s stream: 0 when done, or the bytes still needed.
+    fn read_node(&mut self, data: &[u8], pos: &mut usize, max: usize) -> Result<usize> {
+        let k = self.cur;
+        let Some(&n) = self.nodes.get(k) else { return Ok(0) };
+        let fixed = |pos: &mut usize, w: usize| -> Result<std::result::Result<usize, usize>> {
+            let len =
+                n.count.checked_mul(w).filter(|&l| l <= max).ok_or_else(|| Error::Protocol("a block too large"))?;
+            if data.len() < *pos + len {
+                return Ok(Err(*pos + len - data.len()));
+            }
+            let off = *pos;
+            *pos += len;
+            Ok(Ok(off))
+        };
+        match n.ty {
+            Ty::Tuple => {}
+            Ty::String | Ty::Json => {
+                if n.done == 0 {
+                    let off = self.strs.len();
+                    if let Some(m) = self.nodes.get_mut(k) {
+                        m.off = off;
+                    }
+                }
+                let mut done = n.done;
+                let mut need = 0;
+                while done < n.count {
+                    let Some(b) = data.get(*pos..) else { break };
+                    match uvarint(b) {
+                        None => {
+                            need = 1;
+                            break;
+                        }
+                        Some(Err(())) => return Err(Error::Protocol("a malformed string length")),
+                        Some(Ok((len, w))) => {
+                            if len > max as u64 {
+                                return Err(Error::Protocol("a string longer than the largest block"));
+                            }
+                            let start = *pos + w;
+                            let end = start + len as usize;
+                            if end > data.len() {
+                                need = end - data.len();
+                                break;
+                            }
+                            self.strs.push((start as u32, len as u32));
+                            *pos = end;
+                            done += 1;
+                        }
+                    }
+                }
+                if let Some(m) = self.nodes.get_mut(k) {
+                    m.done = done;
+                }
+                return Ok(need);
+            }
+            Ty::Nullable => match fixed(pos, 1)? {
+                Ok(off) => self.set_off(k, off),
+                Err(need) => return Ok(need),
+            },
+            Ty::Array | Ty::Map => {
+                let off = match fixed(pos, 8)? {
+                    Ok(off) => off,
+                    Err(need) => return Ok(need),
+                };
+                let mut last = 0u64;
+                let mut p = off;
+                for _ in 0..n.count {
+                    let v = u64_le(data.get(p..p + 8).unwrap_or_default());
+                    if v < last {
+                        return Err(Error::Protocol("array offsets that go back"));
+                    }
+                    last = v;
+                    p += 8;
+                }
+                if last > max as u64 {
+                    return Err(Error::Protocol("more array elements than the largest block"));
+                }
+                if let Some(m) = self.nodes.get_mut(k) {
+                    m.off = off;
+                    m.aux = last as usize;
+                }
+            }
+            Ty::LowCard => {
+                // No rows, as in an empty array: the server writes no
+                // dictionary and no indexes at all.
+                if n.count == 0 {
+                    if let Some(m) = self.nodes.get_mut(k) {
+                        m.aux = 0;
+                    }
+                    return Ok(0);
+                }
+                let Some(b) = data.get(*pos..*pos + 16) else {
+                    return Ok(*pos + 16 - data.len());
+                };
+                let flags = u64_le(b.get(..8).unwrap_or_default());
+                let keys = u64_le(b.get(8..).unwrap_or_default());
+                // Its own dictionary, in this block, and no global one.
+                if flags & (1 << 8) != 0 || flags & (1 << 9) == 0 || flags & 0xff > 3 {
+                    return Err(Error::Protocol("a LowCardinality column without its own dictionary"));
+                }
+                if keys > max as u64 || (n.nullable && keys == 0 && n.count > 0) {
+                    return Err(Error::Protocol("a malformed LowCardinality dictionary"));
+                }
+                *pos += 16;
+                let width = 1usize << (flags & 0xff);
+                if let Some(m) = self.nodes.get_mut(k) {
+                    m.aux = keys as usize;
+                }
+                if let Some(idx) = n.end.checked_sub(1).and_then(|i| self.nodes.get_mut(i)) {
+                    idx.width = width;
+                }
+            }
+            Ty::LcIdx => {
+                if n.count == 0 {
+                    self.set_off(k, *pos);
+                    return Ok(0);
+                }
+                let Some(b) = data.get(*pos..*pos + 8) else {
+                    return Ok(*pos + 8 - data.len());
+                };
+                if u64_le(b) != n.count as u64 {
+                    return Err(Error::Protocol("a LowCardinality column of another row count than its block"));
+                }
+                let start = *pos + 8;
+                let mut p = start;
+                let off = match fixed(&mut p, n.width)? {
+                    Ok(off) => off,
+                    Err(need) => return Ok(need),
+                };
+                *pos = p;
+                // Every index must name a key, which checking now spares
+                // every read.
+                let keys = self.nodes.get(n.parent).map_or(0, |p| p.aux);
+                for i in 0..n.count {
+                    if index_at(data, off, n.width, i) >= keys {
+                        return Err(Error::Protocol("a LowCardinality index outside its dictionary"));
+                    }
+                }
+                self.set_off(k, off);
+            }
+            _ => match fixed(pos, n.width)? {
+                Ok(off) => self.set_off(k, off),
+                Err(need) => return Ok(need),
+            },
+        }
+        Ok(0)
+    }
+
+    fn set_off(&mut self, k: usize, off: usize) {
+        if let Some(m) = self.nodes.get_mut(k) {
+            m.off = off;
+        }
+    }
+
+    // ---- reading values ---------------------------------------------------
+
+    #[inline(always)]
+    pub(crate) fn node(&self, k: usize) -> Option<&Node> {
+        self.nodes.get(k)
+    }
+
+    /// Whether value `row` of node `k` is NULL.
+    #[inline]
+    pub(crate) fn is_null(&self, data: &[u8], k: usize, row: usize) -> bool {
+        match self.nodes.get(k) {
+            Some(n) => match n.ty {
+                Ty::Nullable => data.get(n.off + row).is_none_or(|&b| b != 0),
+                Ty::LowCard => n.nullable && self.lc_index(data, n, row) == 0,
+                Ty::Nothing => true,
+                _ => false,
+            },
+            None => true,
+        }
+    }
+
+    /// Follows `Nullable` and `LowCardinality` from node `k` to the value
+    /// they wrap: its node and row, or `None` for NULL.
+    #[inline]
+    pub(crate) fn leaf(&self, data: &[u8], mut k: usize, mut row: usize) -> Option<(usize, usize)> {
+        loop {
+            let n = self.nodes.get(k)?;
+            match n.ty {
+                Ty::Nullable => {
+                    if data.get(n.off + row).is_none_or(|&b| b != 0) {
+                        return None;
+                    }
+                    k += 1;
+                }
+                Ty::LowCard => {
+                    let i = self.lc_index(data, n, row);
+                    if n.nullable && i == 0 {
+                        return None;
+                    }
+                    k += 1;
+                    row = i;
+                }
+                Ty::Nothing => return None,
+                _ => return Some((k, row)),
+            }
+        }
+    }
+
+    fn lc_index(&self, data: &[u8], n: &Node, row: usize) -> usize {
+        match n.end.checked_sub(1).and_then(|i| self.nodes.get(i)) {
+            Some(idx) => index_at(data, idx.off, idx.width, row),
+            None => usize::MAX,
+        }
+    }
+
+    /// A fixed-size value's bytes.
+    #[inline(always)]
+    pub(crate) fn fixed<'d>(&self, data: &'d [u8], n: &Node, row: usize) -> &'d [u8] {
+        let from = n.off + row * n.width;
+        data.get(from..from + n.width).unwrap_or_default()
+    }
+
+    /// A string value's bytes.
+    #[inline(always)]
+    pub(crate) fn string<'d>(&self, data: &'d [u8], n: &Node, row: usize) -> &'d [u8] {
+        match self.strs.get(n.off + row) {
+            Some(&(s, l)) => data.get(s as usize..s as usize + l as usize).unwrap_or_default(),
+            None => &[],
+        }
+    }
+
+    /// An array's or map's elements for value `row`, as rows of its child.
+    #[inline]
+    pub(crate) fn bounds(&self, data: &[u8], n: &Node, row: usize) -> (usize, usize) {
+        let at = |i: usize| u64_le(data.get(n.off + i * 8..n.off + i * 8 + 8).unwrap_or_default()) as usize;
+        let to = at(row);
+        let from = if row == 0 { 0 } else { at(row - 1) };
+        (from.min(to), to)
+    }
+
+    /// The name of an enum's value.
+    pub(crate) fn enum_name(&self, n: &Node, v: i16) -> Option<&str> {
+        let (from, to) = n.enums;
+        let &(_, s, l) = self.enums.get(from..to)?.iter().find(|e| e.0 == v)?;
+        self.enum_names.get(s as usize..s as usize + l as usize)
+    }
+
+    /// The value of an enum's name.
+    pub(crate) fn enum_value(&self, n: &Node, name: &[u8]) -> Option<i16> {
+        let (from, to) = n.enums;
+        self.enums.get(from..to)?.iter().find_map(|&(v, s, l)| {
+            (self.enum_names.as_bytes().get(s as usize..s as usize + l as usize) == Some(name)).then_some(v)
+        })
+    }
+
+    /// The node after node `k`'s subtree: its next sibling.
+    #[inline(always)]
+    pub(crate) fn next_sibling(&self, k: usize) -> usize {
+        self.nodes.get(k).map_or(usize::MAX, |n| n.end)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn u64_le(b: &[u8]) -> u64 {
+    let mut a = [0u8; 8];
+    if let Some(s) = b.get(..8) {
+        a.copy_from_slice(s);
+    }
+    u64::from_le_bytes(a)
+}
+
+#[inline(always)]
+fn index_at(data: &[u8], off: usize, width: usize, i: usize) -> usize {
+    let from = off + i * width;
+    match data.get(from..from + width) {
+        Some(&[a]) => a as usize,
+        Some(&[a, b]) => u16::from_le_bytes([a, b]) as usize,
+        Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]) as usize,
+        Some(b) if b.len() == 8 => usize::try_from(u64_le(b)).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    }
+}
+
+// ---- parsing types --------------------------------------------------------
+
+struct Parser<'a> {
+    col: &'a mut Column,
+    insert: bool,
+}
+
+/// Geometry types, which the server names but sends as these.
+fn alias(base: &str) -> Option<&'static str> {
+    Some(match base {
+        "Point" => "Tuple(Float64, Float64)",
+        "Ring" | "LineString" => "Array(Tuple(Float64, Float64))",
+        "Polygon" | "MultiLineString" => "Array(Array(Tuple(Float64, Float64)))",
+        "MultiPolygon" => "Array(Array(Array(Tuple(Float64, Float64))))",
+        _ => return None,
+    })
+}
+
+fn simple(base: &str) -> Option<Ty> {
+    use Ty::*;
+    Some(match base {
+        "Int8" => Int8,
+        "Int16" => Int16,
+        "Int32" => Int32,
+        "Int64" => Int64,
+        "Int128" => Int128,
+        "Int256" => Int256,
+        "UInt8" => UInt8,
+        "UInt16" => UInt16,
+        "UInt32" => UInt32,
+        "UInt64" => UInt64,
+        "UInt128" => UInt128,
+        "UInt256" => UInt256,
+        "Float32" => Float32,
+        "Float64" => Float64,
+        "BFloat16" => BFloat16,
+        "Bool" => Bool,
+        "String" => String,
+        "Date" => Date,
+        "Date32" => Date32,
+        "DateTime" => DateTime,
+        "Time" => Time,
+        "UUID" => Uuid,
+        "IPv4" => Ipv4,
+        "IPv6" => Ipv6,
+        "Nothing" => Nothing,
+        "IntervalNanosecond"
+        | "IntervalMicrosecond"
+        | "IntervalMillisecond"
+        | "IntervalSecond"
+        | "IntervalMinute"
+        | "IntervalHour"
+        | "IntervalDay"
+        | "IntervalWeek"
+        | "IntervalMonth"
+        | "IntervalQuarter"
+        | "IntervalYear" => Int64,
+        _ => return None,
+    })
+}
+
+const MALFORMED: Error = Error::Protocol("a malformed column type");
+
+impl Parser<'_> {
+    fn add(&mut self, ty: Ty, parent: usize) -> Result<usize> {
+        if self.col.nodes.len() >= MAX_NODES {
+            return Err(Error::Unsupported("a column type with too many parts"));
+        }
+        self.col.nodes.push(Node::new(ty, parent));
+        Ok(self.col.nodes.len() - 1)
+    }
+
+    fn close(&mut self, k: usize) {
+        let end = self.col.nodes.len();
+        if let Some(n) = self.col.nodes.get_mut(k) {
+            n.end = end;
+        }
+    }
+
+    fn push(&mut self, text: &str, parent: usize, depth: u32) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Unsupported("a column type that nests too deep"));
+        }
+        let text = text.trim();
+        let (base, args) = match text.find('(') {
+            Some(open) => {
+                let inner = text.get(open + 1..).and_then(|s| s.strip_suffix(')')).ok_or(MALFORMED)?;
+                (text.get(..open).unwrap_or_default().trim(), Some(inner))
+            }
+            None => (text, None),
+        };
+        if args.is_none() {
+            if let Some(ty) = simple(base) {
+                let k = self.add(ty, parent)?;
+                self.close(k);
+                return Ok(());
+            }
+            if let Some(a) = alias(base) {
+                return self.push(a, parent, depth + 1);
+            }
+        }
+        let args = args.unwrap_or("");
+        match base {
+            "Nullable" | "Array" => {
+                let k = self.add(if base == "Array" { Ty::Array } else { Ty::Nullable }, parent)?;
+                self.push(one(args)?, k, depth + 1)?;
+                self.close(k);
+            }
+            "Map" => {
+                let k = self.add(Ty::Map, parent)?;
+                let mut n = 0;
+                for a in Args::new(args) {
+                    self.push(a, k, depth + 1)?;
+                    n += 1;
+                }
+                if n != 2 {
+                    return Err(MALFORMED);
+                }
+                self.close(k);
+            }
+            "Tuple" | "Nested" => {
+                let nested = base == "Nested";
+                let arr = if nested { self.add(Ty::Array, parent)? } else { parent };
+                let k = self.add(Ty::Tuple, arr)?;
+                for a in Args::new(args) {
+                    self.push(field_type(a), k, depth + 1)?;
+                }
+                self.close(k);
+                if nested {
+                    self.close(arr);
+                }
+            }
+            "LowCardinality" => {
+                let inner = one(args)?;
+                let (inner, nullable) = match inner.trim().strip_prefix("Nullable(") {
+                    Some(rest) => (rest.strip_suffix(')').ok_or(MALFORMED)?, true),
+                    None => (inner, false),
+                };
+                if self.insert {
+                    // Sent as the type inside, which the server converts.
+                    if nullable {
+                        let k = self.add(Ty::Nullable, parent)?;
+                        self.push(inner, k, depth + 1)?;
+                        self.close(k);
+                        return Ok(());
+                    }
+                    return self.push(inner, parent, depth + 1);
+                }
+                let k = self.add(Ty::LowCard, parent)?;
+                if let Some(n) = self.col.nodes.get_mut(k) {
+                    n.nullable = nullable;
+                }
+                self.push(inner, k, depth + 1)?;
+                let idx = self.add(Ty::LcIdx, k)?;
+                self.close(idx);
+                self.close(k);
+            }
+            "SimpleAggregateFunction" => {
+                let last = Args::new(args).last().ok_or(MALFORMED)?;
+                self.push(last, parent, depth + 1)?;
+            }
+            "JSON" => {
+                let k = self.add(Ty::Json, parent)?;
+                self.close(k);
+            }
+            "DateTime" => {
+                let k = self.add(Ty::DateTime, parent)?;
+                self.close(k);
+            }
+            "DateTime64" | "Time64" => {
+                let scale = number(Args::new(args).next().ok_or(MALFORMED)?, 0, 9)?;
+                let k = self.add(if base == "Time64" { Ty::Time64 } else { Ty::DateTime64 }, parent)?;
+                if let Some(n) = self.col.nodes.get_mut(k) {
+                    n.scale = scale as u8;
+                }
+                self.close(k);
+            }
+            "FixedString" => {
+                let w = number(one(args)?, 1, 1 << 20)?;
+                let k = self.add(Ty::FixedString, parent)?;
+                if let Some(n) = self.col.nodes.get_mut(k) {
+                    n.width = w;
+                }
+                self.close(k);
+            }
+            "Decimal" | "Decimal32" | "Decimal64" | "Decimal128" | "Decimal256" => {
+                let mut a = Args::new(args);
+                let first = number(a.next().ok_or(MALFORMED)?, 0, 76)?;
+                let (ty, scale) = match base {
+                    "Decimal32" => (Ty::Decimal32, first),
+                    "Decimal64" => (Ty::Decimal64, first),
+                    "Decimal128" => (Ty::Decimal128, first),
+                    "Decimal256" => (Ty::Decimal256, first),
+                    _ => {
+                        let scale = match a.next() {
+                            Some(s) => number(s, 0, first)?,
+                            None => 0,
+                        };
+                        let ty = match first {
+                            0 => return Err(MALFORMED),
+                            1..=9 => Ty::Decimal32,
+                            10..=18 => Ty::Decimal64,
+                            19..=38 => Ty::Decimal128,
+                            _ => Ty::Decimal256,
+                        };
+                        (ty, scale)
+                    }
+                };
+                let k = self.add(ty, parent)?;
+                if let Some(n) = self.col.nodes.get_mut(k) {
+                    n.scale = scale as u8;
+                }
+                self.close(k);
+            }
+            "Enum8" | "Enum16" => {
+                let k = self.add(if base == "Enum8" { Ty::Enum8 } else { Ty::Enum16 }, parent)?;
+                let from = self.col.enums.len();
+                for a in Args::new(args) {
+                    let (name, value) = a.rsplit_once('=').ok_or(MALFORMED)?;
+                    let v: i16 = value.trim().parse().map_err(|_| MALFORMED)?;
+                    let name = name.trim().strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).ok_or(MALFORMED)?;
+                    let start = self.col.enum_names.len();
+                    unescape(name, &mut self.col.enum_names);
+                    let len = self.col.enum_names.len() - start;
+                    self.col.enums.push((v, start as u32, len as u32));
+                }
+                let to = self.col.enums.len();
+                if let Some(n) = self.col.nodes.get_mut(k) {
+                    n.enums = (from, to);
+                }
+                self.close(k);
+            }
+            "Variant" => return Err(Error::Unsupported("Variant columns; cast them in the query")),
+            "Dynamic" => return Err(Error::Unsupported("Dynamic columns; cast them in the query")),
+            "Object" => return Err(Error::Unsupported("Object columns; cast them in the query")),
+            "AggregateFunction" => {
+                return Err(Error::Unsupported("AggregateFunction columns; finalize them in the query"));
+            }
+            _ => return Err(Error::Unsupported("a column type the driver does not know; cast it in the query")),
+        }
+        Ok(())
+    }
+}
+
+/// The one argument of a type such as `Nullable(T)`.
+fn one(args: &str) -> Result<&str> {
+    let mut a = Args::new(args);
+    match (a.next(), a.next()) {
+        (Some(x), None) => Ok(x),
+        _ => Err(MALFORMED),
+    }
+}
+
+fn number(s: &str, low: usize, high: usize) -> Result<usize> {
+    match s.trim().parse::<usize>() {
+        Ok(n) if (low..=high).contains(&n) => Ok(n),
+        _ => Err(MALFORMED),
+    }
+}
+
+/// The type of a tuple's field, "name Type" or just "Type".
+fn field_type(s: &str) -> &str {
+    let s = s.trim();
+    if let Some(q @ (b'`' | b'"')) = s.bytes().next() {
+        let mut i = 1;
+        let b = s.as_bytes();
+        while let Some(&c) = b.get(i) {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                if b.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                return s.get(i + 1..).unwrap_or_default().trim();
+            }
+            i += 1;
+        }
+        return s;
+    }
+    match (s.find(' '), s.find('(')) {
+        (Some(sp), Some(p)) if p < sp => s,
+        (Some(sp), _) => s.get(sp + 1..).unwrap_or_default().trim(),
+        (None, _) => s,
+    }
+}
+
+/// Undoes the backslash escapes of a quoted string's inside.
+fn unescape(s: &str, out: &mut String) {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some(o) => out.push(o),
+            None => {}
+        }
+    }
+}
+
+/// A type's arguments, split at the commas outside parentheses and quotes.
+struct Args<'a> {
+    s: &'a str,
+    p: usize,
+    done: bool,
+}
+
+impl<'a> Args<'a> {
+    fn new(s: &'a str) -> Self {
+        Args { s, p: 0, done: s.trim().is_empty() }
+    }
+}
+
+impl<'a> Iterator for Args<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let b = self.s.as_bytes();
+        let start = self.p;
+        let mut depth = 0i32;
+        let mut i = start;
+        while let Some(&c) = b.get(i) {
+            match c {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'\'' | b'`' | b'"' => {
+                    i += 1;
+                    while let Some(&d) = b.get(i) {
+                        if d == b'\\' {
+                            i += 1;
+                        } else if d == c {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b',' if depth == 0 => {
+                    self.p = i + 1;
+                    return self.s.get(start..i).map(str::trim);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        self.done = true;
+        self.s.get(start..).map(str::trim)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tys(t: &str) -> Vec<Ty> {
+        let mut c = Column::default();
+        c.set_type(t, false).unwrap();
+        c.nodes.iter().map(|n| n.ty).collect()
+    }
+
+    #[test]
+    fn types() {
+        use Ty::*;
+        assert_eq!(tys("Array(Nullable(String))"), [Array, Nullable, String]);
+        assert_eq!(tys("Map(LowCardinality(String), UInt64)"), [Map, LowCard, String, LcIdx, UInt64]);
+        assert_eq!(tys("Tuple(a Int8, `b c` DateTime64(3, 'UTC'))"), [Tuple, Int8, DateTime64]);
+        assert_eq!(tys("Nested(a Int8, b String)"), [Array, Tuple, Int8, String]);
+        assert_eq!(tys("Point"), [Tuple, Float64, Float64]);
+        assert_eq!(tys("SimpleAggregateFunction(sum, UInt64)"), [UInt64]);
+        assert_eq!(tys("Decimal(20, 4)"), [Decimal128]);
+        let mut c = Column::default();
+        c.set_type("Enum8('a' = 1, 'b\\'c' = -2, 'x,y' = 3)", false).unwrap();
+        let n = c.nodes[0];
+        assert_eq!(c.enum_name(&n, -2), Some("b'c"));
+        assert_eq!(c.enum_name(&n, 3), Some("x,y"));
+        assert_eq!(c.enum_value(&n, b"a"), Some(1));
+        let mut c = Column::default();
+        c.set_type("LowCardinality(Nullable(String))", true).unwrap();
+        assert_eq!(c.nodes.iter().map(|n| n.ty).collect::<Vec<_>>(), [Nullable, String]);
+        for bad in ["Array(", "Nullable(String, String)", "Map(String)", "Variant(String)", "Wat", "FixedString(0)"] {
+            assert!(Column::default().set_type(bad, false).is_err(), "{bad}");
+        }
+        let deep = "Array(".repeat(40) + "Int8" + &")".repeat(40);
+        assert!(Column::default().set_type(&deep, false).is_err());
+    }
+}

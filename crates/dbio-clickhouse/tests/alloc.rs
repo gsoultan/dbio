@@ -1,0 +1,245 @@
+//! Once warm, the common operations allocate nothing. Counted with a global
+//! allocator; skipped unless CLICKHOUSE_URL is set.
+
+use dbio_clickhouse::{Config, Conn, Timestamp};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+struct Counting;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static ON: AtomicBool = AtomicBool::new(false);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if ON.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// Runs `f` a few times to warm up, then counts what 100 more runs allocate.
+fn allocs(mut f: impl FnMut(i64)) -> u64 {
+    for i in 0..10 {
+        f(i);
+    }
+    ALLOCS.store(0, Ordering::SeqCst);
+    ON.store(true, Ordering::SeqCst);
+    for i in 0..100 {
+        f(i);
+    }
+    ON.store(false, Ordering::SeqCst);
+    ALLOCS.load(Ordering::SeqCst)
+}
+
+// One test, so the counter sees one thread only.
+#[test]
+fn steady_state_allocates_nothing() {
+    let Some(url) = std::env::var("CLICKHOUSE_URL").ok().filter(|u| !u.is_empty()) else { return };
+    for compress in [false, true] {
+        let mut cfg: Config = url.parse().unwrap();
+        cfg.compress(compress);
+        steady_state(&cfg);
+        #[cfg(feature = "kinetio")]
+        kinetio_steady_state(&cfg);
+    }
+}
+
+fn steady_state(cfg: &Config) {
+    let mut c = Conn::connect_config(cfg).unwrap();
+    let table = format!("dbio_alloc_{}", std::process::id());
+    let sink = format!("dbio_alloc_sink_{}", std::process::id());
+    c.execute(&format!("DROP TABLE IF EXISTS {table}"), &()).unwrap();
+    c.execute(
+        &format!(
+            "CREATE TABLE {table} (id Int64, name String, created DateTime64(6), amount Float64, \
+             tags Array(LowCardinality(String)), note Nullable(String)) ENGINE = MergeTree ORDER BY id"
+        ),
+        &(),
+    )
+    .unwrap();
+    c.execute(
+        &format!(
+            "INSERT INTO {table} SELECT number + 1, concat('customer-', toString(number + 1)), now64(6), \
+             (number + 1) * 1.5, ['a', 'b'], if(number % 2 = 0, NULL, 'n') FROM numbers(1000)"
+        ),
+        &(),
+    )
+    .unwrap();
+    c.execute(&format!("DROP TABLE IF EXISTS {sink}"), &()).unwrap();
+    c.execute(
+        &format!(
+            "CREATE TABLE {sink} (id Int64, name String, lc LowCardinality(String), at DateTime64(6)) ENGINE = Null"
+        ),
+        &(),
+    )
+    .unwrap();
+    let one = format!("SELECT id, name, created, amount FROM {table} WHERE id = ?");
+    let all = format!("SELECT id, name, created, amount, tags, note FROM {table} WHERE id > ? ORDER BY id");
+
+    let n = allocs(|i| {
+        let v: i64 = c.query_scalar("SELECT ? + 1", &(i,)).unwrap();
+        assert_eq!(v, i + 1);
+    });
+    assert_eq!(n, 0, "query_scalar");
+
+    let n = allocs(|i| {
+        let v: i64 = c.query_scalar("SELECT ? + length(?)", &(i, "text")).unwrap();
+        assert_eq!(v, i + 4);
+    });
+    assert_eq!(n, 0, "query_scalar with a text parameter");
+
+    let n = allocs(|i| {
+        let (id, name, _, _): (i64, &str, Timestamp, f64) = {
+            let mut rows = c.query(&one, &(i % 100 + 1,)).unwrap();
+            let r = rows.next().unwrap().unwrap();
+            let v = (r.get(0).unwrap(), r.get::<&str, _>(1).unwrap().len(), r.get(2).unwrap(), r.get(3).unwrap());
+            (v.0, if v.1 > 0 { "x" } else { "" }, v.2, v.3)
+        };
+        assert_eq!(id, i % 100 + 1);
+        assert_eq!(name, "x");
+    });
+    assert_eq!(n, 0, "one row");
+
+    let n = allocs(|_| {
+        let mut rows = c.query(&all, &(0i64,)).unwrap();
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            let _: i64 = r.get(0).unwrap();
+            let _: &str = r.get(1).unwrap();
+            let _: Timestamp = r.get(2).unwrap();
+            let _: f64 = r.get(3).unwrap();
+            let tags: dbio_clickhouse::Array<'_> = r.get(4).unwrap();
+            assert_eq!(tags.len(), 2);
+            let _: Option<&str> = r.get(5).unwrap();
+            k += 1;
+        }
+        assert_eq!(k, 1000);
+    });
+    assert_eq!(n, 0, "1000 rows");
+
+    let n = allocs(|_| {
+        let mut rows = c.query("SELECT number, toString(number) FROM numbers(100000)", &()).unwrap();
+        let mut k = 0u64;
+        while let Some(r) = rows.next().unwrap() {
+            let _: u64 = r.get(0).unwrap();
+            let _: &str = r.get(1).unwrap();
+            k += 1;
+        }
+        assert_eq!(k, 100_000);
+    });
+    assert_eq!(n, 0, "100000 rows");
+
+    // Rows dropped part-way.
+    let n = allocs(|_| {
+        let mut rows = c.query(&all, &(0i64,)).unwrap();
+        for _ in 0..10 {
+            rows.next().unwrap().unwrap();
+        }
+    });
+    assert_eq!(n, 0, "rows dropped part-way");
+
+    let ins_sql = format!("INSERT INTO {sink}");
+    let n = allocs(|i| {
+        let mut ins = c.insert(&ins_sql).unwrap();
+        for k in 0..1000 {
+            ins.append(&(i * 1000 + k, "name", "lc", Timestamp::from_unix_micros(k))).unwrap();
+        }
+        assert_eq!(ins.end().unwrap(), 1000);
+    });
+    assert_eq!(n, 0, "insert");
+
+    let n = allocs(|i| {
+        let mut ins = c.insert(&ins_sql).unwrap();
+        ins.append(&(i, "name", "lc", Timestamp::from_unix_micros(i))).unwrap();
+        ins.end().unwrap();
+    });
+    assert_eq!(n, 0, "insert of one row");
+
+    let exec = format!("INSERT INTO {sink} (id, name) VALUES (?, ?)");
+    let n = allocs(|i| {
+        assert_eq!(c.execute(&exec, &(i, "it's")).unwrap(), 1);
+    });
+    assert_eq!(n, 0, "execute");
+
+    let n = allocs(|_| c.ping().unwrap());
+    assert_eq!(n, 0, "ping");
+
+    let n = allocs(|_| {
+        let e = c.execute("SELECT * FROM no_such_table_dbio", &()).unwrap_err();
+        assert!(e.as_db().is_some());
+    });
+    // An error and its name and message, the server's, kept in it.
+    assert!(n <= 300, "error: {n}");
+
+    c.execute(&format!("DROP TABLE {table}"), &()).unwrap();
+    c.execute(&format!("DROP TABLE {sink}"), &()).unwrap();
+}
+
+/// The same paths on the kinetio API, which share the protocol code, and
+/// kinetio's own I/O, which allocates nothing per operation either.
+#[cfg(feature = "kinetio")]
+fn kinetio_steady_state(cfg: &Config) {
+    use dbio_clickhouse::kinetio::Conn;
+    kinetio::block_on(async {
+        let mut c = Conn::connect_config(cfg).await.unwrap();
+        let sink = format!("dbio_alloc_ksink_{}", std::process::id());
+        c.execute(&format!("DROP TABLE IF EXISTS {sink}"), &()).await.unwrap();
+        c.execute(&format!("CREATE TABLE {sink} (id Int64, name String) ENGINE = Null"), &()).await.unwrap();
+        let ins_sql = format!("INSERT INTO {sink}");
+        macro_rules! count {
+            ($what:literal, |$i:ident| $body:expr) => {{
+                for $i in 0..10i64 {
+                    $body;
+                }
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+                for $i in 0..100i64 {
+                    $body;
+                }
+                ON.store(false, Ordering::SeqCst);
+                assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, $what);
+            }};
+        }
+        count!("kinetio query_scalar", |i| {
+            let v: i64 = c.query_scalar("SELECT ? + 1", &(i,)).await.unwrap();
+            assert_eq!(v, i + 1);
+        });
+        let seq = "SELECT number, 'customer' FROM numbers(?)";
+        count!("kinetio rows", |_i| {
+            let mut rows = c.query(seq, &(1000u64,)).await.unwrap();
+            let mut k = 0;
+            while let Some(r) = rows.next().await.unwrap() {
+                let _: u64 = r.get(0).unwrap();
+                let _: &str = r.get(1).unwrap();
+                k += 1;
+            }
+            assert_eq!(k, 1000);
+        });
+        count!("kinetio rows dropped", |_i| {
+            let mut rows = c.query(seq, &(1000u64,)).await.unwrap();
+            rows.next().await.unwrap().unwrap();
+        });
+        count!("kinetio insert", |i| {
+            let mut ins = c.insert(&ins_sql).await.unwrap();
+            for k in 0..100 {
+                ins.append(&(i + k, "name")).await.unwrap();
+            }
+            ins.end().await.unwrap();
+        });
+        count!("kinetio ping", |_i| c.ping().await.unwrap());
+        c.execute(&format!("DROP TABLE {sink}"), &()).await.unwrap();
+    });
+}
