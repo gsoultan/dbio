@@ -1,0 +1,52 @@
+# dbio-neo4j: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-neo4j
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-neo4j/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/neo4j.yml
+  pull_request:
+    paths:
+    - crates/dbio-neo4j/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/neo4j.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      neo4j:
+        image: neo4j:5
+        env:
+          NEO4J_AUTH: neo4j/dbio-test-pass
+        ports:
+        - 7687:7687
+        options: --health-cmd "wget -q -O /dev/null http://localhost:7474" --health-interval 3s --health-timeout 5s --health-retries 40
+    env:
+      NEO4J_URL: bolt://neo4j:dbio-test-pass@127.0.0.1:7687
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - run: cargo clippy -p dbio-neo4j --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-neo4j --all-features
+    - run: cargo clippy -p dbio-neo4j --all-targets -- -D warnings
+    - run: cargo test -p dbio-neo4j
+    - run: cargo clippy -p dbio-neo4j --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-neo4j --no-default-features
+    - run: cargo test -p dbio-neo4j --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll
