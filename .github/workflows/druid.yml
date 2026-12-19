@@ -1,0 +1,62 @@
+# dbio-druid: its server, and its tests on the blocking API alone, with
+# default features and with all of them. ci.yml covers the whole workspace.
+name: dbio-druid
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - crates/dbio-druid/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/druid.yml
+  pull_request:
+    paths:
+    - crates/dbio-druid/**
+    - crates/dbio-core/**
+    - bench/harness/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/druid.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DRUID_URL: druid://127.0.0.1:8888
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+    - name: Start Druid
+      run: |
+        docker run -d --name druid -p 8888:8888 --entrypoint bash apache/druid:34.0.0 -c '
+          cd /opt/druid && mkdir -p var/tmp var/druid log
+          java -Xmx256m -cp "conf/zk:lib/*" org.apache.zookeeper.server.quorum.QuorumPeerMain conf/zk/zoo.cfg &
+          sleep 5
+          for s in coordinator-overlord broker historical middleManager router; do
+            bin/run-druid $s conf/druid/single-server/micro-quickstart &
+          done
+          wait'
+        for i in $(seq 180); do
+          curl -sf -XPOST http://127.0.0.1:8888/druid/v2/sql -H 'Content-Type: application/json' \
+            -d '{"query":"SELECT COUNT(*) AS n FROM sys.servers WHERE server_type = '"'"'historical'"'"'"}' \
+            | grep -q '"n":1' && exit 0
+          sleep 2
+        done
+        docker logs druid
+        exit 1
+    - run: cargo clippy -p dbio-druid --all-targets --all-features -- -D warnings
+    - run: cargo test -p dbio-druid --all-features
+    - run: cargo clippy -p dbio-druid --all-targets -- -D warnings
+    - run: cargo test -p dbio-druid
+    - run: cargo clippy -p dbio-druid --all-targets --no-default-features -- -D warnings
+    - run: cargo test -p dbio-druid --no-default-features
+    - run: cargo test -p dbio-druid --all-features --test kinetio
+      env:
+        KINETIO_DRIVER: epoll

@@ -3,8 +3,11 @@
 //! rows, one read by id, all 1000 read, a scalar with no table, and a
 //! statement whose one row is read past, on the blocking API and on
 //! kinetio's.
+//!
+//!     DRUID_URL=... cargo run --release -p dbio-druid --example bench [filter]
 
-use crate::bench;
+use dbio_bench_harness::{bench, bench_async, runtime};
+
 use dbio_druid::{Conn, Row};
 use std::time::Duration;
 
@@ -78,7 +81,7 @@ pub(crate) fn run(url: &str, want: &dyn Fn(&str) -> bool) {
 }
 
 fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
-    crate::kinetio_bench::runtime().block_on(async {
+    runtime().block_on(async {
         let mut c = dbio_druid::kinetio::Conn::connect(url).await.unwrap();
         if want("DruidScalar") {
             bench_async!("DruidScalar/dbio-kinetio", |i| {
@@ -110,4 +113,12 @@ fn kinetio(url: &str, want: &dyn Fn(&str) -> bool) {
             });
         }
     });
+}
+
+fn main() {
+    let want = dbio_bench_harness::filter();
+    match std::env::var("DRUID_URL") {
+        Ok(url) => run(&url, &want),
+        Err(_) => eprintln!("set DRUID_URL to the server to measure"),
+    }
 }
