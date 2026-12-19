@@ -24,7 +24,12 @@
 //! `SELECT_CATALOG_ROLE` (or `SELECT` on `V_$DATABASE`, `V_$LOG`,
 //! `V_$LOGFILE`, `V_$ARCHIVED_LOG` and `V_$LOGMNR_CONTENTS`), `EXECUTE` on
 //! `DBMS_LOGMNR`, and `SELECT` on the tables' dictionary views; on a
-//! pluggable database, a common user granted those in it.
+//! pluggable database, a common user granted those in it. It also needs
+//! `CREATE TABLE` (and quota) for the flush table, `DBIO_LOGMNR_FLUSH` in its
+//! own schema: before each window the stream updates and commits its one
+//! row, which makes the log writer write out redo still in the log buffer,
+//! so a change made just before the window ends is not passed over (see
+//! [`LogMinerOptions::flush_table`]).
 //!
 //! LogMiner gives each change as the SQL that redoes it. The values are read
 //! from that SQL in place, as [`Value`]s typed on demand; the redo is kept
@@ -94,6 +99,7 @@ pub struct LogMinerOptions {
     pub(crate) start: Start,
     pub(crate) poll_interval: Duration,
     pub(crate) window: u64,
+    pub(crate) flush_table: Option<String>,
 }
 
 impl Default for LogMinerOptions {
@@ -111,6 +117,7 @@ impl LogMinerOptions {
             start: Start::Now,
             poll_interval: Duration::from_secs(1),
             window: 500_000,
+            flush_table: Some("DBIO_LOGMNR_FLUSH".to_owned()),
         }
     }
 
@@ -145,6 +152,45 @@ impl LogMinerOptions {
     pub fn window(&mut self, scns: u64) -> &mut Self {
         self.window = scns.max(1);
         self
+    }
+
+    /// The table, `TABLE` in the mining user's schema or `SCHEMA.TABLE`,
+    /// whose one row the stream updates and commits before it mines a
+    /// window: the commit makes the log writer write out all redo up to
+    /// it, so a change still in the log buffer is not passed over.
+    /// `DBIO_LOGMNR_FLUSH` by default, created on open if missing (the
+    /// user needs `CREATE TABLE`). `None` mines without it: a change made
+    /// just before a window ends can then be missed.
+    pub fn flush_table(&mut self, table: Option<&str>) -> &mut Self {
+        self.flush_table = table.map(str::to_owned);
+        self
+    }
+
+    /// The statements that create the flush table and flush the redo: the
+    /// name quoted as written.
+    pub(crate) fn flush_sql(&self) -> Result<Option<(String, String)>> {
+        let Some(t) = &self.flush_table else { return Ok(None) };
+        let mut q = String::new();
+        for (i, part) in t.split('.').enumerate() {
+            if i > 1 || part.is_empty() || part.len() > 128 || part.contains(['"', '\'', '\0']) {
+                return Err(Error::Config("a LogMiner flush table is TABLE or SCHEMA.TABLE"));
+            }
+            if i == 1 {
+                q.push('.');
+            }
+            q.push('"');
+            q.push_str(part);
+            q.push('"');
+        }
+        let setup = format!(
+            "DECLARE n NUMBER; BEGIN \
+             BEGIN EXECUTE IMMEDIATE 'CREATE TABLE {q} (N NUMBER)'; \
+             EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END; \
+             EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM {q}' INTO n; \
+             IF n = 0 THEN EXECUTE IMMEDIATE 'INSERT INTO {q} VALUES (0)'; COMMIT; END IF; END;"
+        );
+        let flush = format!("BEGIN UPDATE {q} SET N = N + 1; COMMIT; END;");
+        Ok(Some((setup, flush)))
     }
 
     /// The condition on `V$LOGMNR_CONTENTS` the tables make, with the names
@@ -1392,6 +1438,11 @@ impl MineState {
         let start =
             u32::try_from(self.buf.len()).map_err(|_| Error::Protocol("more than 4 GiB of open transactions"))?;
         self.buf.push_str(s);
+        // Compaction copies into the spare and swaps the two: grown
+        // together, while warming, neither grows after.
+        if self.spare.capacity() < self.buf.capacity() {
+            self.spare.reserve(self.buf.capacity() - self.spare.len());
+        }
         let end = u32::try_from(self.buf.len()).map_err(|_| Error::Protocol("more than 4 GiB of open transactions"))?;
         Ok(start..end)
     }
@@ -1482,7 +1533,28 @@ impl MineState {
         let con = self.push(r.con.unwrap_or(""))?;
         let row_id = self.push(row_id)?;
         let idx = u32::try_from(self.recs.len()).map_err(|_| Error::Protocol("too many open changes"))?;
+        // An insert with LOB columns carries no row id; the update that
+        // writes its LOBs, next in the transaction, does: the insert takes
+        // it, so a rollback to a savepoint finds it by id.
+        if kind == Kind::Row(Verb::Update) && self.s(&row_id) != ZERO_ROWID {
+            let tail = self.txs.get(ti).map_or(NONE, |t| t.tail);
+            let (buf, recs) = (&self.buf, &mut self.recs);
+            let s = |r: &Range<u32>| buf.get(r.start as usize..r.end as usize).unwrap_or("");
+            if let Some(t) = recs.get_mut(tail as usize) {
+                if !t.dead
+                    && t.kind == Kind::Row(Verb::Insert)
+                    && s(&t.row_id) == ZERO_ROWID
+                    && s(&t.owner) == s(&owner)
+                    && s(&t.table) == s(&table)
+                {
+                    t.row_id = row_id.clone();
+                }
+            }
+        }
         self.recs.push(Rec { scn: r.scn, kind, owner, table, con, redo: redo_r, row_id, next: NONE, dead: false });
+        if self.spare_recs.capacity() < self.recs.capacity() {
+            self.spare_recs.reserve(self.recs.capacity() - self.spare_recs.len());
+        }
         let tx = self.txs.get_mut(ti).ok_or(Error::Protocol("a transaction went missing"))?;
         if tx.tail == NONE {
             tx.head = idx;
@@ -1506,7 +1578,9 @@ impl MineState {
         while let Some(r) = self.recs.get(i as usize) {
             if !r.dead {
                 let rid = self.s(&r.row_id);
-                if row_id != ZERO_ROWID && rid == row_id {
+                // The undo of an insert (a delete) names the insert itself,
+                // not the updates that wrote its LOBs after it.
+                if row_id != ZERO_ROWID && rid == row_id && (op != 2 || r.kind == Kind::Row(Verb::Insert)) {
                     by_id = i;
                 }
                 if r.kind == Kind::Row(Verb::Insert)
@@ -1526,8 +1600,22 @@ impl MineState {
         } else {
             NONE
         };
-        if let Some(r) = self.recs.get_mut(victim as usize) {
-            r.dead = true;
+        let Some(r) = self.recs.get_mut(victim as usize) else { return };
+        r.dead = true;
+        if op != 2 || row_id == ZERO_ROWID {
+            return;
+        }
+        // An undone insert takes the updates that wrote its LOBs with it.
+        let mut i = r.next;
+        while let Some(r) = self.recs.get(i as usize) {
+            let next = r.next;
+            let same = !r.dead && r.kind == Kind::Row(Verb::Update) && self.s(&r.row_id) == row_id;
+            if same {
+                if let Some(r) = self.recs.get_mut(i as usize) {
+                    r.dead = true;
+                }
+            }
+            i = next;
         }
     }
 
@@ -1901,6 +1989,39 @@ mod tests {
             time: Timestamp::new(2026, 1, 1, 0, 0, 0, 0),
             con: Some("PDB1"),
         }
+    }
+
+    #[test]
+    fn an_undone_insert_takes_its_lob_write() {
+        let mut s = MineState::new(vec![], cs());
+        s.metas.push(meta());
+        let with_id = |mut r: MinedRow<'static>, id: &'static str| {
+            r.row_id = Some(id);
+            r
+        };
+        s.take(&row(10, 6, "A", None)).unwrap();
+        // Kept: an insert with a LOB, then the update that writes it.
+        s.take(&row(11, 1, "A", Some("insert into \"APP\".\"T\"(\"ID\",\"C\") values ('1',EMPTY_CLOB())"))).unwrap();
+        s.take(&with_id(row(11, 3, "A", Some("update \"APP\".\"T\" set \"C\" = 'x' where \"ID\" = '1'")), "R1"))
+            .unwrap();
+        // Undone: the same, then the undo naming the row the update named.
+        s.take(&row(12, 1, "A", Some("insert into \"APP\".\"T\"(\"ID\",\"C\") values ('2',EMPTY_CLOB())"))).unwrap();
+        s.take(&with_id(row(12, 3, "A", Some("update \"APP\".\"T\" set \"C\" = NULL where \"ID\" = '2'")), "R2"))
+            .unwrap();
+        let mut undo = with_id(row(13, 2, "A", Some("delete from \"APP\".\"T\" where ROWID = 'R2'")), "R2");
+        undo.rollback = true;
+        s.take(&undo).unwrap();
+        s.take(&row(14, 7, "A", None)).unwrap();
+        let mut seen = Vec::new();
+        while s.missing_meta().is_none() {
+            match s.pop() {
+                Some(Event::Change(c)) => seen.push(c.after().unwrap().get("ID").unwrap().as_i64().unwrap()),
+                Some(Event::Commit(_)) => seen.push(-1),
+                Some(Event::Ddl(_)) => panic!(),
+                None => break,
+            }
+        }
+        assert_eq!(seen, [1, -1]);
     }
 
     #[test]

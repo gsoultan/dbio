@@ -207,6 +207,13 @@ macro_rules! logminer_api {
                 $aw!(conn.execute(sql, &()))?;
             }
             let filter = opts.filter()?;
+            let flush = match opts.flush_sql()? {
+                Some((setup, flush)) => {
+                    $aw!(conn.execute(&setup, &()))?;
+                    flush
+                }
+                None => String::new(),
+            };
             let exclude: Vec<String> = if opts.tables.is_empty() {
                 let rows: Vec<(String,)> =
                     $aw!(conn.query_all("SELECT USERNAME FROM ALL_USERS WHERE ORACLE_MAINTAINED = 'Y'", &()))?;
@@ -240,6 +247,7 @@ macro_rules! logminer_api {
                 pdb_mode,
                 logs: String::new(),
                 log_ends: Vec::new(),
+                flush,
             })
         }
 
@@ -317,6 +325,11 @@ macro_rules! logminer_api {
             let current: u64 = $aw!(self.conn.query_scalar("SELECT CURRENT_SCN FROM V$DATABASE", &()))?;
             if current <= self.state.scn + 1 {
                 return Ok(false);
+            }
+            // Redo up to `current` may still be in the log buffer, unread
+            // by LogMiner: a commit writes it out.
+            if !self.flush.is_empty() {
+                $aw!(self.conn.execute(&self.flush, &()))?;
             }
             let start = self.state.scn + 1;
             let end = current.min(self.state.scn.saturating_add(self.opts.window));

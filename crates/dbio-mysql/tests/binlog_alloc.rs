@@ -36,14 +36,21 @@ static A: Counting = Counting;
 #[test]
 fn reading_changes_allocates_nothing() {
     let Some(url) = std::env::var("MYSQL_URL").ok().filter(|u| !u.is_empty()) else { return };
-    let mut c = Conn::connect(&url).unwrap();
+    // Over TLS (MariaDB 11 and MySQL 8 turn it on), rustls allocates for
+    // its records; the driver's own path is what is counted here, as in
+    // alloc.rs. A first login as the URL says fills caching_sha2_password's
+    // cache, so the plain login below takes the fast path.
+    let mut cfg: dbio_mysql::Config = url.parse().unwrap();
+    Conn::connect_config(&cfg).unwrap().close().unwrap();
+    cfg.ssl_mode(dbio_mysql::SslMode::Disabled);
+    let mut c = Conn::connect_config(&cfg).unwrap();
     let t = format!("dbio_cdc_alloc_{}", std::process::id());
     c.execute(format!("DROP TABLE IF EXISTS {t}").as_str(), &()).unwrap();
     c.execute(format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, note VARCHAR(40), at DATETIME(3))").as_str(), &())
         .unwrap();
     let mut opts = BinlogOptions::new(0x5000_0000 | std::process::id() & 0xffff);
     opts.heartbeat(Duration::from_secs(5)).server_timeout(Duration::from_secs(20));
-    let mut stream = Conn::connect(&url).unwrap().binlog_stream(&opts).unwrap();
+    let mut stream = Conn::connect_config(&cfg).unwrap().binlog_stream(&opts).unwrap();
 
     let insert = format!("INSERT INTO {t} VALUES (?, 'note', NOW(3))");
     let update = format!("UPDATE {t} SET note = 'changed' WHERE id = ?");

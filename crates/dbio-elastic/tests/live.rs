@@ -259,11 +259,16 @@ fn failover() {
         let live = rest.split('@').next_back().unwrap().split(['/', '?']).next().unwrap().to_owned();
         let (host, port) = live.rsplit_once(':').map_or((live.as_str(), 9200), |(h, p)| (h, p.parse().unwrap()));
         c2.clear_nodes().node("127.0.0.1", 1).node(host, port).dead_timeout(Duration::from_secs(60));
+        // Its own index: a count over all of them races the other tests'
+        // index deletions.
+        let index = fresh_index(&mut Conn::connect_config(&config).unwrap(), "failover", "{}");
         for _ in 0..4 {
             let mut c = Conn::connect_config(&c2).unwrap();
             c.ping().unwrap();
-            assert!(c.count("", "").is_ok());
+            let n = c.count(&index, "");
+            assert!(n.is_ok(), "{n:?}");
         }
+        Conn::connect_config(&config).unwrap().delete_index(&index).unwrap();
         // Only a dead node: an I/O error, quickly.
         config.clear_nodes().node("127.0.0.1", 1);
         let e = Conn::connect_config(&config).unwrap_err();

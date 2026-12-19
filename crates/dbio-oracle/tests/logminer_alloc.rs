@@ -88,8 +88,11 @@ fn mining_allocates_nothing() {
         app.execute(&format!("UPDATE {t} SET name = name || '!' WHERE id > {base}"), &()).unwrap();
         app.execute(&format!("DELETE FROM {t} WHERE id > {base}"), &()).unwrap();
     };
+    // Warm: twice what is counted, so the arenas have grown to hold any
+    // split of the counted changes over LogMiner windows.
     batch(&mut app, 0);
-    read(&mut s, 300, false);
+    batch(&mut app, 500);
+    read(&mut s, 600, false);
     batch(&mut app, 1000);
     ALLOCS.store(0, Ordering::SeqCst);
     let sum = read(&mut s, 300, true);

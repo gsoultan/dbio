@@ -116,6 +116,9 @@ pub struct LogMinerStream {
     pdb_mode: bool,
     logs: String,
     log_ends: Vec<usize>,
+    /// The statement that writes out the redo before a window; empty
+    /// without a flush table.
+    flush: String,
 }
 
 impl LogMinerStream {
