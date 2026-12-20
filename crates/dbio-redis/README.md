@@ -16,6 +16,7 @@ Redis and Valkey, part of [dbio](../../README.md): written from the wire protoco
 | **Pipelines** | `pipeline()`: any number of commands in one write and one round trip, replies read in order, an error reply failing only its own command. `transaction()`: the same between `MULTI` and `EXEC`, all or none (`TxAborted` on a refused command or a changed `WATCH`ed key) |
 | **Pub/sub** | `subscriber()`: `SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE` and their opposites, messages read in place, `recv_timeout` that leaves the connection as it was; dropped, it unsubscribes (RESP3) |
 | **Change data capture** | `entry_stream()`: the entries added to streams as change events, with `XREAD` waiting on the server, or as a consumer of a consumer group with `XREADGROUP` (unacknowledged entries first, `ack()` sent with the next read, the group created on request); a commit after each read carries a position (`stream=ms-seq,...`) to resume after. `keyspace_stream()`: keyspace notifications, which key changed and how, with a `PING` to a silent server. Entries and events read in place, allocating nothing once warm |
+| **Search and vectors** | `search(&Search::new("idx", "*=>[KNN 3 @v $vec AS dist]").params(&[("vec", &blob)]).dialect(2))`: Redis Stack's `FT.SEARCH` built without allocating (`NOCONTENT`, `WITHSCORES`, `VERBATIM`, `RETURN`, `SORTBY`, `LIMIT`, `PARAMS`, `TIMEOUT`, `DIALECT`), its documents read in RESP2 and RESP3 alike (`id`, `score`, `get(field)`), `aggregate(...)` for `FT.AGGREGATE` rows, `vector_bytes` for a `FLOAT32` vector's bytes. `cmd` runs the rest (`FT.CREATE`, `FT.INFO`, ...) |
 | **More** | `check_conn` (no round trip), a pool (`Pool`, and one per core on kinetio) that settles replies or a subscriber dropped half-way before lending a connection again |
 
 ### Performance
@@ -90,7 +91,5 @@ smaller.
 
 ## Still to come
 
-- Redis Stack's search and vector commands as typed calls; `cmd` runs them
-  with their replies read as `Reply`.
 - Auto-pipelining for the blocking API's threads: a thread there gets its
   own connection from the `Pool`.

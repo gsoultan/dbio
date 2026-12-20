@@ -87,6 +87,7 @@ mod io;
 pub mod kinetio;
 mod pool;
 pub mod resp;
+pub mod search;
 #[cfg(feature = "kinetio")]
 mod shared;
 

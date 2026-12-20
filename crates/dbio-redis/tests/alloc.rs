@@ -175,6 +175,57 @@ fn steady_state_allocates_nothing() {
     assert!(c.cache_stats().unwrap().hits >= 109);
     c.del(&(k,)).unwrap();
 
+    // A Redis Stack vector query, on a server with the search module.
+    for proto in ["3", "2"] {
+        let u = format!("{url}{}protocol={proto}", if url.contains('?') { '&' } else { '?' });
+        let mut c = Conn::connect(&u).unwrap();
+        let idx = format!("dbio:alloc:idx:{}", std::process::id());
+        let prefix = format!("dbio:alloc:doc:{}:", std::process::id());
+        let created = c.cmd::<(), _>(&(
+            "FT.CREATE",
+            idx.as_str(),
+            "ON",
+            "HASH",
+            "PREFIX",
+            1,
+            prefix.as_str(),
+            ("SCHEMA", "title", "TEXT", "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 2),
+            ("DISTANCE_METRIC", "L2"),
+        ));
+        if created.is_err() {
+            break;
+        }
+        let mut blob = Vec::new();
+        for i in 0..10 {
+            dbio_redis::search::vector_bytes(&[i as f32, 0.0], &mut blob);
+            let key = format!("{prefix}{i}");
+            c.cmd::<(), _>(&("HSET", key.as_str(), "title", "doc", "v", &blob[..])).unwrap();
+        }
+        let mut query = Vec::with_capacity(8);
+        let fields = ["title", "dist"];
+        while c.search(&dbio_redis::search::Search::new(&idx, "*").limit(0, 0)).unwrap().total() < 10 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        count!(format!("vector search, resp{proto}"), |i| {
+            dbio_redis::search::vector_bytes(&[(i % 10) as f32, 0.1], &mut query);
+            let params = [("vec", &query[..])];
+            let q = dbio_redis::search::Search::new(&idx, "*=>[KNN 3 @v $vec AS dist]")
+                .params(&params)
+                .return_fields(&fields)
+                .sort_by("dist", false)
+                .dialect(2);
+            let hits = c.search(&q).unwrap();
+            let mut n = 0;
+            for h in hits.iter() {
+                assert!(h.id().starts_with(prefix.as_str()));
+                assert!(h.get("dist").and_then(|d| d.as_f64()).is_some());
+                n += 1;
+            }
+            assert_eq!(n, 3);
+        });
+        c.cmd::<(), _>(&("FT.DROPINDEX", idx.as_str(), "DD")).unwrap();
+    }
+
     // A cluster's command, routed by its key's slot.
     if let Some(cu) = std::env::var("REDIS_CLUSTER_URL").ok().filter(|u| !u.is_empty()) {
         let mut cl = dbio_redis::Cluster::connect(&cu).unwrap();

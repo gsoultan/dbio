@@ -62,6 +62,22 @@ macro_rules! conn_api {
             $aw!(self.core.cmd(&("GET", ArgRef(&key))))
         }
 
+        /// Runs a Redis Stack `FT.SEARCH` query and reads its documents,
+        /// borrowed from the reply: see [`search`](crate::search).
+        #[inline]
+        pub $($kw)? fn search<'c>(&'c mut self, q: &crate::search::Search<'_>) -> Result<crate::search::Hits<'c>> {
+            let r: Reply<'c> = $aw!(self.core.cmd(q))?;
+            q.read(r)
+        }
+
+        /// Runs `FT.AGGREGATE` with these arguments (`"idx"`, `"*"`,
+        /// `"GROUPBY"`, ...; the command's name is added) and reads its rows.
+        #[inline]
+        pub $($kw)? fn aggregate<'c, A: Args + ?Sized>(&'c mut self, args: &A) -> Result<crate::search::Hits<'c>> {
+            let r: Reply<'c> = $aw!(self.core.cmd(&("FT.AGGREGATE", args)))?;
+            crate::search::Hits::rows(r)
+        }
+
         /// Turns client-side caching on: the server tracks the keys this
         /// connection reads (`CLIENT TRACKING ON`) and tells it when one
         /// changes, and [`cached`](Self::cached) answers from up to
