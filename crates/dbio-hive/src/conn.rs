@@ -585,6 +585,9 @@ impl<S: Connect> Core<S> {
         self.pending = false;
         match self.read_status("CancelOperation").await {
             Ok(None) => Ok(()),
+            // The statement ended before the cancel reached it: nothing to
+            // stop, and its end stands.
+            Ok(Some(Error::Db(e))) if e.message.contains("state transition from") => Ok(()),
             Ok(Some(e)) => Err(e),
             Err(e) => Err(self.fatal(e)),
         }
