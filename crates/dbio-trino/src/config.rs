@@ -6,6 +6,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Every segment encoding, the smallest first.
+const ALL_ENCODINGS: &str = "json+zstd,json+lz4,json";
+
+/// The encodings to ask for when one is named.
+fn encodings(e: &str) -> Result<&'static str> {
+    match e {
+        "json" => Ok("json"),
+        "json+zstd" => Ok("json+zstd,json"),
+        "json+lz4" => Ok("json+lz4,json"),
+        _ => Err(Error::Config("an invalid spooling: true, false, json, json+zstd or json+lz4")),
+    }
+}
+
 /// What is called with the URL a person opens in a browser to log in, for
 /// OAuth 2's external login.
 pub type OpenUrl = dyn Fn(&str) + Send + Sync;
@@ -68,6 +81,8 @@ pub struct Config {
     pub(crate) max_response: usize,
     pub(crate) external_auth: Option<Arc<ExternalAuth>>,
     pub(crate) spooling: bool,
+    /// The segment encodings asked for, the preferred first.
+    pub(crate) spool_encodings: &'static str,
     pub(crate) kerberos_service: String,
     pub(crate) kerberos_principal: String,
     pub(crate) kerberos_pattern: String,
@@ -103,6 +118,7 @@ impl Config {
             max_response: MAX_RESPONSE,
             external_auth: None,
             spooling: false,
+            spool_encodings: ALL_ENCODINGS,
             kerberos_service: String::new(),
             kerberos_principal: String::new(),
             kerberos_pattern: String::new(),
@@ -190,16 +206,26 @@ impl Config {
         self
     }
 
-    /// Asks for the spooling protocol (Trino 466 on), in its `json`
-    /// encoding: a large result comes as segments, small ones in the page
-    /// and large ones in object storage, read with one GET each and
-    /// acknowledged with another, so the coordinator does not carry the
-    /// rows. A coordinator without spooling set up answers as it always
-    /// does. Its compressed encodings are not asked for: dbio carries no
-    /// zstd or lz4.
+    /// Asks for the spooling protocol (Trino 466 on): a large result comes
+    /// as segments, small ones in the page and large ones in object
+    /// storage, read with one GET each and acknowledged with another, so
+    /// the coordinator does not carry the rows. The encodings asked for are
+    /// `json+zstd`, `json+lz4` and `json`, in that order; the coordinator
+    /// compresses a segment only where that makes it smaller. A coordinator
+    /// without spooling set up answers as it always does.
     pub fn spooling(&mut self, on: bool) -> &mut Self {
         self.spooling = on;
+        self.spool_encodings = ALL_ENCODINGS;
         self
+    }
+
+    /// Asks for the spooling protocol in one encoding: `json`, `json+zstd`
+    /// or `json+lz4` (with `json` after a compressed one, for a
+    /// coordinator without it).
+    pub fn spooling_encoding(&mut self, encoding: &str) -> Result<&mut Self> {
+        self.spool_encodings = encodings(encoding)?;
+        self.spooling = true;
+        Ok(self)
     }
 
     /// Where unqualified names resolve.
@@ -366,13 +392,17 @@ impl std::str::FromStr for Config {
                 "KerberosPrincipal" | "kerberos_principal" => c.kerberos_principal = v,
                 "KerberosServicePrincipalPattern" => c.kerberos_pattern = v,
                 "KerberosUseCanonicalHostname" => {}
-                "spooling" | "encoding" => {
-                    c.spooling = match v.as_str() {
-                        "true" | "json" => true,
-                        "false" | "" => false,
-                        _ => return Err(Error::Config("an invalid spooling: true, false or json")),
+                "spooling" | "encoding" => match v.as_str() {
+                    "true" => {
+                        c.spooling = true;
+                        c.spool_encodings = ALL_ENCODINGS;
                     }
-                }
+                    "false" | "" => c.spooling = false,
+                    e => {
+                        c.spool_encodings = encodings(e)?;
+                        c.spooling = true;
+                    }
+                },
                 "poll_timeout" => {
                     let d = duration(&v)?;
                     if d.is_zero() {

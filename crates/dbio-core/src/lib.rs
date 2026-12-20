@@ -37,6 +37,7 @@ pub mod hash;
 pub mod kinetio;
 #[cfg(feature = "kinetio")]
 pub mod local_pool;
+pub mod lz4;
 pub mod pool;
 pub mod random;
 pub mod saslprep;

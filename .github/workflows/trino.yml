@@ -59,6 +59,22 @@ jobs:
           sleep 2
         done
         echo "TRINO_KRB_URL=trino://dbio@localhost:8453/memory/default?tls_ca=$RUNNER_TEMP/krb/ca.crt&KerberosRemoteServiceName=HTTP" >> "$GITHUB_ENV"
+    # The spooling protocol: a coordinator spooling to SeaweedFS's S3, its
+    # segments read through the coordinator. Sets TRINO_SPOOL_URL.
+    - name: Start a spooling Trino
+      run: |
+        docker network create spool
+        docker run -d --name s3 --network spool -p 8333:8333 chrislusf/seaweedfs:latest server -s3 -dir=/data
+        for i in $(seq 60); do curl -s -X PUT -o /dev/null -w '%{http_code}' http://127.0.0.1:8333/spool | grep -q 200 && break; sleep 1; done
+        docker run -d --name trinospool --network spool -p 8091:8080 \
+          -v "$PWD/.github/trino-spool/config.properties:/etc/trino/config.properties:ro" \
+          -v "$PWD/.github/trino-spool/spooling-manager.properties:/etc/trino/spooling-manager.properties:ro" \
+          trinodb/trino:484
+        for i in $(seq 120); do
+          curl -sf http://127.0.0.1:8091/v1/info | grep -q '"starting":false' && break
+          sleep 2
+        done
+        echo "TRINO_SPOOL_URL=http://dbio@127.0.0.1:8091/tpch/tiny" >> "$GITHUB_ENV"
     - run: cargo clippy -p dbio-trino --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-trino --all-features
     - run: cargo clippy -p dbio-trino --all-targets -- -D warnings

@@ -54,18 +54,43 @@ const MANY: &str = "SELECT a * 1000 + b AS x, 'customer \"' || CAST(b AS VARCHAR
 
 /// A coordinator and its storage in one: answers by the request's path,
 /// for ever, on each connection it takes.
-fn spooling_server() -> u16 {
+/// Its segments are `[[1,"a"],[2,"b"]]` inline and `[[3,"c"],[4,"d"]]` in
+/// storage, in `encoding`.
+fn spooling_server(encoding: &str) -> u16 {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
-    let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
-    let info = ok(r#"{"nodeVersion":{"version":"1"},"starting":false}"#);
-    // [[1,"a"],[2,"b"]] in base64.
-    let page = ok(&format!(
-        r#"{{"id":"q","columns":[{{"name":"n","type":"integer"}},{{"name":"s","type":"varchar"}}],"data":{{"encoding":"json","segments":[{{"type":"inline","data":"W1sxLCJhIl0sWzIsImIiXV0="}},{{"type":"spooled","uri":"http://127.0.0.1:{port}/v1/spooled/download/1","ackUri":"http://127.0.0.1:{port}/v1/spooled/ack/1","headers":{{"x-k":["v"]}}}}]}}}}"#
-    ));
-    let segment = ok(r#"[[3,"c"],[4,"d"]]"#);
-    let ack = ok("");
+    let ok = |body: &[u8]| {
+        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        r.extend_from_slice(body);
+        r
+    };
+    let encode = |plain: &[u8]| -> (Vec<u8>, String) {
+        let meta = format!(r#","metadata":{{"uncompressedSize":{}}}"#, plain.len());
+        match encoding {
+            "json+lz4" => {
+                let mut out = Vec::new();
+                dbio_core::lz4::encode(&mut out, plain, &mut vec![0; dbio_core::lz4::TABLE]);
+                (out, meta)
+            }
+            // Frames from the zstd library, of the two segments.
+            "json+zstd" if plain[2] == b'1' => {
+                (hex("28b52ffd24118900005b5b312c2261225d2c5b322c2262225d5d42b417f3"), meta)
+            }
+            "json+zstd" => (hex("28b52ffd24118900005b5b332c2263225d2c5b342c2264225d5d06d0a7db"), meta),
+            _ => (plain.to_vec(), String::new()),
+        }
+    };
+    let info = ok(br#"{"nodeVersion":{"version":"1"},"starting":false}"#);
+    let (inline, inline_meta) = encode(br#"[[1,"a"],[2,"b"]]"#);
+    let mut inline_b64 = String::new();
+    dbio_core::base64::encode(&inline, &mut inline_b64);
+    let (stored, stored_meta) = encode(br#"[[3,"c"],[4,"d"]]"#);
+    let page = ok(format!(
+        r#"{{"id":"q","columns":[{{"name":"n","type":"integer"}},{{"name":"s","type":"varchar"}}],"data":{{"encoding":"{encoding}","segments":[{{"type":"inline","data":"{inline_b64}"{inline_meta}}},{{"type":"spooled","uri":"http://127.0.0.1:{port}/v1/spooled/download/1","ackUri":"http://127.0.0.1:{port}/v1/spooled/ack/1","headers":{{"x-k":["v"]}}{stored_meta}}}]}}}}"#
+    ).as_bytes());
+    let segment = ok(&stored);
+    let ack = ok(b"");
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(mut s) = s else { return };
@@ -114,7 +139,12 @@ fn spooling_server() -> u16 {
     port
 }
 
-fn spooled(port: u16) {
+fn hex(h: &str) -> Vec<u8> {
+    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+}
+
+fn spooled(encoding: &str) {
+    let port = spooling_server(encoding);
     let mut cfg = dbio_trino::Config::new();
     cfg.host("127.0.0.1", port).spooling(true);
     let mut c = Conn::connect_config(&cfg).unwrap();
@@ -127,14 +157,16 @@ fn spooled(port: u16) {
         }
         assert_eq!(sum, 10);
     });
-    assert_eq!(n, 0, "spooled segments");
+    assert_eq!(n, 0, "spooled segments in {encoding}");
 }
 
 // One test, so the counter sees one thread only.
 #[test]
 fn steady_state_allocates_nothing() {
     // The scripted server's threads allocate too: it runs alone first.
-    spooled(spooling_server());
+    for encoding in ["json", "json+zstd", "json+lz4"] {
+        spooled(encoding);
+    }
     let Some(url) = std::env::var("TRINO_URL").ok().filter(|u| !u.is_empty()) else { return };
     steady_state(&url);
     #[cfg(feature = "kinetio")]

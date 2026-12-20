@@ -269,6 +269,11 @@ pub(crate) struct Core<S> {
     seg_at: usize,
     in_seg: bool,
     seg_buf: Vec<u8>,
+    /// A compressed segment, before it is decompressed into `seg_buf`.
+    seg_raw: Vec<u8>,
+    /// The page's segment encoding: `json`, `json+zstd` or `json+lz4`.
+    seg_codec: Codec,
+    zstd: dbio_core::zstd::Decoder,
     seg_uri: String,
     seg_ack: String,
     /// The headers a spooled segment's GETs carry, as request lines.
@@ -290,6 +295,28 @@ impl<S> std::fmt::Debug for Core<S> {
             .field("schema", &self.session.schema)
             .field("closed", &self.closed)
             .finish_non_exhaustive()
+    }
+}
+
+/// The most a segment buffer keeps between segments.
+const SEG_KEEP: usize = 16 << 20;
+
+/// How the spooling protocol's segments are encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Codec {
+    Json,
+    Zstd,
+    Lz4,
+}
+
+impl Codec {
+    fn of(name: &[u8]) -> Option<Codec> {
+        match name {
+            b"json" => Some(Codec::Json),
+            b"json+zstd" => Some(Codec::Zstd),
+            b"json+lz4" => Some(Codec::Lz4),
+            _ => None,
+        }
     }
 }
 
@@ -437,6 +464,9 @@ impl<S: Connect + Pause> Core<S> {
             seg_at: 0,
             in_seg: false,
             seg_buf: Vec::new(),
+            seg_raw: Vec::new(),
+            seg_codec: Codec::Json,
+            zstd: dbio_core::zstd::Decoder::new(),
             seg_uri: String::new(),
             seg_ack: String::new(),
             seg_headers: Vec::new(),
@@ -557,7 +587,7 @@ impl<S: Connect + Pause> Core<S> {
         // and leaves their precision out of their types.
         put("Client-Capabilities", &[b"PARAMETRIC_DATETIME"]);
         if c.spooling {
-            put("Query-Data-Encoding", &[b"json"]);
+            put("Query-Data-Encoding", &[c.spool_encodings.as_bytes()]);
         }
         if !c.time_zone.is_empty() {
             put("Time-Zone", &[c.time_zone.as_bytes()]);
@@ -840,17 +870,23 @@ impl<S: Connect + Pause> Core<S> {
 
     async fn segment(&mut self) -> Result<()> {
         const BAD: Error = Error::Protocol("a malformed segment");
-        let Core { io, seg_at, seg_buf, seg_uri, seg_ack, seg_headers, scratch, in_seg, pos, end, .. } = self;
+        let Core { io, seg_at, seg_buf, seg_raw, seg_uri, seg_ack, seg_headers, scratch, in_seg, pos, end, .. } = self;
         let b = io.as_ref().map(|io| io.body()).unwrap_or_default();
         let at = std::mem::take(seg_at);
         *in_seg = true;
         *pos = 0;
         *end = 0;
-        seg_buf.clear();
+        // A buffer a large segment grew is let go of, as the page's is.
+        for buf in [&mut *seg_buf, &mut *seg_raw] {
+            buf.clear();
+            if buf.capacity() > SEG_KEEP {
+                buf.shrink_to(SEG_KEEP);
+            }
+        }
         seg_uri.clear();
         seg_ack.clear();
         seg_headers.clear();
-        let (mut kind, mut data) = (0u8, None);
+        let (mut kind, mut data, mut size) = (0u8, None, None);
         let e = json::object(b, at, |k, s, e| {
             match k {
                 b"type" => {
@@ -862,6 +898,15 @@ impl<S: Connect + Pause> Core<S> {
                 }
                 b"data" if b.get(s) == Some(&b'"') => data = Some((s, e)),
                 b"uri" => json::set_str(b, s, e, seg_uri)?,
+                // Present when the segment is compressed.
+                b"metadata" if b.get(s) == Some(&b'{') => json::object(b, s, |k, vs, ve| {
+                    if k == b"uncompressedSize" {
+                        let n = b.get(vs..ve).and_then(json::int).and_then(|n| usize::try_from(n).ok());
+                        size = Some(n.ok_or(BAD)?);
+                    }
+                    Ok(())
+                })
+                .map(drop)?,
                 b"ackUri" => json::set_str(b, s, e, seg_ack)?,
                 b"headers" if b.get(s) == Some(&b'{') => {
                     json::object(b, s, |name, vs, _| {
@@ -915,6 +960,9 @@ impl<S: Connect + Pause> Core<S> {
             2 if !seg_uri.is_empty() => self.download().await?,
             _ => return Err(Error::Protocol("a segment of a type not known")),
         }
+        if let Some(n) = size {
+            self.decompress(n)?;
+        }
         let Core { seg_buf, pos, end, .. } = self;
         let s = json::ws(seg_buf, 0);
         if seg_buf.get(s) != Some(&b'[') {
@@ -927,6 +975,32 @@ impl<S: Connect + Pause> Core<S> {
             *end = e;
         }
         Ok(())
+    }
+
+    /// Decompresses the segment in `seg_buf`, `n` bytes once decompressed,
+    /// in the page's encoding.
+    fn decompress(&mut self, n: usize) -> Result<()> {
+        const BAD: Error = Error::Protocol("a corrupt compressed segment");
+        let Core { seg_buf, seg_raw, seg_codec, zstd, .. } = self;
+        // The size is the server's word: held to what the compressed bytes
+        // can hold, and to the response limit.
+        let most = match seg_codec {
+            Codec::Json => return Err(Error::Protocol("a compressed segment in the json encoding")),
+            Codec::Lz4 => seg_buf.len().saturating_mul(255),
+            Codec::Zstd => usize::MAX,
+        };
+        if n > most || n > self.config.max_response {
+            return Err(BAD);
+        }
+        std::mem::swap(seg_buf, seg_raw);
+        seg_buf.clear();
+        match seg_codec {
+            Codec::Lz4 => {
+                seg_buf.resize(n, 0);
+                dbio_core::lz4::decode(seg_buf, seg_raw).map_err(|_| BAD)
+            }
+            _ => zstd.decompress(seg_raw, n, seg_buf).map_err(|_| BAD),
+        }
     }
 
     /// Fetches a spooled segment into `seg_buf`, following redirects to
@@ -1122,6 +1196,8 @@ impl<S: Connect + Pause> Core<S> {
             stats,
             seg_at,
             in_seg,
+            seg_codec,
+            config,
             ..
         } = self;
         *seg_at = 0;
@@ -1198,19 +1274,22 @@ impl<S: Connect + Pause> Core<S> {
             } else if b.get(s) == Some(&b'{') {
                 // The spooling protocol: {"encoding":"json","segments":[...]}.
                 let mut segments = None;
-                let mut json_encoded = false;
+                let mut codec = None;
                 json::object(b, s, |k, vs, ve| {
                     match k {
-                        b"encoding" => json_encoded = b.get(vs..ve) == Some(b"\"json\""),
+                        b"encoding" => {
+                            // One the request asked for.
+                            let name = b.get(vs + 1..ve.saturating_sub(1)).unwrap_or_default();
+                            let asked = config.spool_encodings.as_bytes().split(|&c| c == b',').any(|a| a == name);
+                            codec = Codec::of(name).filter(|_| asked && b.get(vs) == Some(&b'"'));
+                        }
                         b"segments" if b.get(vs) == Some(&b'[') => segments = Some(vs),
                         b"segments" => return Err(Error::Protocol("malformed segments")),
                         _ => {}
                     }
                     Ok(())
                 })?;
-                if !json_encoded {
-                    return Err(Error::Protocol("segments in an encoding not asked for"));
-                }
+                *seg_codec = codec.ok_or(Error::Protocol("segments in an encoding not asked for"))?;
                 if let Some(vs) = segments {
                     let first = json::ws(b, vs + 1);
                     if b.get(first) != Some(&b']') {

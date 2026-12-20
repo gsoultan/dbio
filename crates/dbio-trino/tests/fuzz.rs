@@ -452,7 +452,7 @@ fn spooled_segments_read_inline_and_from_storage() {
         [(1, "a"), (2, "b"), (3, "c"), (4, "d\"q"), (5, "e")].iter().map(|&(n, s)| (n, s.into())).collect();
     assert_eq!(got, want);
     let posted = &coordinator.lock().unwrap()[1];
-    assert!(posted.contains("X-Trino-Query-Data-Encoding: json\r\n"), "{posted}");
+    assert!(posted.contains("X-Trino-Query-Data-Encoding: json+zstd,json+lz4,json\r\n"), "{posted}");
     let seen = seen.lock().unwrap();
     assert!(seen[0].starts_with("GET /v1/spooled/download/1 HTTP/1.1\r\n"), "{}", seen[0]);
     assert!(seen[0].contains("x-trino-key: k1\r\nx-two: a\r\nx-two: b\r\n"), "{}", seen[0]);
@@ -466,11 +466,72 @@ fn spooled_segments_read_inline_and_from_storage() {
 }
 
 #[test]
+fn compressed_segments_are_read() {
+    let cols = r#""columns":[{"name":"n","type":"integer"},{"name":"s","type":"varchar"}]"#;
+    let mut lz4 = Vec::new();
+    let plain = br#"[[1,"a"],[2,"a"],[3,"a"],[1,"a"],[2,"a"],[3,"a"],[1,"a"],[2,"a"],[3,"a"]]"#;
+    dbio_core::lz4::encode(&mut lz4, plain, &mut vec![0; dbio_core::lz4::TABLE]);
+    let cases = [
+        ("json+lz4", b64(&lz4), plain.len()),
+        // A zstd frame of [[1,"a"],[2,"b"]].
+        ("json+zstd", "KLUv/SQRiQAAW1sxLCJhIl0sWzIsImIiXV1CtBfz".to_string(), 17),
+    ];
+    for (enc, data, n) in cases {
+        let body = format!(
+            r#"{{"id":"q",{cols},"data":{{"encoding":"{enc}","segments":[{{"type":"inline","data":"{data}","metadata":{{"segmentSize":{},"uncompressedSize":{n}}}}},{{"type":"inline","data":"{}"}}]}}}}"#,
+            data.len(),
+            b64(br#"[[10,"x"]]"#)
+        );
+        let port = serve(vec![ok(INFO), ok(body.as_bytes())]);
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1", port).poll_timeout(Duration::from_secs(1)).spooling(true);
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        let mut rows = c.query("SELECT n", &()).unwrap();
+        let mut sum = 0;
+        while let Some(r) = rows.next().unwrap() {
+            sum += r.get::<i32, _>(0).unwrap();
+        }
+        assert_eq!(sum, if enc == "json+lz4" { 28 } else { 13 }, "{enc}");
+    }
+    // An encoding not asked for is refused.
+    let cols = r#""columns":[{"name":"n","type":"integer"}]"#;
+    let body = format!(
+        r#"{{"id":"q",{cols},"data":{{"encoding":"json+zstd","segments":[{{"type":"inline","data":"{}"}}]}}}}"#,
+        b64(b"[[1]]")
+    );
+    let port = serve(vec![ok(INFO), ok(body.as_bytes())]);
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1", port).poll_timeout(Duration::from_secs(1)).spooling_encoding("json").unwrap();
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    assert!(c.query("SELECT n", &()).and_then(|mut r| r.next().map(|_| ())).is_err());
+}
+
+#[test]
 fn broken_segments_are_refused() {
     let cols = r#""columns":[{"name":"n","type":"integer"}]"#;
     let bodies = [
         format!(
-            r#"{{"id":"q",{cols},"data":{{"encoding":"json+zstd","segments":[{{"type":"inline","data":"W1sxXV0="}}]}}}}"#
+            r#"{{"id":"q",{cols},"data":{{"encoding":"json+snappy","segments":[{{"type":"inline","data":"W1sxXV0="}}]}}}}"#
+        ),
+        // Compressed segments that are broken, or claim too much.
+        format!(
+            r#"{{"id":"q",{cols},"data":{{"encoding":"json+zstd","segments":[{{"type":"inline","data":"W1sxXV0=","metadata":{{"uncompressedSize":5}}}}]}}}}"#
+        ),
+        format!(
+            r#"{{"id":"q",{cols},"data":{{"encoding":"json+lz4","segments":[{{"type":"inline","data":"W1sxXV0=","metadata":{{"uncompressedSize":5}}}}]}}}}"#
+        ),
+        format!(
+            r#"{{"id":"q",{cols},"data":{{"encoding":"json+lz4","segments":[{{"type":"inline","data":"{}","metadata":{{"uncompressedSize":4000000000}}}}]}}}}"#,
+            b64(&[0x50, b'[', b'[', b'1', b']', b']'])
+        ),
+        format!(
+            r#"{{"id":"q",{cols},"data":{{"encoding":"json+zstd","segments":[{{"type":"inline","data":"KLUv/SQRiQAAW1sxLCJhIl0sWzIsImIiXV1CtBfz","metadata":{{"uncompressedSize":16}}}}]}}}}"#
+        ),
+        format!(
+            r#"{{"id":"q",{cols},"data":{{"encoding":"json","segments":[{{"type":"inline","data":"W1sxXV0=","metadata":{{"uncompressedSize":5}}}}]}}}}"#
+        ),
+        format!(
+            r#"{{"id":"q",{cols},"data":{{"encoding":"json+zstd","segments":[{{"type":"inline","data":"W1sxXV0=","metadata":{{"uncompressedSize":-1}}}}]}}}}"#
         ),
         format!(r#"{{"id":"q",{cols},"data":{{"encoding":"json","segments":[{{"type":"inline","data":"!!"}}]}}}}"#),
         format!(

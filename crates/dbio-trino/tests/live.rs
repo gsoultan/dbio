@@ -294,3 +294,36 @@ fn spooling_falls_back_when_the_coordinator_has_none() {
     }
     assert_eq!(sum, 5000 * 5001 / 2);
 }
+
+/// A coordinator with spooling set up (TRINO_SPOOL_URL, skipped without):
+/// every encoding, segments inline and in storage, compressed and not.
+#[test]
+fn spooled_segments_in_every_encoding() {
+    let Some(u) = std::env::var("TRINO_SPOOL_URL").ok().filter(|u| !u.is_empty()) else { return };
+    let mut want = None;
+    for enc in ["json", "json+zstd", "json+lz4", "true"] {
+        let mut cfg: Config = u.parse().unwrap();
+        if enc == "true" {
+            cfg.spooling(true);
+        } else {
+            cfg.spooling_encoding(enc).unwrap();
+        }
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        // 60175 rows: inline segments first, then ones in storage.
+        let (mut n, mut sum, mut text) = (0u64, 0i64, 0usize);
+        {
+            let sql = "SELECT orderkey, linenumber, comment FROM tpch.tiny.lineitem ORDER BY orderkey, linenumber";
+            let mut rows = c.query(sql, &()).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                n += 1;
+                sum += r.get::<i64, _>(0).unwrap() * 10 + r.get::<i64, _>(1).unwrap();
+                text += r.get::<&str, _>(2).unwrap().len();
+            }
+        }
+        let got = (n, sum, text);
+        assert_eq!(n, 60175, "{enc}");
+        assert_eq!(*want.get_or_insert(got), got, "{enc}");
+        // A small result after a large one, on the same connection.
+        assert_eq!(c.query_scalar::<i64, _>("SELECT 41 + 1", &()).unwrap(), 42);
+    }
+}

@@ -21,7 +21,7 @@ while let Some(row) = rows.next()? {
 | **Queries** | `query` (pages followed as the rows are read), `execute` (to its end, returning the rows it changed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. Parameters are prepared in the request's headers and run with `EXECUTE ... USING`, each a SQL literal: tuples, or `&[&dyn ToSql]`. A busy coordinator's 502, 503 and 504 are retried with pauses |
 | **Session** | what `USE`, `SET SESSION`, `SET ROLE`, `PREPARE`, `DEALLOCATE` and `START TRANSACTION` change comes back in headers, is kept, and goes with every later query: `catalog`, `schema` and `session_property` show it |
 | **Types** | `boolean`, the integer types (checked into narrower ones), `real` and `double` (NaN and the infinities too), `decimal` (as its text, every digit kept, or `f64`), the text types, `json`, `uuid`, `varbinary`, `date`, `timestamp` and `timestamp with time zone` (to the nanosecond, as `Date`, `Timestamp` and `TimestampTz`), `array`, `map` and `row` as their JSON, read in place with `Json` (`get`, `at`, `path`, `iter`, `entries`, `as_i64`, `as_str`), `Option` for NULL |
-| **Spooling** | `spooling(true)` (Trino 466 on): segments inline in the page are decoded from base64, spooled ones fetched from storage or the coordinator (redirects followed, their headers sent) over a second kept-alive connection, then acknowledged; a coordinator without spooling answers as before |
+| **Spooling** | `spooling(true)` (Trino 466 on): segments inline in the page are decoded from base64, spooled ones fetched from storage or the coordinator (redirects followed, their headers sent) over a second kept-alive connection, then acknowledged; a coordinator without spooling answers as before. The encodings asked for are `json+zstd`, `json+lz4` and `json` (or one, with `spooling_encoding` or `spooling=json+lz4` in the URL); compressed segments are read by the zstd and LZ4 decoders in `dbio-core`, the size the server gives held to what the bytes can hold and to `max_response`. Tested against Trino 484 spooling to S3 |
 | **Progress** | `execute_with` calls back with each page's stats (state, progress, splits, CPU and wall time, rows and bytes read, memory, spill); `stats()` on a client or its rows gives the last page's |
 | **More** | rows dropped part-way cancel the query before the next request, and a dropped or closed client cancels the one it was reading; `ping`, `server_version`, `query_id`, `update_type`, `check_conn`, a pool |
 
@@ -180,5 +180,4 @@ func BenchmarkZZTrino(b *testing.B) {
 
 ## Not supported
 
-The spooling protocol's compressed encodings (`json+zstd`, `json+lz4`):
-dbio carries no compression crate, so it asks for `json` only.
+Nothing known.
