@@ -389,15 +389,20 @@ macro_rules! logminer_api {
             let start = self.state.scn + 1;
             let end = current.min(self.state.scn.saturating_add(self.opts.window));
             // A log switch between listing the logs and starting can leave
-            // the range without its file (ORA-01291): list them again.
-            let mut tries = 0;
+            // the range without its file (ORA-01291), and so can a log
+            // still being archived, which a PDB's own LogMiner looks for:
+            // wait a little and try again, listing the logs anew.
+            let mut tries = 0u32;
             loop {
                 if !self.pdb_mode {
                     $aw!(self.add_logs(start))?;
                 }
                 match $aw!(self.conn.execute(START_SQL, &(start, end))) {
                     Ok(_) => break,
-                    Err(Error::Db(e)) if e.code == 1291 && !self.pdb_mode && tries < 3 => tries += 1,
+                    Err(Error::Db(e)) if e.code == 1291 && tries < 6 => {
+                        tries += 1;
+                        $aw!(self.wait(std::time::Duration::from_millis(100 * u64::from(tries))))?;
+                    }
                     Err(e) => return Err(e),
                 }
             }
