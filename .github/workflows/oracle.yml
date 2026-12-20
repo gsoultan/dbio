@@ -62,7 +62,7 @@ jobs:
     - name: Start a KDC and let the server take Kerberos logons
       run: |
         id=${{ job.services.oracle.id }}
-        host=$(docker exec $id hostname)
+        host=$(docker inspect -f '{{.Config.Hostname}}' $id)
         gw=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' $id)
         .github/kerberos/kdc.sh "oracle/$host"
         sed "s/127.0.0.1/$gw/g" /etc/krb5.conf > "$RUNNER_TEMP/krb/oracle-krb5.conf"
