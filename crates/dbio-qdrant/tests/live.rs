@@ -553,7 +553,8 @@ fn snapshots() {
 
 #[test]
 fn custom_sharding() {
-    let Some(u) = url() else { return };
+    // Shard keys need a server in distributed mode: QDRANT_CLUSTER_URL.
+    let Some(u) = std::env::var("QDRANT_CLUSTER_URL").ok().filter(|u| !u.is_empty()) else { return };
     let mut c = Conn::connect(&u).unwrap();
     let coll = name("shards");
     c.create_collection(&CollectionConfig {

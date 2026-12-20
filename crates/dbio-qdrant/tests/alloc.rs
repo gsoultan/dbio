@@ -82,6 +82,10 @@ fn steady_state_allocates_nothing() {
     steady_state(&url);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url);
+    // Shard keys need a server in distributed mode.
+    if let Some(url) = std::env::var("QDRANT_CLUSTER_URL").ok().filter(|u| !u.is_empty()) {
+        shard_keyed(&url);
+    }
 }
 
 fn steady_state(url: &str) {
@@ -223,7 +227,6 @@ fn steady_state(url: &str) {
     });
     assert_eq!(n, 0, "gzip");
     c.delete_collection(coll).unwrap();
-    shard_keyed(url);
 }
 
 /// Calls routed by shard key, where the server runs in distributed mode.

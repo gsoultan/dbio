@@ -178,6 +178,27 @@ fn follows_a_slot_being_moved() {
     assert_eq!(watcher.cmd::<i64, _>(&("DEL", &keys[..])).unwrap(), 21);
 }
 
+/// Has the replica `r` take over from its master. An election can fail
+/// when another ran in the last two node timeouts (this test's, or a run's
+/// before it), so the replica takes over without one: `TAKEOVER`.
+fn take_over(r: &mut dbio_redis::Conn) {
+    let t = Instant::now();
+    loop {
+        assert!(t.elapsed() < Duration::from_secs(60), "no failover");
+        if r.cmd::<(), _>(&("CLUSTER", "FAILOVER", "TAKEOVER")).is_err() {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(6) {
+            if r.cmd::<Reply, _>(&("ROLE",)).unwrap().get(0).unwrap().as_str() == Some("master") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 #[test]
 fn follows_a_failover() {
     let _serial = serial();
@@ -194,16 +215,7 @@ fn follows_a_failover() {
         rep.get(1).unwrap().as_str().unwrap().parse::<u16>().unwrap(),
     );
     let mut admin = dbio_redis::Conn::connect(&format!("redis://{rh}:{rp}")).unwrap();
-    admin.cmd::<(), _>(&("CLUSTER", "FAILOVER")).unwrap();
-    let t = Instant::now();
-    loop {
-        let r: Reply = admin.cmd(&("ROLE",)).unwrap();
-        if r.get(0).unwrap().as_str() == Some("master") {
-            break;
-        }
-        assert!(t.elapsed() < Duration::from_secs(20), "no failover");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    take_over(&mut admin);
     // The client's map still names the old master: MOVED, then the new one.
     for i in 0..50 {
         let v: i64 = c.cmd(&("INCR", key.as_str())).unwrap();
@@ -211,26 +223,21 @@ fn follows_a_failover() {
     }
     assert_eq!(owner(&mut c, Cluster::slot(&key)), (rh.clone(), rp));
     // Back as it was.
-    // The masters vote once for a shard in twice the node timeout: the
-    // way back is tried until an election wins.
     let mut old = dbio_redis::Conn::connect(&format!("redis://{mh}:{mp}")).unwrap();
-    let t = Instant::now();
-    'back: loop {
-        assert!(t.elapsed() < Duration::from_secs(60), "no failover back");
-        if old.cmd::<(), _>(&("CLUSTER", "FAILOVER")).is_err() {
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
-        }
-        let asked = Instant::now();
-        while asked.elapsed() < Duration::from_secs(6) {
-            if old.cmd::<Reply, _>(&("ROLE",)).unwrap().get(0).unwrap().as_str() == Some("master") {
-                break 'back;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
+    take_over(&mut old);
     assert_eq!(c.cmd::<i64, _>(&("INCR", key.as_str())).unwrap(), 52);
     c.cmd::<i64, _>(&("DEL", key.as_str())).unwrap();
+    // The other tests read from replicas: wait until this one has synced
+    // with its master again.
+    let t = Instant::now();
+    loop {
+        let info: String = admin.cmd(&("INFO", "replication")).unwrap();
+        if info.contains("master_link_status:up") && !info.contains("master_sync_in_progress:1") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "the replica did not sync");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
