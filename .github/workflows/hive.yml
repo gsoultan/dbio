@@ -54,6 +54,23 @@ jobs:
         done
         docker logs hivehttp
         exit 1
+    # Kerberos: a KDC on the runner and a third HiveServer2 on 10010 with
+    # KERBEROS authentication. Sets HIVE_KRB_URL for tests/kerberos.rs.
+    - name: Start a KDC and a Kerberized HiveServer2
+      run: |
+        .github/kerberos/kdc.sh hive/localhost
+        docker run -d --name hivekrb --network host -e SERVICE_NAME=hiveserver2 \
+          -v "$PWD/.github/kerberos/hive/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro" \
+          -v /etc/krb5.conf:/etc/krb5.conf:ro -v "$RUNNER_TEMP/krb/hive.keytab:/etc/hive.keytab:ro" \
+          -e SERVICE_OPTS="-Dhive.server2.thrift.port=10010 -Dhive.server2.webui.port=10012 -Dhive.server2.authentication=KERBEROS -Dhive.server2.authentication.kerberos.principal=hive/localhost@DBIO.TEST -Dhive.server2.authentication.kerberos.keytab=/etc/hive.keytab" \
+          apache/hive:4.0.1
+        # The port opens a little before sessions are taken.
+        for i in $(seq 120); do
+          (exec 3<>/dev/tcp/127.0.0.1/10010) 2>/dev/null && break
+          sleep 2
+        done
+        sleep 15
+        echo 'HIVE_KRB_URL=hive://localhost:10010/default?principal=hive/_HOST@DBIO.TEST' >> "$GITHUB_ENV"
     - run: cargo clippy -p dbio-hive --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-hive --all-features
     - run: cargo clippy -p dbio-hive --all-targets -- -D warnings

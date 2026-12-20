@@ -17,6 +17,9 @@ pub enum Error {
     Db(Box<DbError>),
     /// The server refused the login. The connection is closed.
     Auth(Box<str>),
+    /// Kerberos failed on this side: no ticket, an unknown service
+    /// principal, or no `gssapi` feature. The connection is closed.
+    Kerberos(Box<str>),
     /// The socket failed. The connection is closed.
     Io(std::io::Error),
     /// The server sent something the protocol does not allow. The
@@ -95,7 +98,13 @@ impl Error {
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            Error::Io(_) | Error::Protocol(_) | Error::Application(_) | Error::Tls(_) | Error::Auth(_) | Error::Closed
+            Error::Io(_)
+                | Error::Protocol(_)
+                | Error::Application(_)
+                | Error::Tls(_)
+                | Error::Auth(_)
+                | Error::Kerberos(_)
+                | Error::Closed
         )
     }
 }
@@ -113,6 +122,7 @@ impl fmt::Display for Error {
             }
             Error::Auth(m) if m.is_empty() => f.write_str("hive: the server refused the login"),
             Error::Auth(m) => write!(f, "hive: the server refused the login: {m}"),
+            Error::Kerberos(m) => write!(f, "hive: Kerberos: {m}"),
             Error::Io(e) => write!(f, "hive: I/O: {e}"),
             Error::Protocol(m) => write!(f, "hive: protocol: {m}"),
             Error::Application(m) => write!(f, "hive: the server refused the call: {m}"),

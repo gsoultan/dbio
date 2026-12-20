@@ -39,6 +39,11 @@ pub enum Auth {
     Plain,
     /// No SASL (`hive.server2.authentication=NOSASL`): bare Thrift.
     NoSasl,
+    /// Kerberos (`hive.server2.authentication=KERBEROS`): SASL GSSAPI
+    /// with the ticket in the credential cache (`kinit`), to the service
+    /// principal [`Config::principal`] names. Needs the `gssapi` feature
+    /// and the binary transport. Framed like PLAIN (`sasl.qop=auth`).
+    Kerberos,
 }
 
 /// How the calls travel.
@@ -79,6 +84,7 @@ pub struct Config {
     pub(crate) transport: Transport,
     pub(crate) http_path: String,
     pub(crate) http_headers: Vec<(String, String)>,
+    pub(crate) principal: String,
 }
 
 impl Default for Config {
@@ -109,6 +115,7 @@ impl Config {
             transport: Transport::Binary,
             http_path: "cliservice".into(),
             http_headers: Vec::new(),
+            principal: String::new(),
         }
     }
 
@@ -130,6 +137,25 @@ impl Config {
     pub fn auth(&mut self, auth: Auth) -> &mut Self {
         self.auth = auth;
         self
+    }
+
+    /// The server's Kerberos principal, as `hive.server2.authentication.
+    /// kerberos.principal` names it (`hive/_HOST@REALM`; `_HOST` becomes
+    /// the host connected to). Empty, the default, is `hive/<host>` in the
+    /// default realm. Setting one sets [`Auth::Kerberos`].
+    pub fn principal(&mut self, principal: &str) -> &mut Self {
+        self.principal = principal.into();
+        self.auth = Auth::Kerberos;
+        self
+    }
+
+    /// The Kerberos service principal for this server.
+    #[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+    pub(crate) fn service_principal(&self) -> String {
+        if self.principal.is_empty() {
+            return format!("hive/{}", self.host);
+        }
+        self.principal.replace("_HOST", &self.host)
     }
 
     /// The database the session starts in; empty for the server's default.
@@ -277,7 +303,8 @@ impl std::str::FromStr for Config {
                     c.auth = match v.to_ascii_uppercase().as_str() {
                         "PLAIN" | "NONE" | "LDAP" | "CUSTOM" => Auth::Plain,
                         "NOSASL" => Auth::NoSasl,
-                        _ => return Err(Error::Config("auth is PLAIN or NOSASL")),
+                        "KERBEROS" | "GSSAPI" => Auth::Kerberos,
+                        _ => return Err(Error::Config("auth is PLAIN, NOSASL or KERBEROS")),
                     }
                 }
                 "transport" | "transportMode" | "transport_mode" => {
@@ -289,6 +316,11 @@ impl std::str::FromStr for Config {
                     if c.transport == Transport::Http && port.is_none() {
                         c.port = DEFAULT_HTTP_PORT;
                     }
+                }
+                // As the Hive JDBC URL gives it: `principal=hive/_HOST@REALM`
+                // is a Kerberos login.
+                "principal" => {
+                    c.principal(&v);
                 }
                 "httpPath" | "http_path" => {
                     c.http_path(&v);
@@ -360,6 +392,10 @@ mod tests {
         let c: Config = "spark://[::1]?auth=nosasl&fetch_size=7&max_message_size=1000".parse().unwrap();
         assert_eq!((c.host.as_str(), c.port, c.auth), ("::1", DEFAULT_PORT, Auth::NoSasl));
         assert_eq!((c.fetch_size, c.max_message, c.database.as_str()), (7, 1000, ""));
+        let c: Config = "hive://hs2.example.com/d?principal=hive/_HOST@EX.COM".parse().unwrap();
+        assert_eq!((c.auth, c.service_principal().as_str()), (Auth::Kerberos, "hive/hs2.example.com@EX.COM"));
+        let c: Config = "hive://h/d?auth=KERBEROS".parse().unwrap();
+        assert_eq!((c.auth, c.service_principal().as_str()), (Auth::Kerberos, "hive/h"));
         let c: Config = "hive://h/db?transport=http&httpPath=%2Fgw%2Fcliservice&query_timeout=30s".parse().unwrap();
         assert_eq!((c.transport, c.port, c.http_path.as_str()), (Transport::Http, DEFAULT_HTTP_PORT, "gw/cliservice"));
         assert_eq!(c.query_timeout, Some(Duration::from_secs(30)));
@@ -371,7 +407,7 @@ mod tests {
             "hive://h:x",
             "hive://h:0",
             "hive://h/a/b",
-            "hive://h?auth=kerberos",
+            "hive://h?auth=ntlm",
             "hive://h?transport=smoke",
             "hive://h?tls=maybe",
             "hive://h?fetch_size=0",

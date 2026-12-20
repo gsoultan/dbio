@@ -34,6 +34,8 @@ const INFO_DBMS_VER: i32 = 18;
 
 /// SASL negotiation statuses.
 const SASL_START: u8 = 1;
+#[cfg(feature = "gssapi")]
+const SASL_OK: u8 = 2;
 const SASL_BAD: u8 = 3;
 const SASL_ERROR: u8 = 4;
 const SASL_COMPLETE: u8 = 5;
@@ -145,7 +147,10 @@ impl<S: Connect> Core<S> {
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
         let deadline = config.connect_timeout.and_then(|d| Instant::now().checked_add(d));
         let http = config.transport == Transport::Http;
-        let framed = config.auth == Auth::Plain && !http;
+        let framed = matches!(config.auth, Auth::Plain | Auth::Kerberos) && !http;
+        if http && config.auth == Auth::Kerberos {
+            return Err(Error::Config("Kerberos takes the binary transport"));
+        }
         // The HTTP head is checked before anything is sent.
         let http_head = if http {
             let login = (config.auth == Auth::Plain).then(|| login(config));
@@ -180,8 +185,10 @@ impl<S: Connect> Core<S> {
         c.io.deadline = deadline;
         c.io.http = http_head;
         let r = async {
-            if framed {
-                c.sasl_plain(config).await?;
+            match config.auth {
+                Auth::Plain if framed => c.sasl_plain(config).await?,
+                Auth::Kerberos => c.sasl_gssapi(config).await?,
+                _ => {}
             }
             c.open_session(config).await?;
             c.io.stream.set_timeout(config.io_timeout)?;
@@ -231,6 +238,66 @@ impl<S: Connect> Core<S> {
             SASL_BAD | SASL_ERROR => Err(Error::Auth(server_text(payload).into())),
             _ => Err(Error::Protocol("the server does not speak SASL; is it set to NOSASL?")),
         }
+    }
+
+    /// Logs in with SASL GSSAPI (RFC 4752) over the Thrift SASL
+    /// transport: START with the mechanism, then the context's tokens
+    /// as OK messages until the server answers COMPLETE.
+    #[cfg(feature = "gssapi")]
+    async fn sasl_gssapi(&mut self, config: &Config) -> Result<()> {
+        use dbio_core::gss;
+        let kerr = |e: gss::Error| Error::Kerberos(e.0.into_boxed_str());
+        let target = config.service_principal();
+        let user = (!config.user.is_empty()).then_some(config.user.as_str());
+        let (mut ctx, first) = gss::Client::new(&target, user, gss::Options::default()).map_err(kerr)?;
+        self.io.wbuf.clear();
+        self.sasl_send(SASL_START, b"GSSAPI")?;
+        self.sasl_send(SASL_OK, &first)?;
+        self.io.flush().await?;
+        // A few round trips at most: the context, then the security layer.
+        for _ in 0..10 {
+            let (status, payload) = match self.io.read_sasl().await {
+                Ok(v) => v,
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(Error::Protocol("the server hung up during the login; is it set to KERBEROS?"));
+                }
+                Err(e) => return Err(e),
+            };
+            match status {
+                SASL_OK | SASL_COMPLETE => {}
+                SASL_BAD | SASL_ERROR => return Err(Error::Auth(server_text(payload).into())),
+                _ => return Err(Error::Protocol("the server does not speak SASL; is it set to NOSASL?")),
+            }
+            if status == SASL_COMPLETE && ctx.is_complete() {
+                return Ok(());
+            }
+            let theirs = payload.to_vec();
+            let reply = if ctx.is_complete() {
+                ctx.sasl_layer(&theirs, "").map_err(kerr)?
+            } else {
+                ctx.step(&theirs).map_err(kerr)?
+            };
+            self.io.wbuf.clear();
+            self.sasl_send(SASL_OK, &reply)?;
+            self.io.flush().await?;
+        }
+        Err(Error::Protocol("the Kerberos login did not finish"))
+    }
+
+    #[cfg(not(feature = "gssapi"))]
+    async fn sasl_gssapi(&mut self, _: &Config) -> Result<()> {
+        Err(Error::Kerberos("auth=KERBEROS needs the gssapi feature".into()))
+    }
+
+    /// Appends one SASL message to the write buffer.
+    #[cfg(feature = "gssapi")]
+    fn sasl_send(&mut self, status: u8, payload: &[u8]) -> Result<()> {
+        let n = u32::try_from(payload.len()).map_err(|_| Error::Protocol("a SASL token over 4 GiB"))?;
+        let w = &mut self.io.wbuf;
+        w.push(status);
+        w.extend_from_slice(&n.to_be_bytes());
+        w.extend_from_slice(payload);
+        Ok(())
     }
 
     async fn open_session(&mut self, config: &Config) -> Result<()> {
