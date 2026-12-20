@@ -211,6 +211,23 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "table-valued parameter");
     c.execute(&format!("DROP TYPE {tvp_type}"), &()).unwrap();
 
+    // geometry and hierarchyid read in place and written as text.
+    let mut text = String::with_capacity(256);
+    let n = allocs(|_| {
+        let mut rows = c
+            .query(
+                "SELECT geometry::STGeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 0))', 0), hierarchyid::Parse('/1/2.5/')",
+                &(),
+            )
+            .unwrap();
+        let row = rows.next().unwrap().unwrap();
+        text.clear();
+        row.get::<dbio_mssql::Spatial<'_>, _>(0).unwrap().write_wkt(&mut text).unwrap();
+        row.get::<dbio_mssql::HierarchyId<'_>, _>(1).unwrap().write_path(&mut text).unwrap();
+        assert_eq!(text, "POLYGON ((0 0, 10 0, 10 10, 0 0))/1/2.5/");
+    });
+    assert_eq!(n, 0, "spatial");
+
     // With a cancel token out, and a cancel between statements.
     let token = c.cancel_token().unwrap();
     let n = allocs(|i| {

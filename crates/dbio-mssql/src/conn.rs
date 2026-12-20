@@ -1469,9 +1469,12 @@ pub(crate) async fn read_type_info<S: Transport>(io: &mut Io<S>) -> Result<TypeI
         ty::UDT => {
             t.plp = true;
             io.skip(2).await?;
-            for _ in 0..3 {
+            for _ in 0..2 {
                 io.skip_b_varchar().await?;
             }
+            let n = 2 * io.u8().await? as usize;
+            let s = io.take(n).await?;
+            t.udt = crate::spatial::udt_kind(io.bytes(s, s + n));
             io.skip_us_varchar().await?;
         }
         ty::VARIANT => t.size = io.u32().await?,

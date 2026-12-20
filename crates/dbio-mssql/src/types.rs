@@ -226,6 +226,8 @@ pub struct TypeInfo {
     pub(crate) plp: bool,
     /// `text`, `ntext` and `image`, whose values carry a text pointer first.
     pub(crate) text: bool,
+    /// Which CLR type a `UDT` is: geometry, geography, hierarchyid or other.
+    pub(crate) udt: u8,
 }
 
 impl TypeInfo {

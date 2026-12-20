@@ -95,6 +95,7 @@ pub mod kinetio;
 mod pool;
 mod proto;
 mod row;
+mod spatial;
 #[cfg(feature = "tls")]
 mod tls;
 mod tvp;
@@ -108,6 +109,7 @@ pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, number};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
+pub use spatial::{HierarchyId, Spatial};
 pub use tvp::TableValue;
 pub use tx::{IsolationLevel, TxOptions};
 pub use types::{
