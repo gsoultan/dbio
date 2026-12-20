@@ -90,6 +90,8 @@ mod blocking;
 pub mod bson;
 mod config;
 mod conn;
+#[cfg(feature = "csfle")]
+pub mod csfle;
 mod error;
 mod gridfs;
 mod io;

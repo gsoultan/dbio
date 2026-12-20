@@ -128,6 +128,68 @@ macro_rules! conn_api {
             Ok(ChangeStream { conn: self, state })
         }
 
+        /// Makes a data key for client-side field level encryption, wrapped
+        /// by `ce`'s master key, stores it in its key vault and returns its
+        /// UUID. `alt_names` are names to find it by later, with
+        /// [`data_key_id`](Self::data_key_id); a unique index on
+        /// `keyAltNames` keeps them unique.
+        #[cfg(feature = "csfle")]
+        pub $($kw)? fn create_data_key(&mut self, ce: &mut crate::csfle::ClientEncryption, alt_names: &[&str]) -> Result<crate::csfle::KeyId> {
+            $aw!(self.core.create_data_key(ce, alt_names))
+        }
+
+        /// The UUID of the data key named `name`, if the key vault has one.
+        #[cfg(feature = "csfle")]
+        pub $($kw)? fn data_key_id(&mut self, ce: &mut crate::csfle::ClientEncryption, name: &str) -> Result<Option<crate::csfle::KeyId>> {
+            $aw!(self.core.data_key_id(ce, name))
+        }
+
+        /// Encrypts `value`, any BSON value, with data key `key`, to store
+        /// in place of the value. The key is read from the key vault the
+        /// first time and kept in `ce`.
+        #[cfg(feature = "csfle")]
+        pub $($kw)? fn encrypt<T: ToBson + ?Sized>(
+            &mut self,
+            ce: &mut crate::csfle::ClientEncryption,
+            value: &T,
+            algorithm: crate::csfle::Algorithm,
+            key: crate::csfle::KeyId,
+        ) -> Result<crate::csfle::Encrypted> {
+            let mut out = crate::csfle::Encrypted::new();
+            $aw!(self.core.encrypt(ce, value, algorithm, key, &mut out))?;
+            Ok(out)
+        }
+
+        /// [`encrypt`](Self::encrypt) into `out`, reusing its buffer: once
+        /// the key is cached, nothing is allocated.
+        #[cfg(feature = "csfle")]
+        pub $($kw)? fn encrypt_into<T: ToBson + ?Sized>(
+            &mut self,
+            ce: &mut crate::csfle::ClientEncryption,
+            value: &T,
+            algorithm: crate::csfle::Algorithm,
+            key: crate::csfle::KeyId,
+            out: &mut crate::csfle::Encrypted,
+        ) -> Result<()> {
+            $aw!(self.core.encrypt(ce, value, algorithm, key, out))
+        }
+
+        /// Decrypts a value [`encrypt`](Self::encrypt) made (a binary of
+        /// subtype 6), by this driver or any other.
+        #[cfg(feature = "csfle")]
+        pub $($kw)? fn decrypt(&mut self, ce: &mut crate::csfle::ClientEncryption, value: crate::bson::Binary<'_>) -> Result<crate::csfle::Decrypted> {
+            let mut out = crate::csfle::Decrypted::new();
+            $aw!(self.core.decrypt(ce, value, &mut out))?;
+            Ok(out)
+        }
+
+        /// [`decrypt`](Self::decrypt) into `out`, reusing its buffer: once
+        /// the key is cached, nothing is allocated.
+        #[cfg(feature = "csfle")]
+        pub $($kw)? fn decrypt_into(&mut self, ce: &mut crate::csfle::ClientEncryption, value: crate::bson::Binary<'_>, out: &mut crate::csfle::Decrypted) -> Result<()> {
+            $aw!(self.core.decrypt(ce, value, out))
+        }
+
         /// Closes the connection. The server ends its session and cursors
         /// when the socket closes.
         pub fn close(mut self) -> Result<()> {

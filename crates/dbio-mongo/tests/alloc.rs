@@ -278,3 +278,53 @@ fn kinetio_steady_state(cfg: &Config) {
         c.gridfs(DB, &bucket).drop().await.unwrap();
     });
 }
+
+/// Encrypting, storing, reading back and decrypting a field, once the data
+/// key is cached: nothing allocated.
+#[cfg(feature = "csfle")]
+#[test]
+fn csfle_allocates_nothing() {
+    use dbio_mongo::bson::Binary;
+    use dbio_mongo::csfle::{Algorithm, ClientEncryption, Decrypted, Encrypted};
+    let Ok(url) = std::env::var("MONGO_URL") else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let vault = format!("dbio_test.alloc_vault_{}", std::process::id());
+    let coll = format!("alloc_csfle_{}", std::process::id());
+    let mut ce = ClientEncryption::new(&vault, [3; 96]).unwrap();
+    let key = c.create_data_key(&mut ce, &[]).unwrap();
+    let (mut enc, mut dec) = (Encrypted::new(), Decrypted::new());
+    let mut out = [0u8; 256];
+    c.collection("dbio_test", &coll).insert_one(&doc! { "_id": 1 }).unwrap();
+    let n = allocs(|i| {
+        c.encrypt_into(&mut ce, &i, Algorithm::Random, key, &mut enc).unwrap();
+        let mut t = c.collection("dbio_test", &coll);
+        t.replace_one(&doc! { "_id": 1 }, &doc! { "_id": 1, "v": &enc }).unwrap();
+        let d = t.find_one(&doc! { "_id": 1 }).unwrap().unwrap();
+        let b: Binary<'_> = d.get("v").unwrap();
+        let len = b.bytes.len();
+        out[..len].copy_from_slice(b.bytes);
+        c.decrypt_into(&mut ce, Binary { subtype: 6, bytes: &out[..len] }, &mut dec).unwrap();
+        assert_eq!(dec.get::<i32>().unwrap(), i);
+    });
+    assert_eq!(n, 0, "csfle allocated {n} times in 100 runs");
+
+    #[cfg(feature = "kinetio")]
+    kinetio::block_on(async {
+        let mut c = dbio_mongo::kinetio::Conn::connect(&url).await.unwrap();
+        let mut ce = ClientEncryption::new(&vault, [3; 96]).unwrap();
+        let mut n = 0;
+        for round in 0..2 {
+            ALLOCS.store(0, Ordering::SeqCst);
+            ON.store(round == 1, Ordering::SeqCst);
+            for i in 0..50 {
+                c.encrypt_into(&mut ce, &i, Algorithm::Deterministic, key, &mut enc).await.unwrap();
+                c.decrypt_into(&mut ce, enc.binary(), &mut dec).await.unwrap();
+                assert_eq!(dec.get::<i32>().unwrap(), i);
+            }
+            ON.store(false, Ordering::SeqCst);
+            n = ALLOCS.load(Ordering::SeqCst);
+        }
+        assert_eq!(n, 0, "kinetio csfle allocated {n} times in 50 runs");
+    });
+    c.run_command("dbio_test", &doc! { "drop": coll.as_str() }).ok();
+}

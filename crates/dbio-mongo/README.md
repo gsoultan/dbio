@@ -25,6 +25,7 @@ while let Some(d) = cur.next()? {
 | **GridFS** | `gridfs(db, bucket)`: `upload` and `open_upload` (written in chunks, 255 KiB by default), `download` and `open_download` (each chunk's number and size checked), `find`, `find_by_name` by revision, `delete`, `rename`, `drop`. The indexes are made on first use |
 | **BSON** | read in place: a `Doc` is a view of the reply's bytes, and a string, a binary or a nested document is a slice of it. Every BSON type: doubles, strings, documents, arrays, binaries, `ObjectId`, booleans, dates, null, regexes, JavaScript, `int32`, timestamps, `int64`, `Decimal128`, min and max keys. Written straight into the request by the `doc!` and `arr!` macros (built on the stack) or a `Document` impl of your own; read with `FromDoc` |
 | **Change data capture** | change streams over a collection (`watch`), a database (`watch_database`) or the cluster (`watch_cluster`), with stages of your own after `$changeStream`. Start now, after a resume token (`resume_after`, or `start_after` past an `invalidate`) or at a cluster time; `fullDocument` and `fullDocumentBeforeChange`, expanded DDL events. Each `ChangeEvent` is read in place: operation type, namespace, document key, the document after and before, what an update changed, cluster and wall time, transaction. The stream keeps the latest resume token (the event's, or the batch's `postBatchResumeToken`) and, on a resumable error or a lost connection, resumes once after it on a new connection. Every `getMore` waits on the server up to the await time, and the socket is bounded past it. Once warm, reading events allocates nothing |
+| **Field level encryption** | client-side field level encryption, explicit, with the `csfle` feature (adds the `aes` and `getrandom` crates): `ClientEncryption::new(key_vault, master_key)` with a 96-byte `local` master key; `create_data_key`, `data_key_id` by alternate name, `encrypt` (deterministic or random) and `decrypt`, and `encrypt_into`/`decrypt_into` that reuse their buffers and, once a data key is cached, allocate nothing. The format is libmongocrypt's `AEAD_AES_256_CBC_HMAC_SHA_512` (BSON binary subtype 6), checked byte for byte against libmongocrypt 1.21, so other drivers read what dbio writes and the other way round. Deterministic values can be matched in a filter |
 | **More** | `ping`, `server_info`, write errors with their index and code, `is_retryable`, `is_duplicate_key`, `check_conn`, a pool |
 
 ### Performance
@@ -88,6 +89,8 @@ and their index entries. The client's share is the 0.2 ms of CPU.
 
 ## Still to come
 
-Client-side field-level encryption (needs libmongocrypt or AES), and a
+Field level encryption by a cloud KMS (AWS, Azure, GCP, KMIP) and automatic
+encryption from a schema (needs mongocryptd or the crypt shared library);
+queryable encryption. A
 background monitor of the servers: the topology is read at connect and again
 when a retry looks for a server.
