@@ -964,3 +964,146 @@ fn sparse_columns_arrive_dense() {
         drop_table(&mut c, &t);
     }
 }
+
+#[test]
+fn dynamic_columns() {
+    for mut c in conns() {
+        let t = table(&mut c, "id UInt32, d Dynamic, j JSON");
+        c.execute(
+            &format!(
+                "INSERT INTO {t} VALUES (1, 'hi', '{{\"a\": 1, \"b\": {{\"c\": \"x\"}}}}'), (2, 42, '{{\"a\": 2.5}}'), (3, NULL, '{{}}'), (4, [1, 2, 3], '{{\"a\": [1, 2]}}'), (5, toDate('2024-03-01'), '{{\"b\": {{\"c\": \"y\"}}}}'), (6, true, '{{\"a\": 3}}')"
+            ),
+            &(),
+        )
+        .unwrap();
+        let mut rows = c.query(&format!("SELECT id, d, dynamicType(d), j.a, j.b.c FROM {t} ORDER BY id"), &()).unwrap();
+        let mut seen = Vec::new();
+        while let Some(r) = rows.next().unwrap() {
+            let id: u32 = r.get(0).unwrap();
+            let v = r.value(1).unwrap();
+            let ty: &str = r.get(2).unwrap();
+            let got = match v.dynamic() {
+                None => {
+                    assert!(v.is_null());
+                    assert_eq!(v.get::<Option<i64>>().unwrap(), None);
+                    "NULL".to_string()
+                }
+                Some((name, x)) => {
+                    assert_eq!(name, ty, "row {id}");
+                    match name {
+                        "String" => x.get::<String>().unwrap(),
+                        "Int64" => x.get::<i64>().unwrap().to_string(),
+                        "Bool" => x.get::<bool>().unwrap().to_string(),
+                        "Date" => format!("{:?}", x.get::<dbio_clickhouse::Date>().unwrap()),
+                        _ => format!("{:?}", x.get::<Vec<i64>>().unwrap()),
+                    }
+                }
+            };
+            // A JSON path read as its own Dynamic.
+            let a = r.value(3).unwrap();
+            let a = match a.dynamic() {
+                None => "NULL".to_string(),
+                Some(("Int64", x)) => x.get::<i64>().unwrap().to_string(),
+                Some(("Float64", x)) => x.get::<f64>().unwrap().to_string(),
+                Some((n, x)) => format!("{n}: {:?}", x.get::<Vec<Option<i64>>>().unwrap()),
+            };
+            let bc: Option<&str> = r.value(4).unwrap().get().unwrap();
+            seen.push((id, got, a, bc.map(str::to_string)));
+        }
+        drop(rows);
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen[0], (1, "hi".into(), "1".into(), Some("x".into())));
+        assert_eq!(seen[1], (2, "42".into(), "2.5".into(), None));
+        assert_eq!(seen[2], (3, "NULL".into(), "NULL".into(), None));
+        assert_eq!(seen[3].1, "[1, 2, 3]");
+        assert_eq!(seen[3].2, "Array(Nullable(Int64)): [Some(1), Some(2)]");
+        assert_eq!(seen[4].3.as_deref(), Some("y"));
+        assert_eq!(seen[5].1, "true");
+        // Read as it is, without asking its type.
+        let s: String = c.query_scalar(&format!("SELECT d FROM {t} WHERE id = 1"), &()).unwrap();
+        assert_eq!(s, "hi");
+        // Many rows over several blocks, each naming its own types.
+        let mut ints = 0u64;
+        let mut strs = 0u64;
+        let mut nulls = 0u64;
+        c.for_each(
+            "SELECT multiIf(number % 3 = 0, number::Dynamic, number % 3 = 1, toString(number)::Dynamic, NULL) FROM numbers(200000)",
+            &(),
+            |r| {
+                match r.value(0)?.dynamic() {
+                    Some(("UInt64", v)) => ints += v.get::<u64>()?,
+                    Some(("String", v)) => {
+                        strs += 1;
+                        assert!(!v.get::<&str>()?.is_empty());
+                    }
+                    None => nulls += 1,
+                    Some((n, _)) => panic!("{n}"),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ints, (0..200000u64).filter(|i| i % 3 == 0).sum::<u64>());
+        assert_eq!(strs + nulls, 200000 - (0..200000u64).filter(|i| i % 3 == 0).count() as u64);
+        // Inside an array and a map, with a type the server keeps in its
+        // shared variant once a column has more types than it tracks.
+        let a: Vec<Option<i64>> =
+            c.query_scalar("SELECT [toInt64(1)::Dynamic, NULL, toInt64(5)::Dynamic]", &()).unwrap();
+        assert_eq!(a, [Some(1), None, Some(5)]);
+        let mut n = 0;
+        c.for_each(
+            "SELECT map('k', d) FROM (SELECT number::Dynamic(max_types = 1) AS d FROM numbers(3) UNION ALL SELECT 'x'::Dynamic(max_types = 1))",
+            &(),
+            |r| {
+                let m: std::collections::BTreeMap<&str, dbio_clickhouse::Value<'_>> = r.get(0)?;
+                let (ty, x) = m.get("k").unwrap().dynamic().unwrap();
+                match ty {
+                    "String" => assert_eq!(x.get::<&str>()?, "x"),
+                    "UInt64" => assert!(x.get::<u64>()? < 3),
+                    _ => panic!("{ty}"),
+                }
+                assert_eq!(m.len(), 1);
+                n += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 4);
+        drop_table(&mut c, &t);
+    }
+}
+
+/// The server's blocks in ZSTD, the driver's in LZ4.
+#[test]
+fn zstd_compression() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.compress_zstd();
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let m: String = c.query_scalar("SELECT getSetting('network_compression_method')", &()).unwrap();
+    assert_eq!(m, "ZSTD");
+    let n: u64 = c.query_scalar("SELECT sum(number) FROM numbers(1000000)", &()).unwrap();
+    assert_eq!(n, 499999500000);
+    let mut k = 0u64;
+    c.for_each("SELECT number, toString(number) FROM numbers(300000)", &(), |r| {
+        let (a, b): (u64, &str) = (r.get(0)?, r.get(1)?);
+        assert_eq!(a.to_string(), b);
+        k += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(k, 300000);
+    let t = table(&mut c, "id UInt64, s String");
+    let mut ins = c.insert(&format!("INSERT INTO {t} (id, s) VALUES")).unwrap();
+    for i in 0..10000u64 {
+        ins.append(&(i, "zstd")).unwrap();
+    }
+    ins.end().unwrap();
+    let n: u64 = c.query_scalar(&format!("SELECT count() FROM {t} WHERE s = 'zstd'"), &()).unwrap();
+    assert_eq!(n, 10000);
+    drop_table(&mut c, &t);
+    let url_cfg: Config = format!("{u}{}compress=zstd", if u.contains('?') { '&' } else { '?' }).parse().unwrap();
+    let mut c = Conn::connect_config(&url_cfg).unwrap();
+    let m: String = c.query_scalar("SELECT getSetting('network_compression_method')", &()).unwrap();
+    assert_eq!(m, "ZSTD");
+}

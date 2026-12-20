@@ -47,6 +47,9 @@ pub(crate) struct Io<S> {
     /// Scratch for compressing.
     zbuf: Vec<u8>,
     table: Vec<u32>,
+    /// ZSTD frames' decoder, made on the first, and what it decodes to.
+    zstd: Option<Box<dbio_core::zstd::Decoder>>,
+    zout: Vec<u8>,
     max_block: usize,
     /// Set while a read or write waits. Still set at the next call, it
     /// means the future that waited was dropped part-way through an
@@ -69,6 +72,8 @@ impl<S: Transport> Io<S> {
             wbuf: Vec::with_capacity(4096),
             zbuf: Vec::new(),
             table: Vec::new(),
+            zstd: None,
+            zout: Vec::new(),
             max_block,
             interrupted: false,
         }
@@ -268,7 +273,16 @@ impl<S: Transport> Io<S> {
                 METHOD_LZ4 => lz4::decode(dst, data).map_err(|_| Error::Protocol("a malformed LZ4 frame"))?,
                 METHOD_NONE if data.len() == plain => dst.copy_from_slice(data),
                 METHOD_NONE => return Err(Error::Protocol("an uncompressed frame of the wrong size")),
-                _ => return Err(Error::Protocol("a frame compressed with a method other than LZ4")),
+                METHOD_ZSTD => {
+                    let z = self.zstd.get_or_insert_with(Default::default);
+                    self.zout.clear();
+                    z.decompress(data, plain, &mut self.zout).map_err(|_| Error::Protocol("a malformed ZSTD frame"))?;
+                    dst.copy_from_slice(self.zout.get(..plain).unwrap_or_default());
+                    if self.zout.capacity() > 4 * READ_BUF.max(self.max_block.min(1 << 22)) {
+                        self.zout = Vec::new();
+                    }
+                }
+                _ => return Err(Error::Protocol("a frame compressed with a method other than LZ4 or ZSTD")),
             }
             self.w += plain;
             self.rr += FRAME_CHECKSUM + size;

@@ -1038,8 +1038,10 @@ fn encode_settings(settings: &[(String, String)], insert: bool, out: &mut Vec<u8
     // come rather than held back for an asynchronous insert, which would
     // make each one wait. Not flagged important, so that a server without
     // such a setting ignores it.
-    let extra: [(&str, &str, bool); 3] = [
+    let extra: [(&str, &str, bool); 4] = [
         ("output_format_native_write_json_as_string", "1", true),
+        // Dynamic columns with each block's types named in its prefix.
+        ("output_format_native_use_flattened_dynamic_and_json_serialization", "1", true),
         ("output_format_json_quote_64bit_integers", "0", true),
         ("async_insert", "0", insert),
     ];

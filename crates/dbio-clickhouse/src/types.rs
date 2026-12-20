@@ -74,6 +74,23 @@ impl<'r> Value<'r> {
         Some((i, self.at(child, row)))
     }
 
+    /// For a value of a `Dynamic` column: the name of the type it holds,
+    /// such as `Int64` or `Array(Nullable(String))`, and the value as that
+    /// type. `None` for NULL and for a value of any other type.
+    ///
+    /// [`get`](Self::get) reads it as it is without this, as the Rust type
+    /// of the type the row holds.
+    pub fn dynamic(&self) -> Option<(&'r str, Value<'r>)> {
+        let col: &'r Column = self.col;
+        if col.node(self.k)?.ty != Ty::Dynamic {
+            return None;
+        }
+        let (_, child, row) = col.variant(self.data, self.k, self.row)?;
+        let (a, l) = col.node(child)?.name;
+        let name = col.dyn_names.get(a as usize..(a + l) as usize).unwrap_or("");
+        Some((name, self.at(child, row)))
+    }
+
     #[inline(always)]
     fn at(&self, k: usize, row: usize) -> Value<'r> {
         Value { col: self.col, data: self.data, k, row }
@@ -1528,6 +1545,8 @@ impl Node {
             off: 0,
             aux: 0,
             done: 0,
+            types: 0,
+            name: (0, 0),
         }
     }
 }

@@ -64,6 +64,7 @@ pub(crate) const FRAME_CHECKSUM: usize = 16;
 pub(crate) const FRAME_HEADER: usize = 9;
 pub(crate) const METHOD_NONE: u8 = 0x02;
 pub(crate) const METHOD_LZ4: u8 = 0x82;
+pub(crate) const METHOD_ZSTD: u8 = 0x90;
 /// How much of a block one frame the driver sends holds, as the server's
 /// own frames hold.
 pub(crate) const MAX_FRAME: usize = 1 << 20;

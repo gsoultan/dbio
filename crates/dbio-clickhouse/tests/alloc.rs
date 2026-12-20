@@ -48,9 +48,13 @@ fn allocs(mut f: impl FnMut(i64)) -> u64 {
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("CLICKHOUSE_URL").ok().filter(|u| !u.is_empty()) else { return };
-    for compress in [false, true] {
+    for compress in [0, 1, 2] {
         let mut cfg: Config = url.parse().unwrap();
-        cfg.compress(compress);
+        match compress {
+            0 => cfg.compress(false),
+            1 => cfg.compress(true),
+            _ => cfg.compress_zstd(),
+        };
         steady_state(&cfg);
         #[cfg(feature = "kinetio")]
         kinetio_steady_state(&cfg);
@@ -195,6 +199,28 @@ fn steady_state(cfg: &Config) {
         assert!(k > 0);
     });
     assert_eq!(n, 0, "Variant rows");
+
+    // Dynamic: each block names its types, and its nodes are rebuilt from
+    // them into the space the last block left.
+    let n = allocs(|_| {
+        let mut k = 0u64;
+        c.for_each(
+            "SELECT multiIf(number % 3 = 0, number::Dynamic, number % 3 = 1, toString(number)::Dynamic, [number]::Dynamic) FROM numbers(10000)",
+            &(),
+            |r| {
+                match r.value(0)?.dynamic() {
+                    Some(("String", v)) => k += v.get::<&str>()?.len() as u64,
+                    Some(("UInt64", v)) => k += v.get::<u64>()?,
+                    Some((_, v)) => k += v.get::<dbio_clickhouse::Array<'_>>()?.len() as u64,
+                    None => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(k > 0);
+    });
+    assert_eq!(n, 0, "Dynamic rows");
 
     let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64"), ("name", "String")]).unwrap();
     let n = allocs(|i| {
