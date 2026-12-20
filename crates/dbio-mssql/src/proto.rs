@@ -8,6 +8,8 @@ pub(crate) const PKT_ATTENTION: u8 = 0x06;
 pub(crate) const PKT_BULK_LOAD: u8 = 0x07;
 pub(crate) const PKT_LOGIN7: u8 = 0x10;
 pub(crate) const PKT_PRELOGIN: u8 = 0x12;
+#[cfg(feature = "gssapi")]
+pub(crate) const PKT_SSPI: u8 = 0x11;
 
 /// The last packet of a message.
 pub(crate) const STATUS_EOM: u8 = 0x01;

@@ -48,6 +48,8 @@ pub struct Config {
     pub(crate) packet_size: u16,
     pub(crate) statement_cache_capacity: usize,
     pub(crate) max_value_size: usize,
+    pub(crate) integrated: bool,
+    pub(crate) spn: String,
 }
 
 impl std::fmt::Debug for Config {
@@ -97,6 +99,8 @@ impl Config {
             packet_size: 32767,
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
             max_value_size: 256 << 20,
+            integrated: false,
+            spn: String::new(),
         }
     }
 
@@ -119,6 +123,28 @@ impl Config {
     pub fn user(&mut self, user: &str) -> &mut Self {
         self.user = user.into();
         self
+    }
+    /// Windows (integrated) authentication with Kerberos: the login is
+    /// the ticket in the credential cache (`kinit`; on Windows, the
+    /// logged-on user), not a user and password. Needs the `gssapi`
+    /// feature. The server's principal is [`Config::server_spn`].
+    pub fn integrated_security(&mut self, on: bool) -> &mut Self {
+        self.integrated = on;
+        self
+    }
+    /// The server's principal for integrated security; empty, the
+    /// default, is `MSSQLSvc/host:port`.
+    pub fn server_spn(&mut self, spn: &str) -> &mut Self {
+        self.spn = spn.into();
+        self
+    }
+    /// The principal integrated security asks a ticket for.
+    #[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+    pub(crate) fn service_principal(&self) -> String {
+        if !self.spn.is_empty() {
+            return self.spn.clone();
+        }
+        format!("MSSQLSvc/{}:{}", self.host, self.port)
     }
     /// The password.
     pub fn password(&mut self, password: &str) -> &mut Self {
@@ -219,6 +245,14 @@ impl Config {
                 }
             }
             "trustservercertificate" | "trust server certificate" => self.trust_server_certificate = flag(value)?,
+            "integrated security" | "trusted_connection" | "trusted connection" | "integratedsecurity" => {
+                self.integrated = value.eq_ignore_ascii_case("sspi") || flag(value)?;
+            }
+            "serverspn" | "server spn" => self.spn = value.into(),
+            // go-mssqldb's choice of Kerberos library: this driver has one.
+            "authenticator" if value.eq_ignore_ascii_case("krb5") || value.eq_ignore_ascii_case("winsspi") => {
+                self.integrated = true;
+            }
             "certificate" | "rootcert" => self.root_cert = Some(value.into()),
             "connection timeout" | "connect timeout" | "dial timeout" => self.connect_timeout = secs(value)?,
             "io timeout" | "io_timeout" => self.io_timeout = secs(value)?,

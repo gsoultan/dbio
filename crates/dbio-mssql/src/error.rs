@@ -26,6 +26,10 @@ pub enum Error {
     Config(&'static str),
     /// TLS or the login failed on the client's side.
     Auth(&'static str),
+    /// Kerberos failed on the client's side: no ticket, an unknown
+    /// service principal, or no `gssapi` feature. The connection is
+    /// closed.
+    Kerberos(Box<str>),
     /// A value could not be converted to or from the column's type.
     Conversion(Box<ConversionError>),
     /// A column index or name that the result does not have.
@@ -106,6 +110,7 @@ impl fmt::Display for Error {
             Error::Protocol(m) => write!(f, "protocol violation: {m}"),
             Error::Config(m) => write!(f, "invalid configuration: {m}"),
             Error::Auth(m) => write!(f, "login: {m}"),
+            Error::Kerberos(m) => write!(f, "login: Kerberos: {m}"),
             Error::Conversion(c) => {
                 write!(f, "cannot convert between {} and TDS type 0x{:02x}: {}", c.rust_type, c.column_type, c.reason)
             }

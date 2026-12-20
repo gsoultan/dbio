@@ -82,6 +82,12 @@ pub(crate) struct Core<S> {
     affected: u64,
     last_affected: u64,
     errs: Option<Box<DbError>>,
+    /// Integrated security's context while the login runs, and the
+    /// server's last SSPI token.
+    #[cfg(feature = "gssapi")]
+    gss: Option<dbio_core::gss::Client>,
+    #[cfg(feature = "gssapi")]
+    sspi_in: Vec<u8>,
     /// Set between a COLMETADATA and the DONE that ends its rows, whose
     /// count is of rows returned, not changed.
     in_result: bool,
@@ -248,6 +254,10 @@ impl<S: Connect> Core<S> {
             affected: 0,
             last_affected: 0,
             errs: None,
+            #[cfg(feature = "gssapi")]
+            gss: None,
+            #[cfg(feature = "gssapi")]
+            sspi_in: Vec::new(),
             in_result: false,
             began: false,
             meta_slot: None,
@@ -292,7 +302,8 @@ impl<S: Connect> Core<S> {
         if tls {
             self.start_tls(config).await?;
         }
-        self.write_login7(config)?;
+        let sspi = self.start_sspi(config)?;
+        self.write_login7(config, &sspi)?;
         self.io.send(PKT_LOGIN7).await?;
         if tls && !full {
             // Only the login was to be encrypted: the reply comes in the clear.
@@ -302,6 +313,30 @@ impl<S: Connect> Core<S> {
         self.io.start_reply();
         if self.advance().await? != Tok::End {
             return Err(Error::Protocol("a result in reply to the login"));
+        }
+        #[cfg(feature = "gssapi")]
+        {
+            // Integrated security: each SSPI token the server sends is
+            // answered with the context's next, until it accepts.
+            let mut rounds = 0;
+            while self.gss.is_some() && !self.sspi_in.is_empty() && self.errs.is_none() {
+                rounds += 1;
+                if rounds > 10 {
+                    return Err(Error::Protocol("the SSPI exchange did not finish"));
+                }
+                let theirs = std::mem::take(&mut self.sspi_in);
+                let ctx = self.gss.as_mut().ok_or(Error::Closed)?;
+                let ours = ctx.step(&theirs).map_err(|e| Error::Kerberos(e.0.into()))?;
+                self.io.begin();
+                self.io.wbuf.extend_from_slice(&ours);
+                self.io.send(PKT_SSPI).await?;
+                self.reset_reply();
+                self.io.start_reply();
+                if self.advance().await? != Tok::End {
+                    return Err(Error::Protocol("a result in reply to the login"));
+                }
+            }
+            self.gss = None;
         }
         if let Some(e) = self.errs.take() {
             return Err(Error::Db(e));
@@ -388,13 +423,37 @@ impl<S: Connect> Core<S> {
         }
     }
 
-    /// Writes LOGIN7: a fixed part of 94 bytes, then the strings it points to.
-    fn write_login7(&mut self, config: &Config) -> Result<()> {
+    /// With integrated security, starts the Kerberos context: its first
+    /// token goes in LOGIN7.
+    #[cfg(feature = "gssapi")]
+    fn start_sspi(&mut self, config: &Config) -> Result<Vec<u8>> {
+        if !config.integrated {
+            return Ok(Vec::new());
+        }
+        let target = config.service_principal();
+        let opts = dbio_core::gss::Options { negotiate: true, no_mutual: false };
+        let (ctx, token) = dbio_core::gss::Client::new(&target, None, opts).map_err(|e| Error::Kerberos(e.0.into()))?;
+        self.gss = Some(ctx);
+        Ok(token)
+    }
+
+    #[cfg(not(feature = "gssapi"))]
+    fn start_sspi(&mut self, config: &Config) -> Result<Vec<u8>> {
+        if config.integrated {
+            return Err(Error::Kerberos("integrated security needs the gssapi feature".into()));
+        }
+        Ok(Vec::new())
+    }
+
+    /// Writes LOGIN7: a fixed part of 94 bytes, then the strings it points
+    /// to, then the SSPI token of integrated security, if any.
+    fn write_login7(&mut self, config: &Config, sspi: &[u8]) -> Result<()> {
         const FIXED: usize = 94;
+        let (user, password) = if config.integrated { ("", "") } else { (&*config.user, &*config.password) };
         let strs: [&str; 9] = [
             "",               // HostName
-            &config.user,     // UserName
-            &config.password, // Password
+            user,             // UserName
+            password,         // Password
             &config.app_name, // AppName
             &config.host,     // ServerName
             "",               // extension
@@ -411,7 +470,8 @@ impl<S: Connect> Core<S> {
         put_at(&mut fixed, 12, &0x0100_0000u32.to_le_bytes());
         put_at(&mut fixed, 16, &std::process::id().to_le_bytes());
         // USE_DB, INIT_DB_FATAL, SET_LANG; INIT_LANG_FATAL, ODBC.
-        put_at(&mut fixed, 24, &[0xe0, 0x03]);
+        // With integrated security, fIntSecurity too.
+        put_at(&mut fixed, 24, &[0xe0, if config.integrated { 0x83 } else { 0x03 }]);
         put_at(&mut fixed, 32, &0x0409u32.to_le_bytes());
         let io = &mut self.io;
         io.begin();
@@ -432,8 +492,13 @@ impl<S: Connect> Core<S> {
             }
             offset += io.wbuf.len() - before;
         }
-        // ClientID at 72; then SSPI, AtchDBFile and ChangePassword, empty.
-        for pos in [78, 82, 86] {
+        // ClientID at 72; then SSPI, AtchDBFile and ChangePassword.
+        let sspi_len = u16::try_from(sspi.len()).map_err(|_| Error::Protocol("an SSPI token over 64 KiB"))?;
+        put_at(&mut fixed, 78, &(offset as u16).to_le_bytes());
+        put_at(&mut fixed, 80, &sspi_len.to_le_bytes());
+        io.wbuf.extend_from_slice(sspi);
+        offset += sspi.len();
+        for pos in [82, 86] {
             put_at(&mut fixed, pos, &(offset as u16).to_le_bytes());
         }
         put_at(&mut fixed, 0, &(offset as u32).to_le_bytes());
@@ -900,6 +965,18 @@ impl<S: Connect> Core<S> {
                 let s = self.io.take(n).await?;
                 if let Some(&[a, b, c, d]) = self.io.bytes(s, s + n).last_chunk::<4>() {
                     self.server_version = u32::from_be_bytes([a, b, c, d]);
+                }
+                Ok(())
+            }
+            #[cfg(feature = "gssapi")]
+            TOK_SSPI if self.gss.is_some() => {
+                let n = self.io.u16().await? as usize;
+                let s = self.io.take(n).await?;
+                self.sspi_in.clear();
+                self.sspi_in.extend_from_slice(self.io.bytes(s, s + n));
+                // The token is the whole message: the reply ends here.
+                if self.io.eom && self.io.r == self.io.w {
+                    self.end_reply();
                 }
                 Ok(())
             }
