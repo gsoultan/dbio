@@ -396,13 +396,23 @@ impl<S: Connect> Core<S> {
 
     /// PRELOGIN, TLS as agreed, LOGIN7 and its reply.
     async fn login(&mut self, config: &Config) -> Result<()> {
-        let server = self.prelogin(config).await?;
+        let (server, fed_auth) = self.prelogin(config).await?;
         let (tls, full) = negotiate(config.encrypt, server)?;
+        // An access token goes only to a server that takes federated
+        // authentication, its answer echoed back.
+        let fed_echo = match (&config.access_token, fed_auth) {
+            (None, _) => false,
+            (Some(_), Some(v)) => v != 0,
+            (Some(_), None) => return Err(Error::Config("the server does not take an access token (Entra ID)")),
+        };
+        if config.access_token.is_some() && !tls {
+            return Err(Error::Config("an access token is sent over TLS only: encrypt=disable cannot carry one"));
+        }
         if tls {
             self.start_tls(config).await?;
         }
         let sspi = self.start_sspi(config)?;
-        self.write_login7(config, &sspi)?;
+        self.write_login7(config, &sspi, fed_echo)?;
         self.io.send(PKT_LOGIN7).await?;
         if tls && !full {
             // Only the login was to be encrypted: the reply comes in the clear.
@@ -452,20 +462,29 @@ impl<S: Connect> Core<S> {
         Ok(())
     }
 
-    /// Sends PRELOGIN and returns the encryption the server answers.
-    async fn prelogin(&mut self, config: &Config) -> Result<u8> {
+    /// Sends PRELOGIN and returns the encryption the server answers, and
+    /// its FEDAUTHREQUIRED if it sent one.
+    async fn prelogin(&mut self, config: &Config) -> Result<(u8, Option<u8>)> {
         let want = match config.encrypt {
             Encrypt::Login => ENCRYPT_OFF,
             Encrypt::On => ENCRYPT_ON,
             Encrypt::Off => ENCRYPT_NOT_SUP,
         };
-        // VERSION, ENCRYPTION, INSTOPT, THREADID and MARS, then their data.
-        let options: [(u8, &[u8]); 5] =
-            [(0, &[1, 0, 0, 0, 0, 0]), (1, &[want]), (2, &[0]), (3, &[0, 0, 0, 0]), (4, &[u8::from(config.mars)])];
+        // VERSION, ENCRYPTION, INSTOPT, THREADID and MARS, then their data;
+        // FEDAUTHREQUIRED too with an access token.
+        let all: [(u8, &[u8]); 6] = [
+            (0, &[1, 0, 0, 0, 0, 0]),
+            (1, &[want]),
+            (2, &[0]),
+            (3, &[0, 0, 0, 0]),
+            (4, &[u8::from(config.mars)]),
+            (6, &[1]),
+        ];
+        let options = all.get(..if config.access_token.is_some() { 6 } else { 5 }).unwrap_or_default();
         let io = &mut self.io;
         io.begin();
         let mut offset = 5 * options.len() + 1;
-        for (token, data) in options {
+        for &(token, data) in options {
             io.wbuf.push(token);
             io.wbuf.extend_from_slice(&(offset as u16).to_be_bytes());
             io.wbuf.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -480,22 +499,22 @@ impl<S: Connect> Core<S> {
         io.end_reply();
         let reply = io.bytes(s, e);
         let mut i = 0;
+        let (mut encryption, mut fed_auth) = (None, None);
         while let Some(&[token, o0, o1, n0, n1]) = reply.get(i..i + 5) {
             if token == 0xff {
                 break;
             }
-            if token == 1 {
-                let off = u16::from_be_bytes([o0, o1]) as usize;
-                if u16::from_be_bytes([n0, n1]) >= 1 {
-                    if let Some(&v) = reply.get(off) {
-                        return Ok(v);
-                    }
-                }
-                break;
+            let off = u16::from_be_bytes([o0, o1]) as usize;
+            let v = if u16::from_be_bytes([n0, n1]) >= 1 { reply.get(off).copied() } else { None };
+            match token {
+                1 => encryption = v,
+                6 => fed_auth = v,
+                _ => {}
             }
             i += 5;
         }
-        Err(Error::Protocol("the PRELOGIN reply has no encryption option"))
+        let encryption = encryption.ok_or(Error::Protocol("the PRELOGIN reply has no encryption option"))?;
+        Ok((encryption, fed_auth))
     }
 
     #[cfg(feature = "tls")]
@@ -562,9 +581,13 @@ impl<S: Connect> Core<S> {
 
     /// Writes LOGIN7: a fixed part of 94 bytes, then the strings it points
     /// to, then the SSPI token of integrated security, if any.
-    fn write_login7(&mut self, config: &Config, sspi: &[u8]) -> Result<()> {
+    fn write_login7(&mut self, config: &Config, sspi: &[u8], fed_echo: bool) -> Result<()> {
         const FIXED: usize = 94;
-        let (user, password) = if config.integrated { ("", "") } else { (&*config.user, &*config.password) };
+        let (user, password) = if config.integrated || config.access_token.is_some() {
+            ("", "")
+        } else {
+            (&*config.user, &*config.password)
+        };
         let strs: [&str; 9] = [
             "",               // HostName
             user,             // UserName
@@ -616,17 +639,33 @@ impl<S: Connect> Core<S> {
         for pos in [82, 86] {
             put_at(&mut fixed, pos, &(offset as u16).to_le_bytes());
         }
-        if config.column_encryption {
+        if config.column_encryption || config.access_token.is_some() {
             // The extension: four bytes, the offset of the FeatureExt
-            // list, which asks for column encryption (version 1). It
-            // follows everything else, in place of the empty string.
+            // list. It follows everything else, in place of the empty
+            // string.
             put_at(&mut fixed, 27, &[0x10]);
             put_at(&mut fixed, 56, &(offset as u16).to_le_bytes());
             put_at(&mut fixed, 58, &4u16.to_le_bytes());
             let ext = offset + 4;
             io.wbuf.extend_from_slice(&(ext as u32).to_le_bytes());
-            io.wbuf.extend_from_slice(&[0x04, 1, 0, 0, 0, 1, 0xff]);
-            offset = ext + 7;
+            let list = io.wbuf.len();
+            if config.column_encryption {
+                // Column encryption, version 1.
+                io.wbuf.extend_from_slice(&[0x04, 1, 0, 0, 0, 1]);
+            }
+            if let Some(token) = &config.access_token {
+                // Federated authentication with a security token: the
+                // library (1) and the echo, then the token in UTF-16.
+                let n = 2 * utf16_len(token);
+                let n32 = u32::try_from(n).map_err(|_| Error::Config("an access token over 2 GiB"))?;
+                io.wbuf.push(0x02);
+                io.wbuf.extend_from_slice(&(n32 + 5).to_le_bytes());
+                io.wbuf.push(0x01 << 1 | u8::from(fed_echo));
+                io.wbuf.extend_from_slice(&n32.to_le_bytes());
+                put_utf16(&mut io.wbuf, token);
+            }
+            io.wbuf.push(0xff);
+            offset = ext + (io.wbuf.len() - list);
         }
         put_at(&mut fixed, 0, &(offset as u32).to_le_bytes());
         put_at(&mut io.wbuf, HEADER, &fixed);

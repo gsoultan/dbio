@@ -54,6 +54,8 @@ pub struct Config {
     pub(crate) column_encryption: bool,
     /// MARS: sessions beside the first on the same connection.
     pub(crate) mars: bool,
+    /// An Entra ID access token, in place of a user and password.
+    pub(crate) access_token: Option<String>,
     #[cfg(feature = "always-encrypted")]
     pub(crate) key_stores: Vec<(String, std::sync::Arc<dyn crate::ae::KeyStoreProvider>)>,
 }
@@ -71,6 +73,8 @@ impl std::fmt::Debug for Config {
             .field("connect_timeout", &self.connect_timeout)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
             .field("column_encryption", &self.column_encryption)
+            .field("mars", &self.mars)
+            .field("access_token", &self.access_token.as_ref().map(|_| "<hidden>"))
             .finish_non_exhaustive()
     }
 }
@@ -110,6 +114,7 @@ impl Config {
             spn: String::new(),
             column_encryption: false,
             mars: false,
+            access_token: None,
             #[cfg(feature = "always-encrypted")]
             key_stores: Vec::new(),
         }
@@ -121,6 +126,18 @@ impl Config {
     /// while another reads its rows. Off by default, as in ADO.NET.
     pub fn mars(&mut self, on: bool) -> &mut Self {
         self.mars = on;
+        self
+    }
+
+    /// Logs in with a Microsoft Entra ID (Azure AD) access token for
+    /// `https://database.windows.net/`, as ADO.NET's
+    /// `SqlConnection.AccessToken`, in place of a user and password: from
+    /// a managed identity, a service principal or `az account
+    /// get-access-token --resource https://database.windows.net/`. The
+    /// server must take federated authentication (Azure SQL, or SQL Server
+    /// 2022 with Entra ID); the login goes over TLS.
+    pub fn access_token(&mut self, token: &str) -> &mut Self {
+        self.access_token = Some(token.to_owned());
         self
     }
 

@@ -776,3 +776,17 @@ fn table_valued_parameters() {
     assert!(matches!(c.execute("SELECT * FROM @p1", &(TableValue::new(&full, &bad),)), Err(Error::Db(_))));
     c.execute(&format!("DROP TYPE dbo.{ty_name}"), &()).unwrap();
 }
+
+#[test]
+fn access_token_reaches_the_server() {
+    let Some(u) = url() else { return };
+    let mut cfg: dbio_mssql::Config = u.parse().unwrap();
+    cfg.access_token("not-a-real-token");
+    // A server without Entra ID refuses the token, or the option: either
+    // way an answer, not a broken exchange.
+    match Conn::connect_config(&cfg) {
+        Err(e @ (Error::Db(_) | Error::Config(_))) => eprintln!("refused: {e}"),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("a made-up token was taken"),
+    }
+}
