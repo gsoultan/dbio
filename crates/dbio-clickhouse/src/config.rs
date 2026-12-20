@@ -350,6 +350,9 @@ mod tests {
         assert!("clickhouse://u:p@h:notaport/d".parse::<Config>().is_err());
         assert!("clickhouse://u:p@a:1,b:2/d".parse::<Config>().is_err());
         assert!("postgres://u:p@h/d".parse::<Config>().is_err());
-        assert!("clickhouse://h/d?compress=zstd".parse::<Config>().is_err());
+        assert!("clickhouse://h/d?compress=brotli".parse::<Config>().is_err());
+        assert!("clickhouse://h/d?network_compression_method=brotli".parse::<Config>().is_err());
+        let z: Config = "clickhouse://h/d?compress=zstd".parse().unwrap();
+        assert!(z.compress && z.settings.iter().any(|(k, v)| k == "network_compression_method" && v == "ZSTD"));
     }
 }
