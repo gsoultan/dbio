@@ -305,6 +305,10 @@ impl<S: Connect + Nap> Core<S> {
         hpack::literal_indexed_name(&mut fixed, hpack::NAME_CONTENT_TYPE, b"application/grpc");
         hpack::literal(&mut fixed, b"te", b"trailers", false);
         hpack::literal_indexed_name(&mut fixed, hpack::NAME_USER_AGENT, b"dbio-milvus");
+        if c.compress {
+            hpack::literal(&mut fixed, b"grpc-encoding", b"gzip", false);
+            hpack::literal(&mut fixed, b"grpc-accept-encoding", b"gzip", false);
+        }
         let login = if !c.token.is_empty() {
             c.token.clone()
         } else if !c.user.is_empty() {
@@ -343,7 +347,7 @@ impl<S: Connect + Nap> Core<S> {
             stream = start_tls(c, &c.host, stream).await?;
         }
         stream.set_timeout(Some(c.read_timeout))?;
-        let mut io = H2::new(stream, std::mem::take(&mut self.spare), &self.fixed, c.tls != Tls::Off);
+        let mut io = H2::new(stream, std::mem::take(&mut self.spare), &self.fixed, c.tls != Tls::Off, c.compress);
         if let Err(e) = io.handshake().await {
             self.spare = io.close();
             return Err(e);

@@ -28,6 +28,7 @@ while let Some(hit) = hits.next()? {
 | | |
 | :--- | :--- |
 | **Connect** | `qdrant://api-key@host:6334`, the gRPC port (`qdrants://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect and read timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection |
+| **Compression** | gRPC gzip, off by default: `compress=gzip` in the URL or `Config::compress(true)`. Requests of a kilobyte or more go packed when that makes them smaller, and the server may answer packed; the packer keeps its table and both buffers between calls, so a warm connection allocates nothing. Packed answers are size-checked against `max_response_size` before they are unpacked, and their CRC is checked |
 | **Points** | `upsert` from borrowed `Point`s (dense, named and sparse vectors, payloads of JSON's kinds) or a reusable `Batch`, `get`, `delete`, `delete_where`, `set_payload`, `scroll` in pages, `count` |
 | **Search** | `search` near a vector, named or not, with a `Filter` (`must`, `should`, `must_not`: matches, ranges, ids, empty and null fields, nested filters), limit, offset, score threshold, HNSW `ef` or exact. Each hit's id, score, payload and vectors read in place |
 | **More** | collections (unnamed, named and sparse vectors), payload indexes, `health`, `invoke` for any other call, `check_conn`, a pool |
@@ -239,5 +240,5 @@ Aliases: `create_alias`, `rename_alias`, `delete_alias`, `update_aliases`
 
 ## Still to come
 
-Payload from JSON text, snapshots, sharding keys, gRPC compression and
+Payload from JSON text, snapshots, sharding keys and
 several calls in flight on one connection.

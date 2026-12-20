@@ -474,3 +474,41 @@ fn universal_queries_and_aliases() {
     assert!(!has(&mut c, &a1, false));
     c.delete_collection(&coll).unwrap();
 }
+
+#[test]
+fn gzip_compression() {
+    let Some(u) = url() else { return };
+    let sep = if u.contains('?') { '&' } else { '?' };
+    let mut c = Conn::connect(&format!("{u}{sep}compress=gzip")).unwrap();
+    let coll = name("gzip");
+    create(&mut c, &coll, 64);
+    // Large enough to be sent packed, and to come back packed.
+    let vectors: Vec<Vec<f32>> = (0..500).map(|i| (0..64).map(|j| ((i + j) % 5) as f32 + 1.0).collect()).collect();
+    let mut batch = Batch::new();
+    for (i, v) in vectors.iter().enumerate() {
+        batch
+            .add(&Point {
+                id: PointId::Num(i as u64),
+                vector: v,
+                payload: &[("i", Value::from(i as i64))],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    c.upsert_batch(&coll, &mut batch, true).unwrap();
+    for _ in 0..3 {
+        let mut page = c.scroll(&coll, None, None, 500, true).unwrap();
+        let mut n = 0;
+        while let Some(p) = page.next().unwrap() {
+            let PointId::Num(id) = p.id else { panic!("a numeric id") };
+            let v = p.vectors.vector().unwrap().unwrap().dense().unwrap();
+            assert_eq!(v.len(), 64);
+            assert!(id < 500);
+            n += 1;
+        }
+        assert_eq!(n, 500);
+    }
+    // Small calls go plain on the same connection.
+    assert_eq!(c.count(&coll, None, true).unwrap(), 500);
+    c.delete_collection(&coll).unwrap();
+}

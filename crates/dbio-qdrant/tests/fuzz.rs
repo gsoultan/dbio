@@ -247,10 +247,15 @@ fn field(name: &str, value: &str) -> Vec<u8> {
 /// `application/grpc`), the message in DATA frames of `chunk` bytes, and
 /// trailers.
 fn answer(id: u32, m: &[u8], chunk: usize) -> Vec<u8> {
+    answer_flagged(id, m, chunk, 0)
+}
+
+/// An answer whose message has the compressed flag `flag`.
+fn answer_flagged(id: u32, m: &[u8], chunk: usize, flag: u8) -> Vec<u8> {
     let mut head = vec![0x88, 0x5f, 0x8b, 0x1d, 0x75, 0xd0, 0x62, 0x0d, 0x26, 0x3d, 0x4c, 0x74, 0x41, 0xea];
     head.extend_from_slice(&[0x20]);
     let mut r = frame(1, 4, id, &head);
-    let mut body = vec![0];
+    let mut body = vec![flag];
     body.extend_from_slice(&(m.len() as u32).to_be_bytes());
     body.extend_from_slice(m);
     for (i, c) in body.chunks(chunk).enumerate() {
@@ -806,5 +811,52 @@ fn queries_groups_and_aliases_read() {
                 "/qdrant.Collections/UpdateAliases",
             ]
         );
+    }
+}
+
+fn gz(m: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    dbio_core::gzip::Gzip::new().pack(m, &mut out);
+    out
+}
+
+#[test]
+fn gzipped_answers() {
+    let packed = gz(&search_reply());
+    let search = Search { vector: &[1.0, 2.0], with_payload: true, ..Default::default() };
+    // Read when compression was asked for, whatever the chunking.
+    for chunk in [100_000, 7] {
+        let (port, _) = serve(vec![answer_flagged(1, &gz(&health()), chunk, 1), answer_flagged(3, &packed, chunk, 1)]);
+        let mut cfg = config(port);
+        cfg.compress(true);
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        let mut hits = c.search("a", &search).unwrap();
+        assert_eq!(hits.count().unwrap(), 2);
+        assert_eq!(hits.next().unwrap().unwrap().id, PointId::Num(1));
+    }
+    // Refused when it was not.
+    let (port, _) = serve(vec![answer(1, &health(), 100), answer_flagged(3, &packed, 100, 1)]);
+    let mut c = Conn::connect_config(&config(port)).unwrap();
+    assert!(matches!(c.search("a", &search), Err(dbio_qdrant::Error::Protocol(_))));
+    // Broken at every byte, or claiming more than the limit: an error,
+    // never a panic.
+    let mut cases: Vec<Vec<u8>> = (0..packed.len()).map(|i| packed[..i].to_vec()).collect();
+    for i in 0..packed.len() {
+        let mut b = packed.clone();
+        b[i] ^= 0x5a;
+        cases.push(b);
+    }
+    let mut big = packed.clone();
+    let n = big.len();
+    big[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    cases.push(big);
+    for case in cases {
+        let (port, _) = serve(vec![answer(1, &health(), 100), answer_flagged(3, &case, 100, 1)]);
+        let mut cfg = config(port);
+        cfg.compress(true);
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        if let Ok(mut hits) = c.search("a", &search) {
+            while let Ok(Some(_)) = hits.next() {}
+        }
     }
 }

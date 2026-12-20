@@ -577,3 +577,35 @@ fn users_roles_and_privileges() {
     c.drop_user(&user).unwrap();
     assert!(!names(c.users().unwrap()).contains(&user));
 }
+
+#[test]
+fn gzip_compression() {
+    let Some(u) = url() else { return };
+    let sep = if u.contains('?') { '&' } else { '?' };
+    let mut c = Conn::connect(&format!("{u}{sep}compress=gzip")).unwrap();
+    let coll = name("gzip");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 32, ..Default::default() },
+    ];
+    c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG).unwrap();
+    c.create_index(&coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).unwrap();
+    c.load_collection(&coll).unwrap();
+    // Large enough to be sent packed, and to come back packed.
+    let ids: Vec<i64> = (0..500).collect();
+    let flat: Vec<f32> = (0..500 * 32).map(|i| (i % 7) as f32).collect();
+    c.insert(&coll, "", &[Column::int64("id", &ids), Column::float_vector("v", 32, &flat)]).unwrap();
+    for _ in 0..3 {
+        let rs = c
+            .query(&coll, &Query { filter: "id >= 0", output_fields: &["v"], limit: 500, ..Default::default() })
+            .unwrap();
+        assert_eq!(rs.len(), 500);
+        let v = rs.column("v").unwrap();
+        assert_eq!(
+            v.iter().filter(|x| matches!(x, dbio_milvus::ValueRef::FloatVector(f) if f.len() == 32)).count(),
+            500
+        );
+    }
+    assert!(c.has_collection(&coll).unwrap());
+    c.drop_collection(&coll).unwrap();
+}

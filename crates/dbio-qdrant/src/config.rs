@@ -35,6 +35,7 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) read_timeout: Duration,
     pub(crate) max_response: usize,
+    pub(crate) compress: bool,
 }
 
 impl Default for Config {
@@ -56,6 +57,7 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: Duration::from_secs(60),
             max_response: MAX_RESPONSE,
+            compress: false,
         }
     }
 
@@ -95,6 +97,15 @@ impl Config {
     /// How long one read or write on the socket may wait.
     pub fn read_timeout(&mut self, d: Duration) -> &mut Self {
         self.read_timeout = d.max(Duration::from_millis(1));
+        self
+    }
+
+    /// gRPC compression: requests of a kilobyte or more are sent gzipped,
+    /// and the server is told it may answer gzipped. It saves bandwidth on
+    /// large upserts and searches over a slow link, at the cost of CPU on
+    /// both ends; off by default.
+    pub fn compress(&mut self, on: bool) -> &mut Self {
+        self.compress = on;
         self
     }
 
@@ -179,6 +190,13 @@ impl std::str::FromStr for Config {
                         return Err(Error::Config("an invalid timeout"));
                     }
                     c.read_timeout = d;
+                }
+                "compress" | "grpc_compression" => {
+                    c.compress = match v.as_str() {
+                        "gzip" | "true" | "1" => true,
+                        "none" | "identity" | "false" | "0" => false,
+                        _ => return Err(Error::Config("compress is gzip or none")),
+                    }
                 }
                 "max_response_size" => {
                     let n: usize = v.parse().map_err(|_| Error::Config("an invalid max_response_size"))?;

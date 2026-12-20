@@ -303,6 +303,28 @@ fn steady_state_allocates_nothing() {
         assert!(!c.version().unwrap().is_empty());
     });
     assert_eq!(n, 0, "has_collection, load_state, version");
+    // gRPC compression: upserts sent gzipped, and results that come back
+    // gzipped, allocate nothing either.
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let mut z = Conn::connect(&format!("{url}{sep}compress=gzip")).unwrap();
+    let sv50 = sparse(50);
+    let n = allocs(|i| {
+        let r = i % 50;
+        let cols = [
+            Column::int64("id", &f.ids[r..r + 50]),
+            Column::varchar("name", &refs[r..r + 50]),
+            Column::int64("n", &f.ids[r..r + 50]),
+            Column::float_vector("v", 4, &f.flat[r * 4..(r + 50) * 4]),
+            Column::sparse("sv", &sv50),
+        ];
+        assert_eq!(z.upsert(coll, "", &cols).unwrap().count, 50);
+        let rs = z
+            .query(coll, &Query { filter: "id >= 0", output_fields: &["name", "v"], limit: 100, ..Default::default() })
+            .unwrap();
+        assert!(rs.len() >= 90);
+    });
+    assert_eq!(n, 0, "gzip");
+    drop(z);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url, &f);
     c.drop_collection(coll).unwrap();

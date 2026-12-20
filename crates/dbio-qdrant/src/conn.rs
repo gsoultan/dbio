@@ -76,6 +76,10 @@ impl<S: Connect> Core<S> {
         hpack::literal_indexed_name(&mut fixed, hpack::NAME_CONTENT_TYPE, b"application/grpc");
         hpack::literal(&mut fixed, b"te", b"trailers", false);
         hpack::literal_indexed_name(&mut fixed, hpack::NAME_USER_AGENT, b"dbio-qdrant");
+        if c.compress {
+            hpack::literal(&mut fixed, b"grpc-encoding", b"gzip", false);
+            hpack::literal(&mut fixed, b"grpc-accept-encoding", b"gzip", false);
+        }
         if !c.api_key.is_empty() {
             hpack::literal(&mut fixed, b"api-key", c.api_key.as_bytes(), true);
         }
@@ -100,7 +104,7 @@ impl<S: Connect> Core<S> {
             stream = start_tls(c, &c.host, stream).await?;
         }
         stream.set_timeout(Some(c.read_timeout))?;
-        let mut io = H2::new(stream, std::mem::take(&mut self.spare), &self.fixed, c.tls != Tls::Off);
+        let mut io = H2::new(stream, std::mem::take(&mut self.spare), &self.fixed, c.tls != Tls::Off, c.compress);
         if let Err(e) = io.handshake().await {
             self.spare = io.close();
             return Err(e);

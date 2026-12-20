@@ -196,6 +196,32 @@ fn steady_state(url: &str) {
     assert_eq!(n, 0, "set payload");
     let n = allocs(|_| assert!(!c.health().unwrap().is_empty()));
     assert_eq!(n, 0, "health");
+    // gRPC compression: a batch sent gzipped, and pages that come back
+    // gzipped, allocate nothing either.
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let mut z = Conn::connect(&format!("{url}{sep}compress=gzip")).unwrap();
+    let mut batch = Batch::new();
+    let n = allocs(|i| {
+        for j in 0..100 {
+            let payload = [("n", Value::Int(j as i64)), ("name", Value::from(&f.names[(i + j) % 100]))];
+            batch
+                .add(&Point {
+                    id: PointId::Num(j as u64),
+                    vector: &f.vectors[j],
+                    payload: &payload,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(z.upsert_batch(coll, &mut batch, true).unwrap().completed);
+        let mut page = z.scroll(coll, None, None, 100, true).unwrap();
+        let mut total = 0;
+        while let Some(p) = page.next().unwrap() {
+            total += p.get::<&str>("name").unwrap().len();
+        }
+        assert!(total > 400);
+    });
+    assert_eq!(n, 0, "gzip");
     c.delete_collection(coll).unwrap();
 }
 
