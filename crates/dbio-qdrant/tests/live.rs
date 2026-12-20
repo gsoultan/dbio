@@ -4,7 +4,7 @@
 use dbio_qdrant::{
     AliasChange, Batch, CollectionConfig, CollectionStatus, Condition, Config, Conn, Distance, Error, FieldType,
     Filter, Fusion, GroupKey, Input, Match, Point, PointId, PoolConfig, Prefetch, Query, QueryKind, Range,
-    RecommendStrategy, Search, Value, ValueRef, Vector, VectorParams, VectorRef, pool,
+    RecommendStrategy, Search, ShardKey, ShardKeyOptions, Value, ValueRef, Vector, VectorParams, VectorRef, pool,
 };
 use std::time::Duration;
 
@@ -243,7 +243,12 @@ fn connections() {
     let Some(u) = url() else { return };
     let mut cfg: Config = u.parse().unwrap();
     cfg.api_key("wrong-key");
-    let e = Conn::connect_config(&cfg).unwrap_err();
+    // Qdrant 1.20 answers the health check without a key: the first call
+    // that needs one is refused then.
+    let e = match Conn::connect_config(&cfg) {
+        Err(e) => e,
+        Ok(mut c) => c.collections().map(|_| ()).unwrap_err(),
+    };
     assert_eq!(e.code(), Some(16), "{e}");
     let mut bad: Config = u.parse().unwrap();
     bad.host("127.0.0.1", 1).connect_timeout(Some(Duration::from_secs(1)));
@@ -510,5 +515,95 @@ fn gzip_compression() {
     }
     // Small calls go plain on the same connection.
     assert_eq!(c.count(&coll, None, true).unwrap(), 500);
+    c.delete_collection(&coll).unwrap();
+}
+
+#[test]
+fn snapshots() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("snap");
+    create(&mut c, &coll, 4);
+    c.upsert(&coll, &[Point { id: PointId::Num(1), vector: &[1.0, 2.0, 3.0, 4.0], ..Default::default() }], true)
+        .unwrap();
+    let s = c.create_snapshot(&coll).unwrap();
+    let made = s.name.to_string();
+    assert!(made.ends_with(".snapshot"), "{made}");
+    assert!(s.size > 0 && s.created > 1_600_000_000);
+    let mut names = Vec::new();
+    let mut list = c.snapshots(&coll).unwrap();
+    while let Some(s) = list.next().unwrap() {
+        names.push(s.name.to_string());
+    }
+    assert!(names.contains(&made));
+    c.delete_snapshot(&coll, &made).unwrap();
+    assert!(c.snapshots(&coll).unwrap().next().unwrap().is_none());
+    assert!(c.delete_snapshot(&coll, "no-such.snapshot").is_err());
+    // The whole storage.
+    let full = c.create_full_snapshot().unwrap().name.to_string();
+    let mut found = false;
+    let mut list = c.full_snapshots().unwrap();
+    while let Some(s) = list.next().unwrap() {
+        found |= s.name == full;
+    }
+    assert!(found);
+    c.delete_full_snapshot(&full).unwrap();
+    c.delete_collection(&coll).unwrap();
+}
+
+#[test]
+fn custom_sharding() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("shards");
+    c.create_collection(&CollectionConfig {
+        name: &coll,
+        vectors: Some(VectorParams { size: 2, distance: Distance::Dot, ..Default::default() }),
+        custom_sharding: true,
+        ..Default::default()
+    })
+    .unwrap();
+    match c.create_shard_key(&coll, ShardKey::Keyword("eu"), &ShardKeyOptions::default()) {
+        Ok(made) => assert!(made),
+        // A server not in distributed mode has no shard keys.
+        Err(e) if e.to_string().contains("Distributed mode disabled") => {
+            c.delete_collection(&coll).unwrap();
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    }
+    assert!(c.create_shard_key(&coll, 7u64.into(), &ShardKeyOptions { shards: 1, ..Default::default() }).unwrap());
+    match c.shard_keys(&coll) {
+        Ok(mut ks) => {
+            let mut keys = Vec::new();
+            while let Some(k) = ks.next().unwrap() {
+                keys.push(format!("{k:?}"));
+            }
+            keys.sort();
+            assert_eq!(keys, ["Keyword(\"eu\")", "Number(7)"]);
+        }
+        // ListShardKeys came after Qdrant 1.13.
+        Err(e) => assert_eq!(e.code(), Some(12), "{e}"),
+    }
+    // A write with no key is refused; with one, it goes to that key.
+    let p = |id: u64| Point { id: PointId::Num(id), vector: &[1.0, 0.5], ..Default::default() };
+    assert!(c.upsert(&coll, &[p(1)], true).is_err());
+    c.set_shard_keys(&["eu".into()], None).unwrap();
+    c.upsert(&coll, &[p(1), p(2)], true).unwrap();
+    c.set_shard_keys(&[7u64.into()], None).unwrap();
+    c.upsert(&coll, &[p(3)], true).unwrap();
+    assert_eq!(c.count(&coll, None, true).unwrap(), 1);
+    let s = Search { vector: &[1.0, 1.0], limit: 10, ..Default::default() };
+    assert_eq!(c.search(&coll, &s).unwrap().count().unwrap(), 1);
+    c.set_shard_keys(&["eu".into()], None).unwrap();
+    assert_eq!(c.count(&coll, None, true).unwrap(), 2);
+    assert_eq!(c.scroll(&coll, None, None, 10, false).unwrap().count().unwrap(), 2);
+    let q = Query { limit: 10, ..Default::default() };
+    assert_eq!(c.query(&coll, &q).unwrap().count().unwrap(), 2);
+    // Every shard again.
+    c.set_shard_keys(&[], None).unwrap();
+    assert_eq!(c.count(&coll, None, true).unwrap(), 3);
+    assert!(c.delete_shard_key(&coll, 7u64.into()).unwrap());
+    assert_eq!(c.count(&coll, None, true).unwrap(), 2);
     c.delete_collection(&coll).unwrap();
 }

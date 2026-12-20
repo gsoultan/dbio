@@ -8,6 +8,7 @@ use crate::filter::Filter;
 use crate::h2::Stream;
 use crate::point::{Batch, Point, PointId, Points, Search};
 use crate::query::{AliasChange, Aliases, Batches, Groups, Query};
+use crate::shard::{ShardKey, ShardKeyOptions, ShardKeys, Snapshot, Snapshots};
 use crate::value::Value;
 
 /// A Qdrant client on a blocking socket.

@@ -36,6 +36,9 @@ impl Manage for Manager {
     }
 
     fn is_broken(&self, conn: &mut Conn) -> bool {
+        // Shard keys set by one borrower do not follow the client to the
+        // next.
+        conn.core.clear_shards();
         conn.core.is_closed()
     }
 }

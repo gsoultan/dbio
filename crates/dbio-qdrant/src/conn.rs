@@ -14,6 +14,7 @@ use crate::hpack;
 use crate::point::{Batch, Point, PointId, Points, Search};
 use crate::proto::{self, Fields};
 use crate::query::{AliasChange, Aliases, Batches, Groups, Query, write_alias_changes};
+use crate::shard::{self, ShardKey, ShardKeyOptions, ShardKeys, Snapshot, Snapshots};
 use crate::value::{Value, sub, write_map};
 use dbio_core::connect::Connect;
 
@@ -30,6 +31,9 @@ pub(crate) struct Core<S> {
     req: Vec<u8>,
     /// The response message of the last call.
     page: (usize, usize),
+    /// The `ShardKeySelector` the point calls carry, encoded; empty for
+    /// none.
+    shards: Vec<u8>,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -91,6 +95,7 @@ impl<S: Connect> Core<S> {
             fixed,
             req: Vec::with_capacity(1024),
             page: (0, 0),
+            shards: Vec::new(),
         })
     }
 
@@ -252,6 +257,7 @@ impl<S: Connect> Core<S> {
         for p in points {
             proto::message(&mut self.req, 3, |b| p.write(b))?;
         }
+        put_shards(&mut self.req, 5, &self.shards);
         Update::read(self.call(b"/qdrant.Points/Upsert").await?)
     }
 
@@ -259,6 +265,7 @@ impl<S: Connect> Core<S> {
         self.ready()?;
         self.head(collection, wait);
         self.req.extend_from_slice(&batch.body);
+        put_shards(&mut self.req, 5, &self.shards);
         let u = Update::read(self.call(b"/qdrant.Points/Upsert").await?)?;
         batch.clear();
         Ok(u)
@@ -278,6 +285,7 @@ impl<S: Connect> Core<S> {
         }
         selector(r, 4, true)?;
         selector(r, 5, with_vectors)?;
+        put_shards(r, 7, &self.shards);
         let b = self.call(b"/qdrant.Points/Get").await?;
         Ok(Points::new(b, 1, 4, 0))
     }
@@ -286,6 +294,7 @@ impl<S: Connect> Core<S> {
         self.ready()?;
         self.head(collection, wait);
         proto::message(&mut self.req, 3, |b| ids_list(b, 1, ids))?;
+        put_shards(&mut self.req, 5, &self.shards);
         Update::read(self.call(b"/qdrant.Points/Delete").await?)
     }
 
@@ -293,6 +302,7 @@ impl<S: Connect> Core<S> {
         self.ready()?;
         self.head(collection, wait);
         proto::message(&mut self.req, 3, |b| filter.write(b, 2))?;
+        put_shards(&mut self.req, 5, &self.shards);
         Update::read(self.call(b"/qdrant.Points/Delete").await?)
     }
 
@@ -307,12 +317,14 @@ impl<S: Connect> Core<S> {
         self.head(collection, wait);
         write_map(&mut self.req, 3, payload, 0)?;
         proto::message(&mut self.req, 5, |b| ids_list(b, 1, ids))?;
+        put_shards(&mut self.req, 7, &self.shards);
         Update::read(self.call(b"/qdrant.Points/SetPayload").await?)
     }
 
     pub(crate) async fn query(&mut self, collection: &str, q: &Query<'_>) -> Result<Points<'_>> {
         self.ready()?;
         q.write(&mut self.req, collection, None)?;
+        put_shards(&mut self.req, 13, &self.shards);
         let b = self.call(b"/qdrant.Points/Query").await?;
         Ok(Points::new(b, 1, 6, 3))
     }
@@ -321,8 +333,13 @@ impl<S: Connect> Core<S> {
         self.ready()?;
         let r = &mut self.req;
         proto::bytes(r, 1, collection.as_bytes());
+        let shards = &self.shards;
         for q in qs {
-            proto::message(r, 2, |b| q.write(b, collection, None))?;
+            proto::message(r, 2, |b| {
+                q.write(b, collection, None)?;
+                put_shards(b, 13, shards);
+                Ok(())
+            })?;
         }
         let b = self.call(b"/qdrant.Points/QueryBatch").await?;
         Ok(Batches::new(b))
@@ -337,6 +354,7 @@ impl<S: Connect> Core<S> {
     ) -> Result<Groups<'_>> {
         self.ready()?;
         q.write(&mut self.req, collection, Some((group_by, group_size)))?;
+        put_shards(&mut self.req, 17, &self.shards);
         let b = self.call(b"/qdrant.Points/QueryGroups").await?;
         Groups::new(b)
     }
@@ -390,6 +408,7 @@ impl<S: Connect> Core<S> {
             proto::bytes(r, 10, s.vector_name.as_bytes());
         }
         selector(r, 11, s.with_vectors)?;
+        put_shards(r, 14, &self.shards);
         let b = self.call(b"/qdrant.Points/Search").await?;
         Ok(Points::new(b, 1, 6, 3))
     }
@@ -414,6 +433,7 @@ impl<S: Connect> Core<S> {
         }
         selector(r, 6, true)?;
         selector(r, 7, with_vectors)?;
+        put_shards(r, 9, &self.shards);
         let b = self.call(b"/qdrant.Points/Scroll").await?;
         let next = match Fields::new(b).find(1)? {
             Some(v) => Some(PointId::read(v.bytes()?)?),
@@ -428,11 +448,111 @@ impl<S: Connect> Core<S> {
         proto::bytes(r, 1, collection.as_bytes());
         write_opt(r, 2, filter)?;
         proto::boolean(r, 3, exact);
+        put_shards(r, 5, &self.shards);
         let b = self.call(b"/qdrant.Points/Count").await?;
         match Fields::new(sub(b, 1)?).find(1)? {
             Some(v) => v.u64(),
             None => Ok(0),
         }
+    }
+
+    // ---- shard keys and snapshots -----------------------------------------------
+
+    pub(crate) fn set_shard_keys(&mut self, keys: &[ShardKey<'_>], fallback: Option<ShardKey<'_>>) -> Result<()> {
+        let r = shard::selector(&mut self.shards, keys, fallback);
+        if r.is_err() {
+            self.shards.clear();
+        }
+        r
+    }
+
+    pub(crate) fn clear_shards(&mut self) {
+        self.shards.clear();
+    }
+
+    pub(crate) async fn create_shard_key(
+        &mut self,
+        collection: &str,
+        key: ShardKey<'_>,
+        o: &ShardKeyOptions<'_>,
+    ) -> Result<bool> {
+        self.ready()?;
+        let r = &mut self.req;
+        proto::bytes(r, 1, collection.as_bytes());
+        proto::message(r, 2, |b| {
+            key.write(b, 1)?;
+            if o.shards > 0 {
+                proto::uint(b, 2, u64::from(o.shards));
+            }
+            if o.replication_factor > 0 {
+                proto::uint(b, 3, u64::from(o.replication_factor));
+            }
+            for &p in o.placement {
+                proto::uint(b, 4, p);
+            }
+            Ok(())
+        })?;
+        let b = self.call(b"/qdrant.Collections/CreateShardKey").await?;
+        Fields::new(b).find(1)?.map_or(Ok(false), |v| v.boolean())
+    }
+
+    pub(crate) async fn delete_shard_key(&mut self, collection: &str, key: ShardKey<'_>) -> Result<bool> {
+        self.ready()?;
+        let r = &mut self.req;
+        proto::bytes(r, 1, collection.as_bytes());
+        proto::message(r, 2, |b| key.write(b, 1))?;
+        let b = self.call(b"/qdrant.Collections/DeleteShardKey").await?;
+        Fields::new(b).find(1)?.map_or(Ok(false), |v| v.boolean())
+    }
+
+    pub(crate) async fn shard_keys(&mut self, collection: &str) -> Result<ShardKeys<'_>> {
+        self.ready()?;
+        proto::bytes(&mut self.req, 1, collection.as_bytes());
+        let b = self.call(b"/qdrant.Collections/ListShardKeys").await?;
+        Ok(ShardKeys::new(b))
+    }
+
+    /// Makes a snapshot of `collection`, or of the whole storage for
+    /// `None`.
+    pub(crate) async fn create_snapshot(&mut self, collection: Option<&str>) -> Result<Snapshot<'_>> {
+        self.ready()?;
+        let path: &[u8] = match collection {
+            Some(c) => {
+                proto::bytes(&mut self.req, 1, c.as_bytes());
+                b"/qdrant.Snapshots/Create"
+            }
+            None => b"/qdrant.Snapshots/CreateFull",
+        };
+        Snapshot::created_in(self.call(path).await?)
+    }
+
+    pub(crate) async fn snapshots(&mut self, collection: Option<&str>) -> Result<Snapshots<'_>> {
+        self.ready()?;
+        let path: &[u8] = match collection {
+            Some(c) => {
+                proto::bytes(&mut self.req, 1, c.as_bytes());
+                b"/qdrant.Snapshots/List"
+            }
+            None => b"/qdrant.Snapshots/ListFull",
+        };
+        Ok(Snapshots::new(self.call(path).await?))
+    }
+
+    pub(crate) async fn delete_snapshot(&mut self, collection: Option<&str>, name: &str) -> Result<()> {
+        self.ready()?;
+        let path: &[u8] = match collection {
+            Some(c) => {
+                proto::bytes(&mut self.req, 1, c.as_bytes());
+                proto::bytes(&mut self.req, 2, name.as_bytes());
+                b"/qdrant.Snapshots/Delete"
+            }
+            None => {
+                proto::bytes(&mut self.req, 1, name.as_bytes());
+                b"/qdrant.Snapshots/DeleteFull"
+            }
+        };
+        self.call(path).await?;
+        Ok(())
     }
 
     // ---- the client -------------------------------------------------------------
@@ -465,6 +585,13 @@ fn selector(b: &mut Vec<u8>, field: u32, on: bool) -> Result<()> {
         proto::boolean(b, 1, on);
         Ok(())
     })
+}
+
+/// The shard key selector, if one is set, as field `field`.
+fn put_shards(b: &mut Vec<u8>, field: u32, shards: &[u8]) {
+    if !shards.is_empty() {
+        proto::bytes(b, field, shards);
+    }
 }
 
 /// A `PointsIdsList` as field `field`.

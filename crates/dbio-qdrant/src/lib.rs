@@ -92,6 +92,7 @@ mod point;
 mod pool;
 mod proto;
 mod query;
+mod shard;
 mod value;
 
 pub use blocking::Conn;
@@ -108,4 +109,5 @@ pub use query::{
     AliasChange, Aliases, Batches, Fusion, Group, GroupKey, Groups, Input, Prefetch, Query, QueryKind,
     RecommendStrategy,
 };
+pub use shard::{ShardKey, ShardKeyOptions, ShardKeys, Snapshot, Snapshots};
 pub use value::{FromValue, List, Map, Value, ValueRef};

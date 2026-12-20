@@ -201,6 +201,67 @@ macro_rules! conn_api {
             $aw!(self.core.count(collection, filter, exact))
         }
 
+        /// Makes the point calls that follow (upserts, deletes, reads,
+        /// searches, queries, scrolls and counts) go to the shards of `keys`,
+        /// in a collection with custom sharding; with `fallback`, a write
+        /// to a key that has no shards yet goes to that key's instead. An
+        /// empty `keys` with no fallback goes back to every shard.
+        pub fn set_shard_keys(&mut self, keys: &[ShardKey<'_>], fallback: Option<ShardKey<'_>>) -> Result<()> {
+            self.core.set_shard_keys(keys, fallback)
+        }
+
+        /// Creates the shards of `key` in a collection with custom
+        /// sharding.
+        pub $($kw)? fn create_shard_key(
+            &mut self,
+            collection: &str,
+            key: ShardKey<'_>,
+            options: &ShardKeyOptions<'_>,
+        ) -> Result<bool> {
+            $aw!(self.core.create_shard_key(collection, key, options))
+        }
+
+        /// Deletes the shards of `key`, and the points in them.
+        pub $($kw)? fn delete_shard_key(&mut self, collection: &str, key: ShardKey<'_>) -> Result<bool> {
+            $aw!(self.core.delete_shard_key(collection, key))
+        }
+
+        /// The shard keys of a collection.
+        pub $($kw)? fn shard_keys(&mut self, collection: &str) -> Result<ShardKeys<'_>> {
+            $aw!(self.core.shard_keys(collection))
+        }
+
+        /// Makes a snapshot of a collection, on the server's disk; download
+        /// it from the REST port.
+        pub $($kw)? fn create_snapshot(&mut self, collection: &str) -> Result<Snapshot<'_>> {
+            $aw!(self.core.create_snapshot(Some(collection)))
+        }
+
+        /// The snapshots of a collection.
+        pub $($kw)? fn snapshots(&mut self, collection: &str) -> Result<Snapshots<'_>> {
+            $aw!(self.core.snapshots(Some(collection)))
+        }
+
+        /// Deletes a snapshot of a collection.
+        pub $($kw)? fn delete_snapshot(&mut self, collection: &str, name: &str) -> Result<()> {
+            $aw!(self.core.delete_snapshot(Some(collection), name))
+        }
+
+        /// Makes a snapshot of the whole storage: every collection.
+        pub $($kw)? fn create_full_snapshot(&mut self) -> Result<Snapshot<'_>> {
+            $aw!(self.core.create_snapshot(None))
+        }
+
+        /// The snapshots of the whole storage.
+        pub $($kw)? fn full_snapshots(&mut self) -> Result<Snapshots<'_>> {
+            $aw!(self.core.snapshots(None))
+        }
+
+        /// Deletes a snapshot of the whole storage.
+        pub $($kw)? fn delete_full_snapshot(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.delete_snapshot(None, name))
+        }
+
         /// Whether [`close`](Self::close) was called.
         pub fn is_closed(&self) -> bool {
             self.core.is_closed()

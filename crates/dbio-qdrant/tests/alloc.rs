@@ -3,7 +3,7 @@
 
 use dbio_qdrant::{
     Batch, CollectionConfig, Condition, Conn, FieldType, Filter, Fusion, Input, Point, PointId, Prefetch, Query,
-    QueryKind, Range, Search, Value, VectorParams,
+    QueryKind, Range, Search, ShardKey, ShardKeyOptions, Value, VectorParams,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -223,6 +223,35 @@ fn steady_state(url: &str) {
     });
     assert_eq!(n, 0, "gzip");
     c.delete_collection(coll).unwrap();
+    shard_keyed(url);
+}
+
+/// Calls routed by shard key, where the server runs in distributed mode.
+fn shard_keyed(url: &str) {
+    let mut c = Conn::connect(url).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let coll = format!("dbio_alloc_shard_{nanos}");
+    c.create_collection(&CollectionConfig {
+        name: &coll,
+        vectors: Some(VectorParams { size: 4, ..Default::default() }),
+        custom_sharding: true,
+        ..Default::default()
+    })
+    .unwrap();
+    if c.create_shard_key(&coll, ShardKey::Keyword("a"), &ShardKeyOptions::default()).is_err() {
+        c.delete_collection(&coll).unwrap();
+        return;
+    }
+    c.set_shard_keys(&[ShardKey::Keyword("a")], None).unwrap();
+    let v = [1.0f32, 0.5, 0.25, 0.125];
+    let n = allocs(|i| {
+        c.upsert(&coll, &[Point { id: PointId::Num(i as u64), vector: &v, ..Default::default() }], true).unwrap();
+        assert!(c.count(&coll, None, true).unwrap() > 0);
+        let s = Search { vector: &v, limit: 3, ..Default::default() };
+        assert!(c.search(&coll, &s).unwrap().next().unwrap().is_some());
+    });
+    assert_eq!(n, 0, "shard keys");
+    c.delete_collection(&coll).unwrap();
 }
 
 #[cfg(feature = "kinetio")]
