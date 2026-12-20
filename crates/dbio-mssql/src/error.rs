@@ -52,6 +52,10 @@ pub enum Error {
     /// stays usable; a transaction open at the time is rolled back, and
     /// its end reports [`Error::TxAborted`].
     Timeout,
+    /// A [`CancelToken`](crate::CancelToken) cancelled the statement (an
+    /// ATTENTION). As with [`Error::Timeout`], the connection stays usable
+    /// and a transaction open at the time is rolled back.
+    Cancelled,
 }
 
 /// Why a conversion failed.
@@ -119,6 +123,7 @@ impl fmt::Display for Error {
             Error::TooManyRows => f.write_str("more than one row in result"),
             Error::Closed => f.write_str("the connection is closed"),
             Error::Timeout => f.write_str("the statement timed out and was cancelled"),
+            Error::Cancelled => f.write_str("the statement was cancelled"),
             Error::BatchAborted => f.write_str("an earlier error ended the batch before this statement ran"),
             Error::TxAborted => f.write_str("the server rolled the transaction back"),
         }

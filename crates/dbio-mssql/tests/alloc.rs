@@ -211,6 +211,16 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "table-valued parameter");
     c.execute(&format!("DROP TYPE {tvp_type}"), &()).unwrap();
 
+    // With a cancel token out, and a cancel between statements.
+    let token = c.cancel_token().unwrap();
+    let n = allocs(|i| {
+        let v: i32 = c.query_scalar("SELECT @p1 + 1", &(i,)).unwrap();
+        assert_eq!(v, i + 1);
+        assert!(!token.cancel().unwrap());
+    });
+    assert_eq!(n, 0, "cancel token");
+    drop(token);
+
     c.execute(&format!("DROP TABLE {table}"), &()).unwrap();
 
     #[cfg(feature = "kinetio")]

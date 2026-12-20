@@ -39,6 +39,60 @@ impl Conn {
     }
 }
 
+impl Conn {
+    /// A handle that cancels, from another thread, the statement this
+    /// connection runs at the time: the statement fails with
+    /// [`Error::Cancelled`] and the connection stays usable.
+    ///
+    /// Only a connection whose traffic after the login is not encrypted
+    /// can give one ([`Encrypt::Login`](crate::Encrypt::Login), the
+    /// default, or [`Encrypt::Off`](crate::Encrypt::Off)), since an
+    /// ATTENTION written beside a TLS stream would break it.
+    pub fn cancel_token(&mut self) -> Result<CancelToken> {
+        use dbio_core::connect::Connect;
+        let crate::io::Wire::Plain(s) = &self.core.io.stream else {
+            return Err(Error::Config("a cancel token needs a connection that is not encrypted"));
+        };
+        let Some(sock) = s.try_clone_tcp() else {
+            return Err(Error::Config("a cancel token needs a TCP connection"));
+        };
+        let shared = self.core.io.cancel.get_or_insert_with(Default::default).clone();
+        Ok(CancelToken { sock: std::sync::Arc::new(sock), shared })
+    }
+}
+
+/// Cancels the statement a [`Conn`] runs, from any thread; made by
+/// [`Conn::cancel_token`]. It outlives the connection harmlessly.
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    sock: std::sync::Arc<std::net::TcpStream>,
+    shared: std::sync::Arc<crate::io::CancelShared>,
+}
+
+impl CancelToken {
+    /// Asks the server to stop the statement that runs. Returns whether
+    /// one was running to stop; a statement that ends first is not
+    /// touched, nor is the one after.
+    pub fn cancel(&self) -> Result<bool> {
+        use crate::io::{ACTIVE, ATTENDED, header};
+        use crate::proto::{PKT_ATTENTION, STATUS_EOM};
+        use std::io::Write;
+        let pkt = header(PKT_ATTENTION, STATUS_EOM, crate::proto::HEADER, 1);
+        self.shared.lock(2);
+        let r = if self.shared.state() == ACTIVE {
+            let r = (&*self.sock).write_all(&pkt);
+            if r.is_ok() {
+                self.shared.set(ATTENDED);
+            }
+            r.map(|()| true)
+        } else {
+            Ok(false)
+        };
+        self.shared.unlock();
+        r.map_err(Error::Io)
+    }
+}
+
 impl Drop for Conn {
     fn drop(&mut self) {
         self.core.close_now();

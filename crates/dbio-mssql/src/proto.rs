@@ -46,6 +46,7 @@ pub(crate) const TOK_DONEPROC: u8 = 0xfe;
 pub(crate) const TOK_DONEINPROC: u8 = 0xff;
 
 // DONE status bits.
+pub(crate) const DONE_ERROR: u16 = 0x0002;
 pub(crate) const DONE_COUNT: u16 = 0x0010;
 pub(crate) const DONE_ATTN: u16 = 0x0020;
 

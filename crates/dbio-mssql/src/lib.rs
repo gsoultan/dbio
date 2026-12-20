@@ -101,7 +101,7 @@ mod tvp;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, BulkInsert, CdcStream, Conn, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, BulkInsert, CancelToken, CdcStream, Conn, Rows, Transaction};
 pub use bulk::BulkOptions;
 pub use config::{Config, DEFAULT_STATEMENT_CACHE, Encrypt};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};

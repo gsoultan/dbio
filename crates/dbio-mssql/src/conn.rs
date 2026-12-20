@@ -565,8 +565,26 @@ impl<S: Connect> Core<S> {
             self.bulk_abort().await?;
         }
         if self.owed_rest || self.owed_replies > 0 || self.owed_rollback.is_some() {
-            self.settle().await?;
+            match self.settle().await {
+                Err(Error::Cancelled) => self.after_cancel().await?,
+                r => r?,
+            }
         }
+        if self.io.owed_ack {
+            self.late_cancel().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the acknowledgement of a cancel token's ATTENTION that reached
+    /// the server after the reply it meant to stop had ended.
+    #[cold]
+    async fn late_cancel(&mut self) -> Result<()> {
+        self.io.owed_ack = false;
+        if let Err(e) = self.io.read_to_attention_ack().await {
+            return Err(self.fatal(e));
+        }
+        self.io.cancel_tx = None;
         Ok(())
     }
 
@@ -630,6 +648,15 @@ impl<S: Connect> Core<S> {
             }
             self.tx = *d;
             r = self.batch_sql(&sql).await;
+            // A cancel token may stop the rollback too: it runs again.
+            for _ in 0..8 {
+                if !matches!(r, Err(Error::Cancelled)) {
+                    break;
+                }
+                self.io.cancelled = false;
+                self.reset_reply();
+                r = self.batch_sql(&sql).await;
+            }
             if !matches!(r, Err(Error::Db(_))) {
                 break;
             }
@@ -938,6 +965,11 @@ impl<S: Connect> Core<S> {
         let count = u64::from_le_bytes([d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]]);
         if status & DONE_ATTN != 0 {
             self.end_reply();
+            if std::mem::take(&mut self.io.owed_ack) {
+                // A cancel token's ATTENTION, acknowledged in the reply.
+                self.io.cancelled = true;
+                return Err(Error::Cancelled);
+            }
             return Ok(false);
         }
         // What the DONE of a SELECT counts is rows returned, not changed.
@@ -948,8 +980,26 @@ impl<S: Connect> Core<S> {
         let call_end = self.call_ends && t == TOK_DONEPROC;
         if t != TOK_DONEINPROC && self.io.eom && self.io.r == self.io.w {
             self.end_reply();
+            if self.io.owed_ack {
+                return self.attended_end(status).await.map(|()| call_end);
+            }
         }
         Ok(call_end)
+    }
+
+    /// Ends a reply a cancel token sent an ATTENTION for: reads the
+    /// acknowledgement, which follows on its own, and fails with
+    /// [`Error::Cancelled`] if the request ended in an error the server
+    /// did not explain, which is how a cancelled one ends; one that ended
+    /// before the ATTENTION reached the server keeps its result.
+    #[cold]
+    async fn attended_end(&mut self, status: u16) -> Result<()> {
+        self.late_cancel().await?;
+        if status & DONE_ERROR != 0 {
+            self.io.cancelled = true;
+            return Err(Error::Cancelled);
+        }
+        Ok(())
     }
 
     /// Notes the end of the reply.

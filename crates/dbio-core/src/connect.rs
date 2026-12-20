@@ -36,6 +36,12 @@ pub trait Connect: Transport + Sized {
     /// Whether this is a plain TCP connection, which TLS can start on.
     fn is_tcp(&self) -> bool;
 
+    /// A second handle on a plain TCP connection's socket, for writing a
+    /// cancel from another thread; `None` where there is none to give.
+    fn try_clone_tcp(&self) -> Option<std::net::TcpStream> {
+        None
+    }
+
     /// The server's certificate (DER), once TLS is up: for channel
     /// binding (`tls-server-end-point`, RFC 5929). `None` without TLS.
     #[cfg(feature = "tls")]
@@ -118,6 +124,13 @@ impl Connect for crate::stream::Stream {
 
     fn is_tcp(&self) -> bool {
         matches!(self, Self::Tcp(_))
+    }
+
+    fn try_clone_tcp(&self) -> Option<std::net::TcpStream> {
+        match self {
+            Self::Tcp(s) => s.try_clone().ok(),
+            _ => None,
+        }
     }
 
     #[cfg(feature = "tls")]
