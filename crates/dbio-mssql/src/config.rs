@@ -52,6 +52,8 @@ pub struct Config {
     pub(crate) spn: String,
     /// Always Encrypted, and the key store providers that open its keys.
     pub(crate) column_encryption: bool,
+    /// MARS: sessions beside the first on the same connection.
+    pub(crate) mars: bool,
     #[cfg(feature = "always-encrypted")]
     pub(crate) key_stores: Vec<(String, std::sync::Arc<dyn crate::ae::KeyStoreProvider>)>,
 }
@@ -107,9 +109,19 @@ impl Config {
             integrated: false,
             spn: String::new(),
             column_encryption: false,
+            mars: false,
             #[cfg(feature = "always-encrypted")]
             key_stores: Vec::new(),
         }
+    }
+
+    /// MARS (`MultipleActiveResultSets=true`): the connection is
+    /// multiplexed, so that [`Conn::mars_session`](crate::Conn::mars_session)
+    /// can open more sessions on it, each a connection of its own to use
+    /// while another reads its rows. Off by default, as in ADO.NET.
+    pub fn mars(&mut self, on: bool) -> &mut Self {
+        self.mars = on;
+        self
     }
 
     /// Always Encrypted (`Column Encryption Setting=Enabled`): values of
@@ -281,6 +293,7 @@ impl Config {
                 }
             }
             "trustservercertificate" | "trust server certificate" => self.trust_server_certificate = flag(value)?,
+            "multipleactiveresultsets" | "multiple active result sets" | "mars" => self.mars = flag(value)?,
             "integrated security" | "trusted_connection" | "trusted connection" | "integratedsecurity" => {
                 self.integrated = value.eq_ignore_ascii_case("sspi") || flag(value)?;
             }

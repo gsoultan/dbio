@@ -258,19 +258,18 @@ impl<S: Connect> Core<S> {
         Err(Error::Protocol("redirected more than four times"))
     }
 
-    async fn connect_once(config: &Config) -> Result<Self> {
-        let port = match &config.instance {
-            Some(name) if !config.port_given => {
-                crate::browser::instance_port(&config.host, name, config.connect_timeout)?
-            }
-            _ => config.port,
-        };
-        let mut stream = S::connect_tcp(&config.host, port, config.connect_timeout).await?;
-        stream.set_timeout(config.connect_timeout)?;
-        let mut conn = Core {
-            io: Io::new(Wire::Plain(stream)),
-            io_timeout: config.io_timeout,
-            cache: Cache::new(config.statement_cache_capacity),
+    /// A core on `io` with nothing read or sent yet.
+    fn blank(
+        io: Io<S>,
+        io_timeout: Option<std::time::Duration>,
+        cache_capacity: usize,
+        max_value: usize,
+        #[cfg(feature = "always-encrypted")] ae: Option<Box<crate::ae::State>>,
+    ) -> Self {
+        Core {
+            io,
+            io_timeout,
+            cache: Cache::new(cache_capacity),
             spans: Vec::with_capacity(16),
             arena: Vec::new(),
             text: Vec::with_capacity(1024),
@@ -305,15 +304,11 @@ impl<S: Connect> Core<S> {
             database: String::new(),
             server_version: 0,
             route: None,
-            max_value: config.max_value_size,
+            max_value,
             broken: false,
             scratch: String::new(),
             #[cfg(feature = "always-encrypted")]
-            ae: config.column_encryption.then(|| {
-                let mut st = Box::<crate::ae::State>::default();
-                st.keys.providers = config.key_stores.clone();
-                st
-            }),
+            ae,
             #[cfg(feature = "always-encrypted")]
             encrypted: false,
             owed_rest: false,
@@ -321,7 +316,64 @@ impl<S: Connect> Core<S> {
             owed_rollback: None,
             batch: Default::default(),
             bulk: Default::default(),
+        }
+    }
+
+    /// Another MARS session on this connection, ready for statements: the
+    /// connection's login and database, a statement cache of its own.
+    pub(crate) async fn mars_session(&mut self) -> Result<Self> {
+        self.check().await?;
+        let Wire::Mars(s) = &self.io.stream else {
+            return Err(Error::Config(
+                "a MARS session needs a connection made with MARS on (MultipleActiveResultSets=true)",
+            ));
         };
+        let mut io = Io::new(Wire::Mars(s.another()?));
+        io.packet_size = self.io.packet_size;
+        io.cancel_on_timeout = true;
+        #[cfg(feature = "always-encrypted")]
+        let ae = self.ae.as_ref().map(|a| {
+            let mut st = Box::<crate::ae::State>::default();
+            st.keys.providers = a.keys.providers.clone();
+            st.acked = a.acked;
+            st
+        });
+        let mut c = Self::blank(
+            io,
+            self.io_timeout,
+            self.cache.capacity(),
+            self.max_value,
+            #[cfg(feature = "always-encrypted")]
+            ae,
+        );
+        c.server_version = self.server_version;
+        c.database.clone_from(&self.database);
+        Ok(c)
+    }
+
+    async fn connect_once(config: &Config) -> Result<Self> {
+        let port = match &config.instance {
+            Some(name) if !config.port_given => {
+                crate::browser::instance_port(&config.host, name, config.connect_timeout)?
+            }
+            _ => config.port,
+        };
+        let mut stream = S::connect_tcp(&config.host, port, config.connect_timeout).await?;
+        stream.set_timeout(config.connect_timeout)?;
+        #[cfg(feature = "always-encrypted")]
+        let ae = config.column_encryption.then(|| {
+            let mut st = Box::<crate::ae::State>::default();
+            st.keys.providers = config.key_stores.clone();
+            st
+        });
+        let mut conn = Self::blank(
+            Io::new(Wire::Plain(stream)),
+            config.io_timeout,
+            config.statement_cache_capacity,
+            config.max_value_size,
+            #[cfg(feature = "always-encrypted")]
+            ae,
+        );
         #[cfg(not(feature = "always-encrypted"))]
         if config.column_encryption {
             conn.io.stream.shutdown();
@@ -391,6 +443,12 @@ impl<S: Connect> Core<S> {
         if self.server_version == 0 {
             return Err(Error::Protocol("the server ended the login without accepting it"));
         }
+        if config.mars {
+            // Once logged in, everything goes through SMP sessions, this
+            // connection's the first, as ADO.NET does.
+            let wire = std::mem::replace(&mut self.io.stream, Wire::Gone);
+            self.io.stream = Wire::Mars(crate::mars::Session::start(wire)?);
+        }
         Ok(())
     }
 
@@ -403,7 +461,7 @@ impl<S: Connect> Core<S> {
         };
         // VERSION, ENCRYPTION, INSTOPT, THREADID and MARS, then their data.
         let options: [(u8, &[u8]); 5] =
-            [(0, &[1, 0, 0, 0, 0, 0]), (1, &[want]), (2, &[0]), (3, &[0, 0, 0, 0]), (4, &[0])];
+            [(0, &[1, 0, 0, 0, 0, 0]), (1, &[want]), (2, &[0]), (3, &[0, 0, 0, 0]), (4, &[u8::from(config.mars)])];
         let io = &mut self.io;
         io.begin();
         let mut offset = 5 * options.len() + 1;
@@ -465,8 +523,18 @@ impl<S: Connect> Core<S> {
 
     fn stop_tls(&mut self) {
         #[cfg(feature = "tls")]
-        if let Wire::Tls(t) = std::mem::replace(&mut self.io.stream, Wire::Gone) {
-            self.io.stream = Wire::Plain(t.into_inner());
+        {
+            fn plain<S: Connect>(w: &mut Wire<S>) {
+                if let Wire::Tls(t) = std::mem::replace(w, Wire::Gone) {
+                    *w = Wire::Plain(t.into_inner());
+                }
+            }
+            match &mut self.io.stream {
+                Wire::Mars(s) => {
+                    let _ = s.with_wire(plain);
+                }
+                w => plain(w),
+            }
         }
     }
 

@@ -240,6 +240,27 @@ fn steady_state_allocates_nothing() {
 
     c.execute(&format!("DROP TABLE {table}"), &()).unwrap();
 
+    // MARS: two sessions on one connection, statements on one while the
+    // other is in the middle of its rows.
+    let mut mcfg = cfg.clone();
+    mcfg.mars(true);
+    let mut a = Conn::connect_config(&mcfg).unwrap();
+    let mut b = a.mars_session().unwrap();
+    let n = allocs(|i| {
+        let mut rows = a.query(concat!("SELECT TOP (50) 1 FROM ", tally!()), &()).unwrap();
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            k += r.get::<i32, _>(0).unwrap();
+            if k == 25 {
+                let v: i32 = b.query_scalar("SELECT @p1 + 1", &(i,)).unwrap();
+                assert_eq!(v, i + 1);
+            }
+        }
+        assert_eq!(k, 50);
+    });
+    assert_eq!(n, 0, "mars");
+    drop((a, b));
+
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);
 }

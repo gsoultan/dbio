@@ -44,6 +44,10 @@ pub(crate) struct Cache {
 const MISSING: crate::Error = crate::Error::Protocol("statement missing from the cache");
 
 impl Cache {
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub(crate) fn new(capacity: usize) -> Self {
         Self { map: FxHashMap::default(), slots: Vec::new(), free: Vec::new(), capacity, clock: 0, guard: u64::MAX }
     }

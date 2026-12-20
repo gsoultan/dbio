@@ -75,6 +75,8 @@ pub(crate) enum Wire<S> {
     Plain(S),
     #[cfg(feature = "tls")]
     Tls(Box<crate::tls::TlsLayer<S>>),
+    /// A MARS session, on a connection it shares.
+    Mars(crate::mars::Session<S>),
     /// Between a TLS layer being taken off and the socket put back.
     #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     Gone,
@@ -90,6 +92,7 @@ impl<S: Connect> Wire<S> {
             Wire::Plain(s) => s.set_timeout(d),
             #[cfg(feature = "tls")]
             Wire::Tls(t) => t.sock.set_timeout(d),
+            Wire::Mars(s) => s.with_wire(|w| w.set_timeout(d))?,
             Wire::Gone => Ok(()),
         }
     }
@@ -99,6 +102,9 @@ impl<S: Connect> Wire<S> {
             Wire::Plain(s) => s.idle_ok(),
             #[cfg(feature = "tls")]
             Wire::Tls(t) => t.idle_ok(),
+            // The socket is looked at only with no other session on it,
+            // whose replies it may hold.
+            Wire::Mars(s) => s.idle_ok() && (!s.alone() || s.with_wire(|w| w.idle_ok()).unwrap_or(false)),
             Wire::Gone => false,
         }
     }
@@ -108,12 +114,17 @@ impl<S: Connect> Wire<S> {
             Wire::Plain(s) => s.shutdown(),
             #[cfg(feature = "tls")]
             Wire::Tls(t) => t.shutdown(),
+            // Only this session ends, unless it is the last.
+            Wire::Mars(s) => s.close(|w| w.shutdown()),
             Wire::Gone => {}
         }
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
-        !matches!(self, Wire::Plain(_))
+        match self {
+            Wire::Mars(s) => s.with_wire(|w| w.is_encrypted()).unwrap_or(false),
+            w => !matches!(w, Wire::Plain(_)),
+        }
     }
 }
 
@@ -126,6 +137,7 @@ impl<S: Transport> Transport for Wire<S> {
             Wire::Plain(s) => s.poll_read(cx, buf),
             #[cfg(feature = "tls")]
             Wire::Tls(t) => t.poll_read(cx, buf),
+            Wire::Mars(s) => s.poll_read(cx, buf),
             Wire::Gone => Poll::Ready(Err(gone())),
         }
     }
@@ -136,6 +148,7 @@ impl<S: Transport> Transport for Wire<S> {
             Wire::Plain(s) => s.poll_write(cx, buf),
             #[cfg(feature = "tls")]
             Wire::Tls(t) => t.poll_write(cx, buf),
+            Wire::Mars(s) => s.poll_write(cx, buf),
             Wire::Gone => Poll::Ready(Err(gone())),
         }
     }
@@ -146,6 +159,7 @@ impl<S: Transport> Transport for Wire<S> {
             Wire::Plain(s) => s.poll_flush(cx),
             #[cfg(feature = "tls")]
             Wire::Tls(t) => t.poll_flush(cx),
+            Wire::Mars(s) => s.poll_flush(cx),
             Wire::Gone => Poll::Ready(Err(gone())),
         }
     }

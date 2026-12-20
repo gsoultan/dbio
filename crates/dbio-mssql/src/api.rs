@@ -30,6 +30,16 @@ macro_rules! conn_api {
             Ok(Conn { core: $aw!(Core::connect_config(&config))? })
         }
 
+        /// Opens another session on this connection, which must have been
+        /// made with MARS on ([`Config::mars`], `MultipleActiveResultSets=true`):
+        /// a connection of its own to the caller, to run statements on while
+        /// this one is in the middle of reading rows, sharing its socket and
+        /// login. Each session reads its own replies; their packets are
+        /// interleaved on the wire.
+        pub $($kw)? fn mars_session(&mut self) -> Result<Conn> {
+            Ok(Conn { core: $aw!(self.core.mars_session())? })
+        }
+
         /// Connects with a [`Config`].
         pub $($kw)? fn connect_config(config: &Config) -> Result<Conn> {
             Ok(Conn { core: $aw!(Core::connect_config(config))? })

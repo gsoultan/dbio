@@ -94,6 +94,7 @@ mod error;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+mod mars;
 mod pool;
 mod proto;
 mod row;

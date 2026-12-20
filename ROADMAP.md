@@ -48,7 +48,7 @@ compressed protocol (zlib, inflated in `dbio-core`).
 Still to come for MySQL: MySQL's optional result metadata,
 `COM_STMT_SEND_LONG_DATA` and cursors. zstd compression is done (MySQL and MongoDB, read by a zstd decoder in `dbio-core`).
 
-Still to come for SQL Server: Entra ID (Azure AD) logins and MARS.
+Still to come for SQL Server: Entra ID (Azure AD) logins.
 
 Not planned: Pebble. caduceus's Pebble driver wraps CockroachDB's embedded
 Go key-value store in-process; there is no wire protocol to port, and a
