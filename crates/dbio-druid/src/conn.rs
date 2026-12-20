@@ -115,6 +115,10 @@ pub(crate) struct Core<S> {
     closed: bool,
     /// The `Authorization` header's value, if any.
     auth: String,
+    /// The Kerberos principal of the server, when each request carries a
+    /// fresh SPNEGO token.
+    #[cfg(feature = "gssapi")]
+    krb_target: Option<String>,
     /// The `Host` header's value.
     host: String,
     /// The request being written, and its JSON body.
@@ -223,6 +227,13 @@ impl<S: Connect + Pause> Core<S> {
         if config.context.iter().any(|(k, _)| k == "sqlQueryId") {
             return Err(Error::Config("the client sets each query's sqlQueryId"));
         }
+        #[cfg(not(feature = "gssapi"))]
+        if !config.kerberos_service.is_empty() {
+            return Err(Error::Config("Kerberos needs the gssapi feature"));
+        }
+        if !header_safe(&config.kerberos_service) || !header_safe(&config.kerberos_principal) {
+            return Err(Error::Config("a line break in a setting"));
+        }
         let mut auth = String::new();
         if !config.user.is_empty() {
             auth.push_str("Basic ");
@@ -248,6 +259,9 @@ impl<S: Connect + Pause> Core<S> {
             reopen: false,
             closed: false,
             auth,
+            #[cfg(feature = "gssapi")]
+            krb_target: (!config.kerberos_service.is_empty())
+                .then(|| format!("{}/{}", config.kerberos_service, config.host)),
             host,
             req: Vec::with_capacity(1024),
             body: Vec::with_capacity(1024),
@@ -336,6 +350,8 @@ impl<S: Connect + Pause> Core<S> {
         let mut stale_retry = true;
         loop {
             self.check()?;
+            #[cfg(feature = "gssapi")]
+            self.negotiate()?;
             let fresh = self.io.is_none();
             if fresh {
                 self.open().await?;
@@ -365,6 +381,31 @@ impl<S: Connect + Pause> Core<S> {
                 }
             }
         }
+    }
+
+    /// With Kerberos, puts a fresh SPNEGO token in the request written,
+    /// in place of the one before: a server refuses one it has seen.
+    #[cfg(feature = "gssapi")]
+    fn negotiate(&mut self) -> Result<()> {
+        let Some(target) = &self.krb_target else { return Ok(()) };
+        let user = (!self.config.kerberos_principal.is_empty()).then_some(self.config.kerberos_principal.as_str());
+        dbio_core::gss::negotiate(target, user, &mut self.auth).map_err(|e| Error::Kerberos(e.0.into()))?;
+        let r = &mut self.req;
+        // The request line ends at the first CRLF; the Authorization line,
+        // if any, follows the Host and Accept lines.
+        let head_end = r.windows(4).position(|w| w == b"\r\n\r\n").map_or(r.len(), |e| e + 2);
+        let head = r.get(..head_end).unwrap_or_default();
+        if let Some(at) = head.windows(17).position(|w| w == b"\r\nAuthorization: ").map(|p| p + 2) {
+            let end = r.get(at..).and_then(|x| x.windows(2).position(|w| w == b"\r\n")).map_or(r.len(), |e| at + e + 2);
+            r.drain(at..end);
+        }
+        let after = r.windows(2).position(|w| w == b"\r\n").map_or(r.len(), |e| e + 2);
+        let mut line = Vec::with_capacity(self.auth.len() + 17);
+        line.extend_from_slice(b"Authorization: ");
+        line.extend_from_slice(self.auth.as_bytes());
+        line.extend_from_slice(b"\r\n");
+        r.splice(after..after, line);
+        Ok(())
     }
 
     /// Reads the rest of the body; any error closes the connection.

@@ -42,6 +42,8 @@ pub struct Config {
     pub(crate) read_timeout: Duration,
     pub(crate) max_response: usize,
     pub(crate) max_row: usize,
+    pub(crate) kerberos_service: String,
+    pub(crate) kerberos_principal: String,
 }
 
 impl Default for Config {
@@ -77,6 +79,8 @@ impl Config {
             read_timeout: Duration::from_secs(300),
             max_response: MAX_RESPONSE,
             max_row: MAX_ROW,
+            kerberos_service: String::new(),
+            kerberos_principal: String::new(),
         }
     }
 
@@ -92,6 +96,25 @@ impl Config {
     pub fn user(&mut self, user: &str, password: &str) -> &mut Self {
         self.user = user.into();
         self.password = password.into();
+        self
+    }
+
+    /// Kerberos (SPNEGO), for a cluster with the `druid-kerberos`
+    /// extension: each request carries `Authorization: Negotiate` with a
+    /// fresh token for the principal `service/host` (`service` usually
+    /// `HTTP`, as in `druid.auth.authenticator.kerberos.serverPrincipal`),
+    /// from the ticket in the credential cache (`kinit`). Needs the
+    /// `gssapi` feature. Each request's token is made anew, which
+    /// allocates: Kerberos is not on the zero-allocation path.
+    pub fn kerberos(&mut self, service: &str) -> &mut Self {
+        self.kerberos_service = service.into();
+        self
+    }
+
+    /// The client principal to use, of those whose tickets are in the
+    /// credential cache; empty, the default, is the cache's own.
+    pub fn kerberos_principal(&mut self, principal: &str) -> &mut Self {
+        self.kerberos_principal = principal.into();
         self
     }
 
@@ -161,7 +184,8 @@ impl std::str::FromStr for Config {
     /// (or `http://`) is plain HTTP, on port 8888 by default; `druids://`
     /// (or `https://`) is HTTPS, on port 8281 by default. The client's
     /// options are `tls` (`true`, `false`, or `insecure` to skip checking
-    /// the certificate), `tls_ca`, `connect_timeout`, `read_timeout`,
+    /// the certificate), `tls_ca`, `kerberos_service` (`HTTP` for a
+    /// Kerberos login), `kerberos_principal`, `connect_timeout`, `read_timeout`,
     /// `max_response_size`, `max_row_size` and the pool's; every other
     /// option is a query context entry, `true`, `false` and integers sent
     /// as such.
@@ -220,6 +244,8 @@ impl std::str::FromStr for Config {
                     }
                 }
                 "tls_ca" | "sslrootcert" => c.tls_ca = Some(PathBuf::from(v)),
+                "kerberos_service" => c.kerberos_service = v,
+                "kerberos_principal" => c.kerberos_principal = v,
                 "connect_timeout" => c.connect_timeout = Some(duration(&v)?).filter(|d| !d.is_zero()),
                 "read_timeout" => {
                     let d = duration(&v)?;
