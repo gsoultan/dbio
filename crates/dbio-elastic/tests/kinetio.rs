@@ -134,7 +134,9 @@ fn a_cancelled_future_drops_its_connection() {
         mute.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(!c.is_closed());
         c.ping().await.unwrap();
-        assert!(c.count("", "").await.is_ok());
+        // An index pattern no other test touches: a count over every index
+        // can meet one that a test running alongside has just deleted.
+        assert_eq!(c.count("dbio_no_such_index_*", "").await.unwrap(), 0);
     });
 }
 
