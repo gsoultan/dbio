@@ -46,6 +46,8 @@ pub(crate) struct Io<S> {
     zraw: Vec<u8>,
     /// The Snappy compressor's hash table.
     ztable: Vec<u32>,
+    /// The zstd reader, kept for the next reply.
+    zstd: dbio_core::zstd::Decoder,
 }
 
 /// The op code of a compressed message.
@@ -71,6 +73,7 @@ impl<S: Connect> Io<S> {
             zbuf: Vec::new(),
             zraw: Vec::new(),
             ztable: Vec::new(),
+            zstd: dbio_core::zstd::Decoder::new(),
         }
     }
 
@@ -130,6 +133,7 @@ impl<S: Connect> Io<S> {
             match c {
                 Compressor::Snappy => dbio_core::snappy::compress(body, &mut self.zbuf, &mut self.ztable),
                 Compressor::Zlib => dbio_core::zlib::store(body, &mut self.zbuf),
+                Compressor::Zstd => dbio_core::zstd::store(body, &mut self.zbuf),
             }
             let n = (self.zbuf.len() - start) as u32;
             if let Some(l) = self.zbuf.get_mut(start..start + 4) {
@@ -233,6 +237,9 @@ impl<S: Connect> Io<S> {
                 if self.zraw.capacity() > BUF_KEEP {
                     self.zraw = Vec::new();
                 }
+            }
+            3 => {
+                self.zstd.decompress(data, size, &mut self.zbuf).map_err(|_| Error::Protocol("a corrupt zstd reply"))?
             }
             _ => return Err(Error::Protocol("a reply in a compression that was not agreed")),
         }

@@ -172,6 +172,24 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "compressed");
     drop(zc);
 
+    // zstd (zlib on MariaDB): read into the same buffers, the reader's
+    // tables kept.
+    let mut zc = Conn::connect_config(cfg.clone().compression(Some(dbio_mysql::Compression::Zstd(3)))).unwrap();
+    let n = allocs(|i| {
+        let v: i64 = zc.query_scalar("SELECT ? + 1", &(i,)).unwrap();
+        assert_eq!(v, i + 1);
+        let mut k = 0;
+        zc.for_each(all_bin.as_str(), &(0i64,), |r| {
+            let _: &str = r.get(1)?;
+            k += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(k, 100);
+    });
+    assert_eq!(n, 0, "compressed zstd");
+    drop(zc);
+
     c.execute(format!("DROP TABLE {table}").as_str(), &()).unwrap();
 
     #[cfg(feature = "kinetio")]

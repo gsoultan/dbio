@@ -188,9 +188,33 @@ fn compressed_protocol() {
     let Some(u) = url() else { return };
     let mut cfg: Config = u.parse().unwrap();
     cfg.compress(true);
-    let mut c = Conn::connect_config(&cfg).unwrap();
+    compressed(&cfg, "zlib");
+}
+
+#[test]
+fn compressed_protocol_zstd() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.compression(Some(dbio_mysql::Compression::Zstd(5)));
+    let c = Conn::connect_config(&cfg).unwrap();
+    // MariaDB has zlib only, which it gets instead.
+    let want = if c.server_version().contains("MariaDB") { "zlib" } else { "zstd" };
+    drop(c);
+    compressed(&cfg, want);
+    // From a URL, too.
+    let sep = if u.contains('?') { '&' } else { '?' };
+    let c: Config = format!("{u}{sep}compression-algorithms=lz4,zstd&zstd-compression-level=7").parse().unwrap();
+    compressed(&c, want);
+}
+
+fn compressed(cfg: &Config, algorithm: &str) {
+    let mut c = Conn::connect_config(cfg).unwrap();
     let (_, on): (String, String) = c.query_one("SHOW SESSION STATUS LIKE 'Compression'", &()).unwrap();
     assert_eq!(on, "ON");
+    if !c.server_version().contains("MariaDB") {
+        let (_, alg): (String, String) = c.query_one("SHOW SESSION STATUS LIKE 'Compression_algorithm'", &()).unwrap();
+        assert_eq!(alg, algorithm);
+    }
     for i in 0..50i64 {
         assert_eq!(c.query_scalar::<i64, _, _>("SELECT ? + 1", &(i,)).unwrap(), i + 1);
     }

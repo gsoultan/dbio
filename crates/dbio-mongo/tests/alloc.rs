@@ -174,7 +174,7 @@ fn steady_state(cfg: &Config) {
     assert_eq!(n, 0, "GridFS upload, download, delete");
     c.gridfs(DB, &bucket).drop().unwrap();
 
-    for comp in [dbio_mongo::Compressor::Snappy, dbio_mongo::Compressor::Zlib] {
+    for comp in [dbio_mongo::Compressor::Snappy, dbio_mongo::Compressor::Zlib, dbio_mongo::Compressor::Zstd] {
         let mut zc = cfg.clone();
         zc.compressors(&[comp]);
         let mut z = Conn::connect_config(&zc).unwrap();

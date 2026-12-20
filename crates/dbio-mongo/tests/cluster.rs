@@ -293,7 +293,13 @@ fn writes_and_reads_retried_once() {
 fn compressed_wire() {
     let Some(u) = url() else { return };
     let sep = if u.contains('?') { '&' } else { '?' };
-    for (c, want) in [("snappy", Compressor::Snappy), ("zlib", Compressor::Zlib), ("zstd,zlib", Compressor::Zlib)] {
+    for (c, want) in [
+        ("snappy", Compressor::Snappy),
+        ("zlib", Compressor::Zlib),
+        ("zstd", Compressor::Zstd),
+        ("zstd,zlib", Compressor::Zstd),
+        ("lz4,zlib", Compressor::Zlib),
+    ] {
         let mut conn = Conn::connect(&format!("{u}{sep}compressors={c}")).unwrap();
         assert_eq!(conn.server_info().compressor, Some(want), "{c}");
         let name = coll_name();
@@ -325,14 +331,15 @@ fn compressed_wire() {
         let dec: dbio_mongo::bson::Doc = ours.get("decompressor").unwrap();
         assert!(dec.get::<i64>("bytesIn").unwrap() > 0);
     }
-    // Asked for none the server has: none.
-    let c = Conn::connect(&format!("{u}{sep}compressors=zstd")).unwrap();
+    // Asked for none the driver has: none.
+    let c = Conn::connect(&format!("{u}{sep}compressors=lz4")).unwrap();
     assert_eq!(c.server_info().compressor, None);
 }
 
 fn want_name(c: Compressor) -> &'static str {
     match c {
         Compressor::Snappy => "snappy",
+        Compressor::Zstd => "zstd",
         _ => "zlib",
     }
 }

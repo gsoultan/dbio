@@ -2,7 +2,7 @@
 
 use crate::auth;
 use crate::cache::{Cache, Statement, StmtInfo};
-use crate::config::{Config, Host, SslMode};
+use crate::config::{Compression, Config, Host, SslMode};
 use crate::error::{DbError, Error, Result};
 use crate::io::Io;
 use crate::proto::*;
@@ -311,8 +311,10 @@ impl<S: Connect> Core<S> {
         }
         conn.io.stream.set_timeout(config.io_timeout)?;
         conn.io.logged_in();
-        if conn.caps & CLIENT_COMPRESS != 0 {
-            conn.io.compress();
+        if conn.caps & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 {
+            conn.io.compress(true);
+        } else if conn.caps & CLIENT_COMPRESS != 0 {
+            conn.io.compress(false);
         }
         Ok(conn)
     }
@@ -341,8 +343,14 @@ impl<S: Connect> Core<S> {
         if config.found_rows {
             caps |= CLIENT_FOUND_ROWS;
         }
-        if config.compress {
-            caps |= CLIENT_COMPRESS;
+        match config.compress {
+            // zstd where the server has it (MySQL 8.0.18 and newer), else
+            // zlib.
+            Some(Compression::Zstd(_)) if h.caps & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 => {
+                caps |= CLIENT_ZSTD_COMPRESSION_ALGORITHM;
+            }
+            Some(_) => caps |= CLIENT_COMPRESS,
+            None => {}
         }
         let unix = matches!(config.host, Host::Unix(_));
         let want_tls = !unix && config.ssl_mode != SslMode::Disabled && cfg!(feature = "tls");
@@ -399,6 +407,13 @@ impl<S: Connect> Core<S> {
         }
         if self.caps & CLIENT_CONNECT_ATTRS != 0 {
             write_attributes(w, config);
+        }
+        if self.caps & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 {
+            let level = match config.compress {
+                Some(Compression::Zstd(l)) => l,
+                _ => 3,
+            };
+            w.push(level);
         }
         self.io.finish(at, seq);
         self.io.flush().await?;

@@ -54,6 +54,8 @@ struct Compressed {
     /// The sequence number the next frame written carries, unless it
     /// starts a command: one past the last frame read or written.
     seq: u8,
+    /// zstd's reader, when zstd was agreed rather than zlib.
+    zstd: Option<dbio_core::zstd::Decoder>,
 }
 
 /// A frame header's length.
@@ -80,7 +82,7 @@ impl<S: Transport> Io<S> {
 
     /// Switches to the compressed protocol, from the next byte written and
     /// read: after the server's OK to the login.
-    pub(crate) fn compress(&mut self) {
+    pub(crate) fn compress(&mut self, zstd: bool) {
         self.z = Some(Box::new(Compressed {
             raw: vec![0; READ_BUF],
             rpos: 0,
@@ -88,6 +90,7 @@ impl<S: Transport> Io<S> {
             inflated: Vec::new(),
             out: Vec::with_capacity(8 * 1024),
             seq: 0,
+            zstd: zstd.then(dbio_core::zstd::Decoder::new),
         }));
     }
 
@@ -311,8 +314,15 @@ impl<S: Transport> Io<S> {
         let payload = if ulen == 0 {
             body
         } else {
-            dbio_core::zlib::inflate(body, ulen, &mut z.inflated)
-                .map_err(|_| Error::Protocol("a compressed packet that does not inflate"))?;
+            match &mut z.zstd {
+                Some(d) => {
+                    z.inflated.clear();
+                    d.decompress(body, ulen, &mut z.inflated)
+                        .map_err(|_| Error::Protocol("a compressed packet that zstd cannot read"))?;
+                }
+                None => dbio_core::zlib::inflate(body, ulen, &mut z.inflated)
+                    .map_err(|_| Error::Protocol("a compressed packet that does not inflate"))?,
+            }
             if z.inflated.capacity() > BUF_KEEP && ulen <= READ_BUF {
                 z.inflated.shrink_to(READ_BUF);
             }

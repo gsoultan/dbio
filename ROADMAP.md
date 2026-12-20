@@ -45,7 +45,7 @@ statement's columns are sent again only when they change), and the
 compressed protocol (zlib, inflated in `dbio-core`).
 
 Still to come for MySQL: MySQL's optional result metadata,
-`COM_STMT_SEND_LONG_DATA`, cursors, and zstd compression.
+`COM_STMT_SEND_LONG_DATA` and cursors. zstd compression is done (MySQL and MongoDB, read by a zstd decoder in `dbio-core`).
 
 Still to come for SQL Server: cancelling a running statement from another
 thread (a timeout already cancels one), Azure SQL's gateway redirection, Entra ID (Azure AD) and Windows

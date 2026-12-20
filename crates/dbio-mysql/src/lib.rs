@@ -93,7 +93,7 @@ pub mod types;
 
 pub use blocking::{Batch, BatchResults, BinlogStream, Conn, Rows, Transaction};
 pub use cache::Statement;
-pub use config::{Config, DEFAULT_STATEMENT_CACHE, Host, SslMode};
+pub use config::{Compression, Config, DEFAULT_STATEMENT_CACHE, Host, SslMode};
 pub use conn::{CancelToken, StatementRef, ToStatement};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};

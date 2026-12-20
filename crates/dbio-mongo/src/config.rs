@@ -96,6 +96,9 @@ pub enum Compressor {
     /// zlib. Replies are inflated; requests go in stored blocks, which
     /// cost no CPU to make.
     Zlib,
+    /// zstd. Replies are read; requests go in raw blocks, which cost no
+    /// CPU to make.
+    Zstd,
 }
 
 impl Compressor {
@@ -103,12 +106,14 @@ impl Compressor {
         match self {
             Compressor::Snappy => "snappy",
             Compressor::Zlib => "zlib",
+            Compressor::Zstd => "zstd",
         }
     }
     pub(crate) fn id(self) -> u8 {
         match self {
             Compressor::Snappy => 1,
             Compressor::Zlib => 2,
+            Compressor::Zstd => 3,
         }
     }
 }
@@ -485,13 +490,14 @@ impl Config {
             "wtimeoutms" | "wtimeout" => self.w_timeout = ms(value)?,
             "readconcernlevel" => self.read_concern = value.into(),
             "compressors" => {
-                // Those this driver does not have, such as zstd, are left
-                // for the server to pass over.
+                // Those this driver does not have are left for the
+                // server to pass over.
                 self.compressors.clear();
                 for c in value.split(',') {
                     match c.trim().to_ascii_lowercase().as_str() {
                         "snappy" => self.compressors.push(Compressor::Snappy),
                         "zlib" => self.compressors.push(Compressor::Zlib),
+                        "zstd" => self.compressors.push(Compressor::Zstd),
                         _ => {}
                     }
                 }
@@ -715,7 +721,7 @@ mod tests {
         );
         assert_eq!(c.read_preference.max_staleness, Some(Duration::from_secs(120)));
         assert!(!c.retry_writes && c.retry_reads);
-        assert_eq!(c.compressors, vec![Compressor::Snappy, Compressor::Zlib]);
+        assert_eq!(c.compressors, vec![Compressor::Zstd, Compressor::Snappy, Compressor::Zlib]);
         assert_eq!(c.server_selection_timeout, Duration::from_secs(5));
         assert_eq!(c.local_threshold, Duration::from_millis(30));
 
