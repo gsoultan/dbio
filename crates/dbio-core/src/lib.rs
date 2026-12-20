@@ -29,6 +29,8 @@ pub mod base64;
 pub mod buf;
 pub mod cdc;
 pub mod connect;
+#[cfg(feature = "gssapi")]
+pub mod gss;
 pub mod gzip;
 pub mod hash;
 #[cfg(feature = "kinetio")]

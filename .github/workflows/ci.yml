@@ -79,6 +79,17 @@ jobs:
           docker exec ${{ job.services.postgres.id }} psql -U dbio -d dbio_test -c "ALTER SYSTEM SET wal_level = logical"
           docker restart ${{ job.services.postgres.id }}
           for i in $(seq 1 60); do docker exec ${{ job.services.postgres.id }} pg_isready -U dbio && break; sleep 1; done
+      - name: A Kerberos realm, and PostgreSQL logins by GSSAPI to the database dbio_krb
+        run: |
+          .github/kerberos/kdc.sh postgres/localhost
+          id=${{ job.services.postgres.id }}
+          docker cp "$RUNNER_TEMP/krb/postgres.keytab" $id:/etc/postgres.keytab
+          docker exec $id chown postgres /etc/postgres.keytab
+          docker exec $id sh -c 'f=/var/lib/postgresql/data/pg_hba.conf; { printf "host dbio_krb all 127.0.0.1/32 gss include_realm=0 krb_realm=DBIO.TEST\nhost dbio_krb all 0.0.0.0/0 gss include_realm=0 krb_realm=DBIO.TEST\nhost dbio_krb all ::1/128 gss include_realm=0 krb_realm=DBIO.TEST\n"; cat $f; } > /tmp/hba && cp /tmp/hba $f'
+          docker exec $id psql -U dbio -d dbio_test -c "ALTER SYSTEM SET krb_server_keyfile = '/etc/postgres.keytab'" -c "CREATE DATABASE dbio_krb OWNER dbio"
+          docker restart $id
+          for i in $(seq 1 60); do docker exec $id pg_isready -U dbio && break; sleep 1; done
+          echo "PG_KRB_URL=postgres://dbio@localhost:5432/dbio_krb?sslmode=disable" >> "$GITHUB_ENV"
       - name: Turn on the row-based binary log on MariaDB, and let the test user replicate
         run: |
           id=${{ job.services.mariadb.id }}

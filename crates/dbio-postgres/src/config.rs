@@ -74,6 +74,9 @@ pub struct Config {
     pub(crate) io_timeout: Option<Duration>,
     pub(crate) target: TargetSessionAttrs,
     pub(crate) load_balance: bool,
+    /// The Kerberos service name: the server's principal is
+    /// `krbsrvname/host`.
+    pub(crate) krb_srv_name: String,
 }
 
 impl std::fmt::Debug for Config {
@@ -139,6 +142,7 @@ impl Config {
             io_timeout: None,
             target: env("PGTARGETSESSIONATTRS").and_then(|v| parse_target(&v)).unwrap_or_default(),
             load_balance: env("PGLOADBALANCEHOSTS").as_deref() == Some("random"),
+            krb_srv_name: env("PGKRBSRVNAME").unwrap_or_else(|| "postgres".into()),
         }
     }
 
@@ -202,6 +206,15 @@ impl Config {
     /// only simple statements (`batch_execute`), not prepared ones.
     pub fn replication(&mut self, on: bool) -> &mut Self {
         self.replication = on;
+        self
+    }
+
+    /// The Kerberos service name (libpq's `krbsrvname`, `postgres` by
+    /// default) for a GSSAPI or SSPI login, which needs the `gssapi`
+    /// feature: the ticket for `krbsrvname/host` comes from the credential
+    /// cache (`kinit`), or on Windows from the logged-on user.
+    pub fn krb_srv_name(&mut self, name: &str) -> &mut Self {
+        self.krb_srv_name = name.into();
         self
     }
 
@@ -282,6 +295,20 @@ impl Config {
                 }
             }
             "options" => self.options = Some(value.into()),
+            "krbsrvname" => self.krb_srv_name = value.into(),
+            // The library is the platform's: GSSAPI on Unix, SSPI on
+            // Windows.
+            "gsslib" => {
+                if !matches!(value, "" | "gssapi" | "sspi") {
+                    return Err(Error::Config("gsslib is gssapi or sspi"));
+                }
+            }
+            // GSS encryption of the connection is not done; TLS is.
+            "gssencmode" => {
+                if !matches!(value, "disable" | "prefer") {
+                    return Err(Error::Config("gssencmode=require is not supported: use TLS"));
+                }
+            }
             "replication" => {
                 self.replication = match value {
                     "database" => true,
@@ -323,7 +350,7 @@ impl Config {
                 }
             }
             // Accepted so that strings written for libpq parse, and ignored.
-            "client_encoding" | "keepalives" | "keepalives_idle" | "sslcompression" | "gssencmode" => {}
+            "client_encoding" | "keepalives" | "keepalives_idle" | "sslcompression" => {}
             _ => return Err(Error::Config("unknown connection setting")),
         }
         Ok(())

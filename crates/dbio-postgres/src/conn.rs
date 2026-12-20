@@ -218,7 +218,7 @@ impl<S: Connect> Core<S> {
                     }
                 },
                 Err(e) => {
-                    let final_ = matches!(&e, Error::Auth(_) | Error::Config(_))
+                    let final_ = matches!(&e, Error::Auth(_) | Error::Kerberos(_) | Error::Config(_))
                         || e.code().is_some_and(|c| c.starts_with("28") || c == "3D000");
                     if final_ {
                         if let Some(mut h) = held.take() {
@@ -327,6 +327,11 @@ impl<S: Connect> Core<S> {
     }
 }
 
+#[cfg(feature = "gssapi")]
+fn gss_error(e: dbio_core::gss::Error) -> Error {
+    Error::Kerberos(e.0.into())
+}
+
 impl<S: Connect> Core<S> {
     async fn login(&mut self, config: &Config, deadline: Option<Instant>) -> Result<()> {
         let mut params: Vec<(&str, &str)> = vec![
@@ -352,6 +357,8 @@ impl<S: Connect> Core<S> {
         let password =
             || config.password.as_deref().ok_or_else(|| Error::Auth("the server asks for a password and none is set"));
         let mut scram: Option<Scram> = None;
+        #[cfg(feature = "gssapi")]
+        let mut gss: Option<dbio_core::gss::Client> = None;
         loop {
             if deadline.is_some_and(|d| Instant::now() > d) {
                 return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
@@ -406,7 +413,32 @@ impl<S: Connect> Core<S> {
                                 .ok_or_else(|| Error::Protocol("SASL final without a SASL exchange"))?
                                 .verify(r.rest())?;
                         }
-                        2 | 7 | 8 | 9 => return Err(Error::Auth("Kerberos and SSPI are not supported yet")),
+                        #[cfg(feature = "gssapi")]
+                        code @ (7 | 9) => {
+                            let host = match &self.host {
+                                Host::Tcp(h, _) => h.as_str(),
+                                Host::Unix(..) => "localhost",
+                            };
+                            let target = dbio_core::gss::principal(&config.krb_srv_name, host, None);
+                            let opts = dbio_core::gss::Options { negotiate: code == 9, no_mutual: false };
+                            let (c, token) = dbio_core::gss::Client::new(&target, None, opts).map_err(gss_error)?;
+                            gss = Some(c);
+                            proto::password(&mut self.io.wbuf, &token, false);
+                            self.flush().await?;
+                        }
+                        #[cfg(feature = "gssapi")]
+                        8 => {
+                            let c =
+                                gss.as_mut().ok_or_else(|| Error::Protocol("GSS continue without a GSS exchange"))?;
+                            let token = c.step(r.rest()).map_err(gss_error)?;
+                            if !token.is_empty() {
+                                proto::password(&mut self.io.wbuf, &token, false);
+                                self.flush().await?;
+                            }
+                        }
+                        #[cfg(not(feature = "gssapi"))]
+                        7..=9 => return Err(Error::Auth("Kerberos and SSPI need the gssapi feature")),
+                        2 => return Err(Error::Auth("Kerberos V5 (not GSSAPI) is not supported")),
                         _ => return Err(Error::Auth("unknown authentication method")),
                     }
                 }
