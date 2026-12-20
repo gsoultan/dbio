@@ -74,6 +74,20 @@ pub enum Kind {
 pub struct Collation(pub(crate) [u8; 5]);
 
 impl Collation {
+    /// A collation from the five bytes TDS sends: the LCID in the low 20
+    /// bits of the first four (little-endian), the flags in the next 8
+    /// (0x01 ignore case, 0x02 ignore accent, 0x04 ignore kana, 0x08 ignore
+    /// width, 0x10 binary, 0x20 binary2, 0x40 UTF-8), the version in the top
+    /// 4, then the sort order of a `SQL_` collation.
+    pub const fn from_bytes(b: [u8; 5]) -> Self {
+        Collation(b)
+    }
+
+    /// The five bytes TDS sends.
+    pub const fn to_bytes(self) -> [u8; 5] {
+        self.0
+    }
+
     fn lcid(&self) -> u32 {
         u32::from_le_bytes([self.0[0], self.0[1], self.0[2], self.0[3]]) & 0xf_ffff
     }

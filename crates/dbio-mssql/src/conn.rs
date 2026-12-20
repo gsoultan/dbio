@@ -129,6 +129,12 @@ pub(crate) struct Core<S> {
     max_value: usize,
     pub(crate) broken: bool,
     pub(crate) scratch: String,
+    /// Always Encrypted, when on; and whether the result being read has
+    /// encrypted columns.
+    #[cfg(feature = "always-encrypted")]
+    pub(crate) ae: Option<Box<crate::ae::State>>,
+    #[cfg(feature = "always-encrypted")]
+    encrypted: bool,
 
     // Work dropped unfinished, settled before the next request.
     /// The rest of the reply being read.
@@ -302,16 +308,34 @@ impl<S: Connect> Core<S> {
             max_value: config.max_value_size,
             broken: false,
             scratch: String::new(),
+            #[cfg(feature = "always-encrypted")]
+            ae: config.column_encryption.then(|| {
+                let mut st = Box::<crate::ae::State>::default();
+                st.keys.providers = config.key_stores.clone();
+                st
+            }),
+            #[cfg(feature = "always-encrypted")]
+            encrypted: false,
             owed_rest: false,
             owed_replies: 0,
             owed_rollback: None,
             batch: Default::default(),
             bulk: Default::default(),
         };
+        #[cfg(not(feature = "always-encrypted"))]
+        if config.column_encryption {
+            conn.io.stream.shutdown();
+            return Err(Error::Config("Always Encrypted needs the always-encrypted feature"));
+        }
         if let Err(e) = conn.login(config).await {
             conn.broken = true;
             conn.io.stream.shutdown();
             return Err(e);
+        }
+        #[cfg(feature = "always-encrypted")]
+        if conn.ae.as_ref().is_some_and(|a| !a.acked) {
+            conn.io.stream.shutdown();
+            return Err(Error::Encryption("the server does not take Always Encrypted".into()));
         }
         conn.io.stream.set_timeout(config.io_timeout)?;
         conn.io.cancel_on_timeout = true;
@@ -523,6 +547,18 @@ impl<S: Connect> Core<S> {
         offset += sspi.len();
         for pos in [82, 86] {
             put_at(&mut fixed, pos, &(offset as u16).to_le_bytes());
+        }
+        if config.column_encryption {
+            // The extension: four bytes, the offset of the FeatureExt
+            // list, which asks for column encryption (version 1). It
+            // follows everything else, in place of the empty string.
+            put_at(&mut fixed, 27, &[0x10]);
+            put_at(&mut fixed, 56, &(offset as u16).to_le_bytes());
+            put_at(&mut fixed, 58, &4u16.to_le_bytes());
+            let ext = offset + 4;
+            io.wbuf.extend_from_slice(&(ext as u32).to_le_bytes());
+            io.wbuf.extend_from_slice(&[0x04, 1, 0, 0, 0, 1, 0xff]);
+            offset = ext + 7;
         }
         put_at(&mut fixed, 0, &(offset as u32).to_le_bytes());
         put_at(&mut io.wbuf, HEADER, &fixed);
@@ -872,6 +908,8 @@ impl<S: Connect> Core<S> {
         self.decl.clear();
         self.pbuf.clear();
         params.encode(&mut self.decl, &mut self.pbuf)?;
+        #[cfg(feature = "always-encrypted")]
+        self.encrypt_params(sql).await?;
         if self.pending_begin {
             self.flush_begin().await?;
         }
@@ -890,6 +928,130 @@ impl<S: Connect> Core<S> {
             }
             return Ok(t);
         }
+    }
+
+    /// Seals the parameters that go to encrypted columns, as the server
+    /// describes the statement (once per connection).
+    #[cfg(feature = "always-encrypted")]
+    pub(crate) async fn encrypt_params(&mut self, sql: &str) -> Result<()> {
+        if self.pbuf.is_empty() || self.ae.as_ref().is_none_or(|a| a.describing) {
+            return Ok(());
+        }
+        if !self.seal_described(sql)? {
+            // Boxed: the description runs a statement of its own.
+            Box::pin(self.describe_and_seal(sql)).await?;
+        }
+        Ok(())
+    }
+
+    /// Seals the parameters as a description already had says; `false`
+    /// when the statement has not been described.
+    #[cfg(feature = "always-encrypted")]
+    fn seal_described(&mut self, sql: &str) -> Result<bool> {
+        let Some(st) = self.ae.as_deref_mut() else { return Ok(true) };
+        let decl = &self.decl;
+        let Some(plan) = st.plans.iter().find(|p| &*p.sql == sql && *p.decl == **decl) else { return Ok(false) };
+        if plan.params.iter().all(Option::is_none) {
+            return Ok(true);
+        }
+        crate::ae::seal_params(&plan.params, &self.pbuf, &mut st.plain, &mut st.out, &mut st.gather)?;
+        std::mem::swap(&mut self.pbuf, &mut st.out);
+        Ok(true)
+    }
+
+    #[cfg(feature = "always-encrypted")]
+    async fn describe_and_seal(&mut self, sql: &str) -> Result<()> {
+        let plan = self.describe(sql).await?;
+        let st = self.ae.as_mut().ok_or(Error::Closed)?;
+        if st.plans.len() >= crate::ae::MAX_PLANS {
+            st.plans.remove(0);
+        }
+        st.plans.push(plan);
+        self.seal_described(sql).map(|_| ())
+    }
+
+    /// Asks the server which parameters of the statement go to encrypted
+    /// columns, with which keys.
+    #[cfg(feature = "always-encrypted")]
+    async fn describe(&mut self, sql: &str) -> Result<crate::ae::Plan> {
+        let decl = std::mem::take(&mut self.decl);
+        let pbuf = std::mem::take(&mut self.pbuf);
+        if let Some(st) = self.ae.as_mut() {
+            st.describing = true;
+        }
+        let decl_str = String::from_utf8_lossy(&decl).into_owned();
+        let r = self.describe_inner(sql, &decl_str).await;
+        if let Some(st) = self.ae.as_mut() {
+            st.describing = false;
+        }
+        self.decl = decl;
+        self.pbuf = pbuf;
+        let (ceks, params) = r?;
+        let mut out = Vec::new();
+        for (_ordinal, name, algorithm, enc_type, cek, norm) in params {
+            // The ordinals are the server's own order; the names say which.
+            let Some(i) = crate::ae::decl_index(&self.decl, &name) else {
+                return Err(Error::Protocol("a parameter described that was not declared"));
+            };
+            if out.len() <= i {
+                out.resize_with(i + 1, || None);
+            }
+            if enc_type == 0 {
+                continue;
+            }
+            let Some(c) = ceks.iter().find(|c| c.0 == cek) else {
+                return Err(Error::Protocol("a parameter encrypted with a key not described"));
+            };
+            let st = self.ae.as_mut().ok_or(Error::Closed)?;
+            let id = crate::ae::CekId { db: c.1 as u32, id: c.2 as u32, version: c.3 as u32, md: c.4 };
+            let key = st.keys.resolve(id, std::slice::from_ref(&c.5))?;
+            let mut info = [0u8; 23];
+            info[0] = algorithm as u8;
+            info[1] = enc_type as u8;
+            info[2..6].copy_from_slice(&(c.1 as u32).to_le_bytes());
+            info[6..10].copy_from_slice(&(c.2 as u32).to_le_bytes());
+            info[10..14].copy_from_slice(&(c.3 as u32).to_le_bytes());
+            info[14..22].copy_from_slice(&c.4);
+            info[22] = norm as u8;
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(crate::ae::ParamCrypto { key, deterministic: enc_type == 1, cipher_info: info });
+            }
+        }
+        Ok(crate::ae::Plan { sql: sql.into(), decl: self.decl.as_slice().into(), params: out })
+    }
+
+    #[cfg(feature = "always-encrypted")]
+    #[allow(clippy::type_complexity)]
+    async fn describe_inner(
+        &mut self,
+        sql: &str,
+        decl: &str,
+    ) -> Result<(Vec<(i32, i32, i32, i32, [u8; 8], crate::ae::CekValue)>, Vec<(i32, String, i32, i32, i32, i32)>)> {
+        let mut ceks = Vec::new();
+        let mut params = Vec::new();
+        let mut rows = self.query("EXEC sp_describe_parameter_encryption @p1, @p2", &(sql, decl)).await?;
+        while let Some(r) = rows.next().await? {
+            let md: Vec<u8> = r.get(4)?;
+            let mut m = [0u8; 8];
+            m.copy_from_slice(md.get(..8).ok_or(Error::Protocol("a key metadata version not eight bytes"))?);
+            ceks.push((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                m,
+                crate::ae::CekValue { encrypted: r.get(5)?, store: r.get(6)?, path: r.get(7)?, algorithm: r.get(8)? },
+            ));
+        }
+        if rows.next_result().await? {
+            while let Some(r) = rows.next().await? {
+                let small =
+                    |i: usize| -> Result<i32> { r.get::<i32, _>(i).or_else(|_| r.get::<u8, _>(i).map(i32::from)) };
+                params.push((r.get(0)?, r.get(1)?, small(2)?, small(3)?, r.get(4)?, small(5)?));
+            }
+        }
+        rows.finish().await?;
+        Ok((ceks, params))
     }
 
     /// Whether the reply failed because the server no longer knows the
@@ -1062,10 +1224,20 @@ impl<S: Connect> Core<S> {
                 self.io.skip(n).await
             }
             TOK_FEATURE_EXT_ACK => loop {
-                if self.io.u8().await? == 0xff {
+                let id = self.io.u8().await?;
+                if id == 0xff {
                     return Ok(());
                 }
                 let n = self.io.u32().await? as usize;
+                #[cfg(feature = "always-encrypted")]
+                if id == 0x04 && n >= 1 {
+                    let v = self.io.u8().await?;
+                    if let Some(a) = self.ae.as_mut() {
+                        a.acked = v >= 1;
+                    }
+                    self.io.skip(n - 1).await?;
+                    continue;
+                }
                 self.io.skip(n).await?;
             },
             TOK_ALT_METADATA | TOK_ALT_ROW => Err(Error::Protocol("COMPUTE results are not supported")),
@@ -1165,8 +1337,15 @@ impl<S: Connect> Core<S> {
     async fn return_value(&mut self) -> Result<()> {
         let ordinal = self.io.u16().await?;
         self.io.skip_b_varchar().await?;
-        self.io.skip(1 + 4 + 2).await?; // status, user type, flags
+        self.io.skip(1 + 4).await?; // status, user type
+        let _flags = self.io.u16().await?;
         let info = read_type_info(&mut self.io).await?;
+        #[cfg(feature = "always-encrypted")]
+        if _flags & 0x0800 != 0 && self.ae.is_some() {
+            // An encrypted OUTPUT value: its metadata, then the value,
+            // which is let go.
+            read_crypto(&mut self.io, &[]).await?;
+        }
         self.io.mark = self.io.r;
         self.arena.clear();
         let span = read_value(&mut self.io, &info, &mut self.arena, self.max_value).await?;
@@ -1190,6 +1369,9 @@ impl<S: Connect> Core<S> {
         };
         self.in_result = true;
         self.src = Some(src);
+        #[cfg(feature = "always-encrypted")]
+        let Core { io, cache, last_cols, last_n, last_meta, ae, .. } = self;
+        #[cfg(not(feature = "always-encrypted"))]
         let Core { io, cache, last_cols, last_n, last_meta, .. } = self;
         let (known, cols) = match src {
             Source::Last => (last_meta, last_cols),
@@ -1200,16 +1382,31 @@ impl<S: Connect> Core<S> {
         };
         if !known.is_empty() && peek_eq(io, known.as_slice()).await? {
             io.r += known.len();
-            return Ok(());
+        } else {
+            let start = io.r - io.mark;
+            #[cfg(feature = "always-encrypted")]
+            let n = parse_columns(io, cols, ae.as_deref_mut().map(|a| &mut a.keys)).await?;
+            #[cfg(not(feature = "always-encrypted"))]
+            let n = parse_columns(io, cols).await?;
+            match src {
+                Source::Last => *last_n = n,
+                Source::Stmt(_) => cols.truncate(n),
+            }
+            known.clear();
+            #[cfg(feature = "always-encrypted")]
+            let keep = !cols.iter().take(n).any(|c| c.crypto.as_ref().is_some_and(|c| c.key.is_err()));
+            #[cfg(not(feature = "always-encrypted"))]
+            let keep = true;
+            // Columns whose key could not be had are read again next time,
+            // the key asked for again.
+            if keep {
+                known.extend_from_slice(io.bytes(io.mark + start, io.r));
+            }
         }
-        let start = io.r - io.mark;
-        let n = parse_columns(io, cols).await?;
-        match src {
-            Source::Last => *last_n = n,
-            Source::Stmt(_) => cols.truncate(n),
+        #[cfg(feature = "always-encrypted")]
+        {
+            self.encrypted = self.ae.is_some() && self.columns().iter().any(|c| c.crypto.is_some());
         }
-        known.clear();
-        known.extend_from_slice(io.bytes(io.mark + start, io.r));
         Ok(())
     }
 
@@ -1226,6 +1423,8 @@ impl<S: Connect> Core<S> {
     /// Reads a row's values, converting text to UTF-8.
     #[inline]
     pub(crate) async fn read_row(&mut self, nbc: bool, convert: bool) -> Result<()> {
+        #[cfg(feature = "always-encrypted")]
+        let encrypted = self.encrypted;
         let Core { io, cache, last_cols, last_n, spans, arena, text, src, max_value, .. } = self;
         let cols: &[Column] = match *src {
             None => return Err(Error::Protocol("a row before its columns")),
@@ -1235,6 +1434,10 @@ impl<S: Connect> Core<S> {
         arena.clear();
         text.clear();
         split_row(io, cols, nbc, spans, arena, *max_value).await?;
+        #[cfg(feature = "always-encrypted")]
+        if encrypted && convert {
+            decrypt_row(io.bytes(io.mark, io.w), arena, spans, cols)?;
+        }
         if convert {
             to_utf8(io.bytes(io.mark, io.w), arena, text, spans, cols)?;
         }
@@ -1403,11 +1606,21 @@ async fn peek_eq<S: Transport>(io: &mut Io<S>, known: &[u8]) -> Result<bool> {
 }
 
 /// Reads a COLMETADATA's columns into `cols`, reusing the entries there.
-async fn parse_columns<S: Transport>(io: &mut Io<S>, cols: &mut Vec<Column>) -> Result<usize> {
+async fn parse_columns<S: Transport>(
+    io: &mut Io<S>,
+    cols: &mut Vec<Column>,
+    #[cfg(feature = "always-encrypted")] keys: Option<&mut crate::ae::Keys>,
+) -> Result<usize> {
     let n = io.u16().await?;
     if n == 0xffff {
         return Ok(0);
     }
+    // With Always Encrypted, the keys the columns are encrypted with.
+    #[cfg(feature = "always-encrypted")]
+    let ceks = match keys {
+        Some(k) => Some(read_cek_table(io, k).await?),
+        None => None,
+    };
     let n = n as usize;
     if cols.len() < n {
         cols.resize_with(n, Column::default);
@@ -1416,9 +1629,102 @@ async fn parse_columns<S: Transport>(io: &mut Io<S>, cols: &mut Vec<Column>) -> 
         col.user_type = io.u32().await?;
         col.flags = io.u16().await?;
         col.info = read_type_info(io).await?;
+        #[cfg(feature = "always-encrypted")]
+        {
+            col.crypto = match &ceks {
+                Some(ceks) if col.flags & 0x0800 != 0 => Some(read_crypto(io, ceks).await?),
+                _ => None,
+            };
+        }
         io.b_varchar(&mut col.name).await?;
     }
     Ok(n)
+}
+
+/// The table of column encryption keys a COLMETADATA starts with, each
+/// unwrapped (once per connection).
+#[cfg(feature = "always-encrypted")]
+async fn read_cek_table<S: Transport>(io: &mut Io<S>, keys: &mut crate::ae::Keys) -> Result<Vec<crate::ae::KeyOrWhy>> {
+    use crate::ae::{CekId, CekValue};
+    let n = io.u16().await? as usize;
+    let mut out = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let db = io.u32().await?;
+        let id = io.u32().await?;
+        let version = io.u32().await?;
+        let md = io.array::<8>().await?;
+        let count = io.u8().await? as usize;
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = io.u16().await? as usize;
+            let s = io.take(len).await?;
+            let encrypted = io.bytes(s, s + len).to_vec();
+            let mut store = String::new();
+            io.b_varchar(&mut store).await?;
+            let mut path = String::new();
+            io.us_varchar(&mut path).await?;
+            let mut algorithm = String::new();
+            io.b_varchar(&mut algorithm).await?;
+            values.push(CekValue { encrypted, store, path, algorithm });
+        }
+        // A key that cannot be had fails the values read with it, not the
+        // columns: the reply is still read to its end.
+        out.push(keys.resolve(CekId { db, id, version, md }, &values).map_err(|e| match e {
+            Error::Encryption(m) => m,
+            e => e.to_string().into(),
+        }));
+    }
+    Ok(out)
+}
+
+/// A column's CryptoMetadata: its key, the plaintext's type, and how it
+/// is encrypted.
+#[cfg(feature = "always-encrypted")]
+async fn read_crypto<S: Transport>(io: &mut Io<S>, ceks: &[crate::ae::KeyOrWhy]) -> Result<crate::ae::Crypto> {
+    let ordinal = if ceks.is_empty() { None } else { Some(io.u16().await? as usize) };
+    let _user_type = io.u32().await?;
+    let base = read_type_info(io).await?;
+    let algorithm = io.u8().await?;
+    if algorithm == 0 {
+        io.skip_b_varchar().await?;
+    }
+    let enc_type = io.u8().await?;
+    let _norm = io.u8().await?;
+    let key = match ordinal {
+        Some(i) => ceks.get(i).cloned().ok_or(Error::Protocol("a column encrypted with a key not listed"))?,
+        // An OUTPUT value's: never decrypted.
+        None => Err("an output value's key".into()),
+    };
+    let key = if algorithm != 2 {
+        Err("a column encrypted with an algorithm other than AEAD_AES_256_CBC_HMAC_SHA256".into())
+    } else {
+        key
+    };
+    Ok(crate::ae::Crypto { base, key, deterministic: enc_type == 1 })
+}
+
+/// Decrypts a row's encrypted values into the arena, each then read as its
+/// column's own type.
+#[cfg(feature = "always-encrypted")]
+fn decrypt_row(buf: &[u8], arena: &mut Vec<u8>, spans: &mut [Span], cols: &[Column]) -> Result<()> {
+    for (span, col) in spans.iter_mut().zip(cols) {
+        let Some(c) = &col.crypto else { continue };
+        if span.loc == Loc::Null {
+            continue;
+        }
+        let (s, e) = (span.start as usize, span.start as usize + span.len as usize);
+        let at = arena.len();
+        match span.loc {
+            Loc::Arena if e <= at => arena.extend_from_within(s..e),
+            _ => arena.extend_from_slice(buf.get(s..e).ok_or_else(|| Error::Protocol("a value outside its row"))?),
+        }
+        let key = c.key.as_ref().map_err(|m| Error::Encryption(m.clone()))?;
+        crate::ae::open(key, arena, at)?;
+        crate::ae::denormalize(&c.base, arena, at)?;
+        let start = u32::try_from(at).map_err(|_| too_large())?;
+        *span = Span { start, len: (arena.len() - at) as u32, loc: Loc::Arena, ty: Some(c.base) };
+    }
+    Ok(())
 }
 
 /// Reads a TYPE_INFO.
@@ -1727,7 +2033,7 @@ fn to_utf8(buf: &[u8], arena: &[u8], text: &mut Vec<u8>, spans: &mut [Span], col
         if span.loc == Loc::Null {
             continue;
         }
-        let mut info = col.info;
+        let mut info = span.ty.unwrap_or(col.info);
         if !matches!(info.kind, Kind::NChar | Kind::Char | Kind::Variant) {
             continue;
         }
@@ -1795,6 +2101,12 @@ impl<'c, S: Connect> RawRows<'c, S> {
             Tok::Row(nbc) => {
                 if let Err(e) = self.conn.read_row(nbc, true).await {
                     self.done = true;
+                    if !e.is_fatal() {
+                        // The row was read whole: the rest of the reply is
+                        // read before the next request.
+                        self.more = false;
+                        self.conn.owed_rest = true;
+                    }
                     return Err(self.conn.fatal(e));
                 }
                 self.count += 1;

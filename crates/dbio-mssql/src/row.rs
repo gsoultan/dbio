@@ -11,6 +11,9 @@ pub struct Column {
     pub(crate) user_type: u32,
     pub(crate) flags: u16,
     pub(crate) info: TypeInfo,
+    /// How an Always Encrypted column's values are encrypted.
+    #[cfg(feature = "always-encrypted")]
+    pub(crate) crypto: Option<crate::ae::Crypto>,
 }
 
 impl Column {
@@ -18,14 +21,23 @@ impl Column {
     pub fn name(&self) -> &str {
         &self.name
     }
-    /// The column's type.
+    /// The column's type: for an Always Encrypted column, that of its
+    /// values once decrypted.
     pub fn type_info(&self) -> &TypeInfo {
+        #[cfg(feature = "always-encrypted")]
+        if let Some(c) = &self.crypto {
+            return &c.base;
+        }
         &self.info
+    }
+    /// Whether the column is Always Encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.flags & 0x0800 != 0
     }
     /// The type as SQL Server names it: `INT`, `NVARCHAR` and so on;
     /// `TIMESTAMP` for a `rowversion`.
     pub fn type_name(&self) -> &'static str {
-        if self.user_type == 0x50 { "TIMESTAMP" } else { self.info.type_name() }
+        if self.user_type == 0x50 { "TIMESTAMP" } else { self.type_info().type_name() }
     }
     /// Whether the column may hold NULL.
     pub fn nullable(&self) -> bool {

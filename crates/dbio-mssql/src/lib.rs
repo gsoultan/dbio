@@ -77,6 +77,8 @@
 // it calls `Error`'s drop glue: measurable per row. `ok_or_else` builds nothing.
 #![allow(clippy::unnecessary_lazy_evaluations)]
 
+#[cfg(feature = "always-encrypted")]
+pub mod ae;
 #[macro_use]
 mod api;
 mod batch;
@@ -100,6 +102,7 @@ mod spatial;
 mod tls;
 mod tvp;
 mod tx;
+mod typed;
 pub mod types;
 
 pub use blocking::{Batch, BatchResults, BulkInsert, CancelToken, CdcStream, Conn, Rows, Transaction};
@@ -112,6 +115,7 @@ pub use row::{Column, ColumnIndex, FromRow, Params, Row};
 pub use spatial::{HierarchyId, Spatial};
 pub use tvp::TableValue;
 pub use tx::{IsolationLevel, TxOptions};
+pub use typed::Typed;
 pub use types::{
     Collation, Date, DateTime, DateTimeOffset, Decimal, FromSql, Guid, Kind, Param, Time, ToSql, TypeInfo,
 };

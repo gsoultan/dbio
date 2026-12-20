@@ -20,12 +20,25 @@ kinetio = ["dbio-core/kinetio"]
 # Integrated security (Kerberos) through the cross-krb5 crate: the system's
 # Kerberos library on Unix (libkrb5-dev to build), SSPI on Windows.
 gssapi = ["dbio-core/gssapi"]
+# Always Encrypted: columns encrypted on the client with keys the server
+# never sees (AEAD_AES_256_CBC_HMAC_SHA256), the column encryption keys
+# unwrapped by a key store provider (RSA-OAEP for the one built in).
+always-encrypted = ["dep:aes", "dep:hmac", "dep:sha2", "dep:rsa", "dep:sha1_10", "dep:sha2_10", "dep:getrandom"]
 
 [dependencies]
 dbio-core.workspace = true
 # Only TLS beyond dbio itself: the handshake runs inside TDS's PRELOGIN
 # packets, so the driver drives rustls's state machine itself.
 rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+# Always Encrypted: the cell cipher, its MAC, and the column master key's
+# RSA (OAEP with SHA-1 to unwrap, PKCS#1 v1.5 with SHA-256 to sign).
+aes = { version = "0.8", optional = true }
+hmac = { version = "0.13", optional = true }
+sha2 = { version = "0.11", optional = true }
+rsa = { version = "0.9", optional = true, features = ["sha2"] }
+sha1_10 = { package = "sha1", version = "0.10", optional = true, features = ["oid"] }
+sha2_10 = { package = "sha2", version = "0.10", optional = true, features = ["oid"] }
+getrandom = { version = "0.2", optional = true }
 
 [dev-dependencies]
 # The kinetio runtime, for the async tests.

@@ -30,6 +30,10 @@ pub enum Error {
     /// service principal, or no `gssapi` feature. The connection is
     /// closed.
     Kerberos(Box<str>),
+    /// Always Encrypted failed on the client's side: no key store provider
+    /// for a column master key, a key that does not unwrap, or a value that
+    /// does not decrypt.
+    Encryption(Box<str>),
     /// A value could not be converted to or from the column's type.
     Conversion(Box<ConversionError>),
     /// A column index or name that the result does not have.
@@ -115,6 +119,7 @@ impl fmt::Display for Error {
             Error::Config(m) => write!(f, "invalid configuration: {m}"),
             Error::Auth(m) => write!(f, "login: {m}"),
             Error::Kerberos(m) => write!(f, "login: Kerberos: {m}"),
+            Error::Encryption(m) => write!(f, "Always Encrypted: {m}"),
             Error::Conversion(c) => {
                 write!(f, "cannot convert between {} and TDS type 0x{:02x}: {}", c.rust_type, c.column_type, c.reason)
             }

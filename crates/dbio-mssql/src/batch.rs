@@ -58,6 +58,8 @@ impl<S: Connect> Core<S> {
             (Call::ExecuteSql, None, None)
         } else {
             params.encode(&mut self.decl, &mut self.pbuf)?;
+            #[cfg(feature = "always-encrypted")]
+            self.encrypt_params(sql).await?;
             let call = self.plan(sql, true)?;
             let (meta, pending, _) = call.slots();
             (call, meta, pending)
@@ -219,7 +221,13 @@ impl<S: Connect> RawBatch<'_, S> {
                 }
                 Ok(Tok::Row(nbc)) => {
                     if let Err(e) = conn.read_row(nbc, true).await {
-                        break Err(conn.fatal(e));
+                        if e.is_fatal() {
+                            break Err(conn.fatal(e));
+                        }
+                        // A value that cannot be decrypted: the row was read
+                        // whole, and the rest still is.
+                        user_err.get_or_insert(e);
+                        continue;
                     }
                     if user_err.is_none() {
                         match f(&conn.row()) {

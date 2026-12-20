@@ -50,6 +50,10 @@ pub struct Config {
     pub(crate) max_value_size: usize,
     pub(crate) integrated: bool,
     pub(crate) spn: String,
+    /// Always Encrypted, and the key store providers that open its keys.
+    pub(crate) column_encryption: bool,
+    #[cfg(feature = "always-encrypted")]
+    pub(crate) key_stores: Vec<(String, std::sync::Arc<dyn crate::ae::KeyStoreProvider>)>,
 }
 
 impl std::fmt::Debug for Config {
@@ -64,6 +68,7 @@ impl std::fmt::Debug for Config {
             .field("trust_server_certificate", &self.trust_server_certificate)
             .field("connect_timeout", &self.connect_timeout)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("column_encryption", &self.column_encryption)
             .finish_non_exhaustive()
     }
 }
@@ -101,7 +106,34 @@ impl Config {
             max_value_size: 256 << 20,
             integrated: false,
             spn: String::new(),
+            column_encryption: false,
+            #[cfg(feature = "always-encrypted")]
+            key_stores: Vec::new(),
         }
+    }
+
+    /// Always Encrypted (`Column Encryption Setting=Enabled`): values of
+    /// encrypted columns are decrypted as they are read, and parameters
+    /// sent to them encrypted, with keys the key store providers open.
+    /// Needs the `always-encrypted` feature.
+    pub fn column_encryption(&mut self, on: bool) -> &mut Self {
+        self.column_encryption = on;
+        self
+    }
+
+    /// Registers the provider that opens column master keys of the key
+    /// store `name` (the `KEY_STORE_PROVIDER_NAME` of `CREATE COLUMN MASTER
+    /// KEY`), and turns Always Encrypted on.
+    #[cfg(feature = "always-encrypted")]
+    pub fn key_store_provider(
+        &mut self,
+        name: &str,
+        provider: std::sync::Arc<dyn crate::ae::KeyStoreProvider>,
+    ) -> &mut Self {
+        self.key_stores.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        self.key_stores.push((name.into(), provider));
+        self.column_encryption = true;
+        self
     }
 
     /// The host and port connected to.
@@ -253,6 +285,9 @@ impl Config {
                 self.integrated = value.eq_ignore_ascii_case("sspi") || flag(value)?;
             }
             "serverspn" | "server spn" => self.spn = value.into(),
+            "column encryption setting" | "columnencryption" | "column_encryption" => {
+                self.column_encryption = value.eq_ignore_ascii_case("enabled") || flag(value)?;
+            }
             // go-mssqldb's choice of Kerberos library: this driver has one.
             "authenticator" if value.eq_ignore_ascii_case("krb5") || value.eq_ignore_ascii_case("winsspi") => {
                 self.integrated = true;
