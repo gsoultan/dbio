@@ -55,6 +55,23 @@ jobs:
       run: |
         docker exec ${{ job.services.oracle.id }} bash -c "echo 'EXEC DBMS_CONNECTION_POOL.START_POOL();' | sqlplus -s / as sysdba"
         docker exec ${{ job.services.oracle.id }} bash -c 'printf "%s\n" SQLNET.ENCRYPTION_SERVER=REQUESTED SQLNET.CRYPTO_CHECKSUM_SERVER=REQUESTED >> $ORACLE_HOME/network/admin/sqlnet.ora'
+    # Kerberos logons, for tests/kerberos.rs: a KDC on the runner, the
+    # server's principal (oracle/<its host name>, which it names to the
+    # client) in a keytab inside the container, and a user identified
+    # externally as dbio@DBIO.TEST.
+    - name: Start a KDC and let the server take Kerberos logons
+      run: |
+        id=${{ job.services.oracle.id }}
+        host=$(docker exec $id hostname)
+        gw=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' $id)
+        .github/kerberos/kdc.sh "oracle/$host"
+        sed "s/127.0.0.1/$gw/g" /etc/krb5.conf > "$RUNNER_TEMP/krb/oracle-krb5.conf"
+        docker cp "$RUNNER_TEMP/krb/oracle.keytab" $id:/opt/oracle/oracle.keytab
+        docker cp "$RUNNER_TEMP/krb/oracle-krb5.conf" $id:/opt/oracle/krb5.conf
+        docker exec -u root $id chown oracle /opt/oracle/oracle.keytab /opt/oracle/krb5.conf
+        docker exec $id bash -c 'printf "%s\n" "SQLNET.AUTHENTICATION_SERVICES=(BEQ,KERBEROS5)" SQLNET.KERBEROS5_CONF=/opt/oracle/krb5.conf SQLNET.KERBEROS5_KEYTAB=/opt/oracle/oracle.keytab SQLNET.AUTHENTICATION_KERBEROS5_SERVICE=oracle SQLNET.KERBEROS5_CONF_MIT=TRUE >> $ORACLE_HOME/network/admin/sqlnet.ora'
+        docker exec $id bash -c "printf '%s\n' 'ALTER SESSION SET CONTAINER = FREEPDB1;' 'CREATE USER \"DBIO@DBIO.TEST\" IDENTIFIED EXTERNALLY;' 'GRANT CREATE SESSION TO \"DBIO@DBIO.TEST\";' | sqlplus -s / as sysdba"
+        echo 'ORACLE_KRB_URL=oracle://localhost:1521/FREEPDB1?auth=kerberos' >> "$GITHUB_ENV"
     - run: cargo clippy -p dbio-oracle --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-oracle --all-features
     - run: cargo clippy -p dbio-oracle --all-targets -- -D warnings

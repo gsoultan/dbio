@@ -25,6 +25,10 @@ pub enum Error {
     /// TLS or the logon failed on the client's side, or the server asked
     /// for something the driver does not offer.
     Auth(&'static str),
+    /// Kerberos failed on the client's side: no ticket, an unknown
+    /// service principal, or no `gssapi` feature. The connection is
+    /// closed.
+    Kerberos(Box<str>),
     /// A value could not be converted to or from the column's type.
     Conversion(Box<ConversionError>),
     /// A column the driver cannot read, such as an object type or a nested
@@ -98,6 +102,7 @@ impl fmt::Display for Error {
             Error::Protocol(m) => write!(f, "protocol violation: {m}"),
             Error::Config(m) => write!(f, "invalid configuration: {m}"),
             Error::Auth(m) => write!(f, "logon: {m}"),
+            Error::Kerberos(m) => write!(f, "Kerberos: {m}"),
             Error::Conversion(c) => {
                 write!(f, "cannot convert between {} and Oracle type {}: {}", c.rust_type, c.column_type, c.reason)
             }

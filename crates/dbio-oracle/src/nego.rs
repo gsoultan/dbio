@@ -160,7 +160,7 @@ impl<S: Connect> Core<S> {
     /// The advanced networking option negotiation: native encryption and
     /// checksums as `enc` and `sum` ask, keyed by Diffie-Hellman when the
     /// server turns either on; no external authentication.
-    pub(crate) async fn ano(&mut self, enc: NativeSecurity, sum: NativeSecurity) -> Result<()> {
+    pub(crate) async fn ano(&mut self, enc: NativeSecurity, sum: NativeSecurity, kerberos: bool) -> Result<()> {
         use crate::ano::{AES128, AES192, AES256, SHA256, SHA384, SHA512};
         let offer = |level: NativeSecurity, algs: [u8; 3], out: &mut [u8; 4]| -> usize {
             let list: &[u8] = match level {
@@ -182,7 +182,8 @@ impl<S: Connect> Core<S> {
         io.begin();
         let o = &mut io.wbuf;
         be32(o, ANO_MAGIC);
-        be16(o, (13 + 50 + 28 + (25 + ne) + (20 + ns)) as u16);
+        let krb = if kerberos { 5 + 4 + 9 } else { 0 };
+        be16(o, (13 + 50 + 28 + krb + (25 + ne) + (20 + ns)) as u16);
         be32(o, ANO_VERSION);
         be16(o, 4);
         o.push(0);
@@ -198,11 +199,15 @@ impl<S: Connect> Core<S> {
             d.copy_from_slice(&s.to_be_bytes());
         }
         ano_sub(o, 1, &arr);
-        // Authentication: none offered.
-        ano_header(o, 1, 3);
+        // Authentication: Kerberos, or none.
+        ano_header(o, 1, if kerberos { 5 } else { 3 });
         ano_sub(o, 5, &ANO_VERSION.to_be_bytes());
         ano_sub(o, 3, &0xe0e1u16.to_be_bytes());
         ano_sub(o, 6, &0xfcffu16.to_be_bytes());
+        if kerberos {
+            ano_sub(o, 2, &[1]);
+            ano_sub(o, 0, b"KERBEROS5");
+        }
         // Encryption and integrity: what the settings offer.
         ano_header(o, 2, 3);
         ano_sub(o, 5, &ANO_VERSION.to_be_bytes());
@@ -251,42 +256,145 @@ impl<S: Connect> Core<S> {
             })
             .await?;
         if let Some(code) = reply.refused {
-            return Err(Error::Db(Box::new(DbError {
-                code,
-                message: "advanced networking negotiation refused".into(),
-                position: 0,
-            })));
+            return Err(ano_refused(code));
         }
-        if reply.external {
-            return Err(Error::Auth("the server asks for external authentication, which the driver does not offer"));
+        if reply.external != kerberos {
+            return Err(Error::Auth(if kerberos {
+                "the server does not take Kerberos logons (SQLNET.AUTHENTICATION_SERVICES)"
+            } else {
+                "the server asks for external authentication, which the driver does not offer"
+            }));
         }
         let required = |level: NativeSecurity, on: bool, what: &'static str| {
             if level == NativeSecurity::Required && !on { Err(Error::Auth(what)) } else { Ok(()) }
         };
         required(enc, reply.enc != 0, "native network encryption is required, and the server turned it off")?;
         required(sum, reply.sum != 0, "native data integrity is required, and the server turned it off")?;
-        if reply.enc == 0 && reply.sum == 0 {
+        let secure = reply.enc != 0 || reply.sum != 0;
+        if !secure && !kerberos {
             return Ok(());
         }
-        if reply.public.is_empty() {
-            return Err(Error::Protocol("native security without a key exchange"));
-        }
-        let bytes = reply.bits.div_ceil(8);
-        let (public, shared) = crate::ano::diffie_hellman(&reply.generator, &reply.prime, &reply.public, bytes)?;
-        // The client's public key, which the server answers with nothing.
+        let keys = if secure {
+            if reply.public.is_empty() {
+                return Err(Error::Protocol("native security without a key exchange"));
+            }
+            let bytes = reply.bits.div_ceil(8);
+            Some(crate::ano::diffie_hellman(&reply.generator, &reply.prime, &reply.public, bytes)?)
+        } else {
+            None
+        };
+        // The client's public key, and the start of the Kerberos exchange.
+        let public = keys.as_ref().map(|k| k.0.as_slice()).unwrap_or_default();
         let io = &mut self.io;
         io.begin();
         let o = &mut io.wbuf;
         be32(o, ANO_MAGIC);
-        be16(o, (13 + 8 + 4 + public.len()) as u16);
+        let pk = if secure { 12 + public.len() } else { 0 };
+        be16(o, (13 + pk + if kerberos { 37 } else { 0 }) as u16);
+        be32(o, ANO_VERSION);
+        be16(o, u16::from(secure) + u16::from(kerberos));
+        o.push(0);
+        if secure {
+            ano_header(o, 3, 1);
+            ano_sub(o, 1, public);
+        }
+        if kerberos {
+            ano_header(o, 1, 4);
+            ano_sub(o, 5, &ANO_VERSION.to_be_bytes());
+            ano_sub(o, 4, &9u32.to_be_bytes());
+            ano_sub(o, 4, &2u32.to_be_bytes());
+            ano_sub(o, 2, &[1]);
+        }
+        io.send().await?;
+        if kerberos {
+            self.kerberos_logon().await?;
+        }
+        if let Some((_, shared)) = keys {
+            self.io.sec = crate::ano::Security::new(reply.enc, reply.sum, &shared, &reply.iv)?.map(Box::new);
+        }
+        Ok(())
+    }
+
+    /// The Kerberos exchange of the advanced negotiation: the server names
+    /// its service and host, the client sends its ticket (a GSSAPI token)
+    /// and reads the server's answer.
+    #[cfg(feature = "gssapi")]
+    async fn kerberos_logon(&mut self) -> Result<()> {
+        let io = &mut self.io;
+        io.start_reply();
+        let (service, host) = io
+            .parse(false, |r| {
+                if let Some(code) = ano_reply_headers(r)? {
+                    return Ok(Err(code));
+                }
+                let a = ano_string(r)?.to_vec();
+                let b = ano_string(r)?.to_vec();
+                Ok(Ok((a, b)))
+            })
+            .await?
+            .map_err(ano_refused)?;
+        let (service, host) = (String::from_utf8_lossy(&service), String::from_utf8_lossy(&host));
+        if service.is_empty() || host.is_empty() {
+            return Err(Error::Protocol("the server named no Kerberos service"));
+        }
+        let target = dbio_core::gss::principal(&service, &host, None);
+        let (mut ctx, ticket) = dbio_core::gss::Client::new(&target, None, dbio_core::gss::Options::default())
+            .map_err(|e| Error::Kerberos(e.to_string().into()))?;
+        // Oracle's adapter calls krb5 directly: it takes the bare AP-REQ,
+        // not the GSS token around it, and answers with a bare AP-REP.
+        let ticket = gss_inner(&ticket, 1).ok_or(Error::Protocol("an unexpected Kerberos token"))?;
+        let addr = [127u8, 0, 0, 1];
+        let io = &mut self.io;
+        io.begin();
+        let o = &mut io.wbuf;
+        be32(o, ANO_MAGIC);
+        be16(o, (43 + addr.len() + ticket.len()) as u16);
         be32(o, ANO_VERSION);
         be16(o, 1);
         o.push(0);
-        ano_header(o, 3, 1);
-        ano_sub(o, 1, &public);
+        ano_header(o, 1, 4);
+        ano_sub(o, 3, &2u16.to_be_bytes());
+        ano_sub(o, 4, &(addr.len() as u32).to_be_bytes());
+        ano_sub(o, 1, &addr);
+        ano_sub(o, 1, ticket);
         io.send().await?;
-        io.sec = crate::ano::Security::new(reply.enc, reply.sum, &shared, &reply.iv)?.map(Box::new);
-        Ok(())
+        io.start_reply();
+        let answer = io
+            .parse(false, |r| {
+                if let Some(code) = ano_reply_headers(r)? {
+                    return Ok(Err(code));
+                }
+                let n = r.u16be()? as usize;
+                r.u16be()?;
+                r.skip(n)?;
+                let n = r.u16be()? as usize;
+                r.u16be()?;
+                Ok(Ok(r.take(n)?.to_vec()))
+            })
+            .await?
+            .map_err(ano_refused)?;
+        // With mutual authentication the server proves itself in an AP-REP;
+        // wrapped back into a GSS token, the context checks it.
+        if answer.first() == Some(&0x6f) && !ctx.is_complete() {
+            ctx.step(&gss_wrap(&answer, 2)).map_err(|e| Error::Kerberos(e.to_string().into()))?;
+        }
+        let io = &mut self.io;
+        io.begin();
+        let o = &mut io.wbuf;
+        be32(o, ANO_MAGIC);
+        be16(o, 25);
+        be32(o, ANO_VERSION);
+        be16(o, 1);
+        o.push(0);
+        ano_header(o, 1, 1);
+        ano_sub(o, 1, &[]);
+        io.send().await
+    }
+
+    #[cfg(not(feature = "gssapi"))]
+    #[allow(clippy::unused_async)]
+    async fn kerberos_logon(&mut self) -> Result<()> {
+        Err(Error::Kerberos("Kerberos needs the gssapi feature".into()))
     }
 
     /// The protocol negotiation: the server's character sets and
@@ -503,6 +611,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gss_framing() {
+        for n in [0usize, 5, 120, 200, 70_000] {
+            let inner: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let t = gss_wrap(&inner, 1);
+            assert_eq!(gss_inner(&t, 1), Some(&inner[..]));
+            assert_eq!(gss_inner(&t, 2), None);
+            for cut in 0..t.len().min(20) {
+                assert!(gss_inner(t.get(..cut).unwrap(), 1).is_none());
+            }
+        }
+        assert!(gss_inner(&[0x6e, 1, 2], 1).is_none());
+        assert!(gss_inner(&[0x60, 0x85, 0, 0, 0, 0, 1], 1).is_none());
+    }
+
+    #[test]
     fn addresses() {
         let r = parse_address("(ADDRESS=(PROTOCOL=tcp)(HOST=db2.example)(PORT=1530))").unwrap();
         assert_eq!((r.host.as_str(), r.port), ("db2.example", 1530));
@@ -554,4 +677,92 @@ fn ano_sub(o: &mut Vec<u8>, typ: u16, data: &[u8]) {
     be16(o, data.len() as u16);
     be16(o, typ);
     o.extend_from_slice(data);
+}
+
+/// The header of an advanced negotiation reply and its services': the
+/// first error code a service reports, if any.
+#[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+fn ano_reply_headers(r: &mut Rd<'_>) -> Parse<Option<u32>> {
+    if r.u32be()? != ANO_MAGIC {
+        return Err(Stop::Bad("a bad advanced negotiation reply"));
+    }
+    r.skip(6)?;
+    let count = r.u16be()?;
+    r.u8()?;
+    let mut refused = None;
+    for _ in 0..count {
+        r.skip(4)?;
+        let code = r.u32be()?;
+        if code != 0 && refused.is_none() {
+            refused = Some(code);
+        }
+    }
+    Ok(refused)
+}
+
+/// A string value of the advanced negotiation.
+#[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+fn ano_string<'a>(r: &mut Rd<'a>) -> Parse<&'a [u8]> {
+    let n = r.u16be()? as usize;
+    if r.u16be()? != 0 {
+        return Err(Stop::Bad("an advanced negotiation value that is not a string"));
+    }
+    r.take(n)
+}
+
+/// The error a service of the advanced negotiation refused with.
+#[cold]
+fn ano_refused(code: u32) -> Error {
+    Error::Db(Box::new(DbError { code, message: "advanced networking negotiation refused".into(), position: 0 }))
+}
+
+/// The Kerberos v5 mechanism's object identifier, 1.2.840.113554.1.2.2,
+/// with its DER tag and length.
+#[cfg(any(feature = "gssapi", test))]
+const KRB5_OID: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+
+/// The Kerberos message inside a GSS token (RFC 1964 section 1.1): the
+/// framing is `0x60`, a DER length, the mechanism OID and a two-byte token
+/// id. `None` if the token is not a Kerberos one of that id.
+#[cfg(any(feature = "gssapi", test))]
+fn gss_inner(token: &[u8], id: u8) -> Option<&[u8]> {
+    let (&tag, rest) = token.split_first()?;
+    if tag != 0x60 {
+        return None;
+    }
+    let (&n, rest) = rest.split_first()?;
+    let (len, rest) = match n {
+        0..=0x7f => (n as usize, rest),
+        0x81..=0x84 => {
+            let k = (n & 0x7f) as usize;
+            let (b, rest) = rest.split_at_checked(k)?;
+            (b.iter().fold(0usize, |a, &x| a << 8 | x as usize), rest)
+        }
+        _ => return None,
+    };
+    let body = rest.get(..len)?;
+    let body = body.strip_prefix(&KRB5_OID[..])?;
+    body.strip_prefix(&[id, 0][..])
+}
+
+/// `inner` framed as a GSS token of the given id: the inverse of
+/// [`gss_inner`].
+#[cfg(any(feature = "gssapi", test))]
+fn gss_wrap(inner: &[u8], id: u8) -> Vec<u8> {
+    let len = KRB5_OID.len() + 2 + inner.len();
+    let mut t = Vec::with_capacity(len + 6);
+    t.push(0x60);
+    if len < 0x80 {
+        t.push(len as u8);
+    } else {
+        let b = (len as u32).to_be_bytes();
+        let skip = b.iter().take_while(|&&x| x == 0).count();
+        let b = b.get(skip..).unwrap_or(&[]);
+        t.push(0x80 | b.len() as u8);
+        t.extend_from_slice(b);
+    }
+    t.extend_from_slice(&KRB5_OID);
+    t.extend_from_slice(&[id, 0]);
+    t.extend_from_slice(inner);
+    t
 }

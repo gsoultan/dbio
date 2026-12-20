@@ -57,19 +57,93 @@ impl Client {
 impl<S: Connect> Core<S> {
     pub(crate) async fn authenticate(
         &mut self,
-        user: &str,
-        password: &str,
-        role: Role,
-        program: &str,
+        config: &crate::Config,
         descriptor: &str,
         drcp: Option<(&str, crate::config::Purity)>,
     ) -> Result<()> {
-        let mode = match role {
+        let (user, password, program) = (config.user.as_str(), config.password.as_str(), config.program.as_str());
+        let external = config.kerberos;
+        let mode = match config.role {
             Role::None => 0,
             Role::SysDba => MODE_SYSDBA,
             Role::SysOper => MODE_SYSOPER,
         };
         let client = Client::new();
+        let big = self.caps.big_chunks;
+        // External (Kerberos) logons skip the password exchange.
+        let (e_client_key, e_password, e_speedy) = if external {
+            (String::new(), String::new(), None)
+        } else {
+            self.password_keys(user, password, mode, program, &client).await?
+        };
+        let charset = self.caps.charset.to_string();
+        let mut pairs: Vec<(&str, &str, u32)> = Vec::with_capacity(20);
+        if !external {
+            pairs.extend_from_slice(&[("AUTH_SESSKEY", &e_client_key, 1), ("AUTH_PASSWORD", &e_password, 0)]);
+        }
+        if let Some(s) = &e_speedy {
+            pairs.push(("AUTH_PBKDF2_SPEEDY_KEY", s, 0));
+        }
+        pairs.extend_from_slice(&[
+            ("AUTH_TERMINAL", &client.machine, 0),
+            ("AUTH_PROGRAM_NM", program, 0),
+            ("AUTH_MACHINE", &client.machine, 0),
+            ("AUTH_PID", &client.pid, 0),
+            ("AUTH_SID", &client.user, 0),
+            ("AUTH_CONNECT_STRING", descriptor, 0),
+            ("SESSION_CLIENT_CHARSET", &charset, 0),
+            ("SESSION_CLIENT_LIB_TYPE", "0", 0),
+            ("SESSION_CLIENT_DRIVER_NAME", "dbio", 0),
+            ("SESSION_CLIENT_VERSION", "1.0.0.0", 0),
+            ("SESSION_CLIENT_LOBATTR", "1", 0),
+            ("AUTH_ALTER_SESSION", "ALTER SESSION SET TIME_ZONE='+00:00'\0", 1),
+        ]);
+        if let Some((cclass, purity)) = drcp {
+            if !cclass.is_empty() {
+                pairs.push(("AUTH_KPPL_CONN_CLASS", cclass, 0));
+            }
+            let p = if purity == crate::config::Purity::Reuse { "2" } else { "1" };
+            pairs.push(("AUTH_KPPL_PURITY", p, 1));
+        }
+        let io = &mut self.io;
+        io.begin();
+        let o = &mut io.wbuf;
+        let user = if external { "" } else { user };
+        o.extend_from_slice(&[MSG_FUNCTION, FN_AUTH_PHASE_TWO, 0, u8::from(!user.is_empty())]);
+        put_ub(o, user.len() as u64);
+        put_ub(o, mode | MODE_NO_NEW_PASS | if external { 0 } else { MODE_USER_AND_PASS });
+        o.push(1);
+        put_ub(o, pairs.len() as u64);
+        o.extend_from_slice(&[1, 1]);
+        if !user.is_empty() {
+            put_clr(o, user.as_bytes(), big);
+        }
+        for (k, v, f) in &pairs {
+            put_key_val(o, k.as_bytes(), v.as_bytes(), *f, big);
+        }
+        let mut session = Dict::new();
+        self.call_dict(&mut session).await?;
+        if let Some((_, v, _)) = get(&session, "AUTH_VERSION_NO") {
+            self.version = v.parse().unwrap_or(0);
+        }
+        if let Some((_, v, _)) = get(&session, "AUTH_SESSION_ID") {
+            self.sid = v.parse().unwrap_or(0);
+        }
+        if let Some((_, v, _)) = get(&session, "AUTH_SERIAL_NUM") {
+            self.serial = v.parse().unwrap_or(0);
+        }
+        Ok(())
+    }
+    /// The first phase of a password logon, and what the second sends:
+    /// the client's session key and the password, encrypted.
+    async fn password_keys(
+        &mut self,
+        user: &str,
+        password: &str,
+        mode: u64,
+        program: &str,
+        client: &Client,
+    ) -> Result<(String, String, Option<String>)> {
         let big = self.caps.big_chunks;
 
         let io = &mut self.io;
@@ -186,58 +260,7 @@ impl<S: Connect> Core<S> {
             None
         };
 
-        let charset = self.caps.charset.to_string();
-        let mut pairs: Vec<(&str, &str, u32)> =
-            vec![("AUTH_SESSKEY", &e_client_key, 1), ("AUTH_PASSWORD", &e_password, 0)];
-        if let Some(s) = &e_speedy {
-            pairs.push(("AUTH_PBKDF2_SPEEDY_KEY", s, 0));
-        }
-        pairs.extend_from_slice(&[
-            ("AUTH_TERMINAL", &client.machine, 0),
-            ("AUTH_PROGRAM_NM", program, 0),
-            ("AUTH_MACHINE", &client.machine, 0),
-            ("AUTH_PID", &client.pid, 0),
-            ("AUTH_SID", &client.user, 0),
-            ("AUTH_CONNECT_STRING", descriptor, 0),
-            ("SESSION_CLIENT_CHARSET", &charset, 0),
-            ("SESSION_CLIENT_LIB_TYPE", "0", 0),
-            ("SESSION_CLIENT_DRIVER_NAME", "dbio", 0),
-            ("SESSION_CLIENT_VERSION", "1.0.0.0", 0),
-            ("SESSION_CLIENT_LOBATTR", "1", 0),
-            ("AUTH_ALTER_SESSION", "ALTER SESSION SET TIME_ZONE='+00:00'\0", 1),
-        ]);
-        if let Some((cclass, purity)) = drcp {
-            if !cclass.is_empty() {
-                pairs.push(("AUTH_KPPL_CONN_CLASS", cclass, 0));
-            }
-            let p = if purity == crate::config::Purity::Reuse { "2" } else { "1" };
-            pairs.push(("AUTH_KPPL_PURITY", p, 1));
-        }
-        let io = &mut self.io;
-        io.begin();
-        let o = &mut io.wbuf;
-        o.extend_from_slice(&[MSG_FUNCTION, FN_AUTH_PHASE_TWO, 0, 1]);
-        put_ub(o, user.len() as u64);
-        put_ub(o, mode | MODE_NO_NEW_PASS | MODE_USER_AND_PASS);
-        o.push(1);
-        put_ub(o, pairs.len() as u64);
-        o.extend_from_slice(&[1, 1]);
-        put_clr(o, user.as_bytes(), big);
-        for (k, v, f) in &pairs {
-            put_key_val(o, k.as_bytes(), v.as_bytes(), *f, big);
-        }
-        let mut session = Dict::new();
-        self.call_dict(&mut session).await?;
-        if let Some((_, v, _)) = get(&session, "AUTH_VERSION_NO") {
-            self.version = v.parse().unwrap_or(0);
-        }
-        if let Some((_, v, _)) = get(&session, "AUTH_SESSION_ID") {
-            self.sid = v.parse().unwrap_or(0);
-        }
-        if let Some((_, v, _)) = get(&session, "AUTH_SERIAL_NUM") {
-            self.serial = v.parse().unwrap_or(0);
-        }
-        Ok(())
+        Ok((e_client_key, e_password, e_speedy))
     }
 }
 

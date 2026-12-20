@@ -354,7 +354,9 @@ impl<S: Connect> Core<S> {
     /// The negotiations and the logon.
     async fn startup(&mut self, config: &Config, descriptor: &str) -> Result<()> {
         if self.wants_ano() {
-            self.ano(config.native_encryption, config.native_checksum).await?;
+            self.ano(config.native_encryption, config.native_checksum, config.kerberos).await?;
+        } else if config.kerberos {
+            return Err(Error::Auth("Kerberos needs the advanced negotiation, which the server did not ask for"));
         } else if config.native_encryption == crate::NativeSecurity::Required
             || config.native_checksum == crate::NativeSecurity::Required
         {
@@ -365,7 +367,7 @@ impl<S: Connect> Core<S> {
         let drcp =
             (config.pooled && config.role == crate::Role::None).then_some((config.cclass.as_str(), config.purity));
         self.drcp = drcp.is_some();
-        self.authenticate(&config.user, &config.password, config.role, &config.program, descriptor, drcp).await
+        self.authenticate(config, descriptor, drcp).await
     }
 
     /// Sends the request in the write buffer and reads its reply's

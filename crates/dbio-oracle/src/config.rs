@@ -96,6 +96,8 @@ pub struct Config {
     /// negotiation.
     pub(crate) native_encryption: NativeSecurity,
     pub(crate) native_checksum: NativeSecurity,
+    /// A Kerberos logon: the user is the ticket's, no password.
+    pub(crate) kerberos: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -157,6 +159,7 @@ impl Config {
             purity: Purity::New,
             native_encryption: NativeSecurity::Accepted,
             native_checksum: NativeSecurity::Accepted,
+            kerberos: false,
         }
     }
 
@@ -266,6 +269,15 @@ impl Config {
         self.native_checksum = level;
         self
     }
+    /// Logs on with Kerberos (the `gssapi` feature): the ticket from the
+    /// credential cache (`kinit`) or, on Windows, the logged-on user, for
+    /// the service the server names (`SQLNET.AUTHENTICATION_KERBEROS5_SERVICE`);
+    /// the user and password are not used. The database user is the
+    /// principal, `IDENTIFIED EXTERNALLY`.
+    pub fn kerberos(&mut self) -> &mut Self {
+        self.kerberos = true;
+        self
+    }
     /// What a DRCP session may hold over from its last user.
     pub fn purity(&mut self, purity: Purity) -> &mut Self {
         self.purity = purity;
@@ -324,6 +336,13 @@ impl Config {
                     self.native_encryption = level;
                 } else {
                     self.native_checksum = level;
+                }
+            }
+            "auth" | "authentication" | "authentication_services" => {
+                self.kerberos = match value.to_ascii_lowercase().trim_matches(|c| c == '(' || c == ')') {
+                    "kerberos" | "kerberos5" | "krb5" => true,
+                    "" | "password" | "none" => false,
+                    _ => return Err(Error::Config("unknown authentication")),
                 }
             }
             "server" => {
