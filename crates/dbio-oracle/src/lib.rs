@@ -87,6 +87,7 @@ mod io;
 pub mod kinetio;
 pub mod logminer;
 mod nego;
+pub mod object;
 mod oson;
 mod pool;
 mod proto;

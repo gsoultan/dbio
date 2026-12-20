@@ -17,6 +17,11 @@ pub struct Column {
     /// The type the column is fetched as, when it is not its own: `LONG`
     /// types for LOBs.
     pub(crate) define: u8,
+    /// An object or collection column's type: its owner and name, and its
+    /// description once looked up.
+    pub(crate) obj_schema: String,
+    pub(crate) obj_name: String,
+    pub(crate) object: Option<std::sync::Arc<crate::object::ObjectType>>,
 }
 
 impl Column {
@@ -123,6 +128,31 @@ impl<'r> Row<'r> {
     #[inline]
     pub fn raw(&self, idx: usize) -> Option<&'r [u8]> {
         self.value(self.spans.get(idx)?)
+    }
+
+    /// An object or collection column's value, unpacked; `None` for NULL.
+    pub fn object<I: ColumnIndex>(&self, idx: I) -> Result<Option<crate::object::Object>> {
+        let i = idx.index(self.columns).ok_or_else(|| Error::ColumnNotFound)?;
+        let (Some(col), Some(span)) = (self.columns.get(i), self.spans.get(i)) else {
+            return Err(Error::ColumnNotFound);
+        };
+        if col.info.ty != crate::types::types::OBJECT {
+            return Err(Error::Unsupported("an object from a column that holds none"));
+        }
+        let Some(ty) = &col.object else {
+            return Err(Error::Unsupported("an object of a type not described: one a cursor or OUT bind returned"));
+        };
+        match self.value(span) {
+            None if span.loc == Loc::Null => Ok(None),
+            None => Err(Error::Protocol("a value outside its row")),
+            Some(raw) => crate::object::unpack(ty, raw).map(Some),
+        }
+    }
+
+    /// The owner and name of an object or collection column's type.
+    pub fn object_type_name(&self, idx: usize) -> Option<(&'r str, &'r str)> {
+        let c = self.columns.get(idx)?;
+        (c.info.ty == crate::types::types::OBJECT).then(|| (c.obj_schema.as_str(), c.obj_name.as_str()))
     }
 
     /// Whether a column is NULL.

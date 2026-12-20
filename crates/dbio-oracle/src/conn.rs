@@ -192,6 +192,8 @@ pub(crate) struct Core<S> {
     /// The columns of results that are not a cached statement's. The list
     /// is reused, so that the names' memory is.
     last_cols: Vec<Column>,
+    /// The object and collection types described so far.
+    types: Vec<std::sync::Arc<crate::object::ObjectType>>,
     pub(crate) src: Source,
     /// The cursor of the statement being run or read, and whether it is the
     /// connection's to close when done (not cached).
@@ -317,6 +319,7 @@ impl<S: Connect> Core<S> {
             hold: Vec::new(),
             hold2: Vec::new(),
             last_cols: Vec::new(),
+            types: Vec::new(),
             src: Source::Last,
             cursor: 0,
             own_cursor: false,
@@ -560,6 +563,7 @@ impl<S: Connect> Core<S> {
         std::mem::swap(&mut self.last_cols, &mut child.cols);
         self.release_cursor();
         self.src = Source::Last;
+        attach_types(&mut self.last_cols, &self.types);
         self.cursor = cursor;
         self.own_cursor = true;
         self.needs_define = self.last_cols.iter().any(|c| needs_define(c.info.ty));
@@ -810,6 +814,7 @@ impl<S: Connect> Core<S> {
         let kind = statement_kind(sql);
         let autocommit = self.tx_depth == 0 && matches!(kind, Kind::Dml | Kind::Plsql) && !self.defer_commit;
         let mut retried = false;
+        let mut types_loaded = false;
         loop {
             self.reply.nbinds = n;
             self.reply.dirs.clear();
@@ -941,6 +946,54 @@ impl<S: Connect> Core<S> {
                     self.advance().await?
                 }
             };
+            if self.columns().iter().any(|c| c.info.ty == ty::OBJECT && c.object.is_none()) {
+                let cols = match self.src {
+                    Source::Last | Source::Out => &mut self.last_cols,
+                    Source::Stmt(slot) => &mut self.cache.info_mut(slot)?.columns,
+                };
+                if !attach_types(cols, &self.types) {
+                    // Types not yet described: the statement is put aside,
+                    // they are looked up, and it runs again, its binds kept.
+                    if types_loaded {
+                        return Err(Error::Protocol("an object type the data dictionary did not describe"));
+                    }
+                    types_loaded = true;
+                    let want: Vec<(String, String)> = cols
+                        .iter()
+                        .filter(|c| c.info.ty == ty::OBJECT && c.object.is_none())
+                        .map(|c| (c.obj_schema.clone(), c.obj_name.clone()))
+                        .collect();
+                    self.drain().await?;
+                    if let Source::Stmt(slot) = self.src {
+                        if let Some(c) = self.cache.remove(slot) {
+                            self.close.push(c);
+                        }
+                        self.src = Source::Last;
+                    }
+                    self.release_cursor();
+                    let saved = Saved {
+                        meta: std::mem::take(&mut self.meta),
+                        vals: std::mem::take(&mut self.vals),
+                        longs: std::mem::take(&mut self.longs),
+                        kinds: std::mem::take(&mut self.reply.kinds),
+                        iters: self.iters,
+                        framed: self.framed,
+                        batch_errors: self.want_batch_errors,
+                        defer_commit: self.defer_commit,
+                    };
+                    let loaded = Box::pin(self.load_types(want)).await;
+                    self.meta = saved.meta;
+                    self.vals = saved.vals;
+                    self.longs = saved.longs;
+                    self.reply.kinds = saved.kinds;
+                    self.iters = saved.iters;
+                    self.framed = saved.framed;
+                    self.want_batch_errors = saved.batch_errors;
+                    self.defer_commit = saved.defer_commit;
+                    loaded?;
+                    continue;
+                }
+            }
             if let Some(col) = self.columns().iter().find(|c| unsupported(c.info.ty)) {
                 let what = col.info.type_name();
                 self.drain().await?;
@@ -961,6 +1014,100 @@ impl<S: Connect> Core<S> {
             }
             return Ok(t);
         }
+    }
+
+    /// Describes object and collection types, and the types nested in
+    /// them, from the data dictionary, and keeps them.
+    async fn load_types(&mut self, mut want: Vec<(String, String)>) -> Result<()> {
+        use crate::object::{AttrKind, Attribute, CollectionKind, ObjectType, builtin};
+        const SQL: &str = "SELECT 0, coll_type, elem_type_owner, elem_type_name, elem_type_mod, 0 \
+            FROM all_coll_types WHERE owner = :1 AND type_name = :2 \
+            UNION ALL SELECT 1, attr_name, attr_type_owner, attr_type_name, attr_type_mod, attr_no \
+            FROM all_type_attrs WHERE owner = :3 AND type_name = :4 ORDER BY 1, 6";
+        type Rec = (i64, Option<String>, Option<String>, Option<String>, Option<String>, i64);
+        struct Desc {
+            schema: String,
+            name: String,
+            collection: Option<CollectionKind>,
+            /// Name, then the type's owner, name and modifier.
+            attrs: Vec<(String, Option<String>, String, Option<String>)>,
+        }
+        let known = |types: &[std::sync::Arc<ObjectType>], s: &str, n: &str| {
+            types.iter().find(|t| t.schema == s && t.name == n).cloned()
+        };
+        let (cs, ncs) = (self.caps.charset, self.caps.ncharset);
+        let mut found: Vec<Desc> = Vec::new();
+        while let Some((schema, name)) = want.pop() {
+            if known(&self.types, &schema, &name).is_some()
+                || found.iter().any(|d| d.schema == schema && d.name == name)
+            {
+                continue;
+            }
+            if found.len() >= 1000 {
+                return Err(Error::Protocol("more than 1000 object types nested in one another"));
+            }
+            let rows: Vec<Rec> = self.query_all(SQL, &(&*schema, &*name, &*schema, &*name)).await?;
+            let Some(first) = rows.first() else {
+                return Err(Error::Unsupported("an object type the data dictionary does not show to this user"));
+            };
+            let collection = (first.0 == 0).then(|| match first.1.as_deref() {
+                Some("VARYING ARRAY") => CollectionKind::Varray,
+                Some(k) if k.contains("INDEX") => CollectionKind::IndexBy,
+                _ => CollectionKind::Table,
+            });
+            let mut attrs = Vec::with_capacity(rows.len());
+            for (k, n, owner, tname, modifier, _) in rows {
+                if (k == 0) != collection.is_some() {
+                    continue;
+                }
+                let tname = tname.unwrap_or_default();
+                if builtin(owner.as_deref(), &tname, modifier.as_deref(), cs, ncs).is_none() {
+                    if let Some(o) = &owner {
+                        want.push((o.clone(), tname.clone()));
+                    }
+                }
+                let n = if collection.is_some() { String::new() } else { n.unwrap_or_default() };
+                attrs.push((n, owner, tname, modifier));
+            }
+            found.push(Desc { schema, name, collection, attrs });
+        }
+        // Built from the innermost out: each once the types in it are.
+        while !found.is_empty() {
+            let before = found.len();
+            let mut i = 0;
+            while let Some(d) = found.get(i) {
+                let ready = d.attrs.iter().all(|(_, o, t, m)| {
+                    builtin(o.as_deref(), t, m.as_deref(), cs, ncs).is_some()
+                        || known(&self.types, o.as_deref().unwrap_or_default(), t).is_some()
+                });
+                if !ready {
+                    i += 1;
+                    continue;
+                }
+                let d = found.swap_remove(i);
+                let mut attrs = Vec::with_capacity(d.attrs.len());
+                for (name, owner, type_name, modifier) in d.attrs {
+                    let kind = match builtin(owner.as_deref(), &type_name, modifier.as_deref(), cs, ncs) {
+                        Some(k) => k,
+                        None => match known(&self.types, owner.as_deref().unwrap_or_default(), &type_name) {
+                            Some(t) => AttrKind::Object(t),
+                            None => AttrKind::Other,
+                        },
+                    };
+                    attrs.push(Attribute { name, type_name, kind });
+                }
+                self.types.push(std::sync::Arc::new(ObjectType {
+                    schema: d.schema,
+                    name: d.name,
+                    collection: d.collection,
+                    attrs,
+                }));
+            }
+            if found.len() == before {
+                return Err(Error::Protocol("object types that contain one another"));
+            }
+        }
+        Ok(())
     }
 
     /// Queues the statement's cursor to be closed if it is the
@@ -1775,8 +1922,31 @@ fn needs_define(t: u8) -> bool {
     matches!(t, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW | ty::VECTOR | ty::JSON)
 }
 
+/// Bind state put aside while object types are looked up.
+struct Saved {
+    meta: Vec<u8>,
+    vals: Vec<u8>,
+    longs: Vec<u8>,
+    kinds: Vec<(u8, u8)>,
+    iters: u32,
+    framed: bool,
+    batch_errors: bool,
+    defer_commit: bool,
+}
+
+/// Gives object columns their types from those described; whether all
+/// have one.
+fn attach_types(cols: &mut [Column], types: &[std::sync::Arc<crate::object::ObjectType>]) -> bool {
+    let mut all = true;
+    for c in cols.iter_mut().filter(|c| c.info.ty == ty::OBJECT && c.object.is_none()) {
+        c.object = types.iter().find(|t| t.schema == c.obj_schema && t.name == c.obj_name).cloned();
+        all &= c.object.is_some();
+    }
+    all
+}
+
 fn unsupported(t: u8) -> bool {
-    matches!(t, ty::BFILE | ty::OBJECT | ty::CURSOR)
+    matches!(t, ty::BFILE | ty::CURSOR)
 }
 
 /// Whether text in `charset` is converted to UTF-8.
@@ -2247,8 +2417,22 @@ fn column(r: &mut Rd<'_>, col: &mut Column, caps: &Caps) -> Parse<()> {
     let nullable = r.u8()? > 0;
     r.u8()?; // the name's length in 7-bit
     let name = r.dlc(1 << 16)?;
-    r.skip_dlc()?; // schema
-    r.skip_dlc()?; // type name
+    if typ == ty::OBJECT {
+        // The type's owner and name: the description kept when they match.
+        let schema = r.dlc(1 << 10)?;
+        let tname = r.dlc(1 << 10)?;
+        if col.obj_schema.as_bytes() != schema || col.obj_name.as_bytes() != tname {
+            col.obj_schema.clear();
+            col.obj_schema.push_str(&String::from_utf8_lossy(schema));
+            col.obj_name.clear();
+            col.obj_name.push_str(&String::from_utf8_lossy(tname));
+            col.object = None;
+        }
+    } else {
+        r.skip_dlc()?; // schema
+        r.skip_dlc()?; // type name
+        col.object = None;
+    }
     if caps.ttc >= 3 {
         r.sb()?; // position
     }
@@ -2360,6 +2544,19 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
                     r.skip_clr()?;
                 }
                 Raw::Null
+            }
+            ty::OBJECT => {
+                // The type's and the object's OIDs, a snapshot, the image's
+                // version, its length and flags, then the image.
+                for _ in 0..3 {
+                    if r.ub()? > 0 {
+                        r.skip_clr()?;
+                    }
+                }
+                r.ub()?;
+                let len = r.ub()?;
+                r.ub()?;
+                if len == 0 { Raw::Null } else { Raw::Clr(r.clr(max)?) }
             }
             ty::VARCHAR | ty::CHAR if col.char_len == 0 && col.define == 0 => Raw::Null,
             ty::RAW if col.info.size == 0 && col.define == 0 => Raw::Null,
