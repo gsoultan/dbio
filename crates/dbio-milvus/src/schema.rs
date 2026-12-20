@@ -42,6 +42,8 @@ impl DataType {
     pub const BFLOAT16_VECTOR: DataType = DataType(103);
     /// `SparseFloatVector`.
     pub const SPARSE_FLOAT_VECTOR: DataType = DataType(104);
+    /// `Int8Vector`: a signed byte a dimension (Milvus 2.6).
+    pub const INT8_VECTOR: DataType = DataType(105);
 
     /// The type's name, such as `FloatVector`.
     pub fn name(self) -> &'static str {
@@ -62,13 +64,14 @@ impl DataType {
             102 => "Float16Vector",
             103 => "BFloat16Vector",
             104 => "SparseFloatVector",
+            105 => "Int8Vector",
             _ => "Unknown",
         }
     }
 
     /// Whether this is a vector type.
     pub fn is_vector(self) -> bool {
-        (100..=104).contains(&self.0)
+        (100..=105).contains(&self.0)
     }
 }
 

@@ -14,7 +14,10 @@ use crate::hpack;
 use crate::iter::{HybridSearch, QueryIterator, Ranker, SearchIterator};
 use crate::json;
 use crate::proto::{self, Fields, decimal};
-use crate::schema::{CollectionInfo, CollectionOptions, ConsistencyLevel, Index, Indexes, LoadState, Names, Schema};
+use crate::rg::{ResourceGroup, ResourceGroupConfig};
+use crate::schema::{
+    CollectionInfo, CollectionOptions, ConsistencyLevel, DataType, Index, Indexes, LoadState, Names, Schema,
+};
 use dbio_core::connect::Connect;
 use std::fmt::Write;
 use std::future::Future;
@@ -59,6 +62,12 @@ pub struct Search<'a> {
     pub vectors: &'a [&'a [f32]],
     /// The sparse query vectors, in place of dense ones.
     pub sparse: &'a [SparseVector<'a>],
+    /// Query vectors as bytes, in place of the others, for a field of type
+    /// `byte_type`: `BinaryVector`, `Float16Vector`, `BFloat16Vector` or
+    /// `Int8Vector`. Each is one row's bytes.
+    pub bytes: &'a [&'a [u8]],
+    /// The type of the vectors in `bytes`.
+    pub byte_type: DataType,
     /// The hits a query vector gets.
     pub limit: u64,
     /// Hits to skip.
@@ -164,9 +173,17 @@ fn check_search(s: &Search<'_>) -> Result<()> {
     if s.limit == 0 {
         return Err(Error::Usage("a search needs a limit"));
     }
-    let nq = s.vectors.len() + s.sparse.len();
-    if nq == 0 || (!s.vectors.is_empty() && !s.sparse.is_empty()) {
-        return Err(Error::Usage("a search needs dense or sparse query vectors"));
+    let kinds = [s.vectors.is_empty(), s.sparse.is_empty(), s.bytes.is_empty()].iter().filter(|e| !**e).count();
+    if kinds != 1 {
+        return Err(Error::Usage("a search needs dense, sparse or byte query vectors, one kind"));
+    }
+    if !s.bytes.is_empty()
+        && !matches!(
+            s.byte_type,
+            DataType::BINARY_VECTOR | DataType::FLOAT16_VECTOR | DataType::BFLOAT16_VECTOR | DataType::INT8_VECTOR
+        )
+    {
+        return Err(Error::Usage("byte query vectors need byte_type, a byte vector type"));
     }
     object(s.params)?;
     Ok(())
@@ -189,7 +206,13 @@ fn search_body(
     proto::message(r, 6, |b| {
         proto::message(b, 1, |b| {
             proto::bytes(b, 1, b"$0");
-            if s.sparse.is_empty() {
+            if !s.bytes.is_empty() {
+                // The placeholder types are the data types' numbers.
+                proto::uint(b, 2, s.byte_type.0 as u64);
+                for v in s.bytes {
+                    proto::bytes(b, 3, v);
+                }
+            } else if s.sparse.is_empty() {
                 proto::uint(b, 2, 101);
                 for v in s.vectors {
                     proto::floats(b, 3, v);
@@ -217,7 +240,7 @@ fn search_body(
     proto::kv(r, 9, "params", params)?;
     proto::kv(r, 9, "round_decimal", b"-1")?;
     extra(r)?;
-    proto::int(r, 12, (s.vectors.len() + s.sparse.len()) as i64);
+    proto::int(r, 12, (s.vectors.len() + s.sparse.len() + s.bytes.len()) as i64);
     Ok(())
 }
 
@@ -559,9 +582,15 @@ impl<S: Connect + Nap> Core<S> {
         LoadState::from_i64(Fields::new(b).find(2)?.map_or(Ok(0), |v| v.i64())?)
     }
 
-    pub(crate) async fn load_collection(&mut self, collection: &str) -> Result<()> {
+    pub(crate) async fn load_collection(&mut self, collection: &str, replicas: u32, groups: &[&str]) -> Result<()> {
         self.ready()?;
         self.collection_req(collection);
+        if replicas > 0 {
+            proto::uint(&mut self.req, 4, u64::from(replicas));
+        }
+        for g in groups {
+            proto::bytes(&mut self.req, 5, g.as_bytes());
+        }
         self.done(method!("LoadCollection")).await?;
         let deadline = Instant::now() + self.config.load_timeout;
         let mut delay = Duration::from_millis(20);
@@ -587,6 +616,64 @@ impl<S: Connect + Nap> Core<S> {
             S::nap(delay.min(deadline - now)).await;
             delay = (delay * 2).min(Duration::from_secs(1));
         }
+    }
+
+    // ---- resource groups --------------------------------------------------------
+
+    pub(crate) async fn create_resource_group(&mut self, name: &str, c: &ResourceGroupConfig<'_>) -> Result<()> {
+        self.ready()?;
+        proto::bytes(&mut self.req, 2, name.as_bytes());
+        c.write(&mut self.req, 3)?;
+        self.done(method!("CreateResourceGroup")).await
+    }
+
+    pub(crate) async fn update_resource_group(&mut self, name: &str, c: &ResourceGroupConfig<'_>) -> Result<()> {
+        self.ready()?;
+        proto::message(&mut self.req, 2, |b| {
+            proto::bytes(b, 1, name.as_bytes());
+            c.write(b, 2)
+        })?;
+        self.done(method!("UpdateResourceGroups")).await
+    }
+
+    pub(crate) async fn drop_resource_group(&mut self, name: &str) -> Result<()> {
+        self.ready()?;
+        proto::bytes(&mut self.req, 2, name.as_bytes());
+        self.done(method!("DropResourceGroup")).await
+    }
+
+    pub(crate) async fn resource_groups(&mut self) -> Result<Names<'_>> {
+        self.ready()?;
+        let b = self.checked(method!("ListResourceGroups")).await?;
+        Ok(Names { fields: Fields::new(b), field: 2 })
+    }
+
+    pub(crate) async fn resource_group(&mut self, name: &str) -> Result<ResourceGroup<'_>> {
+        self.ready()?;
+        proto::bytes(&mut self.req, 2, name.as_bytes());
+        ResourceGroup::read(self.checked(method!("DescribeResourceGroup")).await?)
+    }
+
+    pub(crate) async fn transfer_node(&mut self, from: &str, to: &str, nodes: u32) -> Result<()> {
+        self.ready()?;
+        let r = &mut self.req;
+        proto::bytes(r, 2, from.as_bytes());
+        proto::bytes(r, 3, to.as_bytes());
+        proto::uint(r, 4, u64::from(nodes));
+        self.done(method!("TransferNode")).await
+    }
+
+    pub(crate) async fn transfer_replica(&mut self, from: &str, to: &str, collection: &str, n: u32) -> Result<()> {
+        self.ready()?;
+        let r = &mut self.req;
+        proto::bytes(r, 2, from.as_bytes());
+        proto::bytes(r, 3, to.as_bytes());
+        proto::bytes(r, 4, collection.as_bytes());
+        proto::uint(r, 5, u64::from(n));
+        if !self.config.database.is_empty() {
+            proto::bytes(&mut self.req, 6, self.config.database.as_bytes());
+        }
+        self.done(method!("TransferReplica")).await
     }
 
     pub(crate) async fn release_collection(&mut self, collection: &str) -> Result<()> {
@@ -769,7 +856,7 @@ impl<S: Connect + Nap> Core<S> {
         if it.done {
             return Ok(None);
         }
-        if s.vectors.len() + s.sparse.len() != 1 {
+        if s.vectors.len() + s.sparse.len() + s.bytes.len() != 1 {
             return Err(Error::Usage("a search iterator takes one query vector"));
         }
         if s.offset > 0 || !s.group_by.is_empty() {
@@ -896,7 +983,7 @@ impl<S: Connect + Nap> Core<S> {
         }
         for s in h.requests {
             check_search(s)?;
-            if s.vectors.len() + s.sparse.len() != 1 {
+            if s.vectors.len() + s.sparse.len() + s.bytes.len() != 1 {
                 return Err(Error::Usage("each search of a hybrid search takes one query vector"));
             }
         }

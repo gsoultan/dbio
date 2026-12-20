@@ -101,7 +101,55 @@ macro_rules! conn_api {
         /// and waits until it is loaded, as long as the configuration's
         /// `load_timeout`. Every vector field needs an index first.
         pub $($kw)? fn load_collection(&mut self, collection: &str) -> Result<()> {
-            $aw!(self.core.load_collection(collection))
+            $aw!(self.core.load_collection(collection, 0, &[]))
+        }
+
+        /// Loads a collection as [`load_collection`](Self::load_collection)
+        /// does, as `replicas` copies (0 for the server's default) on the
+        /// query nodes of `resource_groups` (empty for the default group).
+        pub $($kw)? fn load_collection_in(
+            &mut self,
+            collection: &str,
+            replicas: u32,
+            resource_groups: &[&str],
+        ) -> Result<()> {
+            $aw!(self.core.load_collection(collection, replicas, resource_groups))
+        }
+
+        /// Creates a resource group.
+        pub $($kw)? fn create_resource_group(&mut self, name: &str, config: &ResourceGroupConfig<'_>) -> Result<()> {
+            $aw!(self.core.create_resource_group(name, config))
+        }
+
+        /// Changes a resource group's configuration.
+        pub $($kw)? fn update_resource_group(&mut self, name: &str, config: &ResourceGroupConfig<'_>) -> Result<()> {
+            $aw!(self.core.update_resource_group(name, config))
+        }
+
+        /// Drops a resource group, which must hold no nodes or replicas.
+        pub $($kw)? fn drop_resource_group(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.drop_resource_group(name))
+        }
+
+        /// The resource groups' names.
+        pub $($kw)? fn resource_groups(&mut self) -> Result<Names<'_>> {
+            $aw!(self.core.resource_groups())
+        }
+
+        /// A resource group: its nodes, configuration and loaded replicas.
+        pub $($kw)? fn resource_group(&mut self, name: &str) -> Result<ResourceGroup<'_>> {
+            $aw!(self.core.resource_group(name))
+        }
+
+        /// Moves `nodes` query nodes from one resource group to another.
+        pub $($kw)? fn transfer_node(&mut self, from: &str, to: &str, nodes: u32) -> Result<()> {
+            $aw!(self.core.transfer_node(from, to, nodes))
+        }
+
+        /// Moves `replicas` of a loaded collection's replicas from one
+        /// resource group to another.
+        pub $($kw)? fn transfer_replica(&mut self, from: &str, to: &str, collection: &str, replicas: u32) -> Result<()> {
+            $aw!(self.core.transfer_replica(from, to, collection, replicas))
         }
 
         /// Releases a loaded collection from memory.

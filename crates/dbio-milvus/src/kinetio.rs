@@ -34,6 +34,7 @@ use crate::conn::{Core, Query, Search};
 use crate::data::{Column, Hits, Mutation, Results};
 use crate::error::{Error, Result};
 use crate::iter::{HybridSearch, QueryIterator, SearchIterator};
+use crate::rg::{ResourceGroup, ResourceGroupConfig};
 use crate::schema::{CollectionInfo, CollectionOptions, Index, Indexes, LoadState, Names, Schema};
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};

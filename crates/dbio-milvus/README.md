@@ -34,8 +34,9 @@ while let Some(hit) = hits.next() {
 | :--- | :--- |
 | **Connect** | `milvus://user:password@host:19530/database`, the gRPC port, or a `token` (`milvuss://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect, read and load timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection |
 | **Compression** | gRPC gzip, off by default: `compress=gzip` in the URL or `Config::compress(true)`. Requests of a kilobyte or more go packed when that makes them smaller, and the server may answer packed; the packer keeps its table and both buffers between calls, so a warm connection allocates nothing. Packed answers are size-checked against `max_response_size` before they are unpacked, and their CRC is checked |
-| **Data** | `insert`, `upsert` and `delete` column by column from borrowed slices: booleans, integers, floats, doubles, `VarChar`, JSON (checked before it is sent), arrays, dense, binary, float16 and bfloat16 vectors, sparse vectors, nullable fields, dynamic fields |
-| **Search and query** | `search` with dense or sparse query vectors, a filter expression, output fields, partitions, offset, group-by and index parameters; `query` with a filter, limit and offset; `count(*)`. Hits and rows read in place, field by name or column by column |
+| **Resource groups** | `create_resource_group`, `update_resource_group` (requests, limits, transfer order), `drop_resource_group`, `resource_groups`, `resource_group` (nodes, configuration and the replicas loaded there), `transfer_node`, `transfer_replica`, and `load_collection_in` to load a collection as so many replicas on given groups |
+| **Data** | `insert`, `upsert` and `delete` column by column from borrowed slices: booleans, integers, floats, doubles, `VarChar`, JSON (checked before it is sent), arrays, dense, binary, float16, bfloat16 and int8 vectors (`int8_bytes`; Milvus 2.6), sparse vectors, nullable fields, dynamic fields |
+| **Search and query** | `search` with dense, sparse or byte query vectors (`bytes` and `byte_type`: binary, float16, bfloat16, int8), a filter expression, output fields, partitions, offset, group-by and index parameters; `query` with a filter, limit and offset; `count(*)`. Hits and rows read in place, field by name or column by column |
 | **More** | collections, schemas, partitions, databases, indexes, load and release (`load_collection` waits, bounded), flush, `invoke` for any other call, `check_conn`, a pool |
 
 ### Performance
@@ -282,5 +283,4 @@ Aliases: `create_alias`, `alter_alias`, `drop_alias`, `describe_alias`,
 
 ## Still to come
 
-Resource groups, bulk import, `int8` vectors and several
-calls in flight on one connection.
+Bulk import and several calls in flight on one connection.

@@ -3,8 +3,8 @@
 
 use dbio_milvus::{
     CollectionOptions, Column, Config, Conn, ConsistencyLevel, Data, DataType, Error, Field, Floats, Grant,
-    HybridSearch, Id, Index, LoadState, PoolConfig, Query, QueryIterator, Ranker, Schema, Search, SearchIterator,
-    SparseRef, SparseVector, Values, pool,
+    HybridSearch, Id, Index, LoadState, PoolConfig, Query, QueryIterator, Ranker, ResourceGroupConfig, Schema, Search,
+    SearchIterator, SparseRef, SparseVector, Values, pool,
 };
 use std::time::Duration;
 
@@ -607,5 +607,94 @@ fn gzip_compression() {
         );
     }
     assert!(c.has_collection(&coll).unwrap());
+    c.drop_collection(&coll).unwrap();
+}
+
+#[test]
+fn resource_groups() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let rg = name("rg");
+    c.create_resource_group(&rg, &ResourceGroupConfig { requests: 0, limits: 1, ..Default::default() }).unwrap();
+    assert!(names(c.resource_groups().unwrap()).contains(&rg));
+    {
+        let g = c.resource_group(&rg).unwrap();
+        assert_eq!((g.name, g.available_nodes, g.limits), (rg.as_str(), 0, 1));
+    }
+    c.update_resource_group(&rg, &ResourceGroupConfig { requests: 0, limits: 2, ..Default::default() }).unwrap();
+    assert_eq!(c.resource_group(&rg).unwrap().limits, 2);
+    // The default group holds the one query node, and a loaded collection.
+    let coll = name("rgc");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 2, ..Default::default() },
+    ];
+    c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG).unwrap();
+    c.create_index(&coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).unwrap();
+    c.load_collection_in(&coll, 1, &["__default_resource_group"]).unwrap();
+    {
+        let g = c.resource_group("__default_resource_group").unwrap();
+        assert!(g.available_nodes >= 1);
+        let mut l = g.loaded_replicas();
+        let mut found = false;
+        while let Some((name, n)) = l.next().unwrap() {
+            found |= name == coll && n == 1;
+        }
+        assert!(found);
+    }
+    // No nodes in the new group to load onto.
+    c.release_collection(&coll).unwrap();
+    assert!(c.transfer_replica("__default_resource_group", &rg, &coll, 1).is_err());
+    assert!(c.resource_group("no_such_group").is_err());
+    c.drop_collection(&coll).unwrap();
+    // A group is dropped once it may hold no nodes.
+    c.update_resource_group(&rg, &ResourceGroupConfig::default()).unwrap();
+    c.drop_resource_group(&rg).unwrap();
+    assert!(!names(c.resource_groups().unwrap()).contains(&rg));
+}
+
+#[test]
+fn int8_vectors() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("i8");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "v", data_type: DataType::INT8_VECTOR, dim: 4, ..Default::default() },
+    ];
+    // Int8Vector came with Milvus 2.6.
+    if let Err(e) = c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG) {
+        let _ = c.drop_collection(&coll);
+        eprintln!("skipped: {e}");
+        return;
+    }
+    c.create_index(
+        &coll,
+        "v",
+        &Index { index_type: "HNSW", metric: "L2", params: r#"{"M": 8, "efConstruction": 64}"#, ..Default::default() },
+    )
+    .unwrap();
+    c.load_collection(&coll).unwrap();
+    let ids: Vec<i64> = (0..10).collect();
+    let rows: Vec<i8> = (0..40).map(|i| (i % 9) as i8 - 4).collect();
+    let mut flat = Vec::new();
+    dbio_milvus::int8_bytes(&rows, &mut flat);
+    c.insert(&coll, "", &[Column::int64("id", &ids), Column::byte_vector("v", DataType::INT8_VECTOR, 4, &flat)])
+        .unwrap();
+    let rs = c.query(&coll, &Query { filter: "id == 3", output_fields: &["v"], ..Default::default() }).unwrap();
+    assert_eq!(rs.len(), 1);
+    let v = rs.column("v").unwrap();
+    let got: Vec<i8> = v
+        .iter()
+        .flat_map(|x| match x {
+            dbio_milvus::ValueRef::ByteVector(b) => b.iter().map(|&b| b as i8).collect::<Vec<_>>(),
+            _ => panic!("a byte vector"),
+        })
+        .collect();
+    assert_eq!(got, rows[12..16]);
+    let q: &[u8] = &flat[12..16];
+    let s = Search { field: "v", bytes: &[q], byte_type: DataType::INT8_VECTOR, limit: 3, ..Default::default() };
+    let mut hits = c.search(&coll, &s).unwrap();
+    assert_eq!(hits.next().unwrap().id, Id::Int(3));
     c.drop_collection(&coll).unwrap();
 }
