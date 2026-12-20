@@ -21,7 +21,7 @@ gssapi = ["dep:cross-krb5"]
 rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 webpki-roots = { version = "1", optional = true }
 kinetio = { workspace = true, optional = true }
-cross-krb5 = { version = "0.5", optional = true }
+cross-krb5 = { version = "0.5", optional = true, default-features = false }
 
 # The operating system's random source on Windows (a cryptography crate; it
 # makes the one FFI call `#![forbid(unsafe_code)]` rules out here).
