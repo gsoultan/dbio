@@ -175,6 +175,12 @@ macro_rules! conn_api {
             self.core.parameter(name)
         }
 
+        /// The protocol version in use, as (3, minor): (3, 0), or (3, 2)
+        /// with PostgreSQL 18 when 3.2 was asked for.
+        pub fn protocol_version(&self) -> (u16, u16) {
+            (3, self.core.protocol)
+        }
+
         /// The backend's process ID.
         pub fn process_id(&self) -> i32 {
             self.core.process_id()

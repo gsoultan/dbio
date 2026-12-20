@@ -1,8 +1,8 @@
 //! The connection.
 
-use crate::auth::{Scram, md5_password};
+use crate::auth::{Binding, Scram, md5_password};
 use crate::cache::{Cache, Statement, StmtInfo};
-use crate::config::{Config, Host, SslMode, TargetSessionAttrs};
+use crate::config::{ChannelBinding, Config, Host, SslMode, TargetSessionAttrs};
 use crate::error::{DbError, Error, Result};
 use crate::io::Io;
 use crate::proto;
@@ -98,6 +98,8 @@ pub(crate) struct Core<S> {
     pub(crate) io_timeout: Option<Duration>,
     process_id: i32,
     secret: Vec<u8>,
+    /// The protocol's minor version in use (3.0 or 3.2).
+    pub(crate) protocol: u16,
     parameters: Vec<(Box<str>, Box<str>)>,
     notifications: VecDeque<Notification>,
     notice_handler: Option<NoticeHandler>,
@@ -316,6 +318,7 @@ impl<S: Connect> Core<S> {
             io_timeout: config.io_timeout,
             process_id: 0,
             secret: Vec::new(),
+            protocol: 0,
             parameters: Vec::new(),
             notifications: VecDeque::new(),
             notice_handler: None,
@@ -352,11 +355,14 @@ impl<S: Connect> Core<S> {
         if config.replication {
             params.push(("replication", "database"));
         }
-        proto::startup(&mut self.io.wbuf, &params);
+        let ask = config.max_protocol.max(config.min_protocol);
+        self.protocol = ask;
+        proto::startup(&mut self.io.wbuf, ask, &params);
         self.flush().await?;
         let password =
             || config.password.as_deref().ok_or_else(|| Error::Auth("the server asks for a password and none is set"));
         let mut scram: Option<Scram> = None;
+        let mut sasl_done = false;
         #[cfg(feature = "gssapi")]
         let mut gss: Option<dbio_core::gss::Client> = None;
         loop {
@@ -381,20 +387,28 @@ impl<S: Connect> Core<S> {
                             self.flush().await?;
                         }
                         10 => {
-                            let mut offered = false;
+                            let (mut offered, mut plus) = (false, false);
                             while let Some(m) = r.cstr() {
                                 if m.is_empty() {
                                     break;
                                 }
                                 offered |= m == b"SCRAM-SHA-256";
-                            }
-                            if !offered {
-                                return Err(Error::Auth("the server offers no SASL mechanism this client knows"));
+                                plus |= m == b"SCRAM-SHA-256-PLUS";
                             }
                             password()?;
-                            let (s, first) = Scram::start()?;
+                            let binding = self.binding(config.channel_binding, plus)?;
+                            if !offered && !matches!(binding, Binding::EndPoint(_)) {
+                                return Err(Error::Auth("the server offers no SASL mechanism this client knows"));
+                            }
+                            let mech = if matches!(binding, Binding::EndPoint(_)) {
+                                "SCRAM-SHA-256-PLUS"
+                            } else {
+                                "SCRAM-SHA-256"
+                            };
+                            let (s, first) = Scram::start(binding)?;
                             scram = Some(s);
-                            proto::sasl_initial(&mut self.io.wbuf, "SCRAM-SHA-256", first.as_bytes());
+                            sasl_done = true;
+                            proto::sasl_initial(&mut self.io.wbuf, mech, first.as_bytes());
                             self.flush().await?;
                         }
                         11 => {
@@ -445,13 +459,35 @@ impl<S: Connect> Core<S> {
                 b'K' => {
                     let mut r = Reader::new(body);
                     self.process_id = r.i32().ok_or_else(|| Error::Protocol("short BackendKeyData"))?;
-                    self.secret = r.rest().to_vec();
+                    let key = r.rest();
+                    // 4 bytes in protocol 3.0, up to 256 in 3.2.
+                    if key.len() < 4 || key.len() > 256 {
+                        return Err(Error::Protocol("a cancel key of a length the protocol does not allow"));
+                    }
+                    self.secret = key.to_vec();
                 }
                 b'S' => self.parameter_status(s, e),
                 b'N' => self.notice(s, e),
-                b'v' => {} // NegotiateProtocolVersion: a minor version or options declined.
+                b'v' => {
+                    // NegotiateProtocolVersion: the newest minor version the
+                    // server has, and any options it declined.
+                    let mut r = Reader::new(body);
+                    let newest = r.i32().ok_or_else(|| Error::Protocol("short NegotiateProtocolVersion"))?;
+                    let minor = u16::try_from(newest & 0xffff).unwrap_or(0);
+                    if minor > self.protocol {
+                        return Err(Error::Protocol("the server offered a newer protocol than was asked for"));
+                    }
+                    if minor < config.min_protocol {
+                        return Err(Error::Config("the server's protocol is older than min_protocol_version"));
+                    }
+                    self.protocol = minor;
+                }
                 b'E' => return Err(Error::Db(Box::new(DbError::parse(body)))),
                 b'Z' => {
+                    if config.channel_binding == ChannelBinding::Require && !sasl_done {
+                        // libpq's rule: without SCRAM there was nothing to bind.
+                        return Err(Error::Auth("channel_binding=require, but the server did not use SCRAM"));
+                    }
                     if scram.is_some() {
                         // A server that skips SASLFinal never proved it knew the password.
                         return Err(Error::Auth("SCRAM: the server never sent its signature"));
@@ -462,6 +498,36 @@ impl<S: Connect> Core<S> {
                 _ => return Err(Error::Protocol("unexpected message during login")),
             }
         }
+    }
+
+    /// How SCRAM binds to this connection's channel: to the server's
+    /// certificate when there is TLS, the server offers PLUS and binding
+    /// is not off.
+    fn binding(&self, mode: ChannelBinding, plus: bool) -> Result<Binding> {
+        if mode == ChannelBinding::Disable {
+            return Ok(Binding::None);
+        }
+        #[cfg(feature = "tls")]
+        if let Some(cert) = dbio_core::connect::Connect::peer_certificate(&self.io.stream) {
+            if !plus {
+                if mode == ChannelBinding::Require {
+                    return Err(Error::Auth("channel_binding=require, but the server offers no SCRAM-SHA-256-PLUS"));
+                }
+                return Ok(Binding::Unoffered);
+            }
+            return match crate::auth::end_point_hash(cert) {
+                Some(h) => Ok(Binding::EndPoint(h)),
+                None if mode == ChannelBinding::Require => {
+                    Err(Error::Auth("channel_binding=require, but the server certificate's hash is not one to bind to"))
+                }
+                None => Ok(Binding::None),
+            };
+        }
+        let _ = plus;
+        if mode == ChannelBinding::Require {
+            return Err(Error::Auth("channel_binding=require needs TLS"));
+        }
+        Ok(Binding::None)
     }
 
     // ---- plumbing ----------------------------------------------------------

@@ -217,6 +217,14 @@ impl Connect for KStream {
         matches!(self.inner, Inner::Tcp(_))
     }
 
+    #[cfg(feature = "tls")]
+    fn peer_certificate(&self) -> Option<&[u8]> {
+        match &self.inner {
+            Inner::Tls(t) => t.peer_certificate(),
+            _ => None,
+        }
+    }
+
     fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
         self.timeout = d;
         Ok(())
@@ -323,6 +331,11 @@ mod tls {
     }
 
     impl TlsIo {
+        /// The server's certificate, once the handshake is done.
+        pub(super) fn peer_certificate(&self) -> Option<&[u8]> {
+            self.conn.peer_certificates().and_then(|c| c.first()).map(|c| c.as_ref())
+        }
+
         pub(super) fn new(
             options: &crate::tls::TlsOptions,
             server_name: &str,

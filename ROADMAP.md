@@ -33,8 +33,9 @@ SASLprep of non-ASCII passwords (in `dbio-core`, shared with MongoDB),
 pgvector (`vector`, `halfvec`, `sparsevec`) and `hstore`, and large
 objects.
 
-Still to come for PostgreSQL itself: protocol 3.2 negotiation, channel
-binding (SCRAM-SHA-256-PLUS), Kerberos and OAuth, an allocation-free
+Done since: protocol 3.2 negotiation, channel binding
+(SCRAM-SHA-256-PLUS) and Kerberos. Still to come for PostgreSQL
+itself: OAuth, an allocation-free
 TLS path on rustls's unbuffered API, and a `database/sql`-style generic
 interface.
 

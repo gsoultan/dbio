@@ -21,6 +21,30 @@ pub enum SslMode {
     VerifyFull,
 }
 
+/// A protocol version as libpq names it: `3.0`, `3.2` or `latest`.
+fn protocol_minor(v: &str) -> Result<u16> {
+    match v {
+        "3.0" => Ok(0),
+        "3.2" | "latest" => Ok(2),
+        _ => Err(Error::Config("a protocol version is 3.0, 3.2 or latest")),
+    }
+}
+
+/// SCRAM channel binding: libpq's `channel_binding`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChannelBinding {
+    /// Never bind.
+    Disable,
+    /// Bind (SCRAM-SHA-256-PLUS) when the connection has TLS and the
+    /// server offers it.
+    #[default]
+    Prefer,
+    /// Bind or fail: the login must be SCRAM-SHA-256-PLUS over TLS, which
+    /// proves the server holds its certificate's key even when the
+    /// certificate is not checked.
+    Require,
+}
+
 /// Which server of several a connection takes: libpq's
 /// `target_session_attrs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -66,6 +90,7 @@ pub struct Config {
     pub(crate) options: Option<String>,
     pub(crate) replication: bool,
     pub(crate) ssl_mode: SslMode,
+    pub(crate) channel_binding: ChannelBinding,
     pub(crate) ssl_root_cert: Option<std::path::PathBuf>,
     pub(crate) ssl_cert: Option<std::path::PathBuf>,
     pub(crate) ssl_key: Option<std::path::PathBuf>,
@@ -77,6 +102,10 @@ pub struct Config {
     /// The Kerberos service name: the server's principal is
     /// `krbsrvname/host`.
     pub(crate) krb_srv_name: String,
+    /// The protocol's minor versions: the newest asked for, the oldest
+    /// taken (libpq's `max_protocol_version`, `min_protocol_version`).
+    pub(crate) max_protocol: u16,
+    pub(crate) min_protocol: u16,
 }
 
 impl std::fmt::Debug for Config {
@@ -130,6 +159,11 @@ impl Config {
                 Some("verify-full") => SslMode::VerifyFull,
                 _ => SslMode::Prefer,
             },
+            channel_binding: match env("PGCHANNELBINDING").as_deref() {
+                Some("disable") => ChannelBinding::Disable,
+                Some("require") => ChannelBinding::Require,
+                _ => ChannelBinding::Prefer,
+            },
             ssl_root_cert: env("PGSSLROOTCERT").map(Into::into),
             ssl_cert: env("PGSSLCERT").map(Into::into),
             ssl_key: env("PGSSLKEY").map(Into::into),
@@ -143,6 +177,8 @@ impl Config {
             target: env("PGTARGETSESSIONATTRS").and_then(|v| parse_target(&v)).unwrap_or_default(),
             load_balance: env("PGLOADBALANCEHOSTS").as_deref() == Some("random"),
             krb_srv_name: env("PGKRBSRVNAME").unwrap_or_else(|| "postgres".into()),
+            max_protocol: env("PGMAXPROTOCOLVERSION").and_then(|v| protocol_minor(&v).ok()).unwrap_or(0),
+            min_protocol: env("PGMINPROTOCOLVERSION").and_then(|v| protocol_minor(&v).ok()).unwrap_or(0),
         }
     }
 
@@ -228,6 +264,25 @@ impl Config {
         self.ssl_mode = mode;
         self
     }
+    /// The newest protocol version to ask for, as a minor version of 3:
+    /// 0 (the default, as libpq 18) or 2 (PostgreSQL 18's 3.2, with
+    /// longer cancel keys). An older server answers with the version it
+    /// has, which is then used.
+    pub fn max_protocol_version(&mut self, minor: u16) -> &mut Self {
+        self.max_protocol = minor.min(2);
+        self
+    }
+    /// The oldest protocol version to accept (minor version of 3): a
+    /// server that offers only an older one is refused.
+    pub fn min_protocol_version(&mut self, minor: u16) -> &mut Self {
+        self.min_protocol = minor.min(2);
+        self
+    }
+    /// SCRAM channel binding (`channel_binding`, `PGCHANNELBINDING`).
+    pub fn channel_binding(&mut self, cb: ChannelBinding) -> &mut Self {
+        self.channel_binding = cb;
+        self
+    }
     /// A PEM file of root certificates to verify the server against, in
     /// place of the Mozilla roots.
     pub fn ssl_root_cert(&mut self, path: impl Into<std::path::PathBuf>) -> &mut Self {
@@ -296,6 +351,8 @@ impl Config {
             }
             "options" => self.options = Some(value.into()),
             "krbsrvname" => self.krb_srv_name = value.into(),
+            "max_protocol_version" => self.max_protocol = protocol_minor(value)?,
+            "min_protocol_version" => self.min_protocol = protocol_minor(value)?,
             // The library is the platform's: GSSAPI on Unix, SSPI on
             // Windows.
             "gsslib" => {
@@ -324,6 +381,14 @@ impl Config {
                     "verify-ca" => SslMode::VerifyCa,
                     "verify-full" => SslMode::VerifyFull,
                     _ => return Err(Error::Config("unknown sslmode")),
+                }
+            }
+            "channel_binding" => {
+                self.channel_binding = match value {
+                    "disable" => ChannelBinding::Disable,
+                    "prefer" => ChannelBinding::Prefer,
+                    "require" => ChannelBinding::Require,
+                    _ => return Err(Error::Config("unknown channel_binding")),
                 }
             }
             "sslrootcert" => self.ssl_root_cert = Some(value.into()),

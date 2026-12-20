@@ -36,6 +36,11 @@ pub trait Connect: Transport + Sized {
     /// Whether this is a plain TCP connection, which TLS can start on.
     fn is_tcp(&self) -> bool;
 
+    /// The server's certificate (DER), once TLS is up: for channel
+    /// binding (`tls-server-end-point`, RFC 5929). `None` without TLS.
+    #[cfg(feature = "tls")]
+    fn peer_certificate(&self) -> Option<&[u8]>;
+
     /// Fails reads and writes that wait longer than `d`.
     fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()>;
 
@@ -113,6 +118,14 @@ impl Connect for crate::stream::Stream {
 
     fn is_tcp(&self) -> bool {
         matches!(self, Self::Tcp(_))
+    }
+
+    #[cfg(feature = "tls")]
+    fn peer_certificate(&self) -> Option<&[u8]> {
+        match self {
+            Self::Tls(s) => s.conn.peer_certificates().and_then(|c| c.first()).map(|c| c.as_ref()),
+            _ => None,
+        }
     }
 
     fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {

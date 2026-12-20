@@ -13,9 +13,94 @@ type HmacSha256 = Hmac<Sha256>;
 /// PostgreSQL's default is 4096.
 const MAX_ITERATIONS: u32 = 1_000_000;
 
-/// The client half of a SCRAM-SHA-256 exchange (RFC 5802, RFC 7677), without
-/// channel binding.
+/// How a SCRAM exchange binds to the TLS channel (RFC 5802's GS2 header).
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Binding {
+    /// No TLS, or binding turned off: `n,,`.
+    None,
+    /// TLS, but the server offers no SCRAM-SHA-256-PLUS: `y,,`, which
+    /// tells a server that does offer it that someone took it away.
+    Unoffered,
+    /// SCRAM-SHA-256-PLUS with `tls-server-end-point`: the hash of the
+    /// server's certificate.
+    EndPoint(Vec<u8>),
+}
+
+impl Binding {
+    fn header(&self) -> &'static str {
+        match self {
+            Binding::None => "n,,",
+            Binding::Unoffered => "y,,",
+            Binding::EndPoint(_) => "p=tls-server-end-point,,",
+        }
+    }
+}
+
+/// `tls-server-end-point` (RFC 5929): the server certificate hashed with
+/// its signature's hash, SHA-256 for MD5, SHA-1 and SHA-256 (and RSA-PSS).
+/// `None` for a certificate it does not apply to, such as Ed25519's.
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+pub(crate) fn end_point_hash(der: &[u8]) -> Option<Vec<u8>> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, ... }
+    let (cert, _) = der_seq(der)?;
+    let (_, after_tbs) = der_seq(cert)?;
+    let (alg, _) = der_seq(after_tbs)?;
+    let oid = match alg {
+        [0x06, n, rest @ ..] => rest.get(..usize::from(*n))?,
+        _ => return None,
+    };
+    const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01];
+    const ECDSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03];
+    let hash = match oid {
+        [p @ .., last] if p == RSA => match last {
+            0x0c => 384,
+            0x0d => 512,
+            0x04 | 0x05 | 0x0a | 0x0b => 256,
+            _ => return None,
+        },
+        [p @ .., last] if p == ECDSA => match last {
+            0x03 => 384,
+            0x04 => 512,
+            0x01 | 0x02 => 256,
+            _ => return None,
+        },
+        // DSA with SHA-1 or SHA-256.
+        [0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03] | [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x02] => 256,
+        _ => return None,
+    };
+    Some(match hash {
+        384 => sha2::Sha384::digest(der).to_vec(),
+        512 => sha2::Sha512::digest(der).to_vec(),
+        _ => Sha256::digest(der).to_vec(),
+    })
+}
+
+/// A DER SEQUENCE at the start of `b`: its contents and what follows it.
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+fn der_seq(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&tag, rest) = b.split_first()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let (lb, rest) = rest.split_at_checked(n)?;
+        (lb.iter().fold(0usize, |a, &x| (a << 8) | usize::from(x)), rest)
+    };
+    rest.split_at_checked(len)
+}
+
+/// The client half of a SCRAM-SHA-256 exchange (RFC 5802, RFC 7677), with
+/// or without channel binding.
 pub(crate) struct Scram {
+    binding: Binding,
     client_first_bare: String,
     auth_message: String,
     server_signature: [u8; 32],
@@ -23,14 +108,14 @@ pub(crate) struct Scram {
 
 impl Scram {
     /// The client-first message, and the state to finish the exchange.
-    pub(crate) fn start() -> Result<(Self, String)> {
+    pub(crate) fn start(binding: Binding) -> Result<(Self, String)> {
         let mut nonce = [0u8; 18];
         random::fill_random(&mut nonce).map_err(|_| Error::Auth("no randomness for the SCRAM nonce"))?;
         // The user name is left empty: PostgreSQL takes it from the startup message.
         let mut bare = String::from("n=,r=");
         base64::encode(&nonce, &mut bare);
-        let first = format!("n,,{bare}");
-        Ok((Self { client_first_bare: bare, auth_message: String::new(), server_signature: [0; 32] }, first))
+        let first = format!("{}{bare}", binding.header());
+        Ok((Self { binding, client_first_bare: bare, auth_message: String::new(), server_signature: [0; 32] }, first))
     }
 
     /// Answers the server-first message with the client-final one.
@@ -63,7 +148,14 @@ impl Scram {
         let salted = pbkdf2_sha256(password, &salt, iterations)?;
         let client_key = hmac(&salted, b"Client Key")?;
         let stored_key: [u8; 32] = Sha256::digest(client_key).into();
-        let without_proof = format!("c=biws,r={nonce}");
+        let mut cbind = self.binding.header().as_bytes().to_vec();
+        if let Binding::EndPoint(h) = &self.binding {
+            cbind.extend_from_slice(h);
+        }
+        let mut without_proof = String::from("c=");
+        base64::encode(&cbind, &mut without_proof);
+        without_proof.push_str(",r=");
+        without_proof.push_str(nonce);
         self.auth_message = format!("{},{server_first},{without_proof}", self.client_first_bare);
         let signature = hmac(&stored_key, self.auth_message.as_bytes())?;
         let mut proof = client_key;
@@ -166,7 +258,7 @@ mod tests {
 
     #[test]
     fn scram_refuses_foreign_nonce_and_huge_count() {
-        let (mut s, _) = Scram::start().unwrap();
+        let (mut s, _) = Scram::start(Binding::None).unwrap();
         assert!(s.finish(b"pw", b"r=someoneelse,s=c2FsdA==,i=4096").is_err());
         let ours = s.client_first_bare[5..].to_string();
         let msg = format!("r={ours}x,s=c2FsdA==,i=100000000");
