@@ -33,6 +33,9 @@ pub enum Error {
     /// The login failed on the client's side, such as a server whose proof
     /// is wrong.
     Auth(&'static str),
+    /// A Kerberos login failed on the client's side: the library's
+    /// message (no ticket, no such service principal).
+    Kerberos(Box<str>),
     /// A value could not be converted to or from BSON.
     Conversion(Box<ConversionError>),
     /// What the server or the call asks for is something the driver does
@@ -146,6 +149,7 @@ impl fmt::Display for Error {
             Error::Config(m) => write!(f, "invalid configuration: {m}"),
             Error::Tls(m) => write!(f, "tls: {m}"),
             Error::Auth(m) => write!(f, "authentication: {m}"),
+            Error::Kerberos(m) => write!(f, "Kerberos: {m}"),
             Error::Conversion(c) => {
                 write!(f, "cannot convert between {} and BSON {}: {}", c.rust_type, c.bson_type, c.reason)
             }

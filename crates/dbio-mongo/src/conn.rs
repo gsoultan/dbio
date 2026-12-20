@@ -108,6 +108,10 @@ pub(crate) struct Core<S> {
     /// names, kept for the next.
     pub(crate) grid: Vec<u8>,
     pub(crate) grid_files: String,
+    /// The host this connection was opened to, as named: a Kerberos
+    /// login names the service on it.
+    #[cfg(feature = "gssapi")]
+    host: String,
     pub(crate) grid_chunks: String,
 }
 
@@ -338,6 +342,8 @@ impl<S: Connect> Core<S> {
             agreed: None,
             grid: Vec::new(),
             grid_files: String::new(),
+            #[cfg(feature = "gssapi")]
+            host: host.into(),
             grid_chunks: String::new(),
         };
         let t = Instant::now();
@@ -472,6 +478,7 @@ impl<S: Connect> Core<S> {
                     _ => Err(Error::Auth("PLAIN: the server wants more than the password")),
                 }
             }
+            Mechanism::Gssapi => self.gssapi(config).await,
             Mechanism::X509 => {
                 self.check()?;
                 let start = self.command("$external", Concern::None, |w| {
@@ -484,6 +491,60 @@ impl<S: Connect> Core<S> {
                 self.exchange(start).await
             }
         }
+    }
+
+    /// A Kerberos login (SASL GSSAPI) with the ticket in the credential
+    /// cache for `SERVICE_NAME/host`.
+    #[cfg(feature = "gssapi")]
+    async fn gssapi(&mut self, config: &Config) -> Result<()> {
+        use dbio_core::gss;
+        let k = &config.kerberos;
+        let host = if k.service_host.is_empty() { self.host.as_str() } else { k.service_host.as_str() };
+        let realm = (!k.service_realm.is_empty()).then_some(k.service_realm.as_str());
+        let target = gss::principal(&k.service_name, host, realm);
+        let user = (!config.user.is_empty()).then_some(config.user.as_str());
+        let kerr = |e: gss::Error| Error::Kerberos(e.0.into());
+        let (mut ctx, mut payload) = gss::Client::new(&target, user, gss::Options::default()).map_err(kerr)?;
+        self.check()?;
+        let start = self.command("$external", Concern::None, |w| {
+            w.int32("saslStart", 1);
+            w.string("mechanism", "GSSAPI");
+            w.binary("payload", 0, &payload);
+            w.int32("autoAuthorize", 1);
+        })?;
+        self.exchange(start).await?;
+        let conversation = self.reply().get::<i32>("conversationId")?;
+        // The context's tokens, then the security layer: a server that
+        // never finishes cannot keep the login going.
+        for _ in 0..10 {
+            let d = self.reply();
+            if d.get::<Option<bool>>("done")?.unwrap_or(false) {
+                return if ctx.is_complete() {
+                    Ok(())
+                } else {
+                    Err(Error::Auth("GSSAPI: the server was done before the context was"))
+                };
+            }
+            let theirs = d.get::<&[u8]>("payload")?;
+            payload = if ctx.is_complete() {
+                ctx.sasl_layer(theirs, &config.user).map_err(kerr)?
+            } else {
+                ctx.step(theirs).map_err(kerr)?
+            };
+            self.check()?;
+            let start = self.command("$external", Concern::None, |w| {
+                w.int32("saslContinue", 1);
+                w.int32("conversationId", conversation);
+                w.binary("payload", 0, &payload);
+            })?;
+            self.exchange(start).await?;
+        }
+        Err(Error::Auth("GSSAPI: the server never finished the conversation"))
+    }
+
+    #[cfg(not(feature = "gssapi"))]
+    async fn gssapi(&mut self, _config: &Config) -> Result<()> {
+        Err(Error::Unsupported("authMechanism=GSSAPI needs the gssapi feature"))
     }
 
     async fn scram(&mut self, hash: Hash, name: &str, db: &str, user: &str, password: &[u8]) -> Result<()> {

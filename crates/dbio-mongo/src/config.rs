@@ -33,6 +33,28 @@ pub enum Mechanism {
     Plain,
     /// The client's TLS certificate (`$external`).
     X509,
+    /// Kerberos (`$external`), with the ticket in the credential cache:
+    /// MongoDB Enterprise. Needs the `gssapi` feature.
+    Gssapi,
+}
+
+/// Where a Kerberos login finds the server's principal:
+/// `authMechanismProperties` `SERVICE_NAME`, `SERVICE_HOST`,
+/// `SERVICE_REALM`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kerberos {
+    /// The service name, `mongodb` by default.
+    pub service_name: String,
+    /// The host in the principal, when not the one connected to.
+    pub service_host: String,
+    /// The realm, when not the default one.
+    pub service_realm: String,
+}
+
+impl Default for Kerberos {
+    fn default() -> Self {
+        Kerberos { service_name: "mongodb".into(), service_host: String::new(), service_realm: String::new() }
+    }
 }
 
 /// What a write waits for before the server answers.
@@ -141,6 +163,7 @@ pub struct Config {
     pub(crate) password: String,
     pub(crate) auth_source: String,
     pub(crate) mechanism: Option<Mechanism>,
+    pub(crate) kerberos: Kerberos,
     pub(crate) tls: Tls,
     pub(crate) tls_ca: Option<PathBuf>,
     pub(crate) tls_cert: Option<PathBuf>,
@@ -210,6 +233,7 @@ impl Config {
             password: String::new(),
             auth_source: String::new(),
             mechanism: None,
+            kerberos: Kerberos::default(),
             tls: Tls::Off,
             tls_ca: None,
             tls_cert: None,
@@ -278,6 +302,11 @@ impl Config {
     /// user, SCRAM-SHA-1 otherwise, unless set.
     pub fn mechanism(&mut self, m: Mechanism) -> &mut Self {
         self.mechanism = Some(m);
+        self
+    }
+    /// Where a Kerberos login finds the server's principal.
+    pub fn kerberos(&mut self, k: Kerberos) -> &mut Self {
+        self.kerberos = k;
         self
     }
     /// TLS (with the `tls` feature).
@@ -410,7 +439,7 @@ impl Config {
     pub(crate) fn auth_db(&self) -> &str {
         match self.mechanism {
             _ if !self.auth_source.is_empty() => &self.auth_source,
-            Some(Mechanism::Plain | Mechanism::X509) => "$external",
+            Some(Mechanism::Plain | Mechanism::X509 | Mechanism::Gssapi) => "$external",
             _ if !self.database.is_empty() => &self.database,
             _ => "admin",
         }
@@ -443,12 +472,27 @@ impl Config {
                     "SCRAM-SHA-1" => Mechanism::ScramSha1,
                     "PLAIN" => Mechanism::Plain,
                     "MONGODB-X509" => Mechanism::X509,
+                    "GSSAPI" => Mechanism::Gssapi,
                     _ => {
                         return Err(Error::Config(
-                            "authMechanism is SCRAM-SHA-256, SCRAM-SHA-1, PLAIN or MONGODB-X509",
+                            "authMechanism is SCRAM-SHA-256, SCRAM-SHA-1, PLAIN, MONGODB-X509 or GSSAPI",
                         ));
                     }
                 })
+            }
+            "authmechanismproperties" => {
+                for pair in value.split(',').filter(|p| !p.is_empty()) {
+                    let (k, v) =
+                        pair.split_once(':').ok_or(Error::Config("an authMechanismProperties entry is key:value"))?;
+                    match k {
+                        "SERVICE_NAME" => self.kerberos.service_name = v.into(),
+                        "SERVICE_HOST" => self.kerberos.service_host = v.into(),
+                        "SERVICE_REALM" => self.kerberos.service_realm = v.into(),
+                        // Host names are used as given.
+                        "CANONICALIZE_HOST_NAME" if matches!(v, "false" | "none") => {}
+                        _ => return Err(Error::Config("an authMechanismProperties entry this driver does not know")),
+                    }
+                }
             }
             "tls" | "ssl" => {
                 if boolean(value)? {
@@ -556,7 +600,6 @@ impl Config {
             | "maxconnecting"
             | "serverselectiontryonce"
             | "heartbeatfrequencyms"
-            | "authmechanismproperties"
             | "zlibcompressionlevel"
             | "uuidrepresentation"
             | "timeoutms" => {}
@@ -748,7 +791,16 @@ mod tests {
         assert!("mongodb://h/?maxStalenessSeconds=10".parse::<Config>().is_err());
         assert!("postgres://u:p@h/d".parse::<Config>().is_err());
         assert!("mongodb://u:p@a,,b/d".parse::<Config>().is_err());
-        assert!("mongodb://h/d?authMechanism=GSSAPI".parse::<Config>().is_err());
+        let c: Config =
+            "mongodb://dbio%40EX.COM@h/d?authMechanism=GSSAPI&authMechanismProperties=SERVICE_NAME:mongo,SERVICE_REALM:EX.COM"
+                .parse()
+                .unwrap();
+        assert_eq!(c.mechanism, Some(Mechanism::Gssapi));
+        assert_eq!(c.auth_db(), "$external");
+        assert_eq!(c.kerberos.service_name, "mongo");
+        assert_eq!(c.kerberos.service_realm, "EX.COM");
+        assert!("mongodb://h/d?authMechanism=GSSAPI&authMechanismProperties=NOPE:1".parse::<Config>().is_err());
+        assert!("mongodb://h/d?authMechanism=NTLM".parse::<Config>().is_err());
         assert!("mongodb://h/a.b".parse::<Config>().is_err());
     }
 }

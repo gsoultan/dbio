@@ -53,6 +53,33 @@ jobs:
           sleep 1
         done
         docker exec mongo mongosh -u dbio -p dbio --quiet --eval 'db.hello().setName'
+    # Kerberos: a KDC on the runner, and MongoDB Enterprise (GSSAPI is an
+    # Enterprise feature) on 27030 with the service's keytab. Sets
+    # MONGO_KRB_URL for tests/kerberos.rs.
+    - name: Start a KDC and MongoDB Enterprise
+      run: |
+        .github/kerberos/kdc.sh mongodb/localhost
+        docker run -d --name mongoent --network host \
+          -e KRB5_KTNAME=/etc/mongodb.keytab \
+          -v "$RUNNER_TEMP/krb/mongodb.keytab:/etc/mongodb.keytab:ro" \
+          -v /etc/krb5.conf:/etc/krb5.conf:ro \
+          --user root --entrypoint bash mongodb/mongodb-enterprise-server:8.0-ubuntu2204 -c '
+            set -e
+            if [ ! -e /usr/lib/x86_64-linux-gnu/sasl2/libgssapiv2.so ]; then
+              apt-get update -qq && apt-get install -y -qq libsasl2-modules-gssapi-mit >/dev/null
+            fi
+            exec mongod --port 27030 --bind_ip 127.0.0.1 --auth --dbpath /tmp \
+              --setParameter authenticationMechanisms=GSSAPI,SCRAM-SHA-256 \
+              --setParameter saslHostName=localhost'
+        for i in $(seq 1 120); do
+          docker exec mongoent mongosh --port 27030 --quiet --eval 'db.hello().ok' 2>/dev/null | grep -q 1 && break
+          sleep 1
+        done
+        docker exec mongoent mongosh --port 27030 --quiet --eval '
+          db.getSiblingDB("admin").createUser({user: "root", pwd: "root", roles: ["root"]})'
+        docker exec mongoent mongosh --port 27030 -u root -p root --quiet --eval '
+          db.getSiblingDB("$external").createUser({user: "dbio@DBIO.TEST", roles: [{role: "readWrite", db: "dbio_test"}]})'
+        echo 'MONGO_KRB_URL=mongodb://dbio%40DBIO.TEST@localhost:27030/dbio_test?authMechanism=GSSAPI' >> "$GITHUB_ENV"
     - run: cargo clippy -p dbio-mongo --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-mongo --all-features
     - run: cargo clippy -p dbio-mongo --all-targets -- -D warnings
