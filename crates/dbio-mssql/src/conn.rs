@@ -785,6 +785,10 @@ impl<S: Connect> Core<S> {
         let tries = [self.io.cancel_tx.take().unwrap_or(held), held, [0; 8]];
         let sql = self.rollback_sql(1);
         let mut r = Ok(0);
+        // A cancel token's next cancel is for the caller's next statement,
+        // not this rollback: were it stopped often enough, the connection
+        // would have to be closed.
+        self.io.shielded = true;
         for (i, d) in tries.iter().enumerate() {
             if tries.get(..i).is_some_and(|t| t.contains(d)) {
                 continue;
@@ -804,6 +808,7 @@ impl<S: Connect> Core<S> {
                 break;
             }
         }
+        self.io.shielded = false;
         self.scratch = sql;
         self.tx = [0; 8];
         self.aborted = self.tx_depth > 0;

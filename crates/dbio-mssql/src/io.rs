@@ -229,6 +229,10 @@ pub(crate) struct Io<S> {
     /// A cancel token's ATTENTION reached the server after the reply it
     /// meant to stop had ended: its acknowledgement is still to come.
     pub(crate) owed_ack: bool,
+    /// Requests the driver sends of its own accord (the rollback after a
+    /// cancel) are not marked as running, so a cancel token, whose cancels
+    /// are meant for the caller's statements, leaves them alone.
+    pub(crate) shielded: bool,
 }
 
 impl<S: Transport> Io<S> {
@@ -255,6 +259,7 @@ impl<S: Transport> Io<S> {
             part_id: 0,
             cancel: None,
             owed_ack: false,
+            shielded: false,
         }
     }
 
@@ -301,7 +306,7 @@ impl<S: Transport> Io<S> {
             if let Some(h) = self.wbuf.get_mut(..HEADER) {
                 h.copy_from_slice(&header(typ, STATUS_EOM | reset, payload + HEADER, 1));
             }
-            Self::write_out(&mut self.stream, self.cancel.as_deref(), &self.wbuf, true).await
+            Self::write_out(&mut self.stream, self.cancel.as_deref(), &self.wbuf, !self.shielded).await
         } else {
             self.out.clear();
             let body = self.wbuf.get(HEADER..).unwrap_or_default();
@@ -312,7 +317,7 @@ impl<S: Transport> Io<S> {
                 self.out.extend_from_slice(&header(typ, status, chunk.len() + HEADER, (i + 1) as u8));
                 self.out.extend_from_slice(chunk);
             }
-            let r = Self::write_out(&mut self.stream, self.cancel.as_deref(), &self.out, true).await;
+            let r = Self::write_out(&mut self.stream, self.cancel.as_deref(), &self.out, !self.shielded).await;
             self.out.clear();
             if self.out.capacity() > BUF_KEEP {
                 self.out.shrink_to(0);
@@ -362,7 +367,7 @@ impl<S: Transport> Io<S> {
             self.part_id = self.part_id.wrapping_add(1).max(1);
         }
         self.interrupted = true;
-        let r = Self::write_out(&mut self.stream, self.cancel.as_deref(), &self.out, last).await;
+        let r = Self::write_out(&mut self.stream, self.cancel.as_deref(), &self.out, last && !self.shielded).await;
         self.interrupted = false;
         self.out.clear();
         if self.out.capacity() > BUF_KEEP {
