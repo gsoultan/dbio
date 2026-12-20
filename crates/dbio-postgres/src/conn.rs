@@ -363,6 +363,7 @@ impl<S: Connect> Core<S> {
             || config.password.as_deref().ok_or_else(|| Error::Auth("the server asks for a password and none is set"));
         let mut scram: Option<Scram> = None;
         let mut sasl_done = false;
+        let mut oauth = false;
         #[cfg(feature = "gssapi")]
         let mut gss: Option<dbio_core::gss::Client> = None;
         loop {
@@ -387,13 +388,42 @@ impl<S: Connect> Core<S> {
                             self.flush().await?;
                         }
                         10 => {
-                            let (mut offered, mut plus) = (false, false);
+                            let (mut offered, mut plus, mut bearer) = (false, false, false);
                             while let Some(m) = r.cstr() {
                                 if m.is_empty() {
                                     break;
                                 }
                                 offered |= m == b"SCRAM-SHA-256";
                                 plus |= m == b"SCRAM-SHA-256-PLUS";
+                                bearer |= m == b"OAUTHBEARER";
+                            }
+                            if let (true, Some(token)) = (bearer, config.oauth_token.as_deref()) {
+                                if config.channel_binding == ChannelBinding::Require {
+                                    return Err(Error::Auth(
+                                        "channel_binding=require, but the server asks for an OAuth login",
+                                    ));
+                                }
+                                // A token is visible ASCII (RFC 6750's b64token).
+                                if !token.bytes().all(|b| b.is_ascii_graphic()) || token.is_empty() {
+                                    return Err(Error::Auth(
+                                        "an oauth_token with characters a bearer token cannot have",
+                                    ));
+                                }
+                                // RFC 7628: no channel binding, no authzid, then
+                                // the token as a key-value pair.
+                                oauth = true;
+                                let mut first = Vec::with_capacity(token.len() + 24);
+                                first.extend_from_slice(b"n,,\x01auth=Bearer ");
+                                first.extend_from_slice(token.as_bytes());
+                                first.extend_from_slice(b"\x01\x01");
+                                proto::sasl_initial(&mut self.io.wbuf, "OAUTHBEARER", &first);
+                                self.flush().await?;
+                                continue;
+                            }
+                            if bearer && !offered && !plus {
+                                return Err(Error::Auth(
+                                    "the server asks for an OAuth login and no oauth_token is set",
+                                ));
                             }
                             password()?;
                             let binding = self.binding(config.channel_binding, plus)?;
@@ -411,6 +441,15 @@ impl<S: Connect> Core<S> {
                             proto::sasl_initial(&mut self.io.wbuf, mech, first.as_bytes());
                             self.flush().await?;
                         }
+                        // The token was refused: the server sends its error
+                        // status as JSON, the client ends the exchange with
+                        // a lone separator, and an ErrorResponse follows.
+                        11 if oauth => {
+                            proto::password(&mut self.io.wbuf, b"\x01", false);
+                            self.flush().await?;
+                        }
+                        // OAUTHBEARER has no server-final message.
+                        12 if oauth => return Err(Error::Protocol("a SASL final message in an OAuth login")),
                         11 => {
                             let s = scram
                                 .as_mut()

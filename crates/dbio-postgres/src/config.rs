@@ -102,6 +102,8 @@ pub struct Config {
     /// The Kerberos service name: the server's principal is
     /// `krbsrvname/host`.
     pub(crate) krb_srv_name: String,
+    /// A bearer token for an OAUTHBEARER login (PostgreSQL 18).
+    pub(crate) oauth_token: Option<String>,
     /// The protocol's minor versions: the newest asked for, the oldest
     /// taken (libpq's `max_protocol_version`, `min_protocol_version`).
     pub(crate) max_protocol: u16,
@@ -114,6 +116,7 @@ impl std::fmt::Debug for Config {
             .field("hosts", &self.hosts)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("oauth_token", &self.oauth_token.as_ref().map(|_| "<redacted>"))
             .field("dbname", &self.dbname)
             .field("application_name", &self.application_name)
             .field("ssl_mode", &self.ssl_mode)
@@ -177,6 +180,7 @@ impl Config {
             target: env("PGTARGETSESSIONATTRS").and_then(|v| parse_target(&v)).unwrap_or_default(),
             load_balance: env("PGLOADBALANCEHOSTS").as_deref() == Some("random"),
             krb_srv_name: env("PGKRBSRVNAME").unwrap_or_else(|| "postgres".into()),
+            oauth_token: None,
             max_protocol: env("PGMAXPROTOCOLVERSION").and_then(|v| protocol_minor(&v).ok()).unwrap_or(0),
             min_protocol: env("PGMINPROTOCOLVERSION").and_then(|v| protocol_minor(&v).ok()).unwrap_or(0),
         }
@@ -251,6 +255,16 @@ impl Config {
     /// cache (`kinit`), or on Windows from the logged-on user.
     pub fn krb_srv_name(&mut self, name: &str) -> &mut Self {
         self.krb_srv_name = name.into();
+        self
+    }
+
+    /// A bearer token for an OAuth login (SASL OAUTHBEARER, RFC 7628), as
+    /// PostgreSQL 18 takes with `hba` method `oauth`: one the application
+    /// got from its identity provider. When the server offers OAUTHBEARER
+    /// the token is sent; otherwise the login falls back to the password.
+    /// A refused token ends the login with the server's error.
+    pub fn oauth_token(&mut self, token: &str) -> &mut Self {
+        self.oauth_token = Some(token.into());
         self
     }
 
