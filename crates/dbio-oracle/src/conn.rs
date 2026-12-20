@@ -179,6 +179,8 @@ pub(crate) struct Core<S> {
     /// Counts statements run, so that a [`RefCursor`](crate::RefCursor)
     /// knows whether it is still the current reply's.
     pub(crate) epoch: u32,
+    /// The session is a DRCP pooled server's.
+    pub(crate) drcp: bool,
     /// Where each value of the current row lies.
     spans: Vec<Span>,
     /// Values sent in chunks, gathered; text converted to UTF-8; values a
@@ -308,6 +310,7 @@ impl<S: Connect> Core<S> {
             cache: Cache::new(config.statement_cache_capacity),
             reply: Reply { ended: true, ..Default::default() },
             epoch: 0,
+            drcp: false,
             spans: Vec::with_capacity(16),
             arena: Vec::new(),
             text: Vec::new(),
@@ -355,7 +358,10 @@ impl<S: Connect> Core<S> {
         }
         self.protocol().await?;
         self.data_types().await?;
-        self.authenticate(&config.user, &config.password, config.role, &config.program, descriptor).await
+        let drcp =
+            (config.pooled && config.role == crate::Role::None).then_some((config.cclass.as_str(), config.purity));
+        self.drcp = drcp.is_some();
+        self.authenticate(&config.user, &config.password, config.role, &config.program, descriptor, drcp).await
     }
 
     /// Sends the request in the write buffer and reads its reply's
@@ -1659,6 +1665,11 @@ impl<S: Connect> Core<S> {
 
     pub(crate) fn clear_statement_cache(&mut self) {
         self.cache.drain_cursors(&mut self.close);
+        // The last statement's columns went with it.
+        if matches!(self.src, Source::Stmt(_)) {
+            self.src = Source::Last;
+            self.last_cols.clear();
+        }
     }
 
     pub(crate) async fn ping(&mut self) -> Result<()> {
@@ -1688,9 +1699,39 @@ impl<S: Connect> Core<S> {
 
     pub(crate) async fn close(&mut self) -> Result<()> {
         if !self.is_closed() && self.check().await.is_ok() {
-            let _ = self.simple(FN_LOGOFF).await;
+            if self.drcp {
+                // The session goes back to the pool, ended.
+                let _ = self.drcp_release(DRCP_DEAUTHENTICATE).await;
+            } else {
+                let _ = self.simple(FN_LOGOFF).await;
+            }
         }
         self.close_now();
+        Ok(())
+    }
+
+    /// Hands a DRCP session back to the server's pool: the cursors it
+    /// holds are closed first, since the next call may be given another
+    /// session. The release is a one-way call, with no reply.
+    pub(crate) async fn drcp_release(&mut self, mode: u32) -> Result<()> {
+        self.check().await?;
+        if !self.drcp {
+            return Err(Error::Config("the connection is not to a DRCP pooled server"));
+        }
+        if self.tx_depth > 0 {
+            return Err(Error::Config("a transaction is open"));
+        }
+        self.clear_statement_cache();
+        if !self.close.is_empty() {
+            self.simple(FN_PING).await?;
+        }
+        self.io.begin();
+        let o = &mut self.io.wbuf;
+        o.extend_from_slice(&[MSG_ONEWAY_FUNCTION, FN_SESSION_RELEASE, 0, 0, 0]);
+        put_ub(o, u64::from(mode));
+        if let Err(e) = self.io.send().await {
+            return Err(self.fatal(e));
+        }
         Ok(())
     }
 

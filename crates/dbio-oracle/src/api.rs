@@ -186,6 +186,17 @@ macro_rules! conn_api {
             $aw!(self.core.ping())
         }
 
+        /// Hands the session of a DRCP connection ([`Config::drcp`]) back to
+        /// the server's pool while the connection stays open, so that the
+        /// pooled server can serve others; the next statement is given a
+        /// session again, of the same connection class. Its cursors are
+        /// closed first, and a transaction may not be open.
+        ///
+        /// [`Config::drcp`]: crate::Config::drcp
+        pub $($kw)? fn release_session(&mut self) -> Result<()> {
+            $aw!(self.core.drcp_release(0))
+        }
+
         /// Ends the session.
         pub $($kw)? fn close(mut self) -> Result<()> {
             $aw!(self.core.close())

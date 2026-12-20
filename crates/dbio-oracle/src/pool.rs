@@ -37,8 +37,9 @@ impl Manage for Manager {
 
     fn is_broken(&self, conn: &mut Conn) -> bool {
         // A connection still in a transaction could leak its locks and its
-        // uncommitted work to the next borrower.
-        !conn.core.is_idle()
+        // uncommitted work to the next borrower. A DRCP connection's
+        // session goes back to the server's pool while it waits here.
+        !conn.core.is_idle() || (conn.core.drcp && conn.release_session().is_err())
     }
 }
 

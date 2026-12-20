@@ -62,6 +62,7 @@ impl<S: Connect> Core<S> {
         role: Role,
         program: &str,
         descriptor: &str,
+        drcp: Option<(&str, crate::config::Purity)>,
     ) -> Result<()> {
         let mode = match role {
             Role::None => 0,
@@ -205,6 +206,13 @@ impl<S: Connect> Core<S> {
             ("SESSION_CLIENT_LOBATTR", "1", 0),
             ("AUTH_ALTER_SESSION", "ALTER SESSION SET TIME_ZONE='+00:00'\0", 1),
         ]);
+        if let Some((cclass, purity)) = drcp {
+            if !cclass.is_empty() {
+                pairs.push(("AUTH_KPPL_CONN_CLASS", cclass, 0));
+            }
+            let p = if purity == crate::config::Purity::Reuse { "2" } else { "1" };
+            pairs.push(("AUTH_KPPL_PURITY", p, 1));
+        }
         let io = &mut self.io;
         io.begin();
         let o = &mut io.wbuf;

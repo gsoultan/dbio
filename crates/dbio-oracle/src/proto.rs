@@ -29,6 +29,7 @@ pub(crate) const MAX_PACKET: usize = 1 << 24;
 pub(crate) const MSG_PROTOCOL: u8 = 1;
 pub(crate) const MSG_DATA_TYPES: u8 = 2;
 pub(crate) const MSG_FUNCTION: u8 = 3;
+pub(crate) const MSG_ONEWAY_FUNCTION: u8 = 26;
 pub(crate) const MSG_ERROR: u8 = 4;
 pub(crate) const MSG_ROW_HEADER: u8 = 6;
 pub(crate) const MSG_ROW_DATA: u8 = 7;
@@ -57,6 +58,9 @@ pub(crate) const FN_CLOSE_CURSORS: u8 = 105;
 pub(crate) const FN_AUTH_PHASE_TWO: u8 = 115;
 pub(crate) const FN_AUTH_PHASE_ONE: u8 = 118;
 pub(crate) const FN_PING: u8 = 147;
+pub(crate) const FN_SESSION_RELEASE: u8 = 163;
+/// A DRCP release that also ends the session.
+pub(crate) const DRCP_DEAUTHENTICATE: u32 = 2;
 
 // Execute options.
 /// LOB operations.

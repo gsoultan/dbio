@@ -17,6 +17,18 @@ pub enum Role {
     SysOper,
 }
 
+/// What a session that comes from Database Resident Connection Pooling
+/// (DRCP) may hold over from its last user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Purity {
+    /// A fresh session, nothing kept: the default.
+    #[default]
+    New,
+    /// A session of the same connection class as it was left, cursors and
+    /// package state included.
+    Reuse,
+}
+
 /// Whether the connection runs over TLS (the listener's TCPS port), and
 /// what of the server's certificate is checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -59,6 +71,10 @@ pub struct Config {
     pub(crate) program: String,
     pub(crate) statement_cache_capacity: usize,
     pub(crate) max_value_size: usize,
+    /// DRCP: a pooled server, with its connection class and purity.
+    pub(crate) pooled: bool,
+    pub(crate) cclass: String,
+    pub(crate) purity: Purity,
 }
 
 impl std::fmt::Debug for Config {
@@ -115,6 +131,9 @@ impl Config {
             program: "dbio".into(),
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
             max_value_size: 256 << 20,
+            pooled: false,
+            cclass: String::new(),
+            purity: Purity::New,
         }
     }
 
@@ -203,6 +222,21 @@ impl Config {
         self
     }
 
+    /// Connects to a pooled server of Database Resident Connection Pooling
+    /// (DRCP, `(SERVER=POOLED)`), its sessions shared by the connection
+    /// class `cclass` (empty for the server's default). The pool must be
+    /// started on the server (`DBMS_CONNECTION_POOL.START_POOL`).
+    pub fn drcp(&mut self, cclass: &str) -> &mut Self {
+        self.pooled = true;
+        self.cclass = cclass.into();
+        self
+    }
+    /// What a DRCP session may hold over from its last user.
+    pub fn purity(&mut self, purity: Purity) -> &mut Self {
+        self.purity = purity;
+        self
+    }
+
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
         let secs = |v: &str| -> Result<Option<Duration>> {
             let d = v.parse::<u64>().map_err(|_| Error::Config("a timeout is not a number of seconds"))?;
@@ -243,6 +277,21 @@ impl Config {
             "program" => self.program = value.into(),
             "statement_cache_capacity" | "statement_cache" => self.statement_cache_capacity = number(value)?,
             "max_value_size" => self.max_value_size = number(value)?.clamp(64 * 1024, i32::MAX as usize),
+            "server" => {
+                self.pooled = match value.to_ascii_lowercase().as_str() {
+                    "pooled" => true,
+                    "dedicated" | "" => false,
+                    _ => return Err(Error::Config("unknown server type")),
+                }
+            }
+            "pool_connection_class" | "cclass" => self.cclass = value.into(),
+            "pool_purity" | "purity" => {
+                self.purity = match value.to_ascii_lowercase().as_str() {
+                    "new" => Purity::New,
+                    "self" | "reuse" => Purity::Reuse,
+                    _ => return Err(Error::Config("unknown purity")),
+                }
+            }
             // Pool settings, read by whatever builds the pool.
             k if k.starts_with("pool_") => {}
             _ => return Err(Error::Config("unknown connection setting")),
@@ -294,6 +343,7 @@ impl Config {
         clean(&self.service, "the service has a character a connect descriptor cannot hold")?;
         clean(&self.sid, "the sid has a character a connect descriptor cannot hold")?;
         clean(&self.program, "the program has a character a connect descriptor cannot hold")?;
+        clean(&self.cclass, "the connection class has a character a connect descriptor cannot hold")?;
         let proto = if self.tls == Tls::Off { "TCP" } else { "TCPS" };
         out.clear();
         let _ = write!(out, "(DESCRIPTION=(ADDRESS=(PROTOCOL={proto})(HOST={host})(PORT={port}))(CONNECT_DATA=");
@@ -304,6 +354,8 @@ impl Config {
         }
         if self.role != Role::None {
             out.push_str("(SERVER=DEDICATED)");
+        } else if self.pooled {
+            out.push_str("(SERVER=POOLED)");
         }
         let _ = write!(out, "(CID=(PROGRAM={})(HOST=localhost)(USER=dbio))))", self.program);
         Ok(())
