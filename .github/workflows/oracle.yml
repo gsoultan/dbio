@@ -41,12 +41,16 @@ jobs:
       # database, and the root, where supplemental logging is turned on.
       ORACLE_LOGMINER_URL: oracle://system:dbio@127.0.0.1:1521/FREEPDB1
       ORACLE_CDB_URL: oracle://system:dbio@127.0.0.1:1521/FREE
+      # The server's DRCP pool, started below.
+      ORACLE_DRCP: '1'
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy
     - uses: Swatinem/rust-cache@v2
+    - name: Start the DRCP pool
+      run: docker exec ${{ job.services.oracle.id }} bash -c "echo 'EXEC DBMS_CONNECTION_POOL.START_POOL();' | sqlplus -s / as sysdba"
     - run: cargo clippy -p dbio-oracle --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-oracle --all-features
     - run: cargo clippy -p dbio-oracle --all-targets -- -D warnings

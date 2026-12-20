@@ -1,9 +1,11 @@
 //! Database Resident Connection Pooling. Skipped unless ORACLE_URL is set
-//! and the server's pool is started (`DBMS_CONNECTION_POOL.START_POOL`).
+//! and ORACLE_DRCP says the server's pool is started
+//! (`DBMS_CONNECTION_POOL.START_POOL`).
 
 use dbio_oracle::{Config, Conn, Purity};
 
 fn config(cclass: &str) -> Option<Config> {
+    std::env::var("ORACLE_DRCP").ok().filter(|v| !v.is_empty())?;
     let u = std::env::var("ORACLE_URL").ok().filter(|u| !u.is_empty())?;
     let mut cfg: Config = u.parse().unwrap();
     cfg.drcp(cclass);
