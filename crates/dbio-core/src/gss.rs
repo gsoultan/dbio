@@ -153,6 +153,19 @@ impl Client {
     }
 }
 
+/// An HTTP `Authorization` value for SPNEGO (RFC 4559): `Negotiate `
+/// and a fresh token for `target` (`HTTP/host[@REALM]`), as `user` or the
+/// credential cache's user. Each request takes a new one, since a server
+/// refuses a token it has seen. `out` is cleared first.
+pub fn negotiate(target: &str, user: Option<&str>, out: &mut String) -> Result<(), Error> {
+    let opts = Options { negotiate: true, no_mutual: true };
+    let (_, token) = Client::new(target, user, opts)?;
+    out.clear();
+    out.push_str("Negotiate ");
+    crate::base64::encode(&token, out);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

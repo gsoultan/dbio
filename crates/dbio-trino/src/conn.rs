@@ -235,6 +235,10 @@ pub(crate) struct Core<S> {
     prefix: &'static str,
     /// The `Authorization` header's value, if any.
     auth: String,
+    /// The coordinator's Kerberos principal, when each request carries a
+    /// fresh SPNEGO token.
+    #[cfg(feature = "gssapi")]
+    krb_target: Option<String>,
     /// The `Host` header's value.
     host: String,
     session: Session,
@@ -386,6 +390,13 @@ impl<S: Connect + Pause> Core<S> {
             auth.push_str("Basic ");
             dbio_core::base64::encode(format!("{}:{}", config.user, config.password).as_bytes(), &mut auth);
         }
+        #[cfg(not(feature = "gssapi"))]
+        if !config.kerberos_service.is_empty() {
+            return Err(Error::Config("Kerberos needs the gssapi feature"));
+        }
+        if !header_safe(&config.kerberos_service) || !header_safe(&config.kerberos_principal) {
+            return Err(Error::Config("a line break in a setting"));
+        }
         let host = if config.host.contains(':') {
             format!("[{}]:{}", config.host, config.port)
         } else {
@@ -404,6 +415,8 @@ impl<S: Connect + Pause> Core<S> {
             closed: false,
             prefix: if config.presto { "X-Presto-" } else { "X-Trino-" },
             auth,
+            #[cfg(feature = "gssapi")]
+            krb_target: config.kerberos_target(),
             host,
             session,
             req: Vec::with_capacity(1024),
@@ -646,6 +659,8 @@ impl<S: Connect + Pause> Core<S> {
         let mut stale_retry = true;
         loop {
             self.check()?;
+            #[cfg(feature = "gssapi")]
+            self.negotiate()?;
             let fresh = self.io.is_none();
             if fresh {
                 self.open().await?;
@@ -774,6 +789,17 @@ impl<S: Connect + Pause> Core<S> {
             return Err(Error::Protocol("a token server path that cannot go in a request"));
         }
         Ok(path.to_owned())
+    }
+
+    /// With Kerberos, puts a fresh SPNEGO token in the request written:
+    /// a coordinator refuses one it has seen.
+    #[cfg(feature = "gssapi")]
+    fn negotiate(&mut self) -> Result<()> {
+        let Some(target) = &self.krb_target else { return Ok(()) };
+        let user = (!self.config.kerberos_principal.is_empty()).then_some(self.config.kerberos_principal.as_str());
+        dbio_core::gss::negotiate(target, user, &mut self.auth).map_err(|e| Error::Kerberos(e.0.into()))?;
+        self.set_auth_line();
+        Ok(())
     }
 
     /// Puts the client's credentials in the request written.

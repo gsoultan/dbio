@@ -17,7 +17,7 @@ while let Some(row) = rows.next()? {
 
 | | |
 | :--- | :--- |
-| **Connect** | `trino://user:pass@host:8443/catalog/schema` (HTTPS by default, with the `tls` feature; `ssl=false` or `http://` for plain HTTP), `presto://` for PrestoDB's headers; a password (HTTP basic, over HTTPS only), a bearer token, or OAuth 2's external login (`external_auth`: the login URL handed to the application, the coordinator's token server polled, the token shared by every client of the `Config`); the source, client tags, session properties and time zone; connect and poll timeouts, a bound on a page's size. Its own HTTP/1.1: one kept-alive connection, opened again when the coordinator closes it |
+| **Connect** | `trino://user:pass@host:8443/catalog/schema` (HTTPS by default, with the `tls` feature; `ssl=false` or `http://` for plain HTTP), `presto://` for PrestoDB's headers; a password (HTTP basic, over HTTPS only), a bearer token, or OAuth 2's external login (`external_auth`: the login URL handed to the application, the coordinator's token server polled, the token shared by every client of the `Config`), or Kerberos (SPNEGO with the `gssapi` feature: `KerberosRemoteServiceName`, `KerberosPrincipal`, `KerberosServicePrincipalPattern` as in the JDBC driver, a fresh token on each request from the `kinit` ticket); the source, client tags, session properties and time zone; connect and poll timeouts, a bound on a page's size. Its own HTTP/1.1: one kept-alive connection, opened again when the coordinator closes it |
 | **Queries** | `query` (pages followed as the rows are read), `execute` (to its end, returning the rows it changed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. Parameters are prepared in the request's headers and run with `EXECUTE ... USING`, each a SQL literal: tuples, or `&[&dyn ToSql]`. A busy coordinator's 502, 503 and 504 are retried with pauses |
 | **Session** | what `USE`, `SET SESSION`, `SET ROLE`, `PREPARE`, `DEALLOCATE` and `START TRANSACTION` change comes back in headers, is kept, and goes with every later query: `catalog`, `schema` and `session_property` show it |
 | **Types** | `boolean`, the integer types (checked into narrower ones), `real` and `double` (NaN and the infinities too), `decimal` (as its text, every digit kept, or `f64`), the text types, `json`, `uuid`, `varbinary`, `date`, `timestamp` and `timestamp with time zone` (to the nanosecond, as `Date`, `Timestamp` and `TimestampTz`), `array`, `map` and `row` as their JSON, read in place with `Json` (`get`, `at`, `path`, `iter`, `entries`, `as_i64`, `as_str`), `Option` for NULL |
@@ -179,9 +179,6 @@ func BenchmarkZZTrino(b *testing.B) {
 ```
 
 ## Not supported
-
-Kerberos (SPNEGO) logins: they need a Kerberos library, which dbio's
-dependency rules leave out. Use a password, a JWT or OAuth 2.
 
 The spooling protocol's compressed encodings (`json+zstd`, `json+lz4`):
 dbio carries no compression crate, so it asks for `json` only.

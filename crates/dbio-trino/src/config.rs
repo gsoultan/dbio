@@ -68,6 +68,9 @@ pub struct Config {
     pub(crate) max_response: usize,
     pub(crate) external_auth: Option<Arc<ExternalAuth>>,
     pub(crate) spooling: bool,
+    pub(crate) kerberos_service: String,
+    pub(crate) kerberos_principal: String,
+    pub(crate) kerberos_pattern: String,
 }
 
 impl Default for Config {
@@ -100,6 +103,9 @@ impl Config {
             max_response: MAX_RESPONSE,
             external_auth: None,
             spooling: false,
+            kerberos_service: String::new(),
+            kerberos_principal: String::new(),
+            kerberos_pattern: String::new(),
         }
     }
 
@@ -116,6 +122,45 @@ impl Config {
         self.user = user.into();
         self.password = password.into();
         self
+    }
+
+    /// Kerberos (SPNEGO, `http-server.authentication.type=KERBEROS`): each
+    /// request carries `Authorization: Negotiate` with a fresh token for
+    /// the coordinator's principal `service/host` (`service` is its
+    /// `http-server.authentication.krb5.service-name`, usually `HTTP`),
+    /// from the ticket in the credential cache (`kinit`). Needs the
+    /// `gssapi` feature. Each request's token is made anew, which
+    /// allocates: Kerberos is not on the zero-allocation path.
+    pub fn kerberos(&mut self, service: &str) -> &mut Self {
+        self.kerberos_service = service.into();
+        self
+    }
+
+    /// The client principal to use, of those whose tickets are in the
+    /// credential cache; empty, the default, is the cache's own.
+    pub fn kerberos_principal(&mut self, principal: &str) -> &mut Self {
+        self.kerberos_principal = principal.into();
+        self
+    }
+
+    /// The service principal, when it is not `service/host`: `${SERVICE}`
+    /// and `${HOST}` are replaced, and the JDBC driver's host-based form
+    /// `${SERVICE}@${HOST}` is taken as `service/host`.
+    pub fn kerberos_service_principal_pattern(&mut self, pattern: &str) -> &mut Self {
+        self.kerberos_pattern = pattern.into();
+        self
+    }
+
+    /// The coordinator's Kerberos principal, if Kerberos is on.
+    #[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+    pub(crate) fn kerberos_target(&self) -> Option<String> {
+        if self.kerberos_service.is_empty() {
+            return None;
+        }
+        let p = if self.kerberos_pattern.is_empty() { "${SERVICE}/${HOST}" } else { &self.kerberos_pattern };
+        let host_based = p == "${SERVICE}@${HOST}";
+        let p = if host_based { "${SERVICE}/${HOST}" } else { p };
+        Some(p.replace("${SERVICE}", &self.kerberos_service).replace("${HOST}", &self.host))
     }
 
     /// A bearer token, as for OAuth 2 or a JWT, in place of a password.
@@ -240,7 +285,8 @@ impl std::str::FromStr for Config {
     /// PrestoDB. The options are `ssl` (`true`, `false`, or `insecure` to
     /// skip checking the certificate), `source`, `client_tags` (separated
     /// by commas), `session` (`name:value` pairs separated by commas),
-    /// `time_zone`, `access_token`, `spooling` (`true` or `false`), `poll_timeout`, `connect_timeout`,
+    /// `time_zone`, `access_token`, `KerberosRemoteServiceName`,
+    /// `KerberosPrincipal`, `KerberosServicePrincipalPattern`, `spooling` (`true` or `false`), `poll_timeout`, `connect_timeout`,
     /// `max_response_size`, `tls_ca` and the pool's.
     fn from_str(url: &str) -> Result<Self> {
         let (scheme, rest) = url.split_once("://").ok_or(Error::Config("a URL needs a scheme, such as trino://"))?;
@@ -314,6 +360,12 @@ impl std::str::FromStr for Config {
                 }
                 "time_zone" => c.time_zone = v,
                 "access_token" => c.access_token = v,
+                // As the Trino JDBC driver names them. The host is used as
+                // given, never canonicalized through DNS.
+                "KerberosRemoteServiceName" | "kerberos_service" => c.kerberos_service = v,
+                "KerberosPrincipal" | "kerberos_principal" => c.kerberos_principal = v,
+                "KerberosServicePrincipalPattern" => c.kerberos_pattern = v,
+                "KerberosUseCanonicalHostname" => {}
                 "spooling" | "encoding" => {
                     c.spooling = match v.as_str() {
                         "true" | "json" => true,
