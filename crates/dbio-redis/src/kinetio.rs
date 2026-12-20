@@ -87,6 +87,28 @@ impl Cluster {
     cluster_api!(async; awaiting);
 }
 
+/// Commands over a cluster's keys, built by [`Cluster::pipeline`]: split
+/// by node and sent in one write to each. Dropped unsent, it is forgotten.
+pub struct ClusterPipeline<'c> {
+    cluster: &'c mut Cluster,
+    err: Option<Error>,
+}
+
+impl<'c> ClusterPipeline<'c> {
+    cluster_pipeline_api!(async; awaiting);
+}
+
+/// The replies of a sent [`ClusterPipeline`], read in the order the
+/// commands were queued: each was read already, and is copied out.
+pub struct ClusterReplies<'c> {
+    cluster: &'c mut Cluster,
+    next: usize,
+}
+
+impl ClusterReplies<'_> {
+    cluster_replies_api!();
+}
+
 /// Commands queued to go out in one write. Dropped unsent, it is forgotten.
 pub struct Pipeline<'c> {
     conn: Option<&'c mut Conn>,

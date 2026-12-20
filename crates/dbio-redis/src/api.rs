@@ -394,6 +394,18 @@ macro_rules! cluster_api {
             self.core.masters()
         }
 
+        /// Starts a pipeline over the cluster's keys, whatever their
+        /// slots: the commands are split by node, each node's sent in one
+        /// write, every write made before any reply is read, and the
+        /// replies read back in the order the commands were queued. A
+        /// command redirected (a slot being moved) is run again alone. The
+        /// commands of one node run in order; those of different nodes, at
+        /// once. Once warm, a pipeline allocates nothing.
+        pub fn pipeline(&mut self) -> ClusterPipeline<'_> {
+            self.core.batch_start();
+            ClusterPipeline { cluster: self, err: None }
+        }
+
         /// The slot of a key: what [`cmd`](Self::cmd) routes by.
         pub fn slot(key: impl AsRef<[u8]>) -> u16 {
             crate::cluster::slot_of(key.as_ref())
@@ -611,6 +623,74 @@ macro_rules! keyspace_api {
         /// Whether the connection is closed.
         pub fn is_closed(&self) -> bool {
             self.conn.is_closed()
+        }
+    };
+}
+
+macro_rules! cluster_pipeline_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Queues a command, its arguments copied. Nothing is sent until
+        /// [`send`](Self::send).
+        #[inline]
+        pub fn cmd<A: Args + ?Sized>(&mut self, args: &A) -> &mut Self {
+            if self.err.is_none() {
+                if let Err(e) = self.cluster.core.batch_push(args) {
+                    self.err = Some(e);
+                }
+            }
+            self
+        }
+
+        /// How many commands are queued.
+        pub fn len(&self) -> usize {
+            self.cluster.core.batch_queued()
+        }
+
+        /// Whether no command is queued.
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        /// Sends the commands and reads every reply. A node that fails
+        /// fails its own commands only: their replies are the error.
+        pub $($kw)? fn send(self) -> Result<ClusterReplies<'c>> {
+            if let Some(e) = self.err {
+                return Err(e);
+            }
+            $aw!(self.cluster.core.batch_send())?;
+            Ok(ClusterReplies { cluster: self.cluster, next: 0 })
+        }
+    };
+}
+
+macro_rules! cluster_replies_api {
+    () => {
+        /// The next command's reply, converted; an error reply, or the
+        /// error of a node that failed, is returned as the error and leaves
+        /// the rest to read.
+        #[inline]
+        pub fn next<'r, T: FromReply<'r>>(&'r mut self) -> Result<T> {
+            let i = self.next;
+            self.next += 1;
+            T::from_reply(self.cluster.core.batch_reply(i)?)
+        }
+
+        /// How many replies are left.
+        pub fn remaining(&self) -> usize {
+            self.cluster.core.batch_len().saturating_sub(self.next)
+        }
+
+        /// The first error among the replies left, if any.
+        pub fn finish(mut self) -> Result<()> {
+            let mut first = Ok(());
+            while self.remaining() > 0 {
+                if let Err(e) = self.next::<crate::resp::Reply<'_>>() {
+                    if first.is_ok() {
+                        first = Err(e);
+                    }
+                }
+            }
+            first
         }
     };
 }

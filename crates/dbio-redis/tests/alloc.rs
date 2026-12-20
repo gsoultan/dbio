@@ -66,6 +66,9 @@ fn data() -> Data {
 // One test, so the counter sees one thread only.
 #[test]
 fn steady_state_allocates_nothing() {
+    if let Some(u) = std::env::var("REDIS_CLUSTER_URL").ok().filter(|u| !u.is_empty()) {
+        cluster_steady_state(&u);
+    }
     let Some(url) = std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty()) else { return };
     let d = data();
     for proto in ["3", "2"] {
@@ -262,4 +265,41 @@ fn kinetio_steady_state(url: &str, d: &Data) {
             assert_eq!(m.payload.len(), 64);
         });
     });
+}
+
+/// A cluster: commands routed by slot, reads from replicas, and pipelines
+/// across nodes.
+fn cluster_steady_state(url: &str) {
+    let d = data();
+    for replicas in [false, true] {
+        let mut cfg: dbio_redis::Config = url.parse().unwrap();
+        cfg.replica_reads(replicas);
+        let mut c = dbio_redis::Cluster::connect_config(&cfg).unwrap();
+        for k in &d.keys {
+            c.set(k.as_str(), &d.small[..]).unwrap();
+        }
+        for (h, p) in c.masters() {
+            let _: i64 = c.conn_to(&h, p).unwrap().cmd(&("WAIT", 1, 2000)).unwrap();
+        }
+        count!("cluster GET", |i| {
+            let v: Option<&[u8]> = c.get(d.keys[i as usize % 100].as_str()).unwrap();
+            assert_eq!(v.map(|v| v.len()), Some(64));
+        });
+        count!("cluster pipeline", |_i| {
+            let mut p = c.pipeline();
+            for k in &d.keys {
+                p.cmd(&("GET", k.as_str()));
+            }
+            p.cmd(&("SET", d.keys[0].as_str(), &d.small[..]));
+            let mut r = p.send().unwrap();
+            for _ in 0..100 {
+                let v: Option<&[u8]> = r.next().unwrap();
+                assert_eq!(v.map(|v| v.len()), Some(64));
+            }
+            r.next::<()>().unwrap();
+        });
+        for k in &d.keys {
+            c.cmd::<i64, _>(&("DEL", k.as_str())).unwrap();
+        }
+    }
 }

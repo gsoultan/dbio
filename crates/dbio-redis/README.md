@@ -7,7 +7,7 @@ Redis and Valkey, part of [dbio](../../README.md): written from the wire protoco
 | | |
 | :--- | :--- |
 | **Connect** | `redis://`, `rediss://` (TLS with the `tls` feature: verified, `tls=verify_ca` or `tls=insecure`, a CA file, client certificates) and `unix://` URLs; ACL user and password, database, client name, connect and I/O timeouts. RESP3 through `HELLO 3`, with the login and `SELECT` in one write; RESP2 on request or with a server older than Redis 6. Several hosts (`redis://h1,h2`) tried in turn |
-| **Cluster** | `Cluster::connect("redis://node1:7000,node2:7000")`: the slot map from `CLUSTER SLOTS`, each command sent to the master of its key's slot (CRC16, hash tags; the key found for `EVAL`/`FCALL`, `XREAD`, `ZUNION` and the like), `MOVED` and `ASK` followed, `TRYAGAIN` and `CLUSTERDOWN` waited out, the map asked for again after a redirection. A connection per node, opened on first use. `conn_for_key` for a pipeline, a transaction or a shard channel on one slot; `conn_to` and `masters` to reach each master. A command is sent again only when it never reached a server or was redirected |
+| **Cluster** | `Cluster::connect("redis://node1:7000,node2:7000")`: the slot map from `CLUSTER SLOTS`, each command sent to the master of its key's slot (CRC16, hash tags; the key found for `EVAL`/`FCALL`, `XREAD`, `ZUNION` and the like), `MOVED` and `ASK` followed, `TRYAGAIN` and `CLUSTERDOWN` waited out, the map asked for again after a redirection. A connection per node, opened on first use. `conn_for_key` for a pipeline, a transaction or a shard channel on one slot; `conn_to` and `masters` to reach each master. A command is sent again only when it never reached a server or was redirected. `read_from=replica` (or `Config::replica_reads`) sends read-only commands to a replica of the slot (`READONLY` sent once per connection), falling back to the master when no replica answers. `cluster.pipeline()` takes keys on any slot: commands are grouped by node, each node gets one write, replies come back in the order given, and a redirected command is run again alone |
 | **Sentinel** | `redis+sentinel://s1:26379,s2:26379/mymaster`: the sentinels asked where the master is (or a replica, `sentinel_role=replica`), the server's `ROLE` checked, a few rounds through a failover; `sentinel_user` and `sentinel_password` for the sentinels |
 | **Client-side caching** | `enable_cache(n)`: `CLIENT TRACKING ON`, and `cached(...)` answers read-only commands on a key (`GET`, `HGETALL`, `HGET`, `LRANGE`, ...) from up to `n` replies kept on the client. The server's invalidations come on the same connection and are read, without waiting, before each hit: a hit costs no round trip and no allocation. `cache_stats()` |
 | **Auto-pipelining** | `kinetio::SharedConn`: one connection the tasks of a core share; the commands queued while a round trip is out go in one write, the replies read back in order. 10,000 tasks each running one `INCR` finish in 22 ms against 890 ms one after another on one connection |
@@ -90,8 +90,6 @@ smaller.
 
 ## Still to come
 
-- Reads from a cluster's replicas (`READONLY`), and a pipeline over a
-  cluster's keys split by node; today `conn_for_key` pipelines one slot.
 - Redis Stack's search and vector commands as typed calls; `cmd` runs them
   with their replies read as `Reply`.
 - Auto-pipelining for the blocking API's threads: a thread there gets its

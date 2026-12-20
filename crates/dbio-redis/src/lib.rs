@@ -90,7 +90,9 @@ pub mod resp;
 #[cfg(feature = "kinetio")]
 mod shared;
 
-pub use blocking::{Cluster, Conn, EntryStream, KeyspaceStream, Pipeline, Replies, Subscriber};
+pub use blocking::{
+    Cluster, ClusterPipeline, ClusterReplies, Conn, EntryStream, KeyspaceStream, Pipeline, Replies, Subscriber,
+};
 pub use cache::CacheStats;
 pub use config::{Config, DEFAULT_MAX_REPLY, Host, Tls};
 pub use conn::{Message, MessageKind};

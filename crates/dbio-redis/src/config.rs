@@ -81,6 +81,8 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) io_timeout: Option<Duration>,
     pub(crate) max_reply: usize,
+    /// In a cluster, read-only commands go to a replica of their slot.
+    pub(crate) replica_reads: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -98,6 +100,7 @@ impl std::fmt::Debug for Config {
             .field("connect_timeout", &self.connect_timeout)
             .field("io_timeout", &self.io_timeout)
             .field("max_reply", &self.max_reply)
+            .field("replica_reads", &self.replica_reads)
             .finish_non_exhaustive()
     }
 }
@@ -128,6 +131,7 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(10)),
             io_timeout: None,
             max_reply: DEFAULT_MAX_REPLY,
+            replica_reads: false,
         }
     }
 
@@ -257,6 +261,16 @@ impl Config {
         self
     }
 
+    /// In a [`Cluster`](crate::Cluster), sends read-only commands (`GET`,
+    /// `HGETALL`, `ZRANGE`, `EVAL_RO` and the rest) to a replica of their
+    /// key's slot, in turn, after `READONLY`; to the master when the slot
+    /// has none or its replicas cannot be reached. A replica may be behind
+    /// its master. URL: `read_from=replica`.
+    pub fn replica_reads(&mut self, on: bool) -> &mut Self {
+        self.replica_reads = on;
+        self
+    }
+
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "db" => self.db = value.parse().map_err(|_| Error::Config("db is not a number"))?,
@@ -309,6 +323,13 @@ impl Config {
                 };
                 if let Some(s) = &mut self.sentinel {
                     s.replica = replica;
+                }
+            }
+            "read_from" | "readfrom" => {
+                self.replica_reads = match value.to_ascii_lowercase().as_str() {
+                    "master" | "primary" => false,
+                    "replica" | "replica_preferred" | "slave" => true,
+                    _ => return Err(Error::Config("read_from is master or replica")),
                 }
             }
             k if k.starts_with("pool_") => {}

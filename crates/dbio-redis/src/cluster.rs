@@ -5,11 +5,16 @@
 //! and `ASK` redirections a resharding or a failover brings, and asks for
 //! the map again after one. A connection to a node is opened the first time
 //! a command goes there, and kept.
+//!
+//! With [`replica_reads`](crate::Config::replica_reads), a read-only
+//! command goes to a replica of its slot instead, in turn. A pipeline over
+//! the cluster splits its commands by node: one write to each node, all
+//! sent before any reply is read, the replies put back in order.
 
 use crate::config::{Config, Host};
-use crate::conn::{BIG_SLOTS, Core, Login};
+use crate::conn::{BIG_SLOTS, Core, Login, error_of};
 use crate::error::{Error, Result};
-use crate::resp::{self, Args, BIG_ARG, BIG_HEAD, Reply};
+use crate::resp::{self, Args, BIG_ARG, BIG_HEAD, Encoder, Reply};
 use dbio_core::connect::Connect;
 use std::time::Duration;
 
@@ -39,6 +44,11 @@ pub(crate) struct Node<N> {
     pub(crate) conn: Option<N>,
     /// Whether the last map gave it slots.
     pub(crate) master: bool,
+    /// Whether the last map named it a replica: its connection is opened
+    /// with `READONLY`.
+    pub(crate) replica: bool,
+    /// A master's replicas, as nodes.
+    pub(crate) replicas: Vec<usize>,
 }
 
 pub(crate) struct ClusterCore<N> {
@@ -51,7 +61,143 @@ pub(crate) struct ClusterCore<N> {
     /// Where a command is encoded to find its key; it then becomes the
     /// node connection's write buffer.
     scratch: Vec<u8>,
+    /// The next replica to read from, in turn.
+    turn: usize,
+    /// A pipeline's commands and replies, kept between pipelines.
+    pub(crate) batch: Batch,
 }
+
+/// One command of a cluster pipeline: where it lies in `Batch::cmds`, its
+/// argument count, its slot and whether it only reads.
+#[derive(Clone, Copy)]
+pub(crate) struct Queued {
+    start: usize,
+    /// Where its arguments start, past the count's line.
+    body: usize,
+    end: usize,
+    args: usize,
+    slot: u16,
+    read_only: bool,
+    node: usize,
+    /// Written to its node.
+    sent: bool,
+    /// To be run again alone: redirected, or its replica failed.
+    again: bool,
+}
+
+/// The most a pipeline's buffers keep between pipelines.
+const BATCH_KEEP: usize = 1 << 20;
+
+/// A cluster pipeline: commands encoded one after another, then their
+/// replies copied out of each node's buffer, in the order queued.
+#[derive(Default)]
+pub(crate) struct Batch {
+    cmds: Vec<u8>,
+    queued: Vec<Queued>,
+    /// The distinct nodes, in the order first written to.
+    order: Vec<usize>,
+    out: Vec<u8>,
+    spans: Vec<(usize, usize)>,
+    /// Commands that got no reply, and why.
+    errs: Vec<(usize, Error)>,
+}
+
+/// A command already encoded, sent again as it is.
+struct Raw<'a> {
+    args: usize,
+    /// The arguments, after the count's line.
+    body: &'a [u8],
+}
+
+impl Args for Raw<'_> {
+    fn count(&self) -> usize {
+        self.args
+    }
+    fn write_to<'a>(&'a self, e: &mut Encoder<'a, '_>) {
+        e.buf.extend_from_slice(self.body);
+    }
+}
+
+/// The commands that only read, which a replica may serve.
+const READ_ONLY: [&str; 77] = [
+    "BITCOUNT",
+    "BITFIELD_RO",
+    "BITPOS",
+    "DUMP",
+    "EVALSHA_RO",
+    "EVAL_RO",
+    "EXISTS",
+    "EXPIRETIME",
+    "FCALL_RO",
+    "GEODIST",
+    "GEOHASH",
+    "GEOPOS",
+    "GEORADIUSBYMEMBER_RO",
+    "GEORADIUS_RO",
+    "GEOSEARCH",
+    "GET",
+    "GETBIT",
+    "GETRANGE",
+    "HEXISTS",
+    "HGET",
+    "HGETALL",
+    "HKEYS",
+    "HLEN",
+    "HMGET",
+    "HRANDFIELD",
+    "HSCAN",
+    "HSTRLEN",
+    "HVALS",
+    "JSON.ARRINDEX",
+    "JSON.ARRLEN",
+    "JSON.GET",
+    "JSON.MGET",
+    "JSON.OBJKEYS",
+    "JSON.OBJLEN",
+    "JSON.STRLEN",
+    "JSON.TYPE",
+    "LCS",
+    "LINDEX",
+    "LLEN",
+    "LPOS",
+    "LRANGE",
+    "MGET",
+    "PEXPIRETIME",
+    "PFCOUNT",
+    "PTTL",
+    "SCARD",
+    "SDIFF",
+    "SINTER",
+    "SINTERCARD",
+    "SISMEMBER",
+    "SMEMBERS",
+    "SMISMEMBER",
+    "SORT_RO",
+    "SRANDMEMBER",
+    "SSCAN",
+    "STRLEN",
+    "SUBSTR",
+    "SUNION",
+    "TTL",
+    "TYPE",
+    "XLEN",
+    "XRANGE",
+    "XREVRANGE",
+    "ZCARD",
+    "ZCOUNT",
+    "ZDIFF",
+    "ZINTER",
+    "ZINTERCARD",
+    "ZLEXCOUNT",
+    "ZMSCORE",
+    "ZRANDMEMBER",
+    "ZRANGE",
+    "ZRANGEBYLEX",
+    "ZRANGEBYSCORE",
+    "ZRANK",
+    "ZREVRANGE",
+    "ZSCORE",
+];
 
 /// CRC16-CCITT (XMODEM), the hash of Redis Cluster's slots. Built at
 /// compile time, where an index out of bounds fails the build rather than
@@ -141,6 +287,20 @@ impl<'b> Encoded<'b> {
             .position(|&c| c == b'\r')
             .and_then(|e| std::str::from_utf8(b.get(1..e)?).ok()?.parse().ok())
             .unwrap_or(0)
+    }
+
+    /// The command's slot, if it has a key, and whether it only reads.
+    pub(crate) fn route(&self) -> Result<(Option<u16>, bool)> {
+        let slot = match self.key_index() {
+            Some(i) => match self.arg(i) {
+                Some(key) => Some(slot_of(key)),
+                None => return Err(Error::Usage("a key of 64 KiB or more cannot be routed in a cluster")),
+            },
+            None => None,
+        };
+        let read_only = slot.is_some()
+            && self.arg(0).is_some_and(|name| READ_ONLY.iter().any(|c| name.eq_ignore_ascii_case(c.as_bytes())));
+        Ok((slot, read_only))
     }
 
     /// Which argument is the command's first key, if it has one.
@@ -241,8 +401,19 @@ impl<N: NodeConn> ClusterCore<N> {
         if seeds.is_empty() {
             return Err(Error::Config("a cluster needs a TCP host"));
         }
-        let nodes = seeds.into_iter().map(|(host, port)| Node { host, port, conn: None, master: false }).collect();
-        let mut c = ClusterCore { config, nodes, slots: vec![NONE; SLOTS], stale: true, scratch: Vec::new() };
+        let nodes = seeds
+            .into_iter()
+            .map(|(host, port)| Node { host, port, conn: None, master: false, replica: false, replicas: Vec::new() })
+            .collect();
+        let mut c = ClusterCore {
+            config,
+            nodes,
+            slots: vec![NONE; SLOTS],
+            stale: true,
+            scratch: Vec::new(),
+            turn: 0,
+            batch: Batch::default(),
+        };
         c.refresh().await?;
         Ok(c)
     }
@@ -255,7 +426,14 @@ impl<N: NodeConn> ClusterCore<N> {
         if self.nodes.len() >= MAX_NODES {
             return Err(Error::Protocol("a cluster of more nodes than the driver takes"));
         }
-        self.nodes.push(Node { host: host.to_string(), port, conn: None, master: false });
+        self.nodes.push(Node {
+            host: host.to_string(),
+            port,
+            conn: None,
+            master: false,
+            replica: false,
+            replicas: Vec::new(),
+        });
         Ok(self.nodes.len() - 1)
     }
 
@@ -265,7 +443,11 @@ impl<N: NodeConn> ClusterCore<N> {
         if node.conn.as_mut().is_none_or(|c| c.core().broken) {
             node.conn = None;
             let host = Host::Tcp(node.host.clone(), node.port);
-            let core = Core::<N::S>::connect_at(&self.config, &host, Login::of(&self.config)).await?;
+            let mut core = Core::<N::S>::connect_at(&self.config, &host, Login::of(&self.config)).await?;
+            if node.replica {
+                // A replica serves reads of its master's slots only after this.
+                core.command(&("READONLY",)).await?;
+            }
             node.conn = Some(N::wrap(core));
         }
         node.conn.as_mut().ok_or(Error::Closed)
@@ -292,14 +474,40 @@ impl<N: NodeConn> ClusterCore<N> {
                 continue;
             }
             self.slots.iter_mut().for_each(|s| *s = NONE);
-            self.nodes.iter_mut().for_each(|n| n.master = false);
-            for (from, to, host, port) in ranges {
+            for n in &mut self.nodes {
+                n.master = false;
+                n.replicas.clear();
+            }
+            let mut replica_of: Vec<(usize, usize)> = Vec::new();
+            for (from, to, host, port, replicas) in ranges {
                 let k = self.node_index(&host, port)?;
                 if let Some(n) = self.nodes.get_mut(k) {
                     n.master = true;
                 }
                 for s in self.slots.get_mut(from as usize..=to as usize).unwrap_or_default() {
                     *s = k as u16;
+                }
+                for (h, p) in replicas {
+                    let r = self.node_index(&h, p)?;
+                    if !replica_of.contains(&(k, r)) {
+                        replica_of.push((k, r));
+                    }
+                }
+            }
+            for (k, n) in self.nodes.iter_mut().enumerate() {
+                let replica = !n.master && replica_of.iter().any(|&(_, r)| r == k);
+                if replica != n.replica {
+                    // A node that changed role: its connection was opened
+                    // for the other (with or without READONLY).
+                    n.conn = None;
+                    n.replica = replica;
+                }
+            }
+            for (m, r) in replica_of {
+                if self.nodes.get(r).is_some_and(|n| n.replica) {
+                    if let Some(n) = self.nodes.get_mut(m) {
+                        n.replicas.push(r);
+                    }
                 }
             }
             self.stale = false;
@@ -308,8 +516,10 @@ impl<N: NodeConn> ClusterCore<N> {
         Err(last)
     }
 
-    /// `CLUSTER SLOTS` on node `i`: each range of slots and its master.
-    async fn ask_slots(&mut self, i: usize) -> Result<Vec<(u16, u16, String, u16)>> {
+    /// `CLUSTER SLOTS` on node `i`: each range of slots, its master and
+    /// its replicas.
+    #[allow(clippy::type_complexity)]
+    async fn ask_slots(&mut self, i: usize) -> Result<Vec<(u16, u16, String, u16, Vec<(String, u16)>)>> {
         let asked = self.nodes.get(i).map(|n| n.host.clone()).unwrap_or_default();
         let conn = self.conn(i).await?;
         let core = conn.core();
@@ -333,7 +543,16 @@ impl<N: NodeConn> ClusterCore<N> {
             };
             // An empty or unknown address is the node asked.
             let host = if host.is_empty() || host == "?" { asked.clone() } else { host.to_string() };
-            out.push((from as u16, to as u16, host, port));
+            let mut replicas = Vec::new();
+            for rep in range.iter().skip(3) {
+                let h = rep.get(0).and_then(|h| h.as_str()).unwrap_or_default();
+                let p = rep.get(1).and_then(|p| p.as_i64()).and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+                // One whose address is unknown is not read from.
+                if !h.is_empty() && h != "?" && p != 0 && replicas.len() < 16 {
+                    replicas.push((h.to_string(), p));
+                }
+            }
+            out.push((from as u16, to as u16, host, port, replicas));
         }
         Ok(out)
     }
@@ -360,34 +579,37 @@ impl<N: NodeConn> ClusterCore<N> {
         pick(self).ok_or(Error::Config("no node serves the key's slot: the cluster is down"))
     }
 
-    /// Encodes `args` into the scratch buffer and finds its slot.
+    /// Encodes `args` into the scratch buffer and finds its slot, and
+    /// whether a replica may serve it.
     fn encode<'a, A: Args + ?Sized>(
         &mut self,
         args: &'a A,
         big: &mut [(usize, &'a [u8])],
-    ) -> Result<(usize, Option<u16>)> {
+    ) -> Result<(usize, Option<u16>, bool)> {
         self.scratch.clear();
         let nbig = resp::encode(&mut self.scratch, big, args)?;
         let e = Encoded { buf: &self.scratch, big: big.get(..nbig).unwrap_or_default() };
-        let slot = match e.key_index() {
-            Some(i) => match e.arg(i) {
-                Some(key) => Some(slot_of(key)),
-                None => return Err(Error::Usage("a key of 64 KiB or more cannot be routed in a cluster")),
-            },
-            None => None,
-        };
-        Ok((nbig, slot))
+        let (slot, read_only) = e.route()?;
+        Ok((nbig, slot, read_only && self.config.replica_reads))
+    }
+
+    /// One of `master`'s replicas, in turn, or `master` if it has none.
+    fn replica_for(&mut self, master: usize) -> usize {
+        self.turn = self.turn.wrapping_add(1);
+        let turn = self.turn;
+        self.nodes.get(master).and_then(|n| n.replicas.get(turn % n.replicas.len().max(1)).copied()).unwrap_or(master)
     }
 
     /// Runs a command on the node of its key, following redirections:
     /// that node and the reply's place in its buffer.
     pub(crate) async fn run<A: Args + ?Sized>(&mut self, args: &A) -> Result<(usize, usize, usize)> {
         let mut big: [(usize, &[u8]); BIG_SLOTS] = [(0, &[]); BIG_SLOTS];
-        let (mut nbig, slot) = self.encode(args, &mut big)?;
+        let (mut nbig, slot, read_only) = self.encode(args, &mut big)?;
         // Whether the scratch buffer holds the command, which sending it
         // takes away.
         let mut fresh = true;
-        let mut node = self.target(slot).await?;
+        let mut master = self.target(slot).await?;
+        let mut node = if read_only { self.replica_for(master) } else { master };
         let mut asking = false;
         let mut last = Error::Closed;
         for attempt in 0..MAX_TRIES {
@@ -398,6 +620,12 @@ impl<N: NodeConn> ClusterCore<N> {
             let mut buf = std::mem::take(&mut self.scratch);
             let conn = match self.conn(node).await {
                 Ok(c) => c,
+                Err(_) if node != master => {
+                    // A replica that cannot be reached: its master serves.
+                    self.scratch = buf;
+                    node = master;
+                    continue;
+                }
                 Err(e) if e.is_fatal() => {
                     self.scratch = buf;
                     // A node gone: a failover may be under way. Nothing
@@ -405,7 +633,8 @@ impl<N: NodeConn> ClusterCore<N> {
                     last = e;
                     self.stale = true;
                     N::S::sleep(Duration::from_millis(50 << attempt.min(4))).await;
-                    node = self.target(slot).await?;
+                    master = self.target(slot).await?;
+                    node = master;
                     asking = false;
                     continue;
                 }
@@ -427,10 +656,17 @@ impl<N: NodeConn> ClusterCore<N> {
                 Err(e) => e,
             };
             if err.is_fatal() {
-                // The command may have run: it is not sent again.
                 if let Some(n) = self.nodes.get_mut(node) {
                     n.conn = None;
                 }
+                if node != master && !asking {
+                    // A read on a replica that failed: the master serves,
+                    // as reading twice is harmless.
+                    node = master;
+                    last = err;
+                    continue;
+                }
+                // The command may have run: it is not sent again.
                 self.stale = true;
                 return Err(err);
             }
@@ -443,6 +679,7 @@ impl<N: NodeConn> ClusterCore<N> {
                     let Some((s, host, port)) = redirect(message) else { return Err(err) };
                     let k = self.node_index(&host, port)?;
                     asking = kind == "ASK";
+                    master = k;
                     if !asking {
                         // The slot has a new master; the rest of the map
                         // has likely changed too.
@@ -457,7 +694,8 @@ impl<N: NodeConn> ClusterCore<N> {
                     N::S::sleep(Duration::from_millis(50 << attempt.min(4))).await;
                     if kind != "TRYAGAIN" {
                         self.stale = true;
-                        node = self.target(slot).await?;
+                        master = self.target(slot).await?;
+                        node = master;
                     }
                     asking = false;
                 }
@@ -466,6 +704,221 @@ impl<N: NodeConn> ClusterCore<N> {
             last = err;
         }
         Err(last)
+    }
+
+    // ---- pipelines over the cluster ---------------------------------------------
+
+    /// Starts a pipeline: forgets the last one, and lets go of what a large
+    /// one grew.
+    pub(crate) fn batch_start(&mut self) {
+        let b = &mut self.batch;
+        for v in [&mut b.cmds, &mut b.out] {
+            v.clear();
+            if v.capacity() > BATCH_KEEP {
+                v.shrink_to(BATCH_KEEP);
+            }
+        }
+        b.queued.clear();
+        b.order.clear();
+        b.spans.clear();
+        b.errs.clear();
+    }
+
+    /// Queues a command, its arguments copied.
+    pub(crate) fn batch_push<A: Args + ?Sized>(&mut self, args: &A) -> Result<()> {
+        let replica_reads = self.config.replica_reads;
+        let b = &mut self.batch;
+        let start = b.cmds.len();
+        let r = resp::encode(&mut b.cmds, &mut [], args).and_then(|_| {
+            let buf = b.cmds.get(start..).unwrap_or_default();
+            let e = Encoded { buf, big: &[] };
+            let (slot, read_only) = e.route()?;
+            let body = start + buf.iter().position(|&c| c == b'\n').map_or(0, |i| i + 1);
+            Ok(Queued {
+                start,
+                body,
+                end: b.cmds.len(),
+                args: e.count(),
+                slot: slot.unwrap_or(NONE),
+                read_only: read_only && replica_reads,
+                node: 0,
+                sent: false,
+                again: false,
+            })
+        });
+        match r {
+            Ok(q) => {
+                b.queued.push(q);
+                Ok(())
+            }
+            Err(e) => {
+                b.cmds.truncate(start);
+                Err(e)
+            }
+        }
+    }
+
+    /// Sends the queued commands: one write to each node, all before any
+    /// reply is read, then the replies, copied out in the order queued.
+    /// A command redirected, or read from a replica that failed, is run
+    /// again alone. An error that ends a node's connection is that node's
+    /// commands' error; the others' replies stand.
+    pub(crate) async fn batch_send(&mut self) -> Result<()> {
+        let n = self.batch.queued.len();
+        self.batch.spans.clear();
+        self.batch.spans.resize(n, (0, 0));
+        for i in 0..n {
+            let Some(q) = self.batch.queued.get(i).copied() else { break };
+            let master = self.target((q.slot != NONE).then_some(q.slot)).await?;
+            let node = if q.read_only { self.replica_for(master) } else { master };
+            if let Some(q) = self.batch.queued.get_mut(i) {
+                q.node = node;
+            }
+            if !self.batch.order.contains(&node) {
+                self.batch.order.push(node);
+            }
+        }
+        // Every node's write.
+        let mut k = 0;
+        while let Some(node) = self.batch.order.get(k).copied() {
+            k += 1;
+            if let Err(e) = self.batch_write(node).await {
+                self.batch_fail(node, e);
+            }
+        }
+        // Every node's replies.
+        let mut k = 0;
+        while let Some(node) = self.batch.order.get(k).copied() {
+            k += 1;
+            if let Err(e) = self.batch_read(node).await {
+                if let Some(nd) = self.nodes.get_mut(node) {
+                    nd.conn = None;
+                }
+                self.stale = true;
+                self.batch_fail(node, e);
+            }
+        }
+        // Those to run again, alone.
+        for i in 0..n {
+            let Some(q) = self.batch.queued.get(i).copied() else { break };
+            if !q.again {
+                continue;
+            }
+            let cmds = std::mem::take(&mut self.batch.cmds);
+            let raw = Raw { args: q.args, body: cmds.get(q.body..q.end).unwrap_or_default() };
+            let r = self.run(&raw).await;
+            self.batch.cmds = cmds;
+            match r {
+                Ok((node, s, e)) => {
+                    let body = match self.nodes.get_mut(node).and_then(|nd| nd.conn.as_mut()) {
+                        Some(c) => c.core().io.body(s, e),
+                        None => &[],
+                    };
+                    let b = &mut self.batch;
+                    let from = b.out.len();
+                    b.out.extend_from_slice(body);
+                    if let Some(sp) = b.spans.get_mut(i) {
+                        *sp = (from, b.out.len());
+                    }
+                }
+                Err(e) => self.batch.errs.push((i, e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes node `node`'s commands not yet sent, in one write.
+    async fn batch_write(&mut self, node: usize) -> Result<()> {
+        self.conn(node).await?;
+        let ClusterCore { nodes, batch, .. } = self;
+        let Some(conn) = nodes.get_mut(node).and_then(|n| n.conn.as_mut()) else { return Err(Error::Closed) };
+        let core = conn.core();
+        core.check().await?;
+        let mark = core.io.wbuf.len();
+        for q in batch.queued.iter_mut().filter(|q| q.node == node && !q.sent && !q.again) {
+            core.io.wbuf.extend_from_slice(batch.cmds.get(q.start..q.end).unwrap_or_default());
+            q.sent = true;
+        }
+        if core.io.wbuf.len() == mark {
+            return Ok(());
+        }
+        let w = core.io.flush().await;
+        w.map_err(|e| core.fatal(e))
+    }
+
+    /// Reads node `node`'s replies, in the order its commands went out.
+    async fn batch_read(&mut self, node: usize) -> Result<()> {
+        let ClusterCore { nodes, batch, .. } = self;
+        let Some(conn) = nodes.get_mut(node).and_then(|n| n.conn.as_mut()) else { return Ok(()) };
+        let core = conn.core();
+        for (i, q) in batch.queued.iter_mut().enumerate() {
+            if q.node != node || !q.sent || q.again {
+                continue;
+            }
+            // Read once only, should the node come up twice.
+            q.sent = false;
+            q.node = usize::MAX;
+            let (s, e) = core.read().await?;
+            let body = core.io.body(s, e);
+            if let Some(Error::Server(err)) = error_of(body) {
+                if matches!(err.kind.as_str(), "MOVED" | "ASK" | "TRYAGAIN" | "CLUSTERDOWN" | "LOADING" | "MASTERDOWN")
+                {
+                    q.again = true;
+                    continue;
+                }
+            }
+            let from = batch.out.len();
+            batch.out.extend_from_slice(body);
+            if let Some(sp) = batch.spans.get_mut(i) {
+                *sp = (from, batch.out.len());
+            }
+        }
+        Ok(())
+    }
+
+    /// Node `node` failed: its reads from a replica are run again alone;
+    /// its other commands fail with `e`, or with `Closed` after the first.
+    fn batch_fail(&mut self, node: usize, e: Error) {
+        let replica = self.nodes.get(node).is_some_and(|n| n.replica);
+        let mut e = Some(e);
+        let b = &mut self.batch;
+        for (i, q) in b.queued.iter_mut().enumerate() {
+            if q.node != node || q.again {
+                continue;
+            }
+            q.node = usize::MAX;
+            q.sent = false;
+            if replica && q.read_only {
+                q.again = true;
+            } else {
+                b.errs.push((i, e.take().unwrap_or(Error::Closed)));
+            }
+        }
+    }
+
+    /// Reply `i` of the last pipeline sent.
+    pub(crate) fn batch_reply(&mut self, i: usize) -> Result<Reply<'_>> {
+        let b = &mut self.batch;
+        if let Some(k) = b.errs.iter().position(|&(j, _)| j == i) {
+            return Err(b.errs.swap_remove(k).1);
+        }
+        let (s, e) = b.spans.get(i).copied().ok_or(Error::Usage("every reply was read already"))?;
+        let body = b.out.get(s..e).unwrap_or_default();
+        match error_of(body) {
+            Some(err) => Err(err),
+            None if s == e => Err(Error::Closed),
+            None => Ok(Reply::new(body)),
+        }
+    }
+
+    /// How many commands the last pipeline sent.
+    pub(crate) fn batch_len(&self) -> usize {
+        self.batch.spans.len()
+    }
+
+    /// How many commands are queued.
+    pub(crate) fn batch_queued(&self) -> usize {
+        self.batch.queued.len()
     }
 
     /// The node of `key`'s slot.

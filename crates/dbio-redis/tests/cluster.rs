@@ -119,7 +119,18 @@ fn follows_a_slot_being_moved() {
         vec![to_h.clone(), to_p.to_string(), String::new(), "0".into(), "5000".into(), "KEYS".into()];
     migrate.extend(moved.iter().cloned());
     c.conn_to(&from_h, from_p).unwrap().cmd::<(), _>(&("MIGRATE", &migrate[..])).unwrap();
-    // A moved key is found after an ASK; one not moved where it was.
+    // A moved key is found after an ASK; one not moved where it was. In a
+    // pipeline too, the ASKed commands run again alone.
+    {
+        let mut p = watcher.pipeline();
+        for i in 0..20 {
+            p.cmd(&("GET", format!("{tag}{i}")));
+        }
+        let mut r = p.send().unwrap();
+        for i in 0..20 {
+            assert_eq!(r.next::<Option<i64>>().unwrap(), Some(i), "pipelined key {i}");
+        }
+    }
     for i in 0..20 {
         let v: Option<i64> = watcher.get(format!("{tag}{i}")).unwrap();
         assert_eq!(v, Some(i), "key {i}");
@@ -133,6 +144,17 @@ fn follows_a_slot_being_moved() {
     c.conn_to(&from_h, from_p).unwrap().cmd::<(), _>(&("MIGRATE", &rest[..])).unwrap();
     for (h, p) in c.masters() {
         admin(&mut c, &h, p, &["CLUSTER", "SETSLOT", &slot.to_string(), "NODE", &to_id]);
+    }
+    // The watcher's map is stale: a pipeline is MOVED, and runs again.
+    {
+        let mut p = watcher.pipeline();
+        for i in 0..20 {
+            p.cmd(&("GET", format!("{tag}{i}")));
+        }
+        let mut r = p.send().unwrap();
+        for i in 0..20 {
+            assert_eq!(r.next::<Option<i64>>().unwrap(), Some(i), "pipelined key {i} after the move");
+        }
     }
     for i in 0..20 {
         let v: Option<i64> = watcher.get(format!("{tag}{i}")).unwrap();
@@ -230,4 +252,166 @@ fn seeds_that_do_not_answer_are_passed_over() {
             Ok(_) => panic!("a plain server taken for a cluster"),
         }
     }
+}
+
+#[test]
+fn a_pipeline_across_nodes() {
+    let _serial = serial();
+    let Some(mut c) = cluster() else { return };
+    let pid = std::process::id();
+    let key = |i: usize| format!("pl:{pid}:{i}");
+    let n = 500;
+    let mut p = c.pipeline();
+    for i in 0..n {
+        p.cmd(&("SET", key(i), i));
+    }
+    p.cmd(&("SET", format!("pl:{pid}:text"), "abc"));
+    p.cmd(&("INCR", format!("pl:{pid}:text")));
+    for i in 0..n {
+        p.cmd(&("GET", key(i)));
+    }
+    p.cmd(&("PING",));
+    assert_eq!(p.len(), 2 * n + 3);
+    let mut r = p.send().unwrap();
+    for _ in 0..n {
+        r.next::<()>().unwrap();
+    }
+    r.next::<()>().unwrap();
+    // An error reply fails its own command only.
+    assert!(r.next::<i64>().is_err());
+    for i in 0..n {
+        assert_eq!(r.next::<Option<usize>>().unwrap(), Some(i));
+    }
+    assert_eq!(r.next::<String>().unwrap(), "PONG");
+    assert_eq!(r.remaining(), 0);
+    assert!(r.next::<()>().is_err());
+    // The keys were on every master.
+    let masters: std::collections::HashSet<u16> = (0..n).map(|i| Cluster::slot(key(i)) / 5462).collect();
+    assert_eq!(masters.len(), 3);
+    // A key of 64 KiB or more, which a pipeline copies, is routed too.
+    let mut p = c.pipeline();
+    p.cmd(&("GET", vec![b'k'; 70_000]));
+    assert_eq!(p.send().unwrap().next::<Option<i64>>().unwrap(), None);
+    // A command with no arguments fails the pipeline before it is sent.
+    let mut p = c.pipeline();
+    p.cmd(&[] as &[&str]);
+    assert!(p.send().is_err());
+    let mut p = c.pipeline();
+    for i in 0..n {
+        p.cmd(&("DEL", key(i)));
+    }
+    p.cmd(&("DEL", format!("pl:{pid}:text")));
+    p.send().unwrap().finish().unwrap();
+}
+
+/// The GET calls each replica has served.
+fn replica_gets(c: &mut Cluster) -> (u64, Vec<(String, u16)>) {
+    // The replicas the map names, as the client reads it.
+    c.refresh().unwrap();
+    let mut replicas = Vec::new();
+    let slots: Reply = c.cmd(&("CLUSTER", "SLOTS")).unwrap();
+    for range in slots.iter() {
+        for r in range.iter().skip(3) {
+            replicas
+                .push((r.get(0).unwrap().as_str().unwrap().to_string(), r.get(1).unwrap().as_i64().unwrap() as u16));
+        }
+    }
+    let mut total = 0;
+    for (h, p) in &replicas {
+        let info: String = c.conn_to(h, *p).unwrap().cmd(&("INFO", "commandstats")).unwrap();
+        total += info
+            .lines()
+            .find_map(|l| l.strip_prefix("cmdstat_get:calls="))
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+    }
+    (total, replicas)
+}
+
+#[test]
+fn reads_from_replicas() {
+    let _serial = serial();
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.replica_reads(true);
+    let mut c = Cluster::connect_config(&cfg).unwrap();
+    let pid = std::process::id();
+    let key = |i: usize| format!("rr:{pid}:{i}");
+    for i in 0..100 {
+        c.set(key(i), i).unwrap();
+    }
+    for (h, p) in c.masters() {
+        let _: i64 = c.conn_to(&h, p).unwrap().cmd(&("WAIT", 1, 2000)).unwrap();
+    }
+    // After a failover, a replica is named in the map once it has synced.
+    let t = Instant::now();
+    loop {
+        let slots: Reply = c.cmd(&("CLUSTER", "SLOTS")).unwrap();
+        if slots.iter().all(|r| r.len() > 3) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "a master has no replica");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (before, replicas) = replica_gets(&mut c);
+    if replicas.is_empty() {
+        eprintln!("no replicas; skipping");
+        return;
+    }
+    for i in 0..100 {
+        assert_eq!(c.get::<usize, _>(key(i)).unwrap(), Some(i));
+    }
+    let mut p = c.pipeline();
+    for i in 0..100 {
+        p.cmd(&("GET", key(i)));
+    }
+    let mut r = p.send().unwrap();
+    for i in 0..100 {
+        assert_eq!(r.next::<Option<usize>>().unwrap(), Some(i));
+    }
+    r.finish().unwrap();
+    // Writes still go to the masters.
+    c.set(key(0), "w").unwrap();
+    let (after, _) = replica_gets(&mut c);
+    assert!(after - before >= 200, "replicas served {} GETs", after - before);
+    for i in 0..100 {
+        c.cmd::<i64, _>(&("DEL", key(i))).unwrap();
+    }
+}
+
+#[cfg(feature = "kinetio")]
+#[test]
+fn kinetio_pipeline_and_replica_reads() {
+    let _serial = serial();
+    let Some(u) = url() else { return };
+    kinetio::block_on(async move {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.replica_reads(true);
+        let mut c = dbio_redis::kinetio::Cluster::connect_config(&cfg).await.unwrap();
+        let pid = std::process::id();
+        let mut p = c.pipeline();
+        for i in 0..50 {
+            p.cmd(&("SET", format!("kp:{pid}:{i}"), i));
+        }
+        p.send().await.unwrap().finish().unwrap();
+        for (h, port) in c.masters() {
+            let _: i64 = c.conn_to(&h, port).await.unwrap().cmd(&("WAIT", 1, 2000)).await.unwrap();
+        }
+        let mut p = c.pipeline();
+        for i in 0..50 {
+            p.cmd(&("GET", format!("kp:{pid}:{i}")));
+        }
+        let mut r = p.send().await.unwrap();
+        for i in 0..50 {
+            assert_eq!(r.next::<Option<i64>>().unwrap(), Some(i));
+        }
+        r.finish().unwrap();
+        assert_eq!(c.get::<i64, _>(format!("kp:{pid}:7")).await.unwrap(), Some(7));
+        let mut p = c.pipeline();
+        for i in 0..50 {
+            p.cmd(&("DEL", format!("kp:{pid}:{i}")));
+        }
+        p.send().await.unwrap().finish().unwrap();
+    });
 }
