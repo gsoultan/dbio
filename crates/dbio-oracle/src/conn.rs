@@ -354,7 +354,11 @@ impl<S: Connect> Core<S> {
     /// The negotiations and the logon.
     async fn startup(&mut self, config: &Config, descriptor: &str) -> Result<()> {
         if self.wants_ano() {
-            self.ano().await?;
+            self.ano(config.native_encryption, config.native_checksum).await?;
+        } else if config.native_encryption == crate::NativeSecurity::Required
+            || config.native_checksum == crate::NativeSecurity::Required
+        {
+            return Err(Error::Auth("native network security is required, and the server offers no negotiation"));
         }
         self.protocol().await?;
         self.data_types().await?;

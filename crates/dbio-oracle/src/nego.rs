@@ -1,6 +1,7 @@
 //! The connect phase: TNS CONNECT and its answer, the advanced networking
 //! option negotiation, and TTC's protocol and data type negotiations.
 
+use crate::config::NativeSecurity;
 use crate::conn::Core;
 use crate::error::{DbError, Error, Result};
 use crate::proto::*;
@@ -156,56 +157,63 @@ impl<S: Connect> Core<S> {
         f0 & 1 != 0 && f0 & 4 == 0 && f1 & 8 == 0
     }
 
-    /// The advanced networking option negotiation. The driver offers no
-    /// native encryption or checksums (TLS is the way to encrypt) and no
-    /// external authentication; a server that requires them refuses it.
-    pub(crate) async fn ano(&mut self) -> Result<()> {
+    /// The advanced networking option negotiation: native encryption and
+    /// checksums as `enc` and `sum` ask, keyed by Diffie-Hellman when the
+    /// server turns either on; no external authentication.
+    pub(crate) async fn ano(&mut self, enc: NativeSecurity, sum: NativeSecurity) -> Result<()> {
+        use crate::ano::{AES128, AES192, AES256, SHA256, SHA384, SHA512};
+        let offer = |level: NativeSecurity, algs: [u8; 3], out: &mut [u8; 4]| -> usize {
+            let list: &[u8] = match level {
+                NativeSecurity::Rejected => &[0],
+                NativeSecurity::Accepted => &[0, algs[0], algs[1], algs[2]],
+                NativeSecurity::Requested => &[algs[0], algs[1], algs[2], 0],
+                NativeSecurity::Required => &algs,
+            };
+            if let Some(o) = out.get_mut(..list.len()) {
+                o.copy_from_slice(list);
+            }
+            list.len()
+        };
+        let (mut encs, mut sums) = ([0u8; 4], [0u8; 4]);
+        let ne = offer(enc, [AES256, AES192, AES128], &mut encs);
+        let ns = offer(sum, [SHA256, SHA384, SHA512], &mut sums);
+        let (encs, sums) = (encs.get(..ne).unwrap_or_default(), sums.get(..ns).unwrap_or_default());
         let io = &mut self.io;
         io.begin();
         let o = &mut io.wbuf;
-        let header = |o: &mut Vec<u8>, service: u16, subs: u16| {
-            be16(o, service);
-            be16(o, subs);
-            be32(o, 0);
-        };
-        let sub = |o: &mut Vec<u8>, typ: u16, data: &[u8]| {
-            be16(o, data.len() as u16);
-            be16(o, typ);
-            o.extend_from_slice(data);
-        };
         be32(o, ANO_MAGIC);
-        be16(o, 13 + 50 + 28 + 26 + 21);
+        be16(o, (13 + 50 + 28 + (25 + ne) + (20 + ns)) as u16);
         be32(o, ANO_VERSION);
         be16(o, 4);
         o.push(0);
         // Supervisor: version, connection id, the services in use.
-        header(o, 4, 3);
-        sub(o, 5, &ANO_VERSION.to_be_bytes());
-        sub(o, 1, &[0, 0, 16, 28, 102, 236, 40, 234]);
-        let mut arr = Vec::with_capacity(18);
-        arr.extend_from_slice(&ANO_MAGIC.to_be_bytes());
-        arr.extend_from_slice(&3u16.to_be_bytes());
-        arr.extend_from_slice(&4u32.to_be_bytes());
-        for s in [4u16, 1, 2, 3] {
-            arr.extend_from_slice(&s.to_be_bytes());
+        ano_header(o, 4, 3);
+        ano_sub(o, 5, &ANO_VERSION.to_be_bytes());
+        ano_sub(o, 1, &[0, 0, 16, 28, 102, 236, 40, 234]);
+        let mut arr = [0u8; 18];
+        arr[..4].copy_from_slice(&ANO_MAGIC.to_be_bytes());
+        arr[4..6].copy_from_slice(&3u16.to_be_bytes());
+        arr[6..10].copy_from_slice(&4u32.to_be_bytes());
+        for (d, s) in arr[10..].chunks_exact_mut(2).zip([4u16, 1, 2, 3]) {
+            d.copy_from_slice(&s.to_be_bytes());
         }
-        sub(o, 1, &arr);
+        ano_sub(o, 1, &arr);
         // Authentication: none offered.
-        header(o, 1, 3);
-        sub(o, 5, &ANO_VERSION.to_be_bytes());
-        sub(o, 3, &0xe0e1u16.to_be_bytes());
-        sub(o, 6, &0xfcffu16.to_be_bytes());
-        // Encryption and integrity: the null algorithm alone.
-        header(o, 2, 3);
-        sub(o, 5, &ANO_VERSION.to_be_bytes());
-        sub(o, 1, &[0]);
-        sub(o, 2, &[1]);
-        header(o, 3, 2);
-        sub(o, 5, &ANO_VERSION.to_be_bytes());
-        sub(o, 1, &[0]);
+        ano_header(o, 1, 3);
+        ano_sub(o, 5, &ANO_VERSION.to_be_bytes());
+        ano_sub(o, 3, &0xe0e1u16.to_be_bytes());
+        ano_sub(o, 6, &0xfcffu16.to_be_bytes());
+        // Encryption and integrity: what the settings offer.
+        ano_header(o, 2, 3);
+        ano_sub(o, 5, &ANO_VERSION.to_be_bytes());
+        ano_sub(o, 1, encs);
+        ano_sub(o, 2, &[1]);
+        ano_header(o, 3, 2);
+        ano_sub(o, 5, &ANO_VERSION.to_be_bytes());
+        ano_sub(o, 1, sums);
         io.send().await?;
         io.start_reply();
-        let refusal = io
+        let reply = io
             .parse(false, |r| {
                 if r.u32be()? != ANO_MAGIC {
                     return Err(Stop::Bad("a bad advanced negotiation reply"));
@@ -213,43 +221,72 @@ impl<S: Connect> Core<S> {
                 r.skip(6)?;
                 let count = r.u16be()?;
                 r.u8()?;
-                let mut refusal = None;
+                let mut got = AnoReply::default();
                 for _ in 0..count {
                     let service = r.u16be()?;
                     let subs = r.u16be()?;
                     let code = r.u32be()?;
                     if code != 0 {
-                        return Ok(Some(Error::Db(Box::new(DbError {
-                            code,
-                            message: "advanced networking negotiation refused".into(),
-                            position: 0,
-                        }))));
+                        got.refused = Some(code);
+                        return Ok(got);
                     }
                     for i in 0..subs {
                         let n = r.u16be()? as usize;
                         r.u16be()?;
                         let data = r.take(n)?;
-                        if refusal.is_some() || i != 1 {
-                            continue;
+                        match (service, i, data) {
+                            (1, 1, &[0xfa, 0xff]) => got.external = true,
+                            (2, 1, &[v]) => got.enc = v,
+                            (3, 1, &[v]) => got.sum = v,
+                            (3, 2, &[a, b]) => got.bits = u16::from_be_bytes([a, b]) as usize,
+                            (3, 4, d) => got.generator = d.to_vec(),
+                            (3, 5, d) => got.prime = d.to_vec(),
+                            (3, 6, d) => got.public = d.to_vec(),
+                            (3, 7, d) => got.iv = d.to_vec(),
+                            _ => {}
                         }
-                        refusal = match (service, data) {
-                            (2, &[v]) if v != 0 => Some(Error::Auth(
-                                "the server requires native network encryption, which the driver does not offer; use TLS",
-                            )),
-                            (3, &[v]) if v != 0 => Some(Error::Auth(
-                                "the server requires native data integrity checks, which the driver does not offer; use TLS",
-                            )),
-                            (1, &[0xfa, 0xff]) => {
-                                Some(Error::Auth("the server asks for external authentication, which the driver does not offer"))
-                            }
-                            _ => None,
-                        };
                     }
                 }
-                Ok(refusal)
+                Ok(got)
             })
             .await?;
-        refusal.map_or(Ok(()), Err)
+        if let Some(code) = reply.refused {
+            return Err(Error::Db(Box::new(DbError {
+                code,
+                message: "advanced networking negotiation refused".into(),
+                position: 0,
+            })));
+        }
+        if reply.external {
+            return Err(Error::Auth("the server asks for external authentication, which the driver does not offer"));
+        }
+        let required = |level: NativeSecurity, on: bool, what: &'static str| {
+            if level == NativeSecurity::Required && !on { Err(Error::Auth(what)) } else { Ok(()) }
+        };
+        required(enc, reply.enc != 0, "native network encryption is required, and the server turned it off")?;
+        required(sum, reply.sum != 0, "native data integrity is required, and the server turned it off")?;
+        if reply.enc == 0 && reply.sum == 0 {
+            return Ok(());
+        }
+        if reply.public.is_empty() {
+            return Err(Error::Protocol("native security without a key exchange"));
+        }
+        let bytes = reply.bits.div_ceil(8);
+        let (public, shared) = crate::ano::diffie_hellman(&reply.generator, &reply.prime, &reply.public, bytes)?;
+        // The client's public key, which the server answers with nothing.
+        let io = &mut self.io;
+        io.begin();
+        let o = &mut io.wbuf;
+        be32(o, ANO_MAGIC);
+        be16(o, (13 + 8 + 4 + public.len()) as u16);
+        be32(o, ANO_VERSION);
+        be16(o, 1);
+        o.push(0);
+        ano_header(o, 3, 1);
+        ano_sub(o, 1, &public);
+        io.send().await?;
+        io.sec = crate::ano::Security::new(reply.enc, reply.sum, &shared, &reply.iv)?.map(Box::new);
+        Ok(())
     }
 
     /// The protocol negotiation: the server's character sets and
@@ -489,4 +526,32 @@ mod tests {
     fn header_room() {
         assert_eq!(crate::io::HDR, 10);
     }
+}
+
+/// What the server answered the advanced negotiation with.
+#[derive(Default)]
+struct AnoReply {
+    refused: Option<u32>,
+    external: bool,
+    enc: u8,
+    sum: u8,
+    bits: usize,
+    generator: Vec<u8>,
+    prime: Vec<u8>,
+    public: Vec<u8>,
+    iv: Vec<u8>,
+}
+
+/// A service's header in the advanced negotiation.
+fn ano_header(o: &mut Vec<u8>, service: u16, subs: u16) {
+    be16(o, service);
+    be16(o, subs);
+    be32(o, 0);
+}
+
+/// One of a service's values: its length, its type, the bytes.
+fn ano_sub(o: &mut Vec<u8>, typ: u16, data: &[u8]) {
+    be16(o, data.len() as u16);
+    be16(o, typ);
+    o.extend_from_slice(data);
 }

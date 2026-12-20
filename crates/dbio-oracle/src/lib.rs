@@ -73,6 +73,7 @@
 #![warn(missing_docs)]
 #![allow(clippy::unnecessary_lazy_evaluations)]
 
+mod ano;
 #[macro_use]
 mod api;
 mod auth;
@@ -95,7 +96,7 @@ mod typerep;
 pub mod types;
 
 pub use blocking::{Conn, Lob, LogMinerStream, Rows, Transaction};
-pub use config::{Config, DEFAULT_PREFETCH_ROWS, DEFAULT_STATEMENT_CACHE, Purity, Role, Tls};
+pub use config::{Config, DEFAULT_PREFETCH_ROWS, DEFAULT_STATEMENT_CACHE, NativeSecurity, Purity, Role, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{BatchError, ConversionError, DbError, Error, Result, code};
 pub use pool::{Manager, Pool, PooledConn, pool};

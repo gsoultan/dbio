@@ -281,14 +281,14 @@ fn pbkdf2_sha512(password: &[u8], salt: &[u8], iterations: u32) -> Result<Vec<u8
 }
 
 /// The AES cipher of a key's length.
-enum Aes {
+pub(crate) enum Aes {
     A128(Box<aes::Aes128>),
     A192(Box<aes::Aes192>),
     A256(Box<aes::Aes256>),
 }
 
 impl Aes {
-    fn new(key: &[u8]) -> Result<Self> {
+    pub(crate) fn new(key: &[u8]) -> Result<Self> {
         let bad = |_| Error::Auth("an AES key of the wrong length");
         Ok(match key.len() {
             16 => Aes::A128(Box::new(aes::Aes128::new_from_slice(key).map_err(bad)?)),
@@ -298,7 +298,20 @@ impl Aes {
         })
     }
 
-    fn encrypt(&self, block: &mut [u8]) {
+    /// Takes a new key in place, with no allocation when its length is
+    /// the same.
+    pub(crate) fn rekey(&mut self, key: &[u8]) -> Result<()> {
+        let bad = |_| Error::Auth("an AES key of the wrong length");
+        match (self, key.len()) {
+            (Aes::A128(c), 16) => **c = aes::Aes128::new_from_slice(key).map_err(bad)?,
+            (Aes::A192(c), 24) => **c = aes::Aes192::new_from_slice(key).map_err(bad)?,
+            (Aes::A256(c), 32) => **c = aes::Aes256::new_from_slice(key).map_err(bad)?,
+            (me, _) => *me = Aes::new(key)?,
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encrypt(&self, block: &mut [u8]) {
         let b = GenericArray::from_mut_slice(block);
         match self {
             Aes::A128(c) => c.encrypt_block(b),
@@ -307,7 +320,7 @@ impl Aes {
         }
     }
 
-    fn decrypt(&self, block: &mut [u8]) {
+    pub(crate) fn decrypt(&self, block: &mut [u8]) {
         let b = GenericArray::from_mut_slice(block);
         match self {
             Aes::A128(c) => c.decrypt_block(b),
