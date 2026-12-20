@@ -36,6 +36,14 @@ macro_rules! conn_api {
             Ok(Conn { core: $aw!(Core::connect_config(config))? })
         }
 
+        /// Connects to the server `monitor` picks for its configuration's
+        /// read preference, with no search: the monitor already knows the
+        /// servers. Waits through an election, up to
+        /// `serverSelectionTimeoutMS`.
+        pub $($kw)? fn connect_monitored(monitor: &crate::Monitor) -> Result<Conn> {
+            Ok(Conn { core: $aw!(Core::connect_monitored(monitor))? })
+        }
+
         /// The collection `name` of database `db`, to query and write.
         #[inline]
         pub fn collection<'a>(&'a mut self, db: &'a str, name: &'a str) -> Collection<'a> {

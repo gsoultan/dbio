@@ -4,26 +4,45 @@
 use dbio_mongo::bson::{Doc, Document, ObjectId, Writer};
 use dbio_mongo::{Config, Conn, FindOptions, arr, doc};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
 
 struct Counting;
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static ON: AtomicBool = AtomicBool::new(false);
+// Counted on the thread that asks, so that tests running side by side,
+// and the monitor's thread, do not count in each other's.
+thread_local! {
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static ON: Cell<bool> = const { Cell::new(false) };
+}
+
+fn on(x: bool) {
+    ON.with(|o| o.set(x));
+}
+
+fn counted() -> u64 {
+    ALLOCS.with(|a| a.get())
+}
+
+fn reset() {
+    ALLOCS.with(|a| a.set(0));
+}
+
+fn count() {
+    // `try_with`: a thread's locals may be gone while it ends.
+    if ON.try_with(|o| o.get()).unwrap_or(false) {
+        let _ = ALLOCS.try_with(|a| a.set(a.get() + 1));
+    }
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count();
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count();
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -36,13 +55,13 @@ fn allocs(mut f: impl FnMut(i32)) -> u64 {
     for i in 0..10 {
         f(i);
     }
-    ALLOCS.store(0, Ordering::SeqCst);
-    ON.store(true, Ordering::SeqCst);
+    reset();
+    on(true);
     for i in 0..100 {
         f(i);
     }
-    ON.store(false, Ordering::SeqCst);
-    ALLOCS.load(Ordering::SeqCst)
+    on(false);
+    counted()
 }
 
 /// The benchmark's document.
@@ -230,8 +249,8 @@ fn kinetio_steady_state(cfg: &Config) {
         // Warm, then count, by hand: the closures of `allocs` cannot await.
         for round in 0..2 {
             if round == 1 {
-                ALLOCS.store(0, Ordering::SeqCst);
-                ON.store(true, Ordering::SeqCst);
+                reset();
+                on(true);
             }
             for i in 0..50 {
                 let d = t.find_one(&doc! { "_id": i }).await.unwrap().unwrap();
@@ -272,8 +291,8 @@ fn kinetio_steady_state(cfg: &Config) {
             }
             t = c.collection(DB, &name);
         }
-        ON.store(false, Ordering::SeqCst);
-        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+        on(false);
+        assert_eq!(counted(), 0, "kinetio");
         t.drop().await.unwrap();
         c.gridfs(DB, &bucket).drop().await.unwrap();
     });
@@ -314,17 +333,32 @@ fn csfle_allocates_nothing() {
         let mut ce = ClientEncryption::new(&vault, [3; 96]).unwrap();
         let mut n = 0;
         for round in 0..2 {
-            ALLOCS.store(0, Ordering::SeqCst);
-            ON.store(round == 1, Ordering::SeqCst);
+            reset();
+            on(round == 1);
             for i in 0..50 {
                 c.encrypt_into(&mut ce, &i, Algorithm::Deterministic, key, &mut enc).await.unwrap();
                 c.decrypt_into(&mut ce, enc.binary(), &mut dec).await.unwrap();
                 assert_eq!(dec.get::<i32>().unwrap(), i);
             }
-            ON.store(false, Ordering::SeqCst);
-            n = ALLOCS.load(Ordering::SeqCst);
+            on(false);
+            n = counted();
         }
         assert_eq!(n, 0, "kinetio csfle allocated {n} times in 50 runs");
     });
     c.run_command("dbio_test", &doc! { "drop": coll.as_str() }).ok();
+}
+
+/// A pool behind a monitor lends and takes back with no allocation: the
+/// monitor's check takes a lock and compares an address.
+#[test]
+fn monitored_pool_allocates_nothing() {
+    let Ok(url) = std::env::var("MONGO_URL") else { return };
+    let m = std::sync::Arc::new(dbio_mongo::Monitor::start_url(&url).unwrap());
+    assert!(m.wait_ready(std::time::Duration::from_secs(10)));
+    let pool = dbio_mongo::pool_monitored(m, dbio_mongo::PoolConfig::default());
+    let n = allocs(|_| {
+        let mut c = pool.get().unwrap();
+        c.ping().unwrap();
+    });
+    assert_eq!(n, 0, "a monitored pool allocated {n} times in 100 runs");
 }

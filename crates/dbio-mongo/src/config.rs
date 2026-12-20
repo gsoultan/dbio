@@ -183,6 +183,8 @@ pub struct Config {
     pub(crate) retry_reads: bool,
     pub(crate) server_selection_timeout: Duration,
     pub(crate) local_threshold: Duration,
+    /// How often a [`Monitor`](crate::Monitor) looks at each server.
+    pub(crate) heartbeat: Duration,
     pub(crate) compressors: Vec<Compressor>,
     /// The host of a `mongodb+srv` URL, whose SRV records name the hosts.
     pub(crate) srv: String,
@@ -254,6 +256,7 @@ impl Config {
             retry_reads: true,
             server_selection_timeout: Duration::from_secs(30),
             local_threshold: Duration::from_millis(15),
+            heartbeat: Duration::from_secs(10),
             compressors: Vec::new(),
             srv: String::new(),
             srv_service_name: "mongodb".into(),
@@ -417,6 +420,12 @@ impl Config {
         self.local_threshold = d;
         self
     }
+    /// How often a [`Monitor`](crate::Monitor) says hello to each server
+    /// (`heartbeatFrequencyMS`): 10 seconds by default, 500 ms at least.
+    pub fn heartbeat_frequency(&mut self, d: Duration) -> &mut Self {
+        self.heartbeat = d.max(Duration::from_millis(500));
+        self
+    }
     /// The wire compressions to offer, in order of preference: none unless
     /// set. The server picks the first it also has.
     pub fn compressors(&mut self, c: &[Compressor]) -> &mut Self {
@@ -549,6 +558,13 @@ impl Config {
             "serverselectiontimeoutms" => {
                 self.server_selection_timeout = ms(value)?.unwrap_or(Duration::from_secs(30));
             }
+            "heartbeatfrequencyms" => {
+                let d = value.parse::<u64>().map_err(|_| Error::Config("heartbeatFrequencyMS is not a number"))?;
+                if d < 500 {
+                    return Err(Error::Config("heartbeatFrequencyMS below 500"));
+                }
+                self.heartbeat = Duration::from_millis(d);
+            }
             "localthresholdms" => {
                 let d = value.parse::<u64>().map_err(|_| Error::Config("localThresholdMS is not a number"))?;
                 self.local_threshold = Duration::from_millis(d);
@@ -592,14 +608,13 @@ impl Config {
                 }
             }
             // Settings for the pool, read by whatever builds it, and those
-            // a driver without a background monitor has no use for.
+            // this driver has no use for.
             "maxpoolsize"
             | "minpoolsize"
             | "maxidletimems"
             | "waitqueuetimeoutms"
             | "maxconnecting"
             | "serverselectiontryonce"
-            | "heartbeatfrequencyms"
             | "zlibcompressionlevel"
             | "uuidrepresentation"
             | "timeoutms" => {}

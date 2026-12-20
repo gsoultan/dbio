@@ -97,6 +97,7 @@ mod gridfs;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+mod monitor;
 mod options;
 mod pool;
 mod srv;
@@ -108,5 +109,6 @@ pub use config::{Compressor, Config, DEFAULT_MAX_MESSAGE_SIZE, Kerberos, Mechani
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Labels, Result, WriteError, code};
 pub use gridfs::DEFAULT_CHUNK_SIZE;
+pub use monitor::{Monitor, ServerDescription, ServerKind};
 pub use options::{FindOptions, ServerInfo, TransactionOptions, UpdateOptions, UpdateResult};
-pub use pool::{Manager, Pool, PooledConn, pool};
+pub use pool::{Manager, Pool, PooledConn, pool, pool_monitored};

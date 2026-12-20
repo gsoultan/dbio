@@ -1,10 +1,12 @@
 //! Finding the server to connect to: the members of a replica set, which
 //! of them the read preference allows, and the fastest of those.
 //!
-//! There is no monitor in the background. The topology is read when a
+//! Without a [`Monitor`](crate::Monitor), the topology is read when a
 //! connection opens, and again when one is opened to retry a command that
 //! failed as a primary stepped down or the network broke: a connection to
 //! the primary of the moment, or to a member the read preference allows.
+//! With one, a thread keeps it and connections go straight to the server
+//! it picks.
 
 use crate::bson::{Array, Bson, DateTime, Doc};
 use crate::config::{Config, ReadMode, ReadPreference};
@@ -95,7 +97,7 @@ pub(crate) struct NotFound {
 }
 
 /// Picks a random index below `n`, from the clock: no generator to keep.
-fn pick(n: usize) -> usize {
+pub(crate) fn pick(n: usize) -> usize {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     if n == 0 { 0 } else { (t as usize ^ (t as usize >> 7)) % n }
 }
@@ -195,11 +197,57 @@ impl<S: Connect> Core<S> {
     }
 }
 
+/// What the choice of a member reads of it: a connection that said hello,
+/// or what the monitor last heard from a server.
+pub(crate) trait Member {
+    fn writable(&self) -> bool;
+    fn tags(&self) -> &[(String, String)];
+    fn rtt(&self) -> Duration;
+    fn last_write(&self) -> Option<i64>;
+    fn probed(&self) -> Instant;
+}
+
+impl<S> Member for Core<S> {
+    fn writable(&self) -> bool {
+        self.server.writable
+    }
+    fn tags(&self) -> &[(String, String)] {
+        &self.topo.tags
+    }
+    fn rtt(&self) -> Duration {
+        self.rtt
+    }
+    fn last_write(&self) -> Option<i64> {
+        self.topo.last_write
+    }
+    fn probed(&self) -> Instant {
+        self.probed
+    }
+}
+
+impl<M: Member> Member for &M {
+    fn writable(&self) -> bool {
+        (*self).writable()
+    }
+    fn tags(&self) -> &[(String, String)] {
+        (*self).tags()
+    }
+    fn rtt(&self) -> Duration {
+        (*self).rtt()
+    }
+    fn last_write(&self) -> Option<i64> {
+        (*self).last_write()
+    }
+    fn probed(&self) -> Instant {
+        (*self).probed()
+    }
+}
+
 /// Which of the members found (none the primary, for the modes that would
 /// have taken it at once, but for `nearest` and `secondaryPreferred`) the
 /// read preference picks.
-fn choose<S>(found: &[Core<S>], rp: &ReadPreference, threshold: Duration) -> Option<usize> {
-    let primary = found.iter().position(|c| c.server.writable);
+pub(crate) fn choose<M: Member>(found: &[M], rp: &ReadPreference, threshold: Duration) -> Option<usize> {
+    let primary = found.iter().position(|c| c.writable());
     let mut secondaries: Vec<usize> = (0..found.len()).filter(|&k| Some(k) != primary).collect();
     if let Some(max) = rp.max_staleness {
         let stale = |k: usize| staleness(found, k, primary);
@@ -211,7 +259,7 @@ fn choose<S>(found: &[Core<S>], rp: &ReadPreference, threshold: Duration) -> Opt
         }
         for set in &rp.tag_sets {
             let m: Vec<usize> =
-                v.iter().copied().filter(|&k| found.get(k).is_some_and(|c| matches(&c.topo.tags, set))).collect();
+                v.iter().copied().filter(|&k| found.get(k).is_some_and(|c| matches(c.tags(), set))).collect();
             if !m.is_empty() {
                 return m;
             }
@@ -235,26 +283,26 @@ fn choose<S>(found: &[Core<S>], rp: &ReadPreference, threshold: Duration) -> Opt
             by_tags(secondaries)
         }
     };
-    let fastest = eligible.iter().filter_map(|&k| found.get(k)).map(|c| c.rtt).min()?;
+    let fastest = eligible.iter().filter_map(|&k| found.get(k)).map(|c| c.rtt()).min()?;
     let window: Vec<usize> =
-        eligible.into_iter().filter(|&k| found.get(k).is_some_and(|c| c.rtt <= fastest + threshold)).collect();
+        eligible.into_iter().filter(|&k| found.get(k).is_some_and(|c| c.rtt() <= fastest + threshold)).collect();
     window.get(pick(window.len())).copied()
 }
 
 /// How far behind the primary (or the freshest secondary) member `k` is.
-fn staleness<S>(found: &[Core<S>], k: usize, primary: Option<usize>) -> Option<Duration> {
+fn staleness<M: Member>(found: &[M], k: usize, primary: Option<usize>) -> Option<Duration> {
     let c = found.get(k)?;
-    let lw = c.topo.last_write?;
+    let lw = c.last_write()?;
     let ms = match primary.and_then(|p| found.get(p)) {
         Some(p) => {
-            let plw = p.topo.last_write?;
+            let plw = p.last_write()?;
             // (S.lastUpdate - S.lastWrite) - (P.lastUpdate - P.lastWrite)
-            let s_seen = c.probed.saturating_duration_since(p.probed).as_millis() as i64
-                - p.probed.saturating_duration_since(c.probed).as_millis() as i64;
+            let s_seen = c.probed().saturating_duration_since(p.probed()).as_millis() as i64
+                - p.probed().saturating_duration_since(c.probed()).as_millis() as i64;
             s_seen - lw + plw
         }
         None => {
-            let max = found.iter().filter_map(|c| c.topo.last_write).max()?;
+            let max = found.iter().filter_map(|c| c.last_write()).max()?;
             max - lw
         }
     };

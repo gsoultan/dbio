@@ -225,7 +225,7 @@ impl<S: Connect> Core<S> {
     }
 
     /// Logs in on the server found, and settles what its commands carry.
-    async fn ready(&mut self, config: &Config) -> Result<()> {
+    pub(crate) async fn ready(&mut self, config: &Config) -> Result<()> {
         self.login(config).await?;
         self.io.stream.set_timeout(config.io_timeout).map_err(Error::Io)?;
         // Compression starts after the login, which must not be compressed.
@@ -406,6 +406,24 @@ impl<S: Connect> Core<S> {
                 Ok(()) => break,
             }
         }
+        self.read_hello(config)
+    }
+
+    /// Says hello again on a connection that has said it already, without
+    /// the client's metadata (which a server takes only once): for the
+    /// monitor.
+    pub(crate) async fn heartbeat(&mut self, config: &Config) -> Result<()> {
+        self.check()?;
+        let start = self.command("admin", Concern::None, |w| {
+            w.int32("hello", 1);
+            w.boolean("helloOk", true);
+        })?;
+        self.exchange(start).await?;
+        self.read_hello(config)
+    }
+
+    /// Reads a hello reply.
+    fn read_hello(&mut self, config: &Config) -> Result<()> {
         let d = doc_at(&self.io.buf, self.body);
         let s = &mut self.server;
         s.max_wire_version = d.get::<Option<i32>>("maxWireVersion")?.unwrap_or(0);

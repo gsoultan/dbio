@@ -147,12 +147,20 @@ impl Drop for Cursor<'_> {
 /// Opens and readies connections for a kinetio [`Pool`].
 pub struct Manager {
     config: Config,
+    monitor: Option<std::sync::Arc<crate::Monitor>>,
 }
 
 impl Manager {
     /// A manager that opens connections with `config`.
     pub fn new(config: Config) -> Self {
-        Self { config }
+        Self { config, monitor: None }
+    }
+
+    /// A manager that opens connections to the servers `monitor` picks,
+    /// and closes, rather than lends, one to a server that is no longer
+    /// one the read preference allows.
+    pub fn monitored(monitor: std::sync::Arc<crate::Monitor>) -> Self {
+        Self { config: monitor.config().clone(), monitor: Some(monitor) }
     }
 }
 
@@ -164,15 +172,24 @@ impl LocalManage for Manager {
     type Error = Error;
 
     async fn connect(&self) -> Result<Conn> {
-        Conn::connect_config(&self.config).await
+        match &self.monitor {
+            Some(m) => Conn::connect_monitored(m).await,
+            None => Conn::connect_config(&self.config).await,
+        }
     }
 
     async fn recycle(&self, conn: &mut Conn, idle: Duration) -> bool {
-        !conn.is_closed() && (idle < CHECK_AFTER || conn.check_conn())
+        !conn.is_closed()
+            && self.monitor.as_ref().is_none_or(|m| m.is_selectable(&conn.core.server.address))
+            && (idle < CHECK_AFTER || conn.check_conn())
     }
 
     fn is_reusable(&self, conn: &mut Conn) -> bool {
-        !conn.core.is_closed()
+        let ok = !conn.core.is_closed();
+        if let (false, Some(m)) = (ok, &self.monitor) {
+            m.request_check();
+        }
+        ok
     }
 }
 
@@ -180,6 +197,12 @@ impl LocalManage for Manager {
 pub type Pool = LocalPool<Manager>;
 /// A connection lent by a kinetio [`Pool`].
 pub type PooledConn = LocalPooled<Manager>;
+
+/// Builds a pool for the current kinetio core whose connections go to the
+/// servers `monitor` picks.
+pub fn pool_monitored(monitor: std::sync::Arc<crate::Monitor>, config: PoolConfig) -> Pool {
+    Pool::new(Manager::monitored(monitor), config)
+}
 
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
