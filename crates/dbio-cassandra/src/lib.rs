@@ -100,6 +100,7 @@ mod pool;
 mod proto;
 mod ring;
 mod row;
+mod segment;
 pub mod session;
 mod trace;
 mod types;

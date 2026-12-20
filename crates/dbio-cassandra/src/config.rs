@@ -84,6 +84,10 @@ pub struct Config {
     pub(crate) token_aware: bool,
     pub(crate) shard_aware: bool,
     pub(crate) idempotent: bool,
+    /// The native protocol version: 4, 5, or 0 for the highest the node
+    /// speaks of the two.
+    pub(crate) protocol_version: u8,
+    pub(crate) speculative_delay: Option<Duration>,
 }
 
 impl std::fmt::Debug for Config {
@@ -101,6 +105,7 @@ impl std::fmt::Debug for Config {
             .field("compression", &self.compression)
             .field("tls", &self.tls)
             .field("local_dc", &self.local_dc)
+            .field("protocol_version", &self.protocol_version)
             .finish_non_exhaustive()
     }
 }
@@ -141,6 +146,8 @@ impl Config {
             token_aware: true,
             shard_aware: true,
             idempotent: false,
+            protocol_version: 4,
+            speculative_delay: None,
         }
     }
 
@@ -148,6 +155,10 @@ impl Config {
     pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
         self.hosts.clear();
         self.add_host(host, port)
+    }
+    /// The nodes to connect to, in order.
+    pub fn hosts(&self) -> &[(String, u16)] {
+        &self.hosts
     }
     /// Another node to try, should those before it not answer.
     pub fn add_host(&mut self, host: &str, port: u16) -> &mut Self {
@@ -197,6 +208,27 @@ impl Config {
     /// default, waits as long as the server takes.
     pub fn io_timeout(&mut self, d: Option<Duration>) -> &mut Self {
         self.io_timeout = d;
+        self
+    }
+    /// The native protocol version: 4, the default, spoken by every
+    /// Cassandra and ScyllaDB release; 5 (Cassandra 4 and newer), whose
+    /// frames carry checksums and whose prepared statements follow a
+    /// changed result's columns without preparing again; or 0, for 5 where
+    /// the node speaks it and 4 elsewhere, at the cost of a second connect
+    /// on a node that does not. Anything else is taken as 4.
+    pub fn protocol_version(&mut self, v: u8) -> &mut Self {
+        self.protocol_version = if v == 5 || v == 0 { v } else { 4 };
+        self
+    }
+    /// Speculative execution, for a kinetio [`Session`](crate::kinetio::Session):
+    /// a read, or a write with [`idempotent`](Self::idempotent) set, that a
+    /// node has not answered within `delay` goes to the next node of its
+    /// plan as well, and the first answer is taken; the other request is
+    /// dropped and its connection closed. Off (`None`) by default; never
+    /// for a lightweight transaction, nor on the blocking API, whose
+    /// connection waits on one socket at a time.
+    pub fn speculative_execution(&mut self, delay: Option<Duration>) -> &mut Self {
+        self.speculative_delay = delay;
         self
     }
     /// Compresses frames both ways with LZ4.
@@ -384,6 +416,18 @@ impl std::str::FromStr for Config {
                 "token_aware" => c.token_aware = boolean(&v)?,
                 "shard_aware" => c.shard_aware = boolean(&v)?,
                 "idempotent" => c.idempotent = boolean(&v)?,
+                "speculative_delay_ms" | "speculative_delay" => {
+                    let ms: u64 = v.parse().map_err(|_| Error::Config("speculative_delay_ms is not a number"))?;
+                    c.speculative_delay = (ms > 0).then(|| Duration::from_millis(ms));
+                }
+                "protocol_version" | "protocol" => {
+                    c.protocol_version = match v.to_ascii_lowercase().as_str() {
+                        "4" | "v4" => 4,
+                        "5" | "v5" => 5,
+                        "auto" | "" => 0,
+                        _ => return Err(Error::Config("a protocol version other than 4, 5 or auto")),
+                    }
+                }
                 _ => return Err(Error::Config("an unknown option")),
             }
         }

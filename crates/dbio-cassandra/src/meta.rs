@@ -3,7 +3,7 @@
 //! allocations.
 
 use crate::error::{Error, Result};
-use crate::proto::{MALFORMED, META_GLOBAL, META_MORE_PAGES, META_NO_METADATA, Notation};
+use crate::proto::{MALFORMED, META_CHANGED, META_GLOBAL, META_MORE_PAGES, META_NO_METADATA, Notation};
 use dbio_core::buf::Reader;
 
 /// The CQL type ids.
@@ -385,6 +385,8 @@ pub(crate) struct RowsHeader<'a> {
     pub(crate) columns: usize,
     pub(crate) paging_state: Option<&'a [u8]>,
     pub(crate) no_metadata: bool,
+    /// v5: the result's columns changed; their new id.
+    pub(crate) new_metadata_id: Option<&'a [u8]>,
 }
 
 impl Meta {
@@ -442,11 +444,12 @@ impl Meta {
         let n = r.i32().ok_or(MALFORMED)?;
         let columns = usize::try_from(n).map_err(|_| MALFORMED)?;
         let paging_state = if flags & META_MORE_PAGES != 0 { r.value().ok_or(MALFORMED)? } else { None };
+        let new_metadata_id = if flags & META_CHANGED != 0 { Some(r.short_bytes().ok_or(MALFORMED)?) } else { None };
         let no_metadata = flags & META_NO_METADATA != 0;
         if !no_metadata {
             self.read_columns(r, flags, columns)?;
         }
-        Ok(RowsHeader { columns, paging_state, no_metadata })
+        Ok(RowsHeader { columns, paging_state, no_metadata, new_metadata_id })
     }
 
     /// Reads a prepared statement's bind marker metadata.

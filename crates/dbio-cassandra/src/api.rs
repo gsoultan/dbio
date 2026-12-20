@@ -123,6 +123,11 @@ macro_rules! conn_api {
             self.core.keyspace()
         }
 
+        /// The native protocol version the connection speaks: 4 or 5.
+        pub fn protocol_version(&self) -> u8 {
+            self.core.io.version
+        }
+
         /// Starts a batch: statements sent as one BATCH, applied together.
         pub fn batch(&mut self, kind: BatchKind) -> Batch<'_> {
             self.core.batch_start(kind);
@@ -545,6 +550,13 @@ macro_rules! session_api {
         /// Reads a trace, as [`Conn::trace`] does.
         pub $($kw)? fn trace(&self, id: Uuid) -> Result<Trace> {
             $aw!(self.shared.run("SELECT", &(), ReadTrace(id)))
+        }
+
+        /// How many statements were sent to a second node because the first
+        /// had not answered within the
+        /// [speculative delay](crate::Config::speculative_execution).
+        pub fn speculative_executions(&self) -> u64 {
+            self.shared.speculative.load(std::sync::atomic::Ordering::Relaxed)
         }
 
         /// The nodes the session knows, as the cluster last described them.

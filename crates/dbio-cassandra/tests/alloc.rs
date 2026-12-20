@@ -64,6 +64,24 @@ fn steady_state_allocates_nothing() {
     steady_state(&cfg);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);
+    // Native protocol v5, its segments plain and compressed.
+    if v5() {
+        cfg.compressor(None).protocol_version(5);
+        session_steady_state(&cfg);
+        steady_state(&cfg);
+        cfg.compression(true);
+        steady_state(&cfg);
+        #[cfg(feature = "kinetio")]
+        kinetio_steady_state(&cfg);
+    }
+}
+
+/// Whether the node speaks native protocol v5 (Cassandra 4 and newer).
+fn v5() -> bool {
+    let Some(u) = std::env::var("CASSANDRA_URL").ok().filter(|u| !u.is_empty()) else { return false };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.protocol_version(5);
+    Conn::connect_config(&cfg).is_ok()
 }
 
 /// A session: the statement's route, its partition's token and the node's
@@ -249,6 +267,32 @@ fn kinetio_steady_state(cfg: &Config) {
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio session");
+
+        // Speculative execution armed: the node is listed under two names,
+        // so each statement has a second node to go to, and the timer
+        // that would send it there costs nothing when the first answers.
+        let mut spec = cfg.clone();
+        let (h, p) = (cfg.hosts()[0].0.clone(), cfg.hosts()[0].1);
+        let other = if h == "127.0.0.1" { "localhost" } else { "127.0.0.1" };
+        spec.host(&h, p)
+            .add_host(other, p)
+            .discovery(false)
+            .idempotent(true)
+            .speculative_execution(Some(Duration::from_secs(5)));
+        let s2 = dbio_cassandra::kinetio::Session::connect_config(&spec).await.unwrap();
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for i in 0..50 {
+                s2.execute(ins_s(&t), &(i, i, "name")).await.unwrap();
+                s2.execute(one_s(&t), &(i, i)).await.unwrap();
+            }
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio session, speculative execution armed");
+        assert_eq!(s2.speculative_executions(), 0);
         s.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
     });
 }

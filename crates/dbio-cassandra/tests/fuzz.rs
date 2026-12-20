@@ -508,3 +508,309 @@ fn hostile_metadata_is_refused() {
     drop(c);
     server.join().unwrap();
 }
+
+// Native protocol v5: segments around the frames, broken as the frames
+// are, and broken themselves.
+
+fn crc24(mut v: u64, len: usize) -> u64 {
+    let mut crc: u32 = 0x87_5060;
+    for _ in 0..len {
+        crc ^= ((v & 0xff) as u32) << 16;
+        v >>= 8;
+        for _ in 0..8 {
+            crc <<= 1;
+            if crc & 0x100_0000 != 0 {
+                crc ^= 0x197_4F0B;
+            }
+        }
+    }
+    u64::from(crc & 0xff_ffff)
+}
+
+fn payload_crc(p: &[u8]) -> [u8; 4] {
+    let mut b = vec![0xFA, 0x2D, 0x55, 0xCA];
+    b.extend_from_slice(p);
+    dbio_core::gzip::crc32(&b).to_le_bytes()
+}
+
+/// `src` as segments of at most `max` bytes, compressed or not.
+fn segments(src: &[u8], lz4: bool, max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let whole = src.len() <= max;
+    let chunks: Vec<&[u8]> = if src.is_empty() { vec![src] } else { src.chunks(max).collect() };
+    for chunk in chunks {
+        if lz4 {
+            let mut z = Vec::new();
+            dbio_core::lz4::encode(&mut z, chunk, &mut vec![0; dbio_core::lz4::TABLE]);
+            let (p, ulen) = if z.len() < chunk.len() { (z, chunk.len()) } else { (chunk.to_vec(), 0) };
+            let mut h = p.len() as u64 | ((ulen as u64) << 17) | (u64::from(whole) << 34);
+            h |= crc24(h, 5) << 40;
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&p);
+            out.extend_from_slice(&payload_crc(&p));
+        } else {
+            let mut h = chunk.len() as u64 | (u64::from(whole) << 17);
+            h |= crc24(h, 3) << 24;
+            out.extend_from_slice(&h.to_le_bytes()[..6]);
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(&payload_crc(chunk));
+        }
+    }
+    out
+}
+
+/// Reads segments until a whole request is in `pending`; returns it.
+fn request_v5(s: &mut TcpStream, pending: &mut Vec<u8>, lz4: bool) -> Option<(i16, u8, Vec<u8>)> {
+    loop {
+        if pending.len() >= 9 {
+            let n = u32::from_be_bytes(pending[5..9].try_into().ok()?) as usize;
+            if pending.len() >= 9 + n {
+                let body = pending[9..9 + n].to_vec();
+                let r = (i16::from_be_bytes([pending[2], pending[3]]), pending[4], body);
+                pending.drain(..9 + n);
+                return Some(r);
+            }
+        }
+        let hl = if lz4 { 8 } else { 6 };
+        let mut h = [0u8; 8];
+        s.read_exact(&mut h[..hl]).ok()?;
+        let v = u64::from_le_bytes(h);
+        let len = (v & 0x1ffff) as usize;
+        let ulen = if lz4 { ((v >> 17) & 0x1ffff) as usize } else { 0 };
+        let mut p = vec![0u8; len + 4];
+        s.read_exact(&mut p).ok()?;
+        p.truncate(len);
+        if ulen == 0 {
+            pending.extend_from_slice(&p);
+        } else {
+            let mut d = vec![0u8; ulen];
+            dbio_core::lz4::decode(&mut d, &p).ok()?;
+            pending.extend_from_slice(&d);
+        }
+    }
+}
+
+fn frame_v5(stream: i16, opcode: u8, body: &[u8]) -> Vec<u8> {
+    let mut f = frame(stream, opcode, body);
+    f[0] = 0x85;
+    f
+}
+
+fn serve_v5(mut s: TcpStream, seed: u64, lz4: bool) {
+    let mut rng = Rng(seed);
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    // Unframed until STARTUP is answered.
+    loop {
+        let Some((stream, opcode, body)) = request(&mut s) else { return };
+        let (op, b) = answer(opcode, &body, false, &mut rng);
+        let mut reply = frame_v5(stream, op, &b);
+        if rng.below(40) == 0 {
+            reply = mutate(&mut rng, reply);
+        }
+        if s.write_all(&reply).is_err() {
+            return;
+        }
+        if opcode == 0x01 {
+            break;
+        }
+    }
+    let mut pending = Vec::new();
+    while let Some((stream, opcode, body)) = request_v5(&mut s, &mut pending, lz4) {
+        let (op, mut b) = answer(opcode, &body, false, &mut rng);
+        if opcode == 0x09 {
+            // v5's PREPARED: the result's metadata id after the statement's.
+            b.splice(22..22, [0, 2, b'm', b'i']);
+        }
+        let mut env = frame_v5(stream, op, &b);
+        match rng.below(10) {
+            0 => env = mutate(&mut rng, env),
+            1 => env = frame_v5(stream, op, &mutate(&mut rng, b)),
+            2 => {
+                // An event first.
+                let mut e = frame_v5(-1, 0x0c, b"\x00\x0dSTATUS_CHANGE");
+                e.extend_from_slice(&env);
+                env = e;
+            }
+            _ => {}
+        }
+        // Segments of any size up to the limit: an envelope split over
+        // several, or several in one.
+        let max = [1usize, 7, 64, 131_071][rng.below(4)];
+        let mut out = segments(&env, lz4, max);
+        match rng.below(10) {
+            0 => out = mutate(&mut rng, out),
+            1 => {
+                // A header whose CRC is wrong, or a payload's.
+                let i = rng.below(out.len());
+                out[i] ^= 1 << rng.below(8);
+            }
+            2 if rng.below(3) == 0 => {
+                std::thread::sleep(Duration::from_millis(400));
+                return;
+            }
+            _ => {}
+        }
+        if s.write_all(&out).is_err() {
+            return;
+        }
+    }
+}
+
+fn run_v5(lz4: bool, seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((s, _)) = l.accept() {
+                serve_v5(s, seed, lz4);
+            }
+        });
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1", port)
+            .io_timeout(Some(Duration::from_millis(200)))
+            .connect_timeout(Some(Duration::from_secs(2)))
+            .keyspace("ks")
+            .page_size(3)
+            .protocol_version(5)
+            .compression(lz4);
+        let t = Instant::now();
+        client(&cfg);
+        assert!(t.elapsed() < Duration::from_secs(20), "seed {seed} took {:?}", t.elapsed());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn broken_v5_segments_never_panic_or_hang() {
+    run_v5(false, 5000..5150);
+    run_v5(true, 6000..6150);
+}
+
+/// A well-behaved v5 node: everything the client asks goes through.
+#[test]
+fn v5_segments_carry_every_request() {
+    for lz4 in [false, true] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut rng = Rng(1);
+            loop {
+                let (stream, opcode, body) = request(&mut s).unwrap();
+                let (op, b) = answer(opcode, &body, false, &mut rng);
+                s.write_all(&frame_v5(stream, op, &b)).unwrap();
+                if opcode == 0x01 {
+                    break;
+                }
+            }
+            let mut pending = Vec::new();
+            let mut n = 0;
+            while let Some((stream, opcode, body)) = request_v5(&mut s, &mut pending, lz4) {
+                let (op, mut b) = match opcode {
+                    0x07 if body.windows(3).any(|w| w == b"USE") => answer(opcode, &body, false, &mut rng),
+                    0x07 | 0x0a => (0x08, rows_result(false, opcode == 0x0a)),
+                    _ => answer(opcode, &body, false, &mut rng),
+                };
+                if opcode == 0x09 {
+                    b.splice(22..22, [0, 2, b'm', b'i']);
+                }
+                if opcode == 0x0a {
+                    // EXECUTE carries the result's metadata id after the
+                    // statement's.
+                    assert_eq!(&body[18..22], &[0, 2, b'm', b'i']);
+                }
+                s.write_all(&segments(&frame_v5(stream, op, &b), lz4, 50)).unwrap();
+                n += 1;
+            }
+            n
+        });
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1", port)
+            .io_timeout(Some(Duration::from_secs(5)))
+            .keyspace("ks")
+            .protocol_version(5)
+            .compression(lz4);
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        assert_eq!(c.protocol_version(), 5);
+        c.ping().unwrap();
+        assert_eq!(c.query_all::<(Uuid,), _>("SELECT * FROM t", &()).map(|v| v.len()).ok(), None);
+        let mut rows = c.query("SELECT * FROM t WHERE id = ?", &(1,)).unwrap();
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            read_all(&r);
+            k += 1;
+        }
+        assert_eq!(k, 3);
+        drop(c);
+        assert!(server.join().unwrap() >= 4);
+    }
+}
+
+/// A fake node answering every request, each statement after `delay`.
+#[cfg(feature = "kinetio")]
+fn steady_node(delay: Duration) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            std::thread::spawn(move || {
+                let mut rng = Rng(9);
+                s.set_read_timeout(Some(Duration::from_secs(30))).ok();
+                while let Some((stream, opcode, body)) = request(&mut s) {
+                    let (op, b) = match opcode {
+                        0x07 if body.windows(3).any(|w| w == b"USE") => answer(opcode, &body, false, &mut rng),
+                        0x07 if body.windows(7).any(|w| w == b"system.") => {
+                            // No rows: the session goes by the hosts given.
+                            (0x08, [2i32, 0, 0, 0].iter().flat_map(|v| v.to_be_bytes()).collect())
+                        }
+                        0x07 | 0x0a => {
+                            std::thread::sleep(delay);
+                            (0x08, rows_result(false, opcode == 0x0a))
+                        }
+                        _ => answer(opcode, &body, false, &mut rng),
+                    };
+                    if s.write_all(&frame(stream, op, &b)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Speculative execution: with one node slow, a read goes to the other
+/// once the delay is up, and the faster answer is taken.
+#[cfg(feature = "kinetio")]
+#[test]
+fn speculative_execution_takes_the_faster_node() {
+    let slow = steady_node(Duration::from_millis(1500));
+    let fast = steady_node(Duration::ZERO);
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1", slow)
+        .add_host("127.0.0.1", fast)
+        .discovery(false)
+        .keyspace("ks")
+        .io_timeout(Some(Duration::from_secs(10)))
+        .speculative_execution(Some(Duration::from_millis(50)));
+    kinetio::block_on(async move {
+        let s = dbio_cassandra::kinetio::Session::connect_config(&cfg).await.unwrap();
+        for i in 0..8 {
+            let t = Instant::now();
+            let rows = s.query_all::<(i32,), _>("SELECT * FROM t WHERE id = ?", &(i,)).await.unwrap();
+            assert_eq!(rows.len(), 3);
+            let rows = s.query_all::<(i32,), _>("SELECT * FROM t", &()).await.unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(t.elapsed() < Duration::from_millis(1400), "{i}: {:?}", t.elapsed());
+        }
+        assert!(s.speculative_executions() > 0);
+        // A write that is not idempotent is never sent twice: it waits for
+        // the slow node when that is the one it goes to.
+        let before = s.speculative_executions();
+        for _ in 0..2 {
+            let _ = s.execute("UPDATE t SET name = 'x' WHERE id = ?", &(1,)).await;
+        }
+        assert_eq!(s.speculative_executions(), before);
+    });
+}

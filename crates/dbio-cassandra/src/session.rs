@@ -50,10 +50,12 @@ use dbio_core::connect::Connect;
 use dbio_core::hash::FxHashMap;
 use dbio_core::pool::PoolError;
 use std::cell::RefCell;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::net::IpAddr;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 /// One pool of connections to one node, or to one shard of it.
@@ -188,6 +190,8 @@ pub(crate) struct Shared<L: Lender> {
     next: AtomicUsize,
     closed: AtomicBool,
     pub(crate) tracing: AtomicBool,
+    /// How many statements went to a second node speculatively.
+    pub(crate) speculative: AtomicU64,
 }
 
 thread_local! {
@@ -259,6 +263,7 @@ impl<L: Lender> Shared<L> {
             next: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             tracing: AtomicBool::new(false),
+            speculative: AtomicU64::new(0),
         };
         let mut last = None;
         for (host, port) in &config.hosts {
@@ -678,7 +683,9 @@ impl<L: Lender> Shared<L> {
 
     /// Runs `op` on a connection to the statement's best node, trying the
     /// next when a node fails: always if the statement was not sent, and
-    /// for a read or an idempotent write if it was.
+    /// for a read or an idempotent write if it was. With speculative
+    /// execution on (kinetio), such a statement also goes to the next node
+    /// when the first has not answered in time, and the first answer wins.
     pub(crate) async fn run<P: Params + ?Sized, O: Op<L::S>>(
         &self,
         cql: &str,
@@ -692,49 +699,143 @@ impl<L: Lender> Shared<L> {
         let topo = self.topo();
         let plan = self.plan(&topo, cql, params);
         let resend = self.config.idempotent || is_read(cql);
+        let targets = plan.as_slice();
         let mut last = None;
-        for t in plan.as_slice() {
-            let Some(host) = topo.hosts.get(t.host as usize) else { continue };
-            let mut lent = match self.lend(host, t.shard).await {
-                Ok(l) => l,
-                Err(e) => {
-                    if node_failed(&e) {
-                        self.mark_down(host);
-                    }
+        let mut from = 0;
+        if let (Some(delay), false, true, [t0, t1, ..]) = (
+            self.config.speculative_delay,
+            <L::S as dbio_core::transport::Transport>::BLOCKING,
+            resend && !is_lwt(cql),
+            targets,
+        ) && let Some(mut op2) = op.twin()
+        {
+            match self.speculate(&topo, (t0, t1), delay, cql, params, (&mut op, &mut op2)).await {
+                Ok(Step::Done(r)) => return r,
+                Ok(Step::Next(e)) => {
                     last = Some(e);
-                    continue;
+                    from = 2;
                 }
-            };
-            let core = L::core(&mut lent);
-            let r = op.call(core, cql, params).await;
-            match r {
-                Ok(v) => {
-                    self.mark_up(host);
-                    self.learn(core, cql);
-                    self.learn_tablet(core, cql);
-                    if core.schema_changed {
-                        // The next statement may go to another node: wait
-                        // until every node has the new schema.
-                        core.schema_changed = false;
-                        agree(core, &topo, self.now_ms()).await;
-                    }
-                    return Ok(v);
-                }
-                Err(e) if node_failed(&e) => {
-                    self.mark_down(host);
-                    if !resend || !op.again() {
-                        return Err(e);
-                    }
-                    last = Some(e);
-                }
-                Err(e) if try_next(&e) && op.again() => last = Some(e),
                 Err(e) => {
-                    self.learn(core, cql);
-                    return Err(e);
+                    // The first node failed before the delay was up: go on
+                    // in order, from the second.
+                    last = Some(e);
+                    from = 1;
                 }
             }
         }
+        for t in targets.get(from..).unwrap_or_default() {
+            match self.on_target(&topo, t, cql, params, &mut op, resend).await {
+                Step::Done(r) => return r,
+                Step::Next(e) => last = Some(e),
+            }
+        }
         Err(last.unwrap_or(Error::Closed))
+    }
+
+    /// Runs `op` on `t0`, and once `delay` is up without an answer, `op2`
+    /// on `t1` too; the first to finish wins and the other is dropped,
+    /// closing its connection. `Err` is `t0` failing before the delay, for
+    /// the caller to go on from `t1`; `Next` is both failing.
+    async fn speculate<P: Params + ?Sized, O: Op<L::S>>(
+        &self,
+        topo: &Topo<L>,
+        (t0, t1): (&Target, &Target),
+        delay: Duration,
+        cql: &str,
+        params: &P,
+        (op, op2): (&mut O, &mut O),
+    ) -> Result<Step<O::Out>> {
+        let mut a = pin!(self.on_target(topo, t0, cql, params, op, true));
+        let mut timer = pin!(<L::S as Connect>::sleep(delay));
+        let early = poll_fn(|cx| match a.as_mut().poll(cx) {
+            Poll::Ready(s) => Poll::Ready(Some(s)),
+            Poll::Pending => timer.as_mut().poll(cx).map(|()| None),
+        })
+        .await;
+        match early {
+            Some(Step::Next(e)) => return Err(e),
+            Some(done) => return Ok(done),
+            None => {}
+        }
+        self.speculative.fetch_add(1, Ordering::Relaxed);
+        let mut b = pin!(self.on_target(topo, t1, cql, params, op2, true));
+        let (mut ra, mut rb) = (None, None);
+        let first = poll_fn(|cx| {
+            if ra.is_none()
+                && let Poll::Ready(s) = a.as_mut().poll(cx)
+            {
+                if let Step::Done(_) = s {
+                    return Poll::Ready(Some(s));
+                }
+                ra = Some(s);
+            }
+            if rb.is_none()
+                && let Poll::Ready(s) = b.as_mut().poll(cx)
+            {
+                if let Step::Done(_) = s {
+                    return Poll::Ready(Some(s));
+                }
+                rb = Some(s);
+            }
+            if ra.is_some() && rb.is_some() { Poll::Ready(None) } else { Poll::Pending }
+        })
+        .await;
+        Ok(match (first, rb) {
+            (Some(s), _) => s,
+            (None, Some(s)) => s,
+            (None, None) => Step::Next(Error::Closed),
+        })
+    }
+
+    /// Runs `op` on one target: `Done` with its answer, or an error that
+    /// ends the statement; `Next` when the next node is to be tried.
+    async fn on_target<P: Params + ?Sized, O: Op<L::S>>(
+        &self,
+        topo: &Topo<L>,
+        t: &Target,
+        cql: &str,
+        params: &P,
+        op: &mut O,
+        resend: bool,
+    ) -> Step<O::Out> {
+        let Some(host) = topo.hosts.get(t.host as usize) else { return Step::Next(Error::Closed) };
+        let mut lent = match self.lend(host, t.shard).await {
+            Ok(l) => l,
+            Err(e) => {
+                if node_failed(&e) {
+                    self.mark_down(host);
+                }
+                return Step::Next(e);
+            }
+        };
+        let core = L::core(&mut lent);
+        let r = op.call(core, cql, params).await;
+        match r {
+            Ok(v) => {
+                self.mark_up(host);
+                self.learn(core, cql);
+                self.learn_tablet(core, cql);
+                if core.schema_changed {
+                    // The next statement may go to another node: wait
+                    // until every node has the new schema.
+                    core.schema_changed = false;
+                    agree(core, topo, self.now_ms()).await;
+                }
+                Step::Done(Ok(v))
+            }
+            Err(e) if node_failed(&e) => {
+                self.mark_down(host);
+                if !resend || !op.again() {
+                    return Step::Done(Err(e));
+                }
+                Step::Next(e)
+            }
+            Err(e) if try_next(&e) && op.again() => Step::Next(e),
+            Err(e) => {
+                self.learn(core, cql);
+                Step::Done(Err(e))
+            }
+        }
     }
 
     /// A connection to the statement's best node, to read its rows as they
@@ -851,6 +952,14 @@ fn core_addr<L>(topo: &Topo<L>) -> (String, u16) {
 }
 
 /// What a session runs on the connection it picks.
+/// What one node made of a statement.
+pub(crate) enum Step<T> {
+    /// The statement's outcome.
+    Done(Result<T>),
+    /// The node failed it in a way the next may not.
+    Next(Error),
+}
+
 pub(crate) trait Op<S> {
     type Out;
     fn call<P: Params + ?Sized>(
@@ -863,6 +972,14 @@ pub(crate) trait Op<S> {
     fn again(&self) -> bool {
         true
     }
+    /// A second of it, to run on another node at the same time: for
+    /// speculative execution. `None` for one that cannot be run twice.
+    fn twin(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 pub(crate) struct Execute;
@@ -871,6 +988,9 @@ impl<S: Connect> Op<S> for Execute {
     type Out = bool;
     async fn call<P: Params + ?Sized>(&mut self, core: &mut Core<S>, cql: &str, params: &P) -> Result<bool> {
         core.execute(cql, params).await
+    }
+    fn twin(&self) -> Option<Self> {
+        Some(Execute)
     }
 }
 
@@ -881,6 +1001,9 @@ impl<S: Connect, R: crate::row::FromRow> Op<S> for QueryOpt<R> {
     async fn call<P: Params + ?Sized>(&mut self, core: &mut Core<S>, cql: &str, params: &P) -> Result<Option<R>> {
         core.query_opt(cql, params).await
     }
+    fn twin(&self) -> Option<Self> {
+        Some(QueryOpt(std::marker::PhantomData))
+    }
 }
 
 pub(crate) struct QueryAll<R>(pub(crate) std::marker::PhantomData<R>);
@@ -889,6 +1012,9 @@ impl<S: Connect, R: crate::row::FromRow> Op<S> for QueryAll<R> {
     type Out = Vec<R>;
     async fn call<P: Params + ?Sized>(&mut self, core: &mut Core<S>, cql: &str, params: &P) -> Result<Vec<R>> {
         core.query_all(cql, params).await
+    }
+    fn twin(&self) -> Option<Self> {
+        Some(QueryAll(std::marker::PhantomData))
     }
 }
 

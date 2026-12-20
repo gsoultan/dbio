@@ -9,6 +9,7 @@ use crate::meta::{Columns, Meta};
 use crate::proto::*;
 use crate::ring::{Sharding, TABLET_PAYLOAD};
 use crate::row::{FromRow, Params, Row, Span};
+use crate::segment;
 use dbio_core::buf::Reader;
 use dbio_core::connect::Connect;
 
@@ -65,6 +66,8 @@ pub(crate) struct Core<S> {
     zin: Vec<u8>,
     /// A compressed request.
     zout: Vec<u8>,
+    /// A request as v5's segments.
+    sout: Vec<u8>,
     /// The body of the frame being served: its range in `zin` if it came
     /// compressed, in `io.buf` past the header otherwise.
     body_z: bool,
@@ -110,8 +113,19 @@ impl<S> std::fmt::Debug for Core<S> {
 
 /// An empty frame header, its length filled in once the body is written.
 #[inline(always)]
-fn header(out: &mut Vec<u8>, opcode: u8) {
-    out.extend_from_slice(&[VERSION, 0, 0, 0, opcode, 0, 0, 0, 0]);
+fn header(out: &mut Vec<u8>, version: u8, opcode: u8) {
+    out.extend_from_slice(&[version, 0, 0, 0, opcode, 0, 0, 0, 0]);
+}
+
+/// Writes a request's flags: a byte up to v4, an int from v5. Returns
+/// where the low byte is, for a flag set later.
+#[inline(always)]
+fn put_flags(out: &mut Vec<u8>, version: u8, flags: u8) -> usize {
+    if version >= 5 {
+        out.extend_from_slice(&[0, 0, 0]);
+    }
+    out.push(flags);
+    out.len() - 1
 }
 
 /// Fills in the length of the frame in `out`.
@@ -143,6 +157,27 @@ impl<S: Connect> Core<S> {
     }
 
     pub(crate) async fn open(config: &Config, host: &str, port: u16) -> Result<Self> {
+        if config.protocol_version != 0 {
+            return Self::open_version(config, host, port, config.protocol_version).await;
+        }
+        if config.compression == Some(Compressor::Snappy) {
+            // v5 compresses with LZ4 only.
+            return Self::open_version(config, host, port, 4).await;
+        }
+        match Self::open_version(config, host, port, 5).await {
+            // A node that does not speak v5 answers in the version it
+            // speaks, or refuses with a protocol error.
+            Err(Error::Protocol(_)) => {}
+            Err(e) if e.code() == Some(code::PROTOCOL) => {}
+            r => return r,
+        }
+        Self::open_version(config, host, port, 4).await
+    }
+
+    async fn open_version(config: &Config, host: &str, port: u16, version: u8) -> Result<Self> {
+        if version >= 5 && config.compression == Some(Compressor::Snappy) {
+            return Err(Error::Config("protocol v5 compresses with lz4 only"));
+        }
         let mut stream = S::connect_tcp(host, port, config.connect_timeout).await?;
         stream.set_timeout(config.connect_timeout)?;
         if config.tls != Tls::Off {
@@ -155,6 +190,7 @@ impl<S: Connect> Core<S> {
             lz_table: Vec::new(),
             zin: Vec::new(),
             zout: Vec::new(),
+            sout: Vec::new(),
             body_z: false,
             body: (0, 0),
             cache: Cache::new(config.statement_cache_size),
@@ -177,6 +213,7 @@ impl<S: Connect> Core<S> {
             tablet: None,
             schema_changed: false,
         };
+        c.io.version = version;
         let r = async {
             c.startup(config).await?;
             if !config.keyspace.is_empty() {
@@ -227,12 +264,23 @@ impl<S: Connect> Core<S> {
         }
         self.end()?;
         self.send(false).await?;
-        // Every frame after STARTUP goes compressed.
-        self.compress = config.compression;
-        if self.compress == Some(Compressor::Lz4) {
+        if config.compression == Some(Compressor::Lz4) {
             self.lz_table = vec![0; lz4::TABLE];
         }
-        match self.read_reply().await? {
+        let v5 = self.io.version >= 5;
+        if !v5 {
+            // Every frame after STARTUP goes compressed.
+            self.compress = config.compression;
+        }
+        let op = self.read_reply().await?;
+        if v5 {
+            // Its reply comes as it is; everything after, in segments.
+            if self.io.has_buffered() {
+                return Err(Error::Protocol("bytes past the reply to STARTUP"));
+            }
+            self.io.framed = Some(config.compression == Some(Compressor::Lz4));
+        }
+        match op {
             OP_READY => return Ok(()),
             OP_AUTHENTICATE => {}
             _ => return Err(Error::Protocol("an unexpected reply to STARTUP")),
@@ -281,7 +329,7 @@ impl<S: Connect> Core<S> {
             s.copy_from_slice(&n.to_be_bytes());
         }
         w.put_short(Consistency::One as u16);
-        w.push(0);
+        put_flags(w, self.io.version, 0);
         let r = self.exchange_result(Src::Scratch).await;
         r.map(|_| ())
     }
@@ -335,7 +383,7 @@ impl<S: Connect> Core<S> {
     #[inline(always)]
     fn begin(&mut self, opcode: u8) {
         self.io.wbuf.clear();
-        header(&mut self.io.wbuf, opcode);
+        header(&mut self.io.wbuf, self.io.version, opcode);
     }
 
     #[inline(always)]
@@ -374,7 +422,18 @@ impl<S: Connect> Core<S> {
             }
             _ => src,
         };
+        let bytes: &[u8] = match self.io.framed {
+            Some(lz) => {
+                self.sout.clear();
+                segment::write(&mut self.sout, bytes, if lz { Some(&mut self.lz_table) } else { None });
+                &self.sout
+            }
+            None => bytes,
+        };
         let r = Io::send(&mut self.io.stream, &mut self.io.interrupted, bytes).await;
+        if self.sout.capacity() > crate::io::BUF_KEEP {
+            self.sout = Vec::new();
+        }
         if self.io.wbuf.capacity() > crate::io::BUF_KEEP {
             self.io.wbuf.shrink_to(4096);
         }
@@ -463,7 +522,7 @@ impl<S: Connect> Core<S> {
             self.tablet = tablet;
             self.body = (len - r.rest().len(), len);
             if h.opcode == OP_ERROR {
-                return Err(parse_error(self.frame_body()));
+                return Err(parse_error(self.frame_body(), self.io.version));
             }
             return Ok(h.opcode);
         }
@@ -534,7 +593,15 @@ impl<S: Connect> Core<S> {
                     Src::Stmt(slot) => &mut self.cache.get_mut(slot)?.result,
                 };
                 let h = meta.read_rows(&mut r)?;
-                if h.columns != meta.len() {
+                let columns = meta.len();
+                if let (Some(id), Src::Stmt(slot)) = (h.new_metadata_id, src) {
+                    // v5: the table changed, and the node sent the new
+                    // columns with the id to execute with from now on.
+                    let p = self.cache.get_mut(slot)?;
+                    p.meta_id.clear();
+                    p.meta_id.extend_from_slice(id);
+                }
+                if h.columns != columns {
                     if src == Src::Scratch || !h.no_metadata {
                         return Err(MALFORMED);
                     }
@@ -587,6 +654,9 @@ impl<S: Connect> Core<S> {
     async fn prepare_new(&mut self, cql: &str, keep: Option<u32>) -> Result<u32> {
         self.begin(OP_PREPARE);
         self.io.wbuf.put_long_string(cql);
+        if self.io.version >= 5 {
+            self.io.wbuf.extend_from_slice(&0i32.to_be_bytes());
+        }
         let op = self.exchange().await?;
         let p = self.parse_prepared(op, cql);
         let p = p.map_err(|e| self.fatal(e))?;
@@ -599,11 +669,14 @@ impl<S: Connect> Core<S> {
             return Err(Error::Protocol("an unexpected reply to PREPARE"));
         }
         let id = r.short_bytes().ok_or(MALFORMED)?.to_vec();
+        let meta_id = if self.io.version >= 5 { r.short_bytes().ok_or(MALFORMED)?.to_vec() } else { Vec::new() };
         let mut params = Meta::default();
         params.read_prepared(&mut r)?;
         let mut result = Meta::default();
         result.read_rows(&mut r)?;
-        Ok(Prepared::new(id, cql.into(), params, result))
+        let mut p = Prepared::new(id, cql.into(), params, result);
+        p.meta_id = meta_id;
+        Ok(p)
     }
 
     /// Writes a QUERY's or EXECUTE's parameters after what `io.wbuf`
@@ -612,7 +685,6 @@ impl<S: Connect> Core<S> {
     fn put_params(&mut self, values: Option<u16>, skip_meta: bool) {
         let w = &mut self.io.wbuf;
         w.put_short(self.consistency);
-        self.flags_at = w.len();
         let mut flags = 0;
         if values.is_some() {
             flags |= Q_VALUES;
@@ -626,7 +698,7 @@ impl<S: Connect> Core<S> {
         if self.serial.is_some() {
             flags |= Q_SERIAL;
         }
-        w.push(flags);
+        self.flags_at = put_flags(w, self.io.version, flags);
         if let Some(n) = values {
             w.put_short(n);
         }
@@ -670,8 +742,11 @@ impl<S: Connect> Core<S> {
             }
             let w = &mut self.io.wbuf;
             w.clear();
-            header(w, OP_EXECUTE);
+            header(w, self.io.version, OP_EXECUTE);
             w.put_short_bytes(&p.id);
+            if self.io.version >= 5 {
+                w.put_short_bytes(&p.meta_id);
+            }
             self.put_params(Some(n as u16), true);
             let p = self.cache.get(slot)?;
             params.encode(&p.params, &mut self.io.wbuf)?;
@@ -707,7 +782,7 @@ impl<S: Connect> Core<S> {
         };
         let p = &mut self.pbuf;
         p.clear();
-        header(p, opcode);
+        header(p, self.io.version, opcode);
         p.extend_from_slice(head);
         if let Some(f) = p.get_mut(self.flags_at) {
             *f |= Q_PAGING_STATE;
@@ -868,7 +943,7 @@ impl<S: Connect> Core<S> {
 
     pub(crate) fn batch_start(&mut self, kind: BatchKind) {
         self.bbuf.clear();
-        header(&mut self.bbuf, OP_BATCH);
+        header(&mut self.bbuf, self.io.version, OP_BATCH);
         self.bbuf.push(kind as u8);
         self.bbuf.put_short(0);
         self.bslots.clear();
@@ -921,10 +996,12 @@ impl<S: Connect> Core<S> {
         self.bbuf.put_short(self.consistency);
         match self.serial {
             Some(s) => {
-                self.bbuf.push(Q_SERIAL);
+                put_flags(&mut self.bbuf, self.io.version, Q_SERIAL);
                 self.bbuf.put_short(s);
             }
-            None => self.bbuf.push(0),
+            None => {
+                put_flags(&mut self.bbuf, self.io.version, 0);
+            }
         }
         finish(&mut self.bbuf)?;
         let mut retried = false;

@@ -7,6 +7,8 @@ use dbio_core::hash::FxHashMap;
 #[derive(Debug)]
 pub(crate) struct Prepared {
     pub(crate) id: Vec<u8>,
+    /// v5: the id of the result's columns, sent with each execution.
+    pub(crate) meta_id: Vec<u8>,
     pub(crate) cql: Box<str>,
     pub(crate) params: Meta,
     /// The result's columns: rows come without them, as the statement's
@@ -17,7 +19,7 @@ pub(crate) struct Prepared {
 
 impl Prepared {
     pub(crate) fn new(id: Vec<u8>, cql: Box<str>, params: Meta, result: Meta) -> Self {
-        Prepared { id, cql, params, result, last_used: 0 }
+        Prepared { id, meta_id: Vec::new(), cql, params, result, last_used: 0 }
     }
 }
 
