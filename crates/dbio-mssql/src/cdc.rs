@@ -350,6 +350,7 @@ impl CdcState {
             let mut sql = String::with_capacity(512);
             sql.push_str(
                 "DECLARE @from binary(10) = @p1, @min binary(10) = sys.fn_cdc_get_min_lsn(@p3); \
+                 IF @min = 0x00000000000000000000 THROW 50313, N'the capture instance is not ready', 1; \
                  IF @from < @min SET @from = @min; \
                  IF @from <= @p2 SELECT ",
             );
@@ -502,9 +503,19 @@ impl CdcState {
         let from = self.from;
         for (k, inst) in self.instances.iter_mut().enumerate() {
             let k = u32::try_from(k).map_err(|_| Error::Protocol("too many capture instances"))?;
-            let mut rows = core.query(&inst.sql, &(&from[..], &to[..], inst.name.as_str())).await?;
+            // An instance just enabled has no valid range until the capture
+            // job first runs (its minimum LSN is zero, and asking for changes
+            // fails). The poll is tried again later, from where it stood, so
+            // the instance's first changes are not stepped over.
+            let mut rows = match core.query(&inst.sql, &(&from[..], &to[..], inst.name.as_str())).await {
+                Err(e) if not_ready(&e) => return Ok(false),
+                r => r?,
+            };
             let mut first = true;
-            while let Some(r) = rows.next().await? {
+            while let Some(r) = match rows.next().await {
+                Err(e) if not_ready(&e) => return Ok(false),
+                r => r?,
+            } {
                 if first {
                     first = false;
                     let cols = r.columns().get(LEAD..).unwrap_or_default();
@@ -614,6 +625,11 @@ async fn wait_on_server<S: Connect>(core: &mut Core<S>, d: Duration) -> Result<(
         core.io.stream.set_timeout(io).map_err(Error::Io)?;
     }
     r.map(|_| ())
+}
+
+/// The error the poll raises for a capture instance with no valid range yet.
+fn not_ready(e: &Error) -> bool {
+    matches!(e, Error::Db(d) if d.number == 50313)
 }
 
 #[cfg(test)]
