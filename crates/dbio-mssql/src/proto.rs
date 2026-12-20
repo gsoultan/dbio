@@ -56,6 +56,7 @@ pub(crate) const ENV_BEGIN_TRAN: u8 = 8;
 pub(crate) const ENV_COMMIT_TRAN: u8 = 9;
 pub(crate) const ENV_ROLLBACK_TRAN: u8 = 10;
 pub(crate) const ENV_DEFECT_TRAN: u8 = 12;
+pub(crate) const ENV_ROUTING: u8 = 20;
 
 // System procedures, called by id.
 pub(crate) const PROC_EXECUTESQL: u16 = 10;

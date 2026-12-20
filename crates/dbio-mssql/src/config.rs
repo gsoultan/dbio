@@ -104,6 +104,10 @@ impl Config {
         }
     }
 
+    /// The host and port connected to.
+    pub fn address(&self) -> (&str, u16) {
+        (&self.host, self.port)
+    }
     /// The server's host and port.
     pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
         self.host = host.trim_start_matches('[').trim_end_matches(']').into();

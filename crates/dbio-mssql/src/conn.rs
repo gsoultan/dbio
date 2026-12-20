@@ -122,6 +122,9 @@ pub(crate) struct Core<S> {
     pub(crate) decl: Vec<u8>,
     pub(crate) pbuf: Vec<u8>,
     database: String,
+    /// Where Azure SQL's gateway sent the login: the server and port to
+    /// connect to in its place.
+    route: Option<(String, u16)>,
     server_version: u32,
     max_value: usize,
     pub(crate) broken: bool,
@@ -229,8 +232,27 @@ impl Call {
 }
 
 impl<S: Connect> Core<S> {
-    /// Connects with a [`Config`].
+    /// Connects with a [`Config`], following the redirects of Azure SQL's
+    /// gateway (a routing ENVCHANGE at login) to the server it names.
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
+        let mut conn = Self::connect_once(config).await?;
+        let mut routed: Option<Config> = None;
+        for _ in 0..4 {
+            let Some((host, port)) = conn.route.take() else { return Ok(conn) };
+            conn.io.stream.shutdown();
+            let mut next = routed.take().unwrap_or_else(|| config.clone());
+            next.host = host;
+            next.port = port;
+            next.port_given = true;
+            next.instance = None;
+            conn = Self::connect_once(&next).await?;
+            routed = Some(next);
+        }
+        conn.io.stream.shutdown();
+        Err(Error::Protocol("redirected more than four times"))
+    }
+
+    async fn connect_once(config: &Config) -> Result<Self> {
         let port = match &config.instance {
             Some(name) if !config.port_given => {
                 crate::browser::instance_port(&config.host, name, config.connect_timeout)?
@@ -276,6 +298,7 @@ impl<S: Connect> Core<S> {
             pbuf: Vec::with_capacity(1024),
             database: String::new(),
             server_version: 0,
+            route: None,
             max_value: config.max_value_size,
             broken: false,
             scratch: String::new(),
@@ -1056,6 +1079,21 @@ impl<S: Connect> Core<S> {
                 if let Some(&[8, a, b, c, d, e, f, g, h, ..]) = rest.get(..9) {
                     self.tx = [a, b, c, d, e, f, g, h];
                     self.began = true;
+                }
+            }
+            ENV_ROUTING => {
+                // Length, protocol (0, TCP), port, then the server's name
+                // as a US_VARCHAR.
+                if let Some(&[_, _, 0, p0, p1, c0, c1]) = rest.get(..7) {
+                    let chars = usize::from(u16::from_le_bytes([c0, c1]));
+                    let name = rest.get(7..7 + 2 * chars).map(utf16_string).unwrap_or_default();
+                    let port = u16::from_le_bytes([p0, p1]);
+                    if name.is_empty() || port == 0 {
+                        return Err(Error::Protocol("a routing ENVCHANGE without a server"));
+                    }
+                    self.route = Some((name, port));
+                } else {
+                    return Err(Error::Protocol("a routing ENVCHANGE this client cannot follow"));
                 }
             }
             ENV_COMMIT_TRAN => self.tx = [0; 8],
