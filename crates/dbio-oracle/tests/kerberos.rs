@@ -5,8 +5,10 @@
 
 use dbio_oracle::{Config, Conn};
 
+/// The URL, in a build that can log on with Kerberos (the `gssapi`
+/// feature): CI sets it for every build of the crate.
 fn url() -> Option<String> {
-    std::env::var("ORACLE_KRB_URL").ok().filter(|u| !u.is_empty())
+    std::env::var("ORACLE_KRB_URL").ok().filter(|u| !u.is_empty() && cfg!(feature = "gssapi"))
 }
 
 #[test]
