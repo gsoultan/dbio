@@ -115,7 +115,7 @@ pub(crate) fn refused(status: u16, b: &[u8]) -> Error {
         })
         .is_ok();
     let message = if parsed && !msg.is_empty() { server_text::<4000>(msg.as_bytes()) } else { server_text::<4000>(b) };
-    Error::Db(Box::new(DbError { status, message, graphql: false }))
+    Error::Db(Box::new(DbError { status, message, graphql: false, code: 0 }))
 }
 
 /// Appends `?tenant=...` or `&tenant=...`.

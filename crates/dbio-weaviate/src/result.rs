@@ -520,7 +520,7 @@ pub(crate) fn graphql_data(b: &[u8]) -> Result<(usize, usize)> {
         })?;
         if any {
             let message = crate::error::server_text::<4000>(msg.as_bytes());
-            return Err(Error::Db(Box::new(crate::error::DbError { status: 200, message, graphql: true })));
+            return Err(Error::Db(Box::new(crate::error::DbError { status: 200, message, graphql: true, code: 0 })));
         }
     }
     data.ok_or(Error::Protocol("a GraphQL answer with no data"))

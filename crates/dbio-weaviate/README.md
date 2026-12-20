@@ -33,6 +33,7 @@ while let Some(hit) = hits.next()? {
 | **Connect** | `weaviate://api-key@host:8080` (`http://` too; `weaviates://` or `https://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); API key as a bearer token, extra headers; connect and read timeouts, a bound on responses. Its own HTTP/1.1, one kept-alive connection |
 | **Objects** | `create`, `get` (a missing object is `None`), `exists`, `replace`, `merge`, `delete`, with tenants, vectors and named vectors; `Batch` with `batch_create` (each object's id and errors) and `batch_delete` by filter |
 | **Search** | `search` from a `GetRequest`: near a vector or an object, BM25, hybrid, filters (`Where`: comparisons, `And`, `Or`, arrays), limit, offset, `after`, autocut, tenant; written as GraphQL with names checked and values quoted. Each hit's id, distance, certainty, score and vector, and its properties read in place. `count`, `graphql` for a query of your own |
+| **gRPC** | `GrpcConn` (blocking, and `kinetio::GrpcConn`) on the gRPC port (`grpc_port`, 50051 by default), sharing the URL's host, API key, TLS and timeouts: `search` from a `GrpcSearch` (near a vector or an object, BM25, hybrid, the same `Where` filters, properties, vectors, sort, `after`, autocut, tenants), hits read in place (`GrpcHit::get`, `GrpcValue` with lists and nested objects); `batch` from a `GrpcBatch` (scalars and typed arrays, vectors and named vectors, tenants), failures by position; `delete_many` by filter, with a dry run; `tenants`. Optional gzip (`grpc_compress=gzip`). Once warm, batches and searches allocate nothing |
 | **More** | classes, properties, tenants, `meta`, `ping`, `request` for any other API, `check_conn`, a pool |
 
 ### Performance
@@ -243,5 +244,5 @@ Tested against Weaviate 1.32 with the `backup-filesystem`,
 
 ## Still to come
 
-The gRPC API: a faster transport for the same searches and batches, which
-the REST and GraphQL API here already cover.
+Aggregations and reference batches over gRPC (the REST and GraphQL API here
+cover them).

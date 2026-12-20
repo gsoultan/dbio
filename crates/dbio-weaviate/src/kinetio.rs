@@ -33,6 +33,7 @@ use crate::config::Config;
 use crate::conn::Core;
 use crate::error::{Error, Result};
 use crate::filter::Where;
+use crate::grpc::{DeleteMany, Deleted, GrpcBatch, GrpcBatchReply, GrpcCore, GrpcHits, GrpcSearch, GrpcTenants};
 use crate::result::{Batch, BatchResult, Meta, Object, Stored};
 use crate::search::{GetRequest, Hits};
 use dbio_core::kinetio::KStream;
@@ -53,6 +54,23 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         self.core.drop_close();
+    }
+}
+
+/// A client of Weaviate's gRPC API on the kinetio runtime. It stays on the
+/// core that opened it.
+#[derive(Debug)]
+pub struct GrpcConn {
+    pub(crate) core: GrpcCore<KStream>,
+}
+
+impl GrpcConn {
+    grpc_api!(async; awaiting);
+}
+
+impl Drop for GrpcConn {
+    fn drop(&mut self) {
+        self.core.close_now();
     }
 }
 

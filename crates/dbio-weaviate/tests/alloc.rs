@@ -2,7 +2,8 @@
 //! allocator; skipped unless WEAVIATE_URL is set.
 
 use dbio_weaviate::{
-    Aggregate, Batch, Conn, GetRequest, Metrics, NearVector, Object, RefProperty, Reference, Value, Where,
+    Aggregate, Batch, Bm25, Conn, GetRequest, GrpcBatch, GrpcConn, GrpcObject, GrpcSearch, Metrics, NearVector, Object,
+    Prop, RefProperty, Reference, Value, Where,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,8 +86,65 @@ fn fixture(c: &mut Conn) -> Fixture {
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("WEAVIATE_URL").ok().filter(|u| !u.is_empty()) else { return };
     steady_state(&url);
+    grpc_steady_state(&url);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url);
+}
+
+/// The gRPC client: batches, searches near a vector with a filter, and
+/// keyword searches.
+fn grpc_steady_state(url: &str) {
+    let mut c = Conn::connect(url).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let class = format!("DbioAllocGrpc{nanos}");
+    c.create_class(&format!(
+        r#"{{"class":"{class}","vectorizer":"none","properties":[{{"name":"title","dataType":["text"]}},{{"name":"n","dataType":["int"]}},{{"name":"tags","dataType":["text[]"]}}]}}"#
+    ))
+    .unwrap();
+    let mut g = GrpcConn::connect(url).unwrap();
+    let ids: Vec<String> = (0..50).map(|i| format!("00000000-0000-0000-0000-{i:012}")).collect();
+    let titles: Vec<String> = (0..50).map(|i| format!("title {i} words")).collect();
+    let vectors: Vec<[f32; 4]> = (0..50).map(|i| [1.0, i as f32, 0.5, 0.25]).collect();
+    let mut batch = GrpcBatch::new();
+    let w = Where::lt(&["n"], 40i64);
+    let n = allocs(|i| {
+        for j in 0..50 {
+            let props =
+                [("title", Prop::Text(&titles[j])), ("n", Prop::Int(j as i64)), ("tags", Prop::Texts(&["a", "b"]))];
+            batch
+                .add(&GrpcObject {
+                    collection: &class,
+                    id: &ids[j],
+                    properties: &props,
+                    vector: &vectors[(i + j) % 50],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(g.batch(&mut batch).unwrap().failed(), 0);
+        let s = GrpcSearch {
+            collection: &class,
+            near_vector: Some(NearVector { vector: &vectors[i % 50], ..Default::default() }),
+            filter: Some(&w),
+            limit: 10,
+            ..Default::default()
+        };
+        let mut hits = g.search(&s).unwrap();
+        let mut total = 0;
+        while let Some(h) = hits.next().unwrap() {
+            total += h.get::<i64>("n").unwrap() as usize + h.get::<&str>("title").unwrap().len();
+        }
+        assert!(total > 0);
+        let k = GrpcSearch {
+            collection: &class,
+            bm25: Some(Bm25 { query: "words", ..Default::default() }),
+            limit: 5,
+            ..Default::default()
+        };
+        assert!(g.search(&k).unwrap().next().unwrap().is_some());
+    });
+    assert_eq!(n, 0, "grpc");
+    c.delete_class(&class).unwrap();
 }
 
 fn steady_state(url: &str) {

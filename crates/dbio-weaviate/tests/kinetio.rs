@@ -175,3 +175,42 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn grpc_search_and_batch() {
+    run(|u| async move {
+        use dbio_weaviate::{GrpcBatch, GrpcObject, GrpcSearch, Prop};
+        let mut c = Conn::connect(&u).await.unwrap();
+        let class = class_name("Grpc");
+        c.create_class(&format!(
+            r#"{{"class":"{class}","vectorizer":"none","properties":[{{"name":"n","dataType":["int"]}}]}}"#
+        ))
+        .await
+        .unwrap();
+        let mut g = dbio_weaviate::kinetio::GrpcConn::connect(&u).await.unwrap();
+        let ids: Vec<String> = (0..10).map(|i| format!("00000000-0000-0000-0000-{i:012}")).collect();
+        let mut batch = GrpcBatch::new();
+        for (i, id) in ids.iter().enumerate() {
+            let props = [("n", Prop::Int(i as i64))];
+            let v = [1.0, i as f32];
+            batch
+                .add(&GrpcObject { collection: &class, id, properties: &props, vector: &v, ..Default::default() })
+                .unwrap();
+        }
+        assert_eq!(g.batch(&mut batch).await.unwrap().failed(), 0);
+        let s = GrpcSearch {
+            collection: &class,
+            near_vector: Some(NearVector { vector: &[1.0, 4.0], ..Default::default() }),
+            limit: 3,
+            ..Default::default()
+        };
+        let mut hits = g.search(&s).await.unwrap();
+        assert_eq!(hits.next().unwrap().unwrap().get::<i64>("n").unwrap(), 4);
+        // A future dropped mid-call lets its connection go; the next call
+        // opens another.
+        let r = kinetio::time::timeout(Duration::from_nanos(1), g.search(&s)).await;
+        drop(r);
+        assert_eq!(g.search(&s).await.unwrap().len(), 3);
+        c.delete_class(&class).await.unwrap();
+    });
+}

@@ -343,3 +343,59 @@ macro_rules! conn_api {
         }
     };
 }
+
+macro_rules! grpc_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Connects to the gRPC API with a URL, `weaviate://api-key@host:8080`
+        /// (see [`Config`]'s `from_str`; the gRPC port is its `grpc_port`,
+        /// 50051 by default).
+        pub $($kw)? fn connect(params: &str) -> Result<GrpcConn> {
+            let config: Config = params.parse()?;
+            Ok(GrpcConn { core: $aw!(GrpcCore::connect_config(&config))? })
+        }
+
+        /// Connects to the gRPC API with a [`Config`].
+        pub $($kw)? fn connect_config(config: &Config) -> Result<GrpcConn> {
+            Ok(GrpcConn { core: $aw!(GrpcCore::connect_config(config))? })
+        }
+
+        /// Searches a collection; the hits borrow the client until its next
+        /// call.
+        pub $($kw)? fn search(&mut self, search: &GrpcSearch<'_>) -> Result<GrpcHits<'_>> {
+            $aw!(self.core.search(search))
+        }
+
+        /// Sends a batch of objects, created or replaced, and empties it.
+        /// The answer names the objects that failed.
+        pub $($kw)? fn batch(&mut self, batch: &mut GrpcBatch) -> Result<GrpcBatchReply<'_>> {
+            $aw!(self.core.batch(batch))
+        }
+
+        /// Deletes every object a filter matches.
+        pub $($kw)? fn delete_many(&mut self, delete: &DeleteMany<'_>) -> Result<Deleted> {
+            $aw!(self.core.delete_many(delete))
+        }
+
+        /// A collection's tenants.
+        pub $($kw)? fn tenants(&mut self, collection: &str) -> Result<GrpcTenants<'_>> {
+            $aw!(self.core.tenants(collection))
+        }
+
+        /// Whether the client is closed.
+        pub fn is_closed(&self) -> bool {
+            self.core.is_closed()
+        }
+
+        /// Looks at the socket, with no round trip, for a server that hung
+        /// up, and lets the connection go if it did. Returns whether the
+        /// client is open.
+        pub fn check_conn(&mut self) -> bool {
+            self.core.check_conn()
+        }
+
+        /// Closes the connection.
+        pub fn close(&mut self) {
+            self.core.close_now()
+        }
+    };
+}
