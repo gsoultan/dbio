@@ -190,6 +190,39 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "compressed zstd");
     drop(zc);
 
+    // A value streamed ahead with COM_STMT_SEND_LONG_DATA.
+    let long = c.prepare(&format!("UPDATE {table} SET name = ? WHERE id = ?")).unwrap();
+    let piece = [b'x'; 40];
+    let n = allocs(|i| {
+        c.send_long_data(long, 0, &piece).unwrap();
+        c.send_long_data(long, 0, &piece[..8]).unwrap();
+        c.execute(&long, &(dbio_mysql::LongData, i + 1)).unwrap();
+    });
+    assert_eq!(n, 0, "long data");
+    c.close_statement(long).unwrap();
+
+    // A cursor, opened and fetched in batches.
+    let cur = c.prepare(&format!("SELECT id, name FROM {table} WHERE id > ?")).unwrap();
+    let n = allocs(|_| {
+        c.open_cursor(cur, &(50i64,)).unwrap();
+        let mut k = 0;
+        loop {
+            let mut rows = c.fetch(cur, 20).unwrap();
+            let mut got = 0;
+            while let Some(r) = rows.next().unwrap() {
+                let _: &str = r.get(1).unwrap();
+                got += 1;
+            }
+            if got == 0 {
+                break;
+            }
+            k += got;
+        }
+        assert_eq!(k, 50);
+    });
+    assert_eq!(n, 0, "cursor");
+    c.close_statement(cur).unwrap();
+
     c.execute(format!("DROP TABLE {table}").as_str(), &()).unwrap();
 
     #[cfg(feature = "kinetio")]

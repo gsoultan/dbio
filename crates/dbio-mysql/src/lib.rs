@@ -101,4 +101,4 @@ pub use pool::{Manager, Pool, PooledConn, pool};
 pub use proto::{STATUS_AUTOCOMMIT, STATUS_IN_TRANS};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row, Slots};
 pub use tx::{IsolationLevel, TxOptions};
-pub use types::{Date, DateTime, Decimal, FromSql, Time, ToSql};
+pub use types::{Date, DateTime, Decimal, FromSql, LongData, Time, ToSql};

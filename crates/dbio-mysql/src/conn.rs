@@ -106,6 +106,8 @@ pub(crate) struct Core<S> {
     pub(crate) tx_depth: u32,
     /// Set while a transaction's `BEGIN` waits to go out with its first statement.
     pub(crate) pending_begin: bool,
+    /// The flags byte of the next COM_STMT_EXECUTE: 1 opens a cursor.
+    exec_flags: u8,
     /// The statements that start the transaction: an optional `SET
     /// TRANSACTION`, then `START TRANSACTION`.
     pub(crate) isolation_sql: &'static str,
@@ -265,6 +267,7 @@ impl<S: Connect> Core<S> {
             broken: false,
             tx_depth: 0,
             pending_begin: false,
+            exec_flags: 0,
             isolation_sql: "",
             begin_sql: "",
             caps: 0,
@@ -1004,7 +1007,7 @@ impl<S: Connect> Core<S> {
         if ncols > 0 {
             self.skip_eof().await?;
         }
-        Ok(self.cache.insert(StmtInfo { id, sql: sql.into(), params, columns }, pin))
+        Ok(self.cache.insert(StmtInfo { id, sql: sql.into(), params, columns, cursor: false }, pin))
     }
 
     /// Writes a COM_STMT_EXECUTE for the statement in `slot`.
@@ -1021,7 +1024,8 @@ impl<S: Connect> Core<S> {
         let w = &mut self.io.wbuf;
         w.push(COM_STMT_EXECUTE);
         w.extend_from_slice(&id.to_le_bytes());
-        w.extend_from_slice(&[0, 1, 0, 0, 0]); // no cursor; one iteration
+        // The flags (a cursor or none), then one iteration.
+        w.extend_from_slice(&[std::mem::take(&mut self.exec_flags), 1, 0, 0, 0]);
         if n > 0 {
             let nulls = w.len();
             w.resize(nulls + n.div_ceil(8), 0);
@@ -1170,6 +1174,90 @@ impl<S: Connect> Core<S> {
         let slot = self.cache.resolve(stmt)?;
         let info = self.cache.info(slot).ok()?;
         Some((info.params, &info.columns))
+    }
+
+    /// Sends bytes of parameter `param` of a prepared statement ahead of
+    /// its execute (COM_STMT_SEND_LONG_DATA, which has no reply): calls
+    /// append, and the execute, with [`LongData`](crate::LongData) in that
+    /// place, uses them and starts the next value afresh. The bytes go out
+    /// with the next command, or at once when much is buffered.
+    pub(crate) async fn send_long_data(&mut self, stmt: Statement, param: usize, data: &[u8]) -> Result<()> {
+        const CHUNK: usize = 1 << 20;
+        self.check().await?;
+        let slot = self.cache.resolve(stmt).ok_or(Error::Config("the statement was closed"))?;
+        let info = self.cache.info(slot)?;
+        let (id, n) = (info.id, info.params);
+        let param = u16::try_from(param)
+            .ok()
+            .filter(|&p| usize::from(p) < n)
+            .ok_or(Error::ParamCount { expected: n, got: param.saturating_add(1) })?;
+        for chunk in data.chunks(CHUNK) {
+            let seq = self.io.seq;
+            let at = self.io.begin();
+            let w = &mut self.io.wbuf;
+            w.push(COM_STMT_SEND_LONG_DATA);
+            w.extend_from_slice(&id.to_le_bytes());
+            w.extend_from_slice(&param.to_le_bytes());
+            w.extend_from_slice(chunk);
+            self.io.finish(at, 0);
+            self.io.seq = seq;
+            if self.io.wbuf.len() >= CHUNK {
+                if let Err(e) = self.io.flush().await {
+                    return Err(self.fatal(e));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a statement from `prepare` with a read-only cursor: the
+    /// server keeps the result, `fetch_cursor` reads it a batch at a time,
+    /// and the connection runs other statements in between.
+    pub(crate) async fn open_cursor<P: Params + ?Sized>(&mut self, stmt: Statement, params: &P) -> Result<()> {
+        if self.caps & CLIENT_DEPRECATE_EOF == 0 {
+            return Err(Error::Config("cursors need a server that has CLIENT_DEPRECATE_EOF (MySQL 5.7, MariaDB 10.2)"));
+        }
+        self.check().await?;
+        let slot = self.cache.resolve(stmt).ok_or(Error::Config("the statement was closed"))?;
+        self.cache.info_mut(slot)?.cursor = false;
+        self.exec_flags = CURSOR_TYPE_READ_ONLY;
+        let r = self.exec(slot, params).await;
+        self.exec_flags = 0;
+        match r? {
+            Head::Done => Err(Error::Config("a cursor needs a statement that returns rows")),
+            Head::Rows => {
+                // Only the columns come now; the result's end says whether
+                // the server kept the rows behind a cursor.
+                let extra = RawRows::new(self, Source::Stmt(slot)).finish().await?;
+                if extra != 0 || self.status & STATUS_CURSOR_EXISTS == 0 {
+                    return Err(Error::Protocol("the server sent rows in place of opening a cursor"));
+                }
+                self.cache.info_mut(slot)?.cursor = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Asks the cursor of `stmt` for up to `rows` more rows: none once it
+    /// has given them all.
+    pub(crate) async fn fetch_cursor(&mut self, stmt: Statement, rows: u32) -> Result<RawRows<'_, S>> {
+        self.check().await?;
+        let slot = self.cache.resolve(stmt).ok_or(Error::Config("the statement was closed"))?;
+        let info = self.cache.info(slot)?;
+        if !info.cursor {
+            let mut r = RawRows::new(self, Source::Stmt(slot));
+            r.done = true;
+            return Ok(r);
+        }
+        let id = info.id;
+        let at = self.io.begin();
+        let w = &mut self.io.wbuf;
+        w.push(COM_STMT_FETCH);
+        w.extend_from_slice(&id.to_le_bytes());
+        w.extend_from_slice(&rows.max(1).to_le_bytes());
+        self.io.finish(at, 0);
+        self.send(0).await?;
+        Ok(RawRows::new(self, Source::Stmt(slot)))
     }
 
     pub(crate) fn close_statement(&mut self, stmt: Statement) {
@@ -1369,6 +1457,13 @@ impl<'c, S: Connect> RawRows<'c, S> {
             self.done = true;
             let status = conn.end_status(s, e)?;
             conn.status = status;
+            // A cursor's rows are all fetched, or this was no cursor's.
+            if let Source::Stmt(slot) = self.src
+                && (status & STATUS_CURSOR_EXISTS == 0 || status & STATUS_LAST_ROW_SENT != 0)
+                && let Ok(info) = conn.cache.info_mut(slot)
+            {
+                info.cursor = false;
+            }
             if status & STATUS_MORE_RESULTS != 0 {
                 conn.drain_results().await?;
             }

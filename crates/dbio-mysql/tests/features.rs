@@ -261,3 +261,92 @@ fn compressed(cfg: &Config, algorithm: &str) {
     b.send().unwrap().finish().unwrap();
     c.ping().unwrap();
 }
+
+#[test]
+fn long_data_streams_a_parameter() {
+    use dbio_mysql::LongData;
+    let mut c = conn!();
+    let t = table(&mut c, "id INT PRIMARY KEY, b LONGBLOB");
+    let st = c.prepare(&format!("INSERT INTO {t} VALUES (?, ?)")).unwrap();
+    // 3 MiB in pieces of 700 KiB: more than one flush, never held whole
+    // in one buffer.
+    let piece: Vec<u8> = (0..700 * 1024).map(|i| (i % 251) as u8).collect();
+    for _ in 0..4 {
+        c.send_long_data(st, 1, &piece).unwrap();
+    }
+    c.send_long_data(st, 1, &piece[..100]).unwrap();
+    assert_eq!(c.execute(&st, &(1, LongData)).unwrap(), 1);
+    // The next execute starts the value afresh.
+    c.send_long_data(st, 1, b"small").unwrap();
+    c.execute(&st, &(2, LongData)).unwrap();
+    let (n, sum): (i64, i64) = c.query_one(&format!("SELECT LENGTH(b), CRC32(b) FROM {t} WHERE id = 1"), &()).unwrap();
+    let mut whole = Vec::new();
+    for _ in 0..4 {
+        whole.extend_from_slice(&piece);
+    }
+    whole.extend_from_slice(&piece[..100]);
+    assert_eq!(n as usize, whole.len());
+    let crc: i64 = c.query_scalar("SELECT CRC32(?)", &(&whole[..],)).unwrap();
+    assert_eq!(sum, crc);
+    let small: Vec<u8> = c.query_scalar(&format!("SELECT b FROM {t} WHERE id = 2"), &()).unwrap();
+    assert_eq!(small, b"small");
+    // A parameter the statement does not have is refused.
+    assert!(c.send_long_data(st, 2, b"x").is_err());
+    c.close_statement(st).unwrap();
+    c.execute(format!("DROP TABLE {t}").as_str(), &()).unwrap();
+}
+
+#[test]
+fn cursor_fetches_in_batches_between_other_statements() {
+    let mut c = conn!();
+    let t = table(&mut c, "id INT PRIMARY KEY, name VARCHAR(20)");
+    c.execute(
+        format!(
+            "INSERT INTO {t} WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 25) \
+             SELECT n, CONCAT('n', n) FROM s"
+        )
+        .as_str(),
+        &(),
+    )
+    .unwrap();
+    let st = c.prepare(&format!("SELECT id, name FROM {t} WHERE id > ? ORDER BY id")).unwrap();
+    c.open_cursor(st, &(0,)).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let mut rows = c.fetch(st, 10).unwrap();
+        let mut n = 0;
+        while let Some(r) = rows.next().unwrap() {
+            let id: i32 = r.get(0).unwrap();
+            let name: &str = r.get(1).unwrap();
+            assert_eq!(name, format!("n{id}"));
+            seen.push(id);
+            n += 1;
+        }
+        drop(rows);
+        if n == 0 {
+            break;
+        }
+        assert!(n <= 10);
+        // Other statements run while the cursor stays open.
+        let one: i64 = c.query_scalar("SELECT 1", &()).unwrap();
+        assert_eq!(one, 1);
+    }
+    assert_eq!(seen, (1..=25).collect::<Vec<_>>());
+    // Fetching past the end gives nothing; a new open starts again.
+    assert!(c.fetch(st, 10).unwrap().next().unwrap().is_none());
+    c.open_cursor(st, &(20,)).unwrap();
+    let mut rows = c.fetch(st, 100).unwrap();
+    let mut k = 0;
+    while rows.next().unwrap().is_some() {
+        k += 1;
+    }
+    drop(rows);
+    assert_eq!(k, 5);
+    // A statement with no rows cannot open one.
+    let upd = c.prepare(&format!("UPDATE {t} SET name = name WHERE id = ?")).unwrap();
+    assert!(c.open_cursor(upd, &(1,)).is_err());
+    c.ping().unwrap();
+    c.close_statement(st).unwrap();
+    c.close_statement(upd).unwrap();
+    c.execute(format!("DROP TABLE {t}").as_str(), &()).unwrap();
+}

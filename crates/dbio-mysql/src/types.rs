@@ -379,6 +379,19 @@ impl FromSql<'_> for String {
     }
 }
 
+/// A parameter whose value went ahead with
+/// [`send_long_data`](crate::Conn::send_long_data): the execute carries
+/// only its type (a BLOB), and the server takes the bytes it was sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LongData;
+
+impl ToSql for LongData {
+    #[inline]
+    fn to_sql(&self, _: &mut Vec<u8>) -> Result<Option<ParamType>> {
+        Ok(Some(ParamType::new(ct::BLOB)))
+    }
+}
+
 impl ToSql for [u8] {
     #[inline]
     fn to_sql(&self, out: &mut Vec<u8>) -> Result<Option<ParamType>> {

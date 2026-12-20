@@ -28,6 +28,7 @@ pub(crate) const COM_QUERY: u8 = 0x03;
 pub(crate) const COM_PING: u8 = 0x0e;
 pub(crate) const COM_STMT_PREPARE: u8 = 0x16;
 pub(crate) const COM_STMT_EXECUTE: u8 = 0x17;
+pub(crate) const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
 pub(crate) const COM_STMT_CLOSE: u8 = 0x19;
 pub(crate) const COM_RESET_CONNECTION: u8 = 0x1f;
 
@@ -42,6 +43,10 @@ pub const STATUS_IN_TRANS: u16 = 0x0001;
 /// Autocommit is on.
 pub const STATUS_AUTOCOMMIT: u16 = 0x0002;
 pub(crate) const STATUS_MORE_RESULTS: u16 = 0x0008;
+pub(crate) const STATUS_CURSOR_EXISTS: u16 = 0x0040;
+pub(crate) const STATUS_LAST_ROW_SENT: u16 = 0x0080;
+pub(crate) const COM_STMT_FETCH: u8 = 0x1c;
+pub(crate) const CURSOR_TYPE_READ_ONLY: u8 = 0x01;
 
 /// Reads a length-encoded integer. `None` is 0xfb, which in a text row
 /// stands for NULL.

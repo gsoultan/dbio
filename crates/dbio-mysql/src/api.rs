@@ -123,6 +123,29 @@ macro_rules! conn_api {
             $aw!(self.core.prepare(sql))
         }
 
+        /// Streams a large value of parameter `param` (from 0) of a statement
+        /// from `prepare`, in as many calls as it takes, without holding it
+        /// whole: run the statement next with [`LongData`](crate::LongData)
+        /// in that place. Each call appends; the execute ends the value.
+        pub $($kw)? fn send_long_data(&mut self, stmt: Statement, param: usize, data: &[u8]) -> Result<()> {
+            $aw!(self.core.send_long_data(stmt, param, data))
+        }
+
+        /// Runs a statement from `prepare` with a read-only cursor: the
+        /// server holds the result and [`fetch`](Self::fetch) reads it a
+        /// batch at a time, while the connection runs other statements in
+        /// between. Executing the statement again, or closing it, closes
+        /// the cursor.
+        pub $($kw)? fn open_cursor<P: Params + ?Sized>(&mut self, stmt: Statement, params: &P) -> Result<()> {
+            $aw!(self.core.open_cursor(stmt, params))
+        }
+
+        /// Up to `rows` more rows of `stmt`'s cursor (COM_STMT_FETCH); no
+        /// rows once it has given them all.
+        pub $($kw)? fn fetch(&mut self, stmt: Statement, rows: u32) -> Result<Rows<'_>> {
+            Ok(Rows { raw: $aw!(self.core.fetch_cursor(stmt, rows))? })
+        }
+
         /// The parameter count and the columns of a prepared statement.
         pub fn describe_statement(&self, stmt: Statement) -> Option<(usize, &[Column])> {
             self.core.describe_statement(stmt)
