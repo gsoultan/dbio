@@ -3,7 +3,9 @@
 #![cfg(feature = "kinetio")]
 
 use dbio_weaviate::kinetio::{Conn, pool};
-use dbio_weaviate::{Batch, Config, Error, GetRequest, NearVector, Object, PoolConfig, Where};
+use dbio_weaviate::{
+    Aggregate, BackupState, Batch, Config, Error, GetRequest, Metrics, NearVector, Object, PoolConfig, Where,
+};
 use std::time::Duration;
 
 /// Runs `f` on a single-core kinetio runtime, if a server is configured.
@@ -56,6 +58,20 @@ fn objects_and_search() {
             sum += h.get::<i64, _>("n").unwrap();
         }
         assert_eq!(sum, 15);
+        // An aggregation, and a backup when the server has the module.
+        let fields = [Metrics { property: "n", metrics: &["sum", "maximum"] }];
+        let mut gs = c
+            .aggregate(&Aggregate { class: &class, fields: &fields, filter: Some(&f), ..Default::default() })
+            .await
+            .unwrap();
+        let mut g = gs.next().unwrap().unwrap();
+        assert_eq!((g.count().unwrap(), g.number("n", "sum").unwrap()), (10, Some(55.0)));
+        if c.meta().await.unwrap().modules.contains("backup-filesystem") {
+            let id = format!("dbio-k-{}", class.to_lowercase());
+            c.create_backup("filesystem", &id, &[&class], &[]).await.unwrap();
+            let st = c.wait_backup("filesystem", &id, false, Duration::from_secs(60)).await.unwrap();
+            assert_eq!(st.state, BackupState::Success);
+        }
         c.delete_class(&class).await.unwrap();
         c.close().unwrap();
     });
@@ -157,5 +173,44 @@ fn a_pool_per_core() {
         let mut cfg: Config = u.parse().unwrap();
         cfg.host("127.0.0.1", 1).connect_timeout(Some(Duration::from_secs(1)));
         assert!(Conn::connect_config(&cfg).await.is_err());
+    });
+}
+
+#[test]
+fn grpc_search_and_batch() {
+    run(|u| async move {
+        use dbio_weaviate::{GrpcBatch, GrpcObject, GrpcSearch, Prop};
+        let mut c = Conn::connect(&u).await.unwrap();
+        let class = class_name("Grpc");
+        c.create_class(&format!(
+            r#"{{"class":"{class}","vectorizer":"none","properties":[{{"name":"n","dataType":["int"]}}]}}"#
+        ))
+        .await
+        .unwrap();
+        let mut g = dbio_weaviate::kinetio::GrpcConn::connect(&u).await.unwrap();
+        let ids: Vec<String> = (0..10).map(|i| format!("00000000-0000-0000-0000-{i:012}")).collect();
+        let mut batch = GrpcBatch::new();
+        for (i, id) in ids.iter().enumerate() {
+            let props = [("n", Prop::Int(i as i64))];
+            let v = [1.0, i as f32];
+            batch
+                .add(&GrpcObject { collection: &class, id, properties: &props, vector: &v, ..Default::default() })
+                .unwrap();
+        }
+        assert_eq!(g.batch(&mut batch).await.unwrap().failed(), 0);
+        let s = GrpcSearch {
+            collection: &class,
+            near_vector: Some(NearVector { vector: &[1.0, 4.0], ..Default::default() }),
+            limit: 3,
+            ..Default::default()
+        };
+        let mut hits = g.search(&s).await.unwrap();
+        assert_eq!(hits.next().unwrap().unwrap().get::<i64>("n").unwrap(), 4);
+        // A future dropped mid-call lets its connection go; the next call
+        // opens another.
+        let r = kinetio::time::timeout(Duration::from_nanos(1), g.search(&s)).await;
+        drop(r);
+        assert_eq!(g.search(&s).await.unwrap().len(), 3);
+        c.delete_class(&class).await.unwrap();
     });
 }

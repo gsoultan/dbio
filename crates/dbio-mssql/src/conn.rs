@@ -59,6 +59,8 @@ pub(crate) fn negotiate(want: Encrypt, server: u8) -> Result<(bool, bool)> {
 /// over kinetio's.
 pub(crate) struct Core<S> {
     pub(crate) io: Io<S>,
+    /// The configured I/O timeout, put back after a longer wait.
+    pub(crate) io_timeout: Option<std::time::Duration>,
     pub(crate) cache: Cache,
     pub(crate) spans: Vec<Span>,
     /// Values sent in chunks, gathered.
@@ -80,6 +82,12 @@ pub(crate) struct Core<S> {
     affected: u64,
     last_affected: u64,
     errs: Option<Box<DbError>>,
+    /// Integrated security's context while the login runs, and the
+    /// server's last SSPI token.
+    #[cfg(feature = "gssapi")]
+    gss: Option<dbio_core::gss::Client>,
+    #[cfg(feature = "gssapi")]
+    sspi_in: Vec<u8>,
     /// Set between a COLMETADATA and the DONE that ends its rows, whose
     /// count is of rows returned, not changed.
     in_result: bool,
@@ -114,10 +122,19 @@ pub(crate) struct Core<S> {
     pub(crate) decl: Vec<u8>,
     pub(crate) pbuf: Vec<u8>,
     database: String,
+    /// Where Azure SQL's gateway sent the login: the server and port to
+    /// connect to in its place.
+    route: Option<(String, u16)>,
     server_version: u32,
     max_value: usize,
     pub(crate) broken: bool,
     pub(crate) scratch: String,
+    /// Always Encrypted, when on; and whether the result being read has
+    /// encrypted columns.
+    #[cfg(feature = "always-encrypted")]
+    pub(crate) ae: Option<Box<crate::ae::State>>,
+    #[cfg(feature = "always-encrypted")]
+    encrypted: bool,
 
     // Work dropped unfinished, settled before the next request.
     /// The rest of the reply being read.
@@ -128,6 +145,8 @@ pub(crate) struct Core<S> {
     pub(crate) owed_rollback: Option<u32>,
 
     pub(crate) batch: crate::batch::BatchState,
+    /// A bulk load's state and its reused buffers.
+    pub(crate) bulk: crate::bulk::Bulk,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -219,13 +238,38 @@ impl Call {
 }
 
 impl<S: Connect> Core<S> {
-    /// Connects with a [`Config`].
+    /// Connects with a [`Config`], following the redirects of Azure SQL's
+    /// gateway (a routing ENVCHANGE at login) to the server it names.
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
-        let mut stream = S::connect_tcp(&config.host, config.port, config.connect_timeout).await?;
-        stream.set_timeout(config.connect_timeout)?;
-        let mut conn = Core {
-            io: Io::new(Wire::Plain(stream)),
-            cache: Cache::new(config.statement_cache_capacity),
+        let mut conn = Self::connect_once(config).await?;
+        let mut routed: Option<Config> = None;
+        for _ in 0..4 {
+            let Some((host, port)) = conn.route.take() else { return Ok(conn) };
+            conn.io.stream.shutdown();
+            let mut next = routed.take().unwrap_or_else(|| config.clone());
+            next.host = host;
+            next.port = port;
+            next.port_given = true;
+            next.instance = None;
+            conn = Self::connect_once(&next).await?;
+            routed = Some(next);
+        }
+        conn.io.stream.shutdown();
+        Err(Error::Protocol("redirected more than four times"))
+    }
+
+    /// A core on `io` with nothing read or sent yet.
+    fn blank(
+        io: Io<S>,
+        io_timeout: Option<std::time::Duration>,
+        cache_capacity: usize,
+        max_value: usize,
+        #[cfg(feature = "always-encrypted")] ae: Option<Box<crate::ae::State>>,
+    ) -> Self {
+        Core {
+            io,
+            io_timeout,
+            cache: Cache::new(cache_capacity),
             spans: Vec::with_capacity(16),
             arena: Vec::new(),
             text: Vec::with_capacity(1024),
@@ -237,6 +281,10 @@ impl<S: Connect> Core<S> {
             affected: 0,
             last_affected: 0,
             errs: None,
+            #[cfg(feature = "gssapi")]
+            gss: None,
+            #[cfg(feature = "gssapi")]
+            sspi_in: Vec::new(),
             in_result: false,
             began: false,
             meta_slot: None,
@@ -255,31 +303,116 @@ impl<S: Connect> Core<S> {
             pbuf: Vec::with_capacity(1024),
             database: String::new(),
             server_version: 0,
-            max_value: config.max_value_size,
+            route: None,
+            max_value,
             broken: false,
             scratch: String::new(),
+            #[cfg(feature = "always-encrypted")]
+            ae,
+            #[cfg(feature = "always-encrypted")]
+            encrypted: false,
             owed_rest: false,
             owed_replies: 0,
             owed_rollback: None,
             batch: Default::default(),
+            bulk: Default::default(),
+        }
+    }
+
+    /// Another MARS session on this connection, ready for statements: the
+    /// connection's login and database, a statement cache of its own.
+    pub(crate) async fn mars_session(&mut self) -> Result<Self> {
+        self.check().await?;
+        let Wire::Mars(s) = &self.io.stream else {
+            return Err(Error::Config(
+                "a MARS session needs a connection made with MARS on (MultipleActiveResultSets=true)",
+            ));
         };
+        let mut io = Io::new(Wire::Mars(s.another()?));
+        io.packet_size = self.io.packet_size;
+        io.cancel_on_timeout = true;
+        #[cfg(feature = "always-encrypted")]
+        let ae = self.ae.as_ref().map(|a| {
+            let mut st = Box::<crate::ae::State>::default();
+            st.keys.providers = a.keys.providers.clone();
+            st.acked = a.acked;
+            st
+        });
+        let mut c = Self::blank(
+            io,
+            self.io_timeout,
+            self.cache.capacity(),
+            self.max_value,
+            #[cfg(feature = "always-encrypted")]
+            ae,
+        );
+        c.server_version = self.server_version;
+        c.database.clone_from(&self.database);
+        Ok(c)
+    }
+
+    async fn connect_once(config: &Config) -> Result<Self> {
+        let port = match &config.instance {
+            Some(name) if !config.port_given => {
+                crate::browser::instance_port(&config.host, name, config.connect_timeout)?
+            }
+            _ => config.port,
+        };
+        let mut stream = S::connect_tcp(&config.host, port, config.connect_timeout).await?;
+        stream.set_timeout(config.connect_timeout)?;
+        #[cfg(feature = "always-encrypted")]
+        let ae = config.column_encryption.then(|| {
+            let mut st = Box::<crate::ae::State>::default();
+            st.keys.providers = config.key_stores.clone();
+            st
+        });
+        let mut conn = Self::blank(
+            Io::new(Wire::Plain(stream)),
+            config.io_timeout,
+            config.statement_cache_capacity,
+            config.max_value_size,
+            #[cfg(feature = "always-encrypted")]
+            ae,
+        );
+        #[cfg(not(feature = "always-encrypted"))]
+        if config.column_encryption {
+            conn.io.stream.shutdown();
+            return Err(Error::Config("Always Encrypted needs the always-encrypted feature"));
+        }
         if let Err(e) = conn.login(config).await {
             conn.broken = true;
             conn.io.stream.shutdown();
             return Err(e);
         }
+        #[cfg(feature = "always-encrypted")]
+        if conn.ae.as_ref().is_some_and(|a| !a.acked) {
+            conn.io.stream.shutdown();
+            return Err(Error::Encryption("the server does not take Always Encrypted".into()));
+        }
         conn.io.stream.set_timeout(config.io_timeout)?;
+        conn.io.cancel_on_timeout = true;
         Ok(conn)
     }
 
     /// PRELOGIN, TLS as agreed, LOGIN7 and its reply.
     async fn login(&mut self, config: &Config) -> Result<()> {
-        let server = self.prelogin(config).await?;
+        let (server, fed_auth) = self.prelogin(config).await?;
         let (tls, full) = negotiate(config.encrypt, server)?;
+        // An access token goes only to a server that takes federated
+        // authentication, its answer echoed back.
+        let fed_echo = match (&config.access_token, fed_auth) {
+            (None, _) => false,
+            (Some(_), Some(v)) => v != 0,
+            (Some(_), None) => return Err(Error::Config("the server does not take an access token (Entra ID)")),
+        };
+        if config.access_token.is_some() && !tls {
+            return Err(Error::Config("an access token is sent over TLS only: encrypt=disable cannot carry one"));
+        }
         if tls {
             self.start_tls(config).await?;
         }
-        self.write_login7(config)?;
+        let sspi = self.start_sspi(config)?;
+        self.write_login7(config, &sspi, fed_echo)?;
         self.io.send(PKT_LOGIN7).await?;
         if tls && !full {
             // Only the login was to be encrypted: the reply comes in the clear.
@@ -290,29 +423,68 @@ impl<S: Connect> Core<S> {
         if self.advance().await? != Tok::End {
             return Err(Error::Protocol("a result in reply to the login"));
         }
+        #[cfg(feature = "gssapi")]
+        {
+            // Integrated security: each SSPI token the server sends is
+            // answered with the context's next, until it accepts.
+            let mut rounds = 0;
+            while self.gss.is_some() && !self.sspi_in.is_empty() && self.errs.is_none() {
+                rounds += 1;
+                if rounds > 10 {
+                    return Err(Error::Protocol("the SSPI exchange did not finish"));
+                }
+                let theirs = std::mem::take(&mut self.sspi_in);
+                let ctx = self.gss.as_mut().ok_or(Error::Closed)?;
+                let ours = ctx.step(&theirs).map_err(|e| Error::Kerberos(e.0.into()))?;
+                self.io.begin();
+                self.io.wbuf.extend_from_slice(&ours);
+                self.io.send(PKT_SSPI).await?;
+                self.reset_reply();
+                self.io.start_reply();
+                if self.advance().await? != Tok::End {
+                    return Err(Error::Protocol("a result in reply to the login"));
+                }
+            }
+            self.gss = None;
+        }
         if let Some(e) = self.errs.take() {
             return Err(Error::Db(e));
         }
         if self.server_version == 0 {
             return Err(Error::Protocol("the server ended the login without accepting it"));
         }
+        if config.mars {
+            // Once logged in, everything goes through SMP sessions, this
+            // connection's the first, as ADO.NET does.
+            let wire = std::mem::replace(&mut self.io.stream, Wire::Gone);
+            self.io.stream = Wire::Mars(crate::mars::Session::start(wire)?);
+        }
         Ok(())
     }
 
-    /// Sends PRELOGIN and returns the encryption the server answers.
-    async fn prelogin(&mut self, config: &Config) -> Result<u8> {
+    /// Sends PRELOGIN and returns the encryption the server answers, and
+    /// its FEDAUTHREQUIRED if it sent one.
+    async fn prelogin(&mut self, config: &Config) -> Result<(u8, Option<u8>)> {
         let want = match config.encrypt {
             Encrypt::Login => ENCRYPT_OFF,
             Encrypt::On => ENCRYPT_ON,
             Encrypt::Off => ENCRYPT_NOT_SUP,
         };
-        // VERSION, ENCRYPTION, INSTOPT, THREADID and MARS, then their data.
-        let options: [(u8, &[u8]); 5] =
-            [(0, &[1, 0, 0, 0, 0, 0]), (1, &[want]), (2, &[0]), (3, &[0, 0, 0, 0]), (4, &[0])];
+        // VERSION, ENCRYPTION, INSTOPT, THREADID and MARS, then their data;
+        // FEDAUTHREQUIRED too with an access token.
+        let all: [(u8, &[u8]); 6] = [
+            (0, &[1, 0, 0, 0, 0, 0]),
+            (1, &[want]),
+            (2, &[0]),
+            (3, &[0, 0, 0, 0]),
+            (4, &[u8::from(config.mars)]),
+            (6, &[1]),
+        ];
+        let options = all.get(..if config.access_token.is_some() { 6 } else { 5 }).unwrap_or_default();
         let io = &mut self.io;
         io.begin();
         let mut offset = 5 * options.len() + 1;
-        for (token, data) in options {
+        for &(token, data) in options {
             io.wbuf.push(token);
             io.wbuf.extend_from_slice(&(offset as u16).to_be_bytes());
             io.wbuf.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -327,22 +499,22 @@ impl<S: Connect> Core<S> {
         io.end_reply();
         let reply = io.bytes(s, e);
         let mut i = 0;
+        let (mut encryption, mut fed_auth) = (None, None);
         while let Some(&[token, o0, o1, n0, n1]) = reply.get(i..i + 5) {
             if token == 0xff {
                 break;
             }
-            if token == 1 {
-                let off = u16::from_be_bytes([o0, o1]) as usize;
-                if u16::from_be_bytes([n0, n1]) >= 1 {
-                    if let Some(&v) = reply.get(off) {
-                        return Ok(v);
-                    }
-                }
-                break;
+            let off = u16::from_be_bytes([o0, o1]) as usize;
+            let v = if u16::from_be_bytes([n0, n1]) >= 1 { reply.get(off).copied() } else { None };
+            match token {
+                1 => encryption = v,
+                6 => fed_auth = v,
+                _ => {}
             }
             i += 5;
         }
-        Err(Error::Protocol("the PRELOGIN reply has no encryption option"))
+        let encryption = encryption.ok_or(Error::Protocol("the PRELOGIN reply has no encryption option"))?;
+        Ok((encryption, fed_auth))
     }
 
     #[cfg(feature = "tls")]
@@ -370,18 +542,56 @@ impl<S: Connect> Core<S> {
 
     fn stop_tls(&mut self) {
         #[cfg(feature = "tls")]
-        if let Wire::Tls(t) = std::mem::replace(&mut self.io.stream, Wire::Gone) {
-            self.io.stream = Wire::Plain(t.into_inner());
+        {
+            fn plain<S: Connect>(w: &mut Wire<S>) {
+                if let Wire::Tls(t) = std::mem::replace(w, Wire::Gone) {
+                    *w = Wire::Plain(t.into_inner());
+                }
+            }
+            match &mut self.io.stream {
+                Wire::Mars(s) => {
+                    let _ = s.with_wire(plain);
+                }
+                w => plain(w),
+            }
         }
     }
 
-    /// Writes LOGIN7: a fixed part of 94 bytes, then the strings it points to.
-    fn write_login7(&mut self, config: &Config) -> Result<()> {
+    /// With integrated security, starts the Kerberos context: its first
+    /// token goes in LOGIN7.
+    #[cfg(feature = "gssapi")]
+    fn start_sspi(&mut self, config: &Config) -> Result<Vec<u8>> {
+        if !config.integrated {
+            return Ok(Vec::new());
+        }
+        let target = config.service_principal();
+        let opts = dbio_core::gss::Options { negotiate: true, no_mutual: false };
+        let (ctx, token) = dbio_core::gss::Client::new(&target, None, opts).map_err(|e| Error::Kerberos(e.0.into()))?;
+        self.gss = Some(ctx);
+        Ok(token)
+    }
+
+    #[cfg(not(feature = "gssapi"))]
+    fn start_sspi(&mut self, config: &Config) -> Result<Vec<u8>> {
+        if config.integrated {
+            return Err(Error::Kerberos("integrated security needs the gssapi feature".into()));
+        }
+        Ok(Vec::new())
+    }
+
+    /// Writes LOGIN7: a fixed part of 94 bytes, then the strings it points
+    /// to, then the SSPI token of integrated security, if any.
+    fn write_login7(&mut self, config: &Config, sspi: &[u8], fed_echo: bool) -> Result<()> {
         const FIXED: usize = 94;
+        let (user, password) = if config.integrated || config.access_token.is_some() {
+            ("", "")
+        } else {
+            (&*config.user, &*config.password)
+        };
         let strs: [&str; 9] = [
             "",               // HostName
-            &config.user,     // UserName
-            &config.password, // Password
+            user,             // UserName
+            password,         // Password
             &config.app_name, // AppName
             &config.host,     // ServerName
             "",               // extension
@@ -398,7 +608,8 @@ impl<S: Connect> Core<S> {
         put_at(&mut fixed, 12, &0x0100_0000u32.to_le_bytes());
         put_at(&mut fixed, 16, &std::process::id().to_le_bytes());
         // USE_DB, INIT_DB_FATAL, SET_LANG; INIT_LANG_FATAL, ODBC.
-        put_at(&mut fixed, 24, &[0xe0, 0x03]);
+        // With integrated security, fIntSecurity too.
+        put_at(&mut fixed, 24, &[0xe0, if config.integrated { 0x83 } else { 0x03 }]);
         put_at(&mut fixed, 32, &0x0409u32.to_le_bytes());
         let io = &mut self.io;
         io.begin();
@@ -419,9 +630,42 @@ impl<S: Connect> Core<S> {
             }
             offset += io.wbuf.len() - before;
         }
-        // ClientID at 72; then SSPI, AtchDBFile and ChangePassword, empty.
-        for pos in [78, 82, 86] {
+        // ClientID at 72; then SSPI, AtchDBFile and ChangePassword.
+        let sspi_len = u16::try_from(sspi.len()).map_err(|_| Error::Protocol("an SSPI token over 64 KiB"))?;
+        put_at(&mut fixed, 78, &(offset as u16).to_le_bytes());
+        put_at(&mut fixed, 80, &sspi_len.to_le_bytes());
+        io.wbuf.extend_from_slice(sspi);
+        offset += sspi.len();
+        for pos in [82, 86] {
             put_at(&mut fixed, pos, &(offset as u16).to_le_bytes());
+        }
+        if config.column_encryption || config.access_token.is_some() {
+            // The extension: four bytes, the offset of the FeatureExt
+            // list. It follows everything else, in place of the empty
+            // string.
+            put_at(&mut fixed, 27, &[0x10]);
+            put_at(&mut fixed, 56, &(offset as u16).to_le_bytes());
+            put_at(&mut fixed, 58, &4u16.to_le_bytes());
+            let ext = offset + 4;
+            io.wbuf.extend_from_slice(&(ext as u32).to_le_bytes());
+            let list = io.wbuf.len();
+            if config.column_encryption {
+                // Column encryption, version 1.
+                io.wbuf.extend_from_slice(&[0x04, 1, 0, 0, 0, 1]);
+            }
+            if let Some(token) = &config.access_token {
+                // Federated authentication with a security token: the
+                // library (1) and the echo, then the token in UTF-16.
+                let n = 2 * utf16_len(token);
+                let n32 = u32::try_from(n).map_err(|_| Error::Config("an access token over 2 GiB"))?;
+                io.wbuf.push(0x02);
+                io.wbuf.extend_from_slice(&(n32 + 5).to_le_bytes());
+                io.wbuf.push(0x01 << 1 | u8::from(fed_echo));
+                io.wbuf.extend_from_slice(&n32.to_le_bytes());
+                put_utf16(&mut io.wbuf, token);
+            }
+            io.wbuf.push(0xff);
+            offset = ext + (io.wbuf.len() - list);
         }
         put_at(&mut fixed, 0, &(offset as u32).to_le_bytes());
         put_at(&mut io.wbuf, HEADER, &fixed);
@@ -434,6 +678,10 @@ impl<S: Connect> Core<S> {
     /// unknown state.
     #[cold]
     pub(crate) fn fatal(&mut self, e: Error) -> Error {
+        if self.io.cancelled {
+            // The reply was cut short by a cancel: nothing more to read.
+            self.ended = true;
+        }
         if e.is_fatal() {
             self.broken = true;
             self.io.stream.shutdown();
@@ -452,9 +700,34 @@ impl<S: Connect> Core<S> {
         if self.broken {
             return Err(Error::Closed);
         }
-        if self.owed_rest || self.owed_replies > 0 || self.owed_rollback.is_some() {
-            self.settle().await?;
+        if self.io.cancelled {
+            self.after_cancel().await?;
         }
+        if self.bulk.dropped {
+            // A bulk load dropped unfinished.
+            self.bulk_abort().await?;
+        }
+        if self.owed_rest || self.owed_replies > 0 || self.owed_rollback.is_some() {
+            match self.settle().await {
+                Err(Error::Cancelled) => self.after_cancel().await?,
+                r => r?,
+            }
+        }
+        if self.io.owed_ack {
+            self.late_cancel().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the acknowledgement of a cancel token's ATTENTION that reached
+    /// the server after the reply it meant to stop had ended.
+    #[cold]
+    async fn late_cancel(&mut self) -> Result<()> {
+        self.io.owed_ack = false;
+        if let Err(e) = self.io.read_to_attention_ack().await {
+            return Err(self.fatal(e));
+        }
+        self.io.cancel_tx = None;
         Ok(())
     }
 
@@ -495,6 +768,57 @@ impl<S: Connect> Core<S> {
         Ok(())
     }
 
+    /// Forgets a cancelled request, and rolls back a transaction it may
+    /// have left: what ran before the cancel is unknown, so one open at the
+    /// time ends, and its end reports it.
+    #[cold]
+    async fn after_cancel(&mut self) -> Result<()> {
+        self.io.cancelled = false;
+        self.owed_rest = false;
+        self.owed_replies = 0;
+        self.owed_rollback = None;
+        self.reset_reply();
+        self.pending_begin = false;
+        // The descriptor the dropped replies gave, else the one held, else
+        // none: a wrong one is refused, and the next is tried.
+        let held = self.tx;
+        let tries = [self.io.cancel_tx.take().unwrap_or(held), held, [0; 8]];
+        let sql = self.rollback_sql(1);
+        let mut r = Ok(0);
+        // A cancel token's next cancel is for the caller's next statement,
+        // not this rollback: were it stopped often enough, the connection
+        // would have to be closed.
+        self.io.shielded = true;
+        for (i, d) in tries.iter().enumerate() {
+            if tries.get(..i).is_some_and(|t| t.contains(d)) {
+                continue;
+            }
+            self.tx = *d;
+            r = self.batch_sql(&sql).await;
+            // A cancel token may stop the rollback too: it runs again.
+            for _ in 0..8 {
+                if !matches!(r, Err(Error::Cancelled)) {
+                    break;
+                }
+                self.io.cancelled = false;
+                self.reset_reply();
+                r = self.batch_sql(&sql).await;
+            }
+            if !matches!(r, Err(Error::Db(_))) {
+                break;
+            }
+        }
+        self.io.shielded = false;
+        self.scratch = sql;
+        self.tx = [0; 8];
+        self.aborted = self.tx_depth > 0;
+        if r.is_err() {
+            self.broken = true;
+            self.io.stream.shutdown();
+        }
+        r.map(drop)
+    }
+
     /// Whether the connection can no longer be used.
     pub(crate) fn is_closed(&self) -> bool {
         self.broken || self.io.interrupted
@@ -510,6 +834,7 @@ impl<S: Connect> Core<S> {
             && !self.owed_rest
             && self.owed_replies == 0
             && self.owed_rollback.is_none()
+            && !self.bulk.open
     }
 
     pub(crate) fn in_transaction(&self) -> bool {
@@ -695,6 +1020,8 @@ impl<S: Connect> Core<S> {
         self.decl.clear();
         self.pbuf.clear();
         params.encode(&mut self.decl, &mut self.pbuf)?;
+        #[cfg(feature = "always-encrypted")]
+        self.encrypt_params(sql).await?;
         if self.pending_begin {
             self.flush_begin().await?;
         }
@@ -713,6 +1040,130 @@ impl<S: Connect> Core<S> {
             }
             return Ok(t);
         }
+    }
+
+    /// Seals the parameters that go to encrypted columns, as the server
+    /// describes the statement (once per connection).
+    #[cfg(feature = "always-encrypted")]
+    pub(crate) async fn encrypt_params(&mut self, sql: &str) -> Result<()> {
+        if self.pbuf.is_empty() || self.ae.as_ref().is_none_or(|a| a.describing) {
+            return Ok(());
+        }
+        if !self.seal_described(sql)? {
+            // Boxed: the description runs a statement of its own.
+            Box::pin(self.describe_and_seal(sql)).await?;
+        }
+        Ok(())
+    }
+
+    /// Seals the parameters as a description already had says; `false`
+    /// when the statement has not been described.
+    #[cfg(feature = "always-encrypted")]
+    fn seal_described(&mut self, sql: &str) -> Result<bool> {
+        let Some(st) = self.ae.as_deref_mut() else { return Ok(true) };
+        let decl = &self.decl;
+        let Some(plan) = st.plans.iter().find(|p| &*p.sql == sql && *p.decl == **decl) else { return Ok(false) };
+        if plan.params.iter().all(Option::is_none) {
+            return Ok(true);
+        }
+        crate::ae::seal_params(&plan.params, &self.pbuf, &mut st.plain, &mut st.out, &mut st.gather)?;
+        std::mem::swap(&mut self.pbuf, &mut st.out);
+        Ok(true)
+    }
+
+    #[cfg(feature = "always-encrypted")]
+    async fn describe_and_seal(&mut self, sql: &str) -> Result<()> {
+        let plan = self.describe(sql).await?;
+        let st = self.ae.as_mut().ok_or(Error::Closed)?;
+        if st.plans.len() >= crate::ae::MAX_PLANS {
+            st.plans.remove(0);
+        }
+        st.plans.push(plan);
+        self.seal_described(sql).map(|_| ())
+    }
+
+    /// Asks the server which parameters of the statement go to encrypted
+    /// columns, with which keys.
+    #[cfg(feature = "always-encrypted")]
+    async fn describe(&mut self, sql: &str) -> Result<crate::ae::Plan> {
+        let decl = std::mem::take(&mut self.decl);
+        let pbuf = std::mem::take(&mut self.pbuf);
+        if let Some(st) = self.ae.as_mut() {
+            st.describing = true;
+        }
+        let decl_str = String::from_utf8_lossy(&decl).into_owned();
+        let r = self.describe_inner(sql, &decl_str).await;
+        if let Some(st) = self.ae.as_mut() {
+            st.describing = false;
+        }
+        self.decl = decl;
+        self.pbuf = pbuf;
+        let (ceks, params) = r?;
+        let mut out = Vec::new();
+        for (_ordinal, name, algorithm, enc_type, cek, norm) in params {
+            // The ordinals are the server's own order; the names say which.
+            let Some(i) = crate::ae::decl_index(&self.decl, &name) else {
+                return Err(Error::Protocol("a parameter described that was not declared"));
+            };
+            if out.len() <= i {
+                out.resize_with(i + 1, || None);
+            }
+            if enc_type == 0 {
+                continue;
+            }
+            let Some(c) = ceks.iter().find(|c| c.0 == cek) else {
+                return Err(Error::Protocol("a parameter encrypted with a key not described"));
+            };
+            let st = self.ae.as_mut().ok_or(Error::Closed)?;
+            let id = crate::ae::CekId { db: c.1 as u32, id: c.2 as u32, version: c.3 as u32, md: c.4 };
+            let key = st.keys.resolve(id, std::slice::from_ref(&c.5))?;
+            let mut info = [0u8; 23];
+            info[0] = algorithm as u8;
+            info[1] = enc_type as u8;
+            info[2..6].copy_from_slice(&(c.1 as u32).to_le_bytes());
+            info[6..10].copy_from_slice(&(c.2 as u32).to_le_bytes());
+            info[10..14].copy_from_slice(&(c.3 as u32).to_le_bytes());
+            info[14..22].copy_from_slice(&c.4);
+            info[22] = norm as u8;
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(crate::ae::ParamCrypto { key, deterministic: enc_type == 1, cipher_info: info });
+            }
+        }
+        Ok(crate::ae::Plan { sql: sql.into(), decl: self.decl.as_slice().into(), params: out })
+    }
+
+    #[cfg(feature = "always-encrypted")]
+    #[allow(clippy::type_complexity)]
+    async fn describe_inner(
+        &mut self,
+        sql: &str,
+        decl: &str,
+    ) -> Result<(Vec<(i32, i32, i32, i32, [u8; 8], crate::ae::CekValue)>, Vec<(i32, String, i32, i32, i32, i32)>)> {
+        let mut ceks = Vec::new();
+        let mut params = Vec::new();
+        let mut rows = self.query("EXEC sp_describe_parameter_encryption @p1, @p2", &(sql, decl)).await?;
+        while let Some(r) = rows.next().await? {
+            let md: Vec<u8> = r.get(4)?;
+            let mut m = [0u8; 8];
+            m.copy_from_slice(md.get(..8).ok_or(Error::Protocol("a key metadata version not eight bytes"))?);
+            ceks.push((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                m,
+                crate::ae::CekValue { encrypted: r.get(5)?, store: r.get(6)?, path: r.get(7)?, algorithm: r.get(8)? },
+            ));
+        }
+        if rows.next_result().await? {
+            while let Some(r) = rows.next().await? {
+                let small =
+                    |i: usize| -> Result<i32> { r.get::<i32, _>(i).or_else(|_| r.get::<u8, _>(i).map(i32::from)) };
+                params.push((r.get(0)?, r.get(1)?, small(2)?, small(3)?, r.get(4)?, small(5)?));
+            }
+        }
+        rows.finish().await?;
+        Ok((ceks, params))
     }
 
     /// Whether the reply failed because the server no longer knows the
@@ -762,7 +1213,7 @@ impl<S: Connect> Core<S> {
     }
 
     async fn advance_inner(&mut self) -> Result<Tok> {
-        while !self.ended {
+        while !self.ended && !self.io.cancelled {
             self.io.mark = self.io.r;
             let t = self.io.u8().await?;
             match t {
@@ -788,6 +1239,11 @@ impl<S: Connect> Core<S> {
         let count = u64::from_le_bytes([d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]]);
         if status & DONE_ATTN != 0 {
             self.end_reply();
+            if std::mem::take(&mut self.io.owed_ack) {
+                // A cancel token's ATTENTION, acknowledged in the reply.
+                self.io.cancelled = true;
+                return Err(Error::Cancelled);
+            }
             return Ok(false);
         }
         // What the DONE of a SELECT counts is rows returned, not changed.
@@ -798,8 +1254,26 @@ impl<S: Connect> Core<S> {
         let call_end = self.call_ends && t == TOK_DONEPROC;
         if t != TOK_DONEINPROC && self.io.eom && self.io.r == self.io.w {
             self.end_reply();
+            if self.io.owed_ack {
+                return self.attended_end(status).await.map(|()| call_end);
+            }
         }
         Ok(call_end)
+    }
+
+    /// Ends a reply a cancel token sent an ATTENTION for: reads the
+    /// acknowledgement, which follows on its own, and fails with
+    /// [`Error::Cancelled`] if the request ended in an error the server
+    /// did not explain, which is how a cancelled one ends; one that ended
+    /// before the ATTENTION reached the server keeps its result.
+    #[cold]
+    async fn attended_end(&mut self, status: u16) -> Result<()> {
+        self.late_cancel().await?;
+        if status & DONE_ERROR != 0 {
+            self.io.cancelled = true;
+            return Err(Error::Cancelled);
+        }
+        Ok(())
     }
 
     /// Notes the end of the reply.
@@ -824,7 +1298,7 @@ impl<S: Connect> Core<S> {
 
     /// Whether the reply has been read to its end.
     pub(crate) fn ended(&self) -> bool {
-        self.ended
+        self.ended || self.io.cancelled
     }
 
     async fn other_token(&mut self, t: u8) -> Result<()> {
@@ -841,6 +1315,18 @@ impl<S: Connect> Core<S> {
                 }
                 Ok(())
             }
+            #[cfg(feature = "gssapi")]
+            TOK_SSPI if self.gss.is_some() => {
+                let n = self.io.u16().await? as usize;
+                let s = self.io.take(n).await?;
+                self.sspi_in.clear();
+                self.sspi_in.extend_from_slice(self.io.bytes(s, s + n));
+                // The token is the whole message: the reply ends here.
+                if self.io.eom && self.io.r == self.io.w {
+                    self.end_reply();
+                }
+                Ok(())
+            }
             TOK_INFO | TOK_ORDER | TOK_TABNAME | TOK_COLINFO | TOK_SSPI => {
                 let n = self.io.u16().await? as usize;
                 self.io.skip(n).await
@@ -850,10 +1336,20 @@ impl<S: Connect> Core<S> {
                 self.io.skip(n).await
             }
             TOK_FEATURE_EXT_ACK => loop {
-                if self.io.u8().await? == 0xff {
+                let id = self.io.u8().await?;
+                if id == 0xff {
                     return Ok(());
                 }
                 let n = self.io.u32().await? as usize;
+                #[cfg(feature = "always-encrypted")]
+                if id == 0x04 && n >= 1 {
+                    let v = self.io.u8().await?;
+                    if let Some(a) = self.ae.as_mut() {
+                        a.acked = v >= 1;
+                    }
+                    self.io.skip(n - 1).await?;
+                    continue;
+                }
                 self.io.skip(n).await?;
             },
             TOK_ALT_METADATA | TOK_ALT_ROW => Err(Error::Protocol("COMPUTE results are not supported")),
@@ -919,6 +1415,21 @@ impl<S: Connect> Core<S> {
                     self.began = true;
                 }
             }
+            ENV_ROUTING => {
+                // Length, protocol (0, TCP), port, then the server's name
+                // as a US_VARCHAR.
+                if let Some(&[_, _, 0, p0, p1, c0, c1]) = rest.get(..7) {
+                    let chars = usize::from(u16::from_le_bytes([c0, c1]));
+                    let name = rest.get(7..7 + 2 * chars).map(utf16_string).unwrap_or_default();
+                    let port = u16::from_le_bytes([p0, p1]);
+                    if name.is_empty() || port == 0 {
+                        return Err(Error::Protocol("a routing ENVCHANGE without a server"));
+                    }
+                    self.route = Some((name, port));
+                } else {
+                    return Err(Error::Protocol("a routing ENVCHANGE this client cannot follow"));
+                }
+            }
             ENV_COMMIT_TRAN => self.tx = [0; 8],
             ENV_ROLLBACK_TRAN | ENV_DEFECT_TRAN => {
                 self.tx = [0; 8];
@@ -938,8 +1449,15 @@ impl<S: Connect> Core<S> {
     async fn return_value(&mut self) -> Result<()> {
         let ordinal = self.io.u16().await?;
         self.io.skip_b_varchar().await?;
-        self.io.skip(1 + 4 + 2).await?; // status, user type, flags
+        self.io.skip(1 + 4).await?; // status, user type
+        let _flags = self.io.u16().await?;
         let info = read_type_info(&mut self.io).await?;
+        #[cfg(feature = "always-encrypted")]
+        if _flags & 0x0800 != 0 && self.ae.is_some() {
+            // An encrypted OUTPUT value: its metadata, then the value,
+            // which is let go.
+            read_crypto(&mut self.io, &[]).await?;
+        }
         self.io.mark = self.io.r;
         self.arena.clear();
         let span = read_value(&mut self.io, &info, &mut self.arena, self.max_value).await?;
@@ -963,6 +1481,9 @@ impl<S: Connect> Core<S> {
         };
         self.in_result = true;
         self.src = Some(src);
+        #[cfg(feature = "always-encrypted")]
+        let Core { io, cache, last_cols, last_n, last_meta, ae, .. } = self;
+        #[cfg(not(feature = "always-encrypted"))]
         let Core { io, cache, last_cols, last_n, last_meta, .. } = self;
         let (known, cols) = match src {
             Source::Last => (last_meta, last_cols),
@@ -973,16 +1494,31 @@ impl<S: Connect> Core<S> {
         };
         if !known.is_empty() && peek_eq(io, known.as_slice()).await? {
             io.r += known.len();
-            return Ok(());
+        } else {
+            let start = io.r - io.mark;
+            #[cfg(feature = "always-encrypted")]
+            let n = parse_columns(io, cols, ae.as_deref_mut().map(|a| &mut a.keys)).await?;
+            #[cfg(not(feature = "always-encrypted"))]
+            let n = parse_columns(io, cols).await?;
+            match src {
+                Source::Last => *last_n = n,
+                Source::Stmt(_) => cols.truncate(n),
+            }
+            known.clear();
+            #[cfg(feature = "always-encrypted")]
+            let keep = !cols.iter().take(n).any(|c| c.crypto.as_ref().is_some_and(|c| c.key.is_err()));
+            #[cfg(not(feature = "always-encrypted"))]
+            let keep = true;
+            // Columns whose key could not be had are read again next time,
+            // the key asked for again.
+            if keep {
+                known.extend_from_slice(io.bytes(io.mark + start, io.r));
+            }
         }
-        let start = io.r - io.mark;
-        let n = parse_columns(io, cols).await?;
-        match src {
-            Source::Last => *last_n = n,
-            Source::Stmt(_) => cols.truncate(n),
+        #[cfg(feature = "always-encrypted")]
+        {
+            self.encrypted = self.ae.is_some() && self.columns().iter().any(|c| c.crypto.is_some());
         }
-        known.clear();
-        known.extend_from_slice(io.bytes(io.mark + start, io.r));
         Ok(())
     }
 
@@ -999,6 +1535,8 @@ impl<S: Connect> Core<S> {
     /// Reads a row's values, converting text to UTF-8.
     #[inline]
     pub(crate) async fn read_row(&mut self, nbc: bool, convert: bool) -> Result<()> {
+        #[cfg(feature = "always-encrypted")]
+        let encrypted = self.encrypted;
         let Core { io, cache, last_cols, last_n, spans, arena, text, src, max_value, .. } = self;
         let cols: &[Column] = match *src {
             None => return Err(Error::Protocol("a row before its columns")),
@@ -1008,6 +1546,10 @@ impl<S: Connect> Core<S> {
         arena.clear();
         text.clear();
         split_row(io, cols, nbc, spans, arena, *max_value).await?;
+        #[cfg(feature = "always-encrypted")]
+        if encrypted && convert {
+            decrypt_row(io.bytes(io.mark, io.w), arena, spans, cols)?;
+        }
         if convert {
             to_utf8(io.bytes(io.mark, io.w), arena, text, spans, cols)?;
         }
@@ -1049,7 +1591,7 @@ impl<S: Connect> Core<S> {
     }
 
     /// Runs a SQL batch to its end, with nothing checked first.
-    async fn batch_sql(&mut self, sql: &str) -> Result<u64> {
+    pub(crate) async fn batch_sql(&mut self, sql: &str) -> Result<u64> {
         self.write_batch(sql);
         self.send_req(PKT_SQL_BATCH).await?;
         self.drain().await?;
@@ -1176,11 +1718,21 @@ async fn peek_eq<S: Transport>(io: &mut Io<S>, known: &[u8]) -> Result<bool> {
 }
 
 /// Reads a COLMETADATA's columns into `cols`, reusing the entries there.
-async fn parse_columns<S: Transport>(io: &mut Io<S>, cols: &mut Vec<Column>) -> Result<usize> {
+async fn parse_columns<S: Transport>(
+    io: &mut Io<S>,
+    cols: &mut Vec<Column>,
+    #[cfg(feature = "always-encrypted")] keys: Option<&mut crate::ae::Keys>,
+) -> Result<usize> {
     let n = io.u16().await?;
     if n == 0xffff {
         return Ok(0);
     }
+    // With Always Encrypted, the keys the columns are encrypted with.
+    #[cfg(feature = "always-encrypted")]
+    let ceks = match keys {
+        Some(k) => Some(read_cek_table(io, k).await?),
+        None => None,
+    };
     let n = n as usize;
     if cols.len() < n {
         cols.resize_with(n, Column::default);
@@ -1189,9 +1741,102 @@ async fn parse_columns<S: Transport>(io: &mut Io<S>, cols: &mut Vec<Column>) -> 
         col.user_type = io.u32().await?;
         col.flags = io.u16().await?;
         col.info = read_type_info(io).await?;
+        #[cfg(feature = "always-encrypted")]
+        {
+            col.crypto = match &ceks {
+                Some(ceks) if col.flags & 0x0800 != 0 => Some(read_crypto(io, ceks).await?),
+                _ => None,
+            };
+        }
         io.b_varchar(&mut col.name).await?;
     }
     Ok(n)
+}
+
+/// The table of column encryption keys a COLMETADATA starts with, each
+/// unwrapped (once per connection).
+#[cfg(feature = "always-encrypted")]
+async fn read_cek_table<S: Transport>(io: &mut Io<S>, keys: &mut crate::ae::Keys) -> Result<Vec<crate::ae::KeyOrWhy>> {
+    use crate::ae::{CekId, CekValue};
+    let n = io.u16().await? as usize;
+    let mut out = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let db = io.u32().await?;
+        let id = io.u32().await?;
+        let version = io.u32().await?;
+        let md = io.array::<8>().await?;
+        let count = io.u8().await? as usize;
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = io.u16().await? as usize;
+            let s = io.take(len).await?;
+            let encrypted = io.bytes(s, s + len).to_vec();
+            let mut store = String::new();
+            io.b_varchar(&mut store).await?;
+            let mut path = String::new();
+            io.us_varchar(&mut path).await?;
+            let mut algorithm = String::new();
+            io.b_varchar(&mut algorithm).await?;
+            values.push(CekValue { encrypted, store, path, algorithm });
+        }
+        // A key that cannot be had fails the values read with it, not the
+        // columns: the reply is still read to its end.
+        out.push(keys.resolve(CekId { db, id, version, md }, &values).map_err(|e| match e {
+            Error::Encryption(m) => m,
+            e => e.to_string().into(),
+        }));
+    }
+    Ok(out)
+}
+
+/// A column's CryptoMetadata: its key, the plaintext's type, and how it
+/// is encrypted.
+#[cfg(feature = "always-encrypted")]
+async fn read_crypto<S: Transport>(io: &mut Io<S>, ceks: &[crate::ae::KeyOrWhy]) -> Result<crate::ae::Crypto> {
+    let ordinal = if ceks.is_empty() { None } else { Some(io.u16().await? as usize) };
+    let _user_type = io.u32().await?;
+    let base = read_type_info(io).await?;
+    let algorithm = io.u8().await?;
+    if algorithm == 0 {
+        io.skip_b_varchar().await?;
+    }
+    let enc_type = io.u8().await?;
+    let _norm = io.u8().await?;
+    let key = match ordinal {
+        Some(i) => ceks.get(i).cloned().ok_or(Error::Protocol("a column encrypted with a key not listed"))?,
+        // An OUTPUT value's: never decrypted.
+        None => Err("an output value's key".into()),
+    };
+    let key = if algorithm != 2 {
+        Err("a column encrypted with an algorithm other than AEAD_AES_256_CBC_HMAC_SHA256".into())
+    } else {
+        key
+    };
+    Ok(crate::ae::Crypto { base, key, deterministic: enc_type == 1 })
+}
+
+/// Decrypts a row's encrypted values into the arena, each then read as its
+/// column's own type.
+#[cfg(feature = "always-encrypted")]
+fn decrypt_row(buf: &[u8], arena: &mut Vec<u8>, spans: &mut [Span], cols: &[Column]) -> Result<()> {
+    for (span, col) in spans.iter_mut().zip(cols) {
+        let Some(c) = &col.crypto else { continue };
+        if span.loc == Loc::Null {
+            continue;
+        }
+        let (s, e) = (span.start as usize, span.start as usize + span.len as usize);
+        let at = arena.len();
+        match span.loc {
+            Loc::Arena if e <= at => arena.extend_from_within(s..e),
+            _ => arena.extend_from_slice(buf.get(s..e).ok_or_else(|| Error::Protocol("a value outside its row"))?),
+        }
+        let key = c.key.as_ref().map_err(|m| Error::Encryption(m.clone()))?;
+        crate::ae::open(key, arena, at)?;
+        crate::ae::denormalize(&c.base, arena, at)?;
+        let start = u32::try_from(at).map_err(|_| too_large())?;
+        *span = Span { start, len: (arena.len() - at) as u32, loc: Loc::Arena, ty: Some(c.base) };
+    }
+    Ok(())
 }
 
 /// Reads a TYPE_INFO.
@@ -1242,9 +1887,12 @@ pub(crate) async fn read_type_info<S: Transport>(io: &mut Io<S>) -> Result<TypeI
         ty::UDT => {
             t.plp = true;
             io.skip(2).await?;
-            for _ in 0..3 {
+            for _ in 0..2 {
                 io.skip_b_varchar().await?;
             }
+            let n = 2 * io.u8().await? as usize;
+            let s = io.take(n).await?;
+            t.udt = crate::spatial::udt_kind(io.bytes(s, s + n));
             io.skip_us_varchar().await?;
         }
         ty::VARIANT => t.size = io.u32().await?,
@@ -1497,7 +2145,7 @@ fn to_utf8(buf: &[u8], arena: &[u8], text: &mut Vec<u8>, spans: &mut [Span], col
         if span.loc == Loc::Null {
             continue;
         }
-        let mut info = col.info;
+        let mut info = span.ty.unwrap_or(col.info);
         if !matches!(info.kind, Kind::NChar | Kind::Char | Kind::Variant) {
             continue;
         }
@@ -1565,6 +2213,12 @@ impl<'c, S: Connect> RawRows<'c, S> {
             Tok::Row(nbc) => {
                 if let Err(e) = self.conn.read_row(nbc, true).await {
                     self.done = true;
+                    if !e.is_fatal() {
+                        // The row was read whole: the rest of the reply is
+                        // read before the next request.
+                        self.more = false;
+                        self.conn.owed_rest = true;
+                    }
                     return Err(self.conn.fatal(e));
                 }
                 self.count += 1;

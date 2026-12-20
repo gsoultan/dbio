@@ -42,6 +42,16 @@ macro_rules! conn_api {
             $aw!(self.core.execute(stmt.statement(), params))
         }
 
+        /// Runs a `LOAD DATA LOCAL INFILE ...` and sends what `data` reads as
+        /// the file, whichever file the statement names, so that the server
+        /// gets nothing but what is handed over. Returns the rows loaded.
+        /// The server must allow it (`local_infile`, off by default on MySQL
+        /// 8). A server that asks for a file during any other statement
+        /// gets nothing and the connection is closed.
+        pub $($kw)? fn load_data_local(&mut self, sql: &str, data: &mut impl std::io::Read) -> Result<u64> {
+            $aw!(self.core.load_local(sql, data))
+        }
+
         /// Runs a query and returns its rows, read from the socket as they
         /// are asked for.
         #[inline]
@@ -111,6 +121,29 @@ macro_rules! conn_api {
         /// outside the cache's LRU.
         pub $($kw)? fn prepare(&mut self, sql: &str) -> Result<Statement> {
             $aw!(self.core.prepare(sql))
+        }
+
+        /// Streams a large value of parameter `param` (from 0) of a statement
+        /// from `prepare`, in as many calls as it takes, without holding it
+        /// whole: run the statement next with [`LongData`](crate::LongData)
+        /// in that place. Each call appends; the execute ends the value.
+        pub $($kw)? fn send_long_data(&mut self, stmt: Statement, param: usize, data: &[u8]) -> Result<()> {
+            $aw!(self.core.send_long_data(stmt, param, data))
+        }
+
+        /// Runs a statement from `prepare` with a read-only cursor: the
+        /// server holds the result and [`fetch`](Self::fetch) reads it a
+        /// batch at a time, while the connection runs other statements in
+        /// between. Executing the statement again, or closing it, closes
+        /// the cursor.
+        pub $($kw)? fn open_cursor<P: Params + ?Sized>(&mut self, stmt: Statement, params: &P) -> Result<()> {
+            $aw!(self.core.open_cursor(stmt, params))
+        }
+
+        /// Up to `rows` more rows of `stmt`'s cursor (COM_STMT_FETCH); no
+        /// rows once it has given them all.
+        pub $($kw)? fn fetch(&mut self, stmt: Statement, rows: u32) -> Result<Rows<'_>> {
+            Ok(Rows { raw: $aw!(self.core.fetch_cursor(stmt, rows))? })
         }
 
         /// The parameter count and the columns of a prepared statement.
@@ -203,6 +236,21 @@ macro_rules! conn_api {
         /// Ends the session.
         pub $($kw)? fn close(mut self) -> Result<()> {
             $aw!(self.core.close())
+        }
+
+        /// Where the server is writing its binary log now (`SHOW BINARY LOG
+        /// STATUS`, or `SHOW MASTER STATUS` on older servers), and its GTID
+        /// set. Needs `REPLICATION CLIENT`.
+        pub $($kw)? fn binlog_status(&mut self) -> Result<BinlogStatus> {
+            $aw!(self.core.binlog_status())
+        }
+
+        /// Turns the connection into a binary log stream, as a replica: a
+        /// change data capture source. Needs `REPLICATION SLAVE`, and the
+        /// server `log_bin` with `binlog_format = ROW`.
+        pub $($kw)? fn binlog_stream(mut self, opts: &BinlogOptions) -> Result<BinlogStream> {
+            let state = $aw!(self.core.start_binlog(opts))?;
+            Ok(BinlogStream { conn: self, state })
         }
 
         /// Starts a transaction, or a savepoint if one is already open.
@@ -347,6 +395,60 @@ macro_rules! batch_results_api {
         /// Reads every result left, returning the first error.
         pub $($kw)? fn finish(mut self) -> Result<()> {
             $aw!(self.raw.finish())
+        }
+    };
+}
+
+macro_rules! binlog_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Waits for the next event. An idle server sends heartbeats; one
+        /// that sends nothing at all for the server timeout ends the stream
+        /// with an error. Rows are read in place: the event borrows the
+        /// stream until the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Event<'_>> {
+            match $aw!(self.state.next(&mut self.conn.core, None))? {
+                Some(ev) => Ok(ev),
+                None => Err(Error::Protocol("binlog wait ended without an event")),
+            }
+        }
+
+        /// Waits up to `timeout` for the next event; `None` if none came.
+        /// The stream stays usable.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<Event<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            $aw!(self.state.next(&mut self.conn.core, Some(deadline)))
+        }
+
+        /// Where the last transaction the stream delivered ends: a new
+        /// stream started there resumes with the next one.
+        pub fn position(&self) -> PositionRef<'_> {
+            self.state.position()
+        }
+
+        /// Every transaction before the stream's next one, as a GTID set: a
+        /// new stream started after it resumes there. It starts as the set
+        /// the stream was started after, or the server's executed set for a
+        /// stream that starts now, and grows with each transaction
+        /// delivered. A stream started at a file position knows only what
+        /// it delivered: save [`position`](Self::position) for it instead.
+        pub fn gtid_set(&self) -> &GtidSet {
+            self.state.gtid_set()
+        }
+
+        /// A table the stream has mapped, by id.
+        pub fn table(&self, id: u64) -> Option<&TableMap> {
+            self.state.table(id)
+        }
+
+        /// Whether the stream can no longer be used.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        /// Ends the stream and the session.
+        pub $($kw)? fn close(mut self) -> Result<()> {
+            $aw!(self.conn.core.close())
         }
     };
 }

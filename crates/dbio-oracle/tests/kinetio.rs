@@ -183,3 +183,150 @@ fn pool_on_one_core() {
         }
     });
 }
+
+#[test]
+fn logminer_stream() {
+    let Some(mine_url) = std::env::var("ORACLE_LOGMINER_URL").ok().filter(|u| !u.is_empty()) else { return };
+    kinetio::block_on(async {
+        let mut o = dbio_oracle::logminer::LogMinerOptions::new();
+        o.tables(&["NOBODY.NOTHING"]).poll_interval(Duration::from_millis(100));
+        let mut s = Conn::connect(&mine_url).await.unwrap().logminer_stream(&o).await.unwrap();
+        let t = std::time::Instant::now();
+        assert!(s.next_timeout(Duration::from_millis(500)).await.unwrap().is_none());
+        assert!(t.elapsed() < Duration::from_secs(20));
+        assert!(s.scn() > 0);
+        // A wait dropped part way closes the connection.
+        let r = kinetio::time::timeout(Duration::from_millis(30), s.next()).await;
+        if r.is_err() {
+            assert!(s.is_closed());
+            assert!(s.next().await.is_err());
+        }
+    });
+}
+
+#[test]
+fn out_binds() {
+    run(|u| async move {
+        use dbio_oracle::Out;
+        let mut c = Conn::connect(&u).await.unwrap();
+        for i in 0..3i64 {
+            let row = c
+                .call("BEGIN :1 := UPPER(:2); :3 := :3 + :4; END;", &(Out::<String>::new(), "kin", i, 10i64))
+                .await
+                .unwrap();
+            assert_eq!(row.get::<&str, _>(0).unwrap(), "KIN");
+            assert_eq!(row.get::<i64, _>(1).unwrap(), i + 10);
+        }
+        assert!(matches!(c.call("BEGIN :1 := 1 / 0; END;", &(Out::<i64>::new(),)).await, Err(Error::Db(_))));
+        assert_eq!(c.query_scalar::<i32, _>("SELECT 5 FROM dual", &()).await.unwrap(), 5);
+    });
+}
+
+#[test]
+fn ref_cursors_and_implicit_results() {
+    run(|u| async move {
+        use dbio_oracle::{Out, RefCursor};
+        let mut c = Conn::connect(&u).await.unwrap();
+        let open = "BEGIN OPEN :1 FOR SELECT level, RPAD('x', 200, 'x') FROM dual CONNECT BY level <= :2; END;";
+        for _ in 0..3 {
+            let cur: RefCursor = c.call(open, &(Out::<RefCursor>::new(), 20_000i64)).await.unwrap().get(0).unwrap();
+            let mut rows = c.cursor_rows(cur).await.unwrap();
+            let mut k = 0i64;
+            while let Some(r) = rows.next().await.unwrap() {
+                k += 1;
+                assert_eq!(r.get::<i64, _>(0).unwrap(), k);
+            }
+            assert_eq!(k, 20_000);
+        }
+        // Dropped part-way: read before the next request.
+        let cur: RefCursor = c.call(open, &(Out::<RefCursor>::new(), 20_000i64)).await.unwrap().get(0).unwrap();
+        {
+            let mut rows = c.cursor_rows(cur).await.unwrap();
+            assert!(rows.next().await.unwrap().is_some());
+        }
+        assert!(matches!(c.cursor_rows(cur).await, Err(Error::CursorGone)));
+        c.execute(
+            "DECLARE x SYS_REFCURSOR; BEGIN OPEN x FOR SELECT 'i' FROM dual; DBMS_SQL.RETURN_RESULT(x); END;",
+            &(),
+        )
+        .await
+        .unwrap();
+        let cur = c.implicit_results().next().unwrap();
+        let mut rows = c.cursor_rows(cur).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<&str, _>(0).unwrap(), "i");
+        assert!(rows.next().await.unwrap().is_none());
+        drop(rows);
+        assert_eq!(c.query_scalar::<i32, _>("SELECT 5 FROM dual", &()).await.unwrap(), 5);
+    });
+}
+
+#[test]
+fn array_dml() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let t = table(&mut c, "id NUMBER PRIMARY KEY, name VARCHAR2(10)").await;
+        let ins = format!("INSERT INTO {t} VALUES (:1, :2)");
+        let rows: Vec<(i64, String)> = (1..=3000).map(|i| (i, format!("k{i}"))).collect();
+        assert_eq!(c.execute_many(&ins, &rows).await.unwrap(), 3000);
+        assert!(c.execute_many(&ins, &[(5000i64, "a"), (1, "dup")]).await.is_err());
+        let (n, errs) = c.execute_many_with_errors(&ins, &[(5000i64, "a"), (1, "dup"), (5001, "b")]).await.unwrap();
+        assert_eq!((n, errs.len(), errs[0].row), (2, 1, 1));
+        let k: i64 = c.query_scalar(&format!("SELECT COUNT(*) FROM {t}"), &()).await.unwrap();
+        assert_eq!(k, 3002);
+        // Dropped part-way: the connection closes rather than leave the
+        // reply half read.
+        let more: Vec<(i64, String)> = (10_001..=60_000).map(|i| (i, format!("k{i}"))).collect();
+        let r = kinetio::time::timeout(Duration::from_millis(1), c.execute_many(&ins, &more)).await;
+        assert!(r.is_err());
+        assert!(c.is_closed());
+        // The server may still be ending the dropped session's statement:
+        // wait for its lock rather than fail.
+        let mut d = Conn::connect(&u).await.unwrap();
+        d.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 60", &()).await.unwrap();
+        d.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
+    });
+}
+
+#[test]
+fn lob_streaming() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let t = table(&mut c, "id NUMBER, b BLOB, t CLOB").await;
+        c.execute(&format!("INSERT INTO {t} VALUES (1, EMPTY_BLOB(), EMPTY_CLOB())"), &()).await.unwrap();
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+        let mut tx = c.transaction().await.unwrap();
+        {
+            let mut lob = tx.lob(&format!("SELECT b FROM {t} WHERE id = 1 FOR UPDATE"), &()).await.unwrap().unwrap();
+            lob.write(0, &big).await.unwrap();
+            assert_eq!(lob.len().await.unwrap(), big.len() as u64);
+        }
+        {
+            let mut lob = tx.lob(&format!("SELECT t FROM {t} WHERE id = 1 FOR UPDATE"), &()).await.unwrap().unwrap();
+            lob.write_str(0, "héllo €").await.unwrap();
+            let mut out = Vec::new();
+            assert_eq!(lob.read(1, 4, &mut out).await.unwrap(), 4);
+            assert_eq!(out, "éllo".as_bytes());
+        }
+        tx.commit().await.unwrap();
+        let mut out = Vec::new();
+        {
+            let mut lob = c.lob(&format!("SELECT b FROM {t} WHERE id = 1"), &()).await.unwrap().unwrap();
+            assert_eq!(lob.read(0, 1 << 20, &mut out).await.unwrap(), big.len() as u64);
+            assert!(out == big);
+            // Dropped part-way: the connection closes rather than leave the
+            // reply half read.
+            let r = kinetio::time::timeout(Duration::from_micros(10), lob.read(0, 1 << 20, &mut out)).await;
+            if r.is_ok() {
+                // Too quick to drop: the connection goes on.
+                c.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
+                return;
+            }
+        }
+        assert!(c.is_closed());
+        // The server may still be ending the dropped session's statement:
+        // wait for its lock rather than fail.
+        let mut d = Conn::connect(&u).await.unwrap();
+        d.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 60", &()).await.unwrap();
+        d.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
+    });
+}

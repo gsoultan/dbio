@@ -17,8 +17,10 @@ while let Some(v) = results.next()? {
 
 | | |
 | :--- | :--- |
-| **Connect** | `gremlin://user:pass@host:8182/gremlin` (also `ws://`), `gremlins://` (also `wss://`) for TLS with the `tls` feature; the traversal source scripts know as `g`, the server's evaluation timeout, headers for the WebSocket upgrade, connect and I/O timeouts, a bound on a message's size. A server that asks for a login gets SASL PLAIN |
+| **Connect** | `gremlin://user:pass@host:8182/gremlin` (also `ws://`), `gremlins://` (also `wss://`) for TLS with the `tls` feature; the traversal source scripts know as `g`, the server's evaluation timeout, headers for the WebSocket upgrade, connect and I/O timeouts, a bound on a message's size. A server that asks for a login gets SASL PLAIN. Amazon Neptune's IAM authentication: the upgrade signed with AWS Signature Version 4 (`neptune_iam(region)` or `?aws_region=` with the keys from the environment, read at each connect, or `aws_sigv4` with keys given), or by a function of your own (`sign_upgrade`) |
 | **Scripts** | `submit` (one write; the results come as the server's batches arrive, each read whole and lent until the next call), `query_one`, `query_opt`, `query_all`, `for_each`, `execute`. Bindings as tuples of `(name, value)`, a slice of `(&str, &dyn ToValue)`, `Props` or a map. Results let go of part-way are read off before the next script |
+| **Traversals** | `Bytecode`: a traversal's steps sent as GraphSON bytecode (op `bytecode`), as TinkerPop's language variants send them, with no script to compile and nothing to inject. Steps and source instructions take any value, predicates (`P::gt`, `P::within`, `P::between`, `P::and`, text predicates such as `P::starting_with`), enums (`Enum::t("label")`, `Enum::order("desc")`, ...) and anonymous traversals. `traverse`, `traverse_one`, `traverse_opt`, `traverse_all`, `traverse_for_each`, `traverse_execute`. A `Bytecode` cleared and rebuilt reuses its buffers |
+| **Sessions** | `begin_session(manage_transaction)`: the scripts and traversals after it run in one session, in order, keeping the variables scripts leave; `commit` and `rollback` (`tx().commit()` as bytecode) when the server does not manage the transaction; `end_session` closes it, rolling back what was not committed. A pooled connection let go of in a session is closed, not lent again |
 | **Types** | GraphSON 3: null, booleans, the integer types (checked into narrower ones), floats with NaN and the infinities, `BigInteger` and `BigDecimal` as their digits, strings, UUIDs, dates, byte buffers, lists, sets, maps with keys of any type, bulk sets, vertices with their properties and meta-properties, edges, paths, traversers (a value standing for its bulk), tokens, and any other typed value as it came. All read in place, as they are asked for; an id read back goes out as it came |
 | **More** | `ping` (a WebSocket ping), the server's status and the exceptions it names, `check_conn`, a pool |
 
@@ -188,9 +190,9 @@ func BenchmarkZZGremlin(b *testing.B) {
 }
 ```
 
-## Still to come
+## Not supported
 
-Bytecode requests (traversals sent as GraphBinary or GraphSON bytecode
-rather than scripts), sessions (`op: "eval"` on the session processor, with
-commit and rollback), GraphBinary replies, and a hook to sign the upgrade
-request (Neptune's IAM authentication).
+GraphBinary. Every server that speaks the protocol (Gremlin Server,
+JanusGraph, Neptune, Cosmos DB) also speaks GraphSON 3, which carries the
+same types; the driver reads GraphSON in place, so a second format would
+add code without a feature behind it.

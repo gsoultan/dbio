@@ -126,6 +126,61 @@ macro_rules! conn_api {
             $aw!(self.core.search(collection, search))
         }
 
+        /// Runs a universal query: nearest by a vector, an id, sparse or
+        /// multi-vectors, recommend, discover, context, order by a payload
+        /// key, fusion of prefetches (hybrid search) or a random sample.
+        pub $($kw)? fn query(&mut self, collection: &str, query: &Query<'_>) -> Result<Points<'_>> {
+            $aw!(self.core.query(collection, query))
+        }
+
+        /// Runs several queries in one request; [`Batches::next`] gives each
+        /// query's points in order.
+        pub $($kw)? fn query_batch(&mut self, collection: &str, queries: &[Query<'_>]) -> Result<Batches<'_>> {
+            $aw!(self.core.query_batch(collection, queries))
+        }
+
+        /// Runs a query and groups its hits by the payload key `group_by`,
+        /// at most `group_size` hits a group and `query.limit` groups.
+        pub $($kw)? fn query_groups(
+            &mut self,
+            collection: &str,
+            query: &Query<'_>,
+            group_by: &str,
+            group_size: u64,
+        ) -> Result<Groups<'_>> {
+            $aw!(self.core.query_groups(collection, query, group_by, group_size))
+        }
+
+        /// Creates, renames and deletes aliases in one atomic change.
+        pub $($kw)? fn update_aliases(&mut self, changes: &[AliasChange<'_>]) -> Result<()> {
+            $aw!(self.core.update_aliases(changes))
+        }
+
+        /// Points the alias `alias` at `collection`.
+        pub $($kw)? fn create_alias(&mut self, alias: &str, collection: &str) -> Result<()> {
+            $aw!(self.core.update_aliases(&[AliasChange::Create { collection, alias }]))
+        }
+
+        /// Renames the alias `old` to `new`.
+        pub $($kw)? fn rename_alias(&mut self, old: &str, new: &str) -> Result<()> {
+            $aw!(self.core.update_aliases(&[AliasChange::Rename { from: old, to: new }]))
+        }
+
+        /// Deletes the alias `alias`.
+        pub $($kw)? fn delete_alias(&mut self, alias: &str) -> Result<()> {
+            $aw!(self.core.update_aliases(&[AliasChange::Delete(alias)]))
+        }
+
+        /// Lists every alias as `(alias, collection)`.
+        pub $($kw)? fn aliases(&mut self) -> Result<Aliases<'_>> {
+            $aw!(self.core.aliases(None))
+        }
+
+        /// Lists the aliases of one collection as `(alias, collection)`.
+        pub $($kw)? fn collection_aliases(&mut self, collection: &str) -> Result<Aliases<'_>> {
+            $aw!(self.core.aliases(Some(collection)))
+        }
+
         /// Reads a page of the points `filter` selects (all, for `None`), in
         /// id order from `offset` (the start, for `None`), with their
         /// payloads; [`Points::next_offset`] is the next page's offset.
@@ -144,6 +199,67 @@ macro_rules! conn_api {
         /// `exact`, the count may be an estimate.
         pub $($kw)? fn count(&mut self, collection: &str, filter: Option<&Filter<'_>>, exact: bool) -> Result<u64> {
             $aw!(self.core.count(collection, filter, exact))
+        }
+
+        /// Makes the point calls that follow (upserts, deletes, reads,
+        /// searches, queries, scrolls and counts) go to the shards of `keys`,
+        /// in a collection with custom sharding; with `fallback`, a write
+        /// to a key that has no shards yet goes to that key's instead. An
+        /// empty `keys` with no fallback goes back to every shard.
+        pub fn set_shard_keys(&mut self, keys: &[ShardKey<'_>], fallback: Option<ShardKey<'_>>) -> Result<()> {
+            self.core.set_shard_keys(keys, fallback)
+        }
+
+        /// Creates the shards of `key` in a collection with custom
+        /// sharding.
+        pub $($kw)? fn create_shard_key(
+            &mut self,
+            collection: &str,
+            key: ShardKey<'_>,
+            options: &ShardKeyOptions<'_>,
+        ) -> Result<bool> {
+            $aw!(self.core.create_shard_key(collection, key, options))
+        }
+
+        /// Deletes the shards of `key`, and the points in them.
+        pub $($kw)? fn delete_shard_key(&mut self, collection: &str, key: ShardKey<'_>) -> Result<bool> {
+            $aw!(self.core.delete_shard_key(collection, key))
+        }
+
+        /// The shard keys of a collection.
+        pub $($kw)? fn shard_keys(&mut self, collection: &str) -> Result<ShardKeys<'_>> {
+            $aw!(self.core.shard_keys(collection))
+        }
+
+        /// Makes a snapshot of a collection, on the server's disk; download
+        /// it from the REST port.
+        pub $($kw)? fn create_snapshot(&mut self, collection: &str) -> Result<Snapshot<'_>> {
+            $aw!(self.core.create_snapshot(Some(collection)))
+        }
+
+        /// The snapshots of a collection.
+        pub $($kw)? fn snapshots(&mut self, collection: &str) -> Result<Snapshots<'_>> {
+            $aw!(self.core.snapshots(Some(collection)))
+        }
+
+        /// Deletes a snapshot of a collection.
+        pub $($kw)? fn delete_snapshot(&mut self, collection: &str, name: &str) -> Result<()> {
+            $aw!(self.core.delete_snapshot(Some(collection), name))
+        }
+
+        /// Makes a snapshot of the whole storage: every collection.
+        pub $($kw)? fn create_full_snapshot(&mut self) -> Result<Snapshot<'_>> {
+            $aw!(self.core.create_snapshot(None))
+        }
+
+        /// The snapshots of the whole storage.
+        pub $($kw)? fn full_snapshots(&mut self) -> Result<Snapshots<'_>> {
+            $aw!(self.core.snapshots(None))
+        }
+
+        /// Deletes a snapshot of the whole storage.
+        pub $($kw)? fn delete_full_snapshot(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.delete_snapshot(None, name))
         }
 
         /// Whether [`close`](Self::close) was called.

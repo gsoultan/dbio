@@ -57,10 +57,10 @@ pub struct Encoder<'a, 'b> {
 
 /// From this size on, an argument of a single command is sent from where
 /// it lies rather than copied into the write buffer.
-const BIG_ARG: usize = 64 * 1024;
+pub(crate) const BIG_ARG: usize = 64 * 1024;
 /// How much of such an argument is copied all the same, to go out in one
 /// write with what precedes it: Redis reads a query 16 KiB at a time.
-const BIG_HEAD: usize = 16 * 1024;
+pub(crate) const BIG_HEAD: usize = 16 * 1024;
 
 impl<'a> Encoder<'a, '_> {
     #[inline]
@@ -101,7 +101,7 @@ pub(crate) fn header(buf: &mut Vec<u8>, marker: u8, n: usize) {
 }
 
 #[inline]
-fn bulk(buf: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn bulk(buf: &mut Vec<u8>, b: &[u8]) {
     header(buf, b'$', b.len());
     buf.extend_from_slice(b);
     buf.extend_from_slice(b"\r\n");
@@ -126,7 +126,7 @@ pub(crate) fn encode<'a, A: Args + ?Sized>(
 
 /// Writes `v` in decimal into `tmp`, returning its length.
 #[inline]
-fn itoa(mut v: u64, neg: bool, tmp: &mut [u8; 32]) -> usize {
+pub(crate) fn itoa(mut v: u64, neg: bool, tmp: &mut [u8; 32]) -> usize {
     let mut i = tmp.len();
     loop {
         i -= 1;
@@ -595,7 +595,7 @@ fn parse_int(s: &[u8]) -> Option<i64> {
 /// Where the element at `at` of a scanned reply ends: past it, its
 /// attributes and everything it holds.
 #[inline]
-fn skip(b: &[u8], mut at: usize) -> usize {
+pub(crate) fn skip(b: &[u8], mut at: usize) -> usize {
     let mut owed: u64 = 1;
     while owed > 0 {
         let Some(&marker) = b.get(at) else { return b.len() };

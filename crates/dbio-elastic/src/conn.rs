@@ -18,8 +18,8 @@ use crate::error::{DbError, Error, Result, server_text};
 use crate::http::{Head, Io, path_escape, put_usize};
 use crate::json;
 use crate::result::{
-    Bulk, BulkMeta, BulkResult, HitPos, Info, ItemPos, Refresh, SearchMeta, SearchResult, WriteMeta, WriteResult,
-    get_source,
+    Bulk, BulkMeta, BulkResult, DocPos, HitPos, Info, ItemPos, MgetResult, MultiSearch, MultiSearchResult, Refresh,
+    SearchMeta, SearchResult, Span, WriteMeta, WriteResult, get_source, mget_docs, msearch_ranges, publish_addresses,
 };
 use crate::row::{Binder, Cell, Column, FromRow, Params, Row, split_row};
 use crate::value::{json_float, json_string};
@@ -31,6 +31,12 @@ use std::time::{Duration, Instant};
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest error body read.
 const MAX_ERROR: usize = 64 << 10;
+/// Request bodies this long or longer are packed, with compression on.
+const GZIP_MIN: usize = 1024;
+/// A buffer for packing or unpacking grown past this is let go after use.
+const GZIP_KEEP: usize = 1 << 20;
+/// A point-in-time search's page, if its body gives no `size`.
+const PIT_SIZE: u64 = 1000;
 
 /// Spreads clients over the nodes: each starts at the next.
 static NEXT_NODE: AtomicUsize = AtomicUsize::new(0);
@@ -53,6 +59,8 @@ enum Owes {
     Cursor,
     /// A scroll left open.
     Scroll,
+    /// A point in time left open.
+    Pit,
 }
 
 /// A client: its connection, and the results it lends.
@@ -99,6 +107,26 @@ pub(crate) struct Core<S> {
     next_row: usize,
     cells: Vec<Cell>,
     cell_scratch: Vec<u8>,
+    /// Gzip: the packer, a request body packed, and a response unpacked.
+    gz: dbio_core::gzip::Gzip,
+    packed: Vec<u8>,
+    unpacked: Vec<u8>,
+    /// When the nodes were last asked for.
+    last_sniff: Instant,
+    /// The documents of an `_mget`, and the answers of an `_msearch`.
+    docs: Vec<DocPos>,
+    answers: Vec<(u32, u32)>,
+    /// A point-in-time search: the body given, without its closing brace,
+    /// and whether it has members, a `sort` and a `size`; the page's size;
+    /// the last hit's `sort`, where the next page starts; and whether the
+    /// last page came.
+    pit_body: Vec<u8>,
+    pit_members: bool,
+    pit_sorted: bool,
+    pit_sized: bool,
+    pit_size: u64,
+    after: Vec<u8>,
+    pit_done: bool,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -115,6 +143,16 @@ fn reserve(v: &mut Vec<u8>, extra: usize) {
     if v.capacity() < need {
         v.reserve(need.next_power_of_two() - v.len());
     }
+}
+
+/// Sets a cursor, scroll or point-in-time id, making room to a power of
+/// two: ids grow a little as the cluster's counters do.
+fn set_id(cursor: &mut String, id: &str) {
+    cursor.clear();
+    if cursor.capacity() < id.len() {
+        cursor.reserve(id.len().next_power_of_two());
+    }
+    cursor.push_str(id);
 }
 
 /// Whether a value can go in a header as it is.
@@ -223,6 +261,9 @@ impl<S: Connect> Core<S> {
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
         let mut c = Core::new(config)?;
         c.info().await?;
+        if c.config.sniff_on_start {
+            c.sniff_now().await?;
+        }
         Ok(c)
     }
 
@@ -283,6 +324,19 @@ impl<S: Connect> Core<S> {
             next_row: 0,
             cells: Vec::new(),
             cell_scratch: Vec::new(),
+            gz: dbio_core::gzip::Gzip::new(),
+            packed: Vec::new(),
+            unpacked: Vec::new(),
+            last_sniff: Instant::now(),
+            docs: Vec::new(),
+            answers: Vec::new(),
+            pit_body: Vec::new(),
+            pit_members: false,
+            pit_sorted: false,
+            pit_sized: false,
+            pit_size: PIT_SIZE,
+            after: Vec::new(),
+            pit_done: false,
         })
     }
 
@@ -375,7 +429,8 @@ impl<S: Connect> Core<S> {
 
     /// Writes the request: the method, the path, the current node's host,
     /// the credentials, and `body` if there is one.
-    fn write_request(&mut self, body: Option<&[u8]>, ndjson: bool) {
+    fn write_request(&mut self, body: Option<&[u8]>, ndjson: bool, packed: bool) {
+        let body = if packed { Some(&self.packed[..]) } else { body };
         let r = &mut self.req;
         r.clear();
         let len = body.map_or(0, <[u8]>::len);
@@ -389,6 +444,12 @@ impl<S: Connect> Core<S> {
             r.extend_from_slice(n.host_header.as_bytes());
         }
         r.extend_from_slice(b"\r\nAccept: application/json\r\n");
+        if self.config.compression {
+            r.extend_from_slice(b"Accept-Encoding: gzip\r\n");
+        }
+        if packed {
+            r.extend_from_slice(b"Content-Encoding: gzip\r\n");
+        }
         if !self.auth.is_empty() {
             r.extend_from_slice(b"Authorization: ");
             r.extend_from_slice(self.auth.as_bytes());
@@ -415,6 +476,19 @@ impl<S: Connect> Core<S> {
     /// Sends the request begun, with `body`, and reads its response's head,
     /// moving to the next node as the module says.
     async fn send(&mut self, body: Option<&[u8]>, ndjson: bool) -> Result<Head> {
+        let packed = self.config.compression && body.is_some_and(|b| b.len() >= GZIP_MIN);
+        if let (true, Some(b)) = (packed, body) {
+            self.packed.clear();
+            self.gz.pack(b, &mut self.packed);
+        }
+        let r = self.send_loop(body, ndjson, packed).await;
+        if self.packed.capacity() > GZIP_KEEP {
+            self.packed = Vec::new();
+        }
+        r
+    }
+
+    async fn send_loop(&mut self, body: Option<&[u8]>, ndjson: bool, packed: bool) -> Result<Head> {
         let idempotent = matches!(self.method, "GET" | "HEAD" | "PUT" | "DELETE");
         let no_body = self.method == "HEAD";
         let nodes = self.nodes.len();
@@ -439,7 +513,7 @@ impl<S: Connect> Core<S> {
                     continue;
                 }
             }
-            self.write_request(body, ndjson);
+            self.write_request(body, ndjson, packed);
             let Core { io, req, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
             io.reset();
@@ -506,8 +580,30 @@ impl<S: Connect> Core<S> {
     async fn exchange(&mut self, body: Option<&[u8]>, ndjson: bool) -> Result<u16> {
         let head = self.send(body, ndjson).await?;
         let max = if (200..300).contains(&head.status) { self.config.max_response } else { MAX_ERROR };
-        self.page = self.rest(max).await?;
+        let mut page = self.rest(max).await?;
+        if head.gzip && page.1 > page.0 {
+            page = self.gunzip(page, max)?;
+        }
+        self.page = page;
         Ok(head.status)
+    }
+
+    /// Unpacks the gzip body just read, in place.
+    #[cold]
+    fn gunzip(&mut self, r: (usize, usize), max: usize) -> Result<(usize, usize)> {
+        let Core { io, unpacked, .. } = self;
+        let io = io.as_mut().ok_or(Error::Closed)?;
+        unpacked.clear();
+        let res = dbio_core::gzip::gunzip(io.slice(r), max, unpacked)
+            .map_err(|_| Error::Protocol("a malformed gzip body"))
+            .and_then(|()| io.replace(r, unpacked));
+        if unpacked.capacity() > GZIP_KEEP {
+            *unpacked = Vec::new();
+        }
+        if res.is_err() {
+            self.drop_io();
+        }
+        res
     }
 
     /// Sends the request begun, with `self.body` if `with_body`, and reads
@@ -537,6 +633,7 @@ impl<S: Connect> Core<S> {
                 b.push(b'}');
                 if self.opensearch == Some(true) { "/_plugins/_sql/close" } else { "/_sql/close" }
             }
+            Owes::Pit => pit_close_body(b, &self.cursor, self.opensearch == Some(true)),
             _ => {
                 b.extend_from_slice(b"{\"scroll_id\":[");
                 json_string(b, &self.cursor);
@@ -568,7 +665,65 @@ impl<S: Connect> Core<S> {
     /// Readies a request: what is owed is settled first.
     async fn ready(&mut self) -> Result<()> {
         self.settle().await;
-        self.check()
+        self.check()?;
+        if let Some(every) = self.config.sniff_interval
+            && self.last_sniff.elapsed() >= every
+        {
+            // A failed sniff keeps the nodes known; it is tried again after
+            // the interval.
+            let _ = self.sniff_now().await;
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    /// Asks the cluster for its nodes and uses them in place of those
+    /// known; returns how many there are.
+    pub(crate) async fn sniff(&mut self) -> Result<usize> {
+        self.settle().await;
+        self.check()?;
+        self.sniff_now().await
+    }
+
+    async fn sniff_now(&mut self) -> Result<usize> {
+        self.last_sniff = Instant::now();
+        self.begin("GET").extend_from_slice(b"/_nodes/http?filter_path=nodes.*.http.publish_address");
+        self.call(false).await?;
+        let Core { io, page, nodes, cur, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        // Most often the nodes are those known: nothing is allocated then.
+        let (mut found, mut same) = (0usize, true);
+        publish_addresses(b, |host, port| {
+            found += 1;
+            same &= nodes.iter().any(|n| n.host == host && n.port == port);
+        })?;
+        if found == 0 || (same && found == nodes.len()) {
+            return Ok(nodes.len());
+        }
+        let mut list: Vec<Node> = Vec::with_capacity(found);
+        publish_addresses(b, |host, port| {
+            if !header_safe(host) || list.iter().any(|n| n.host == host && n.port == port) {
+                return;
+            }
+            let dead_until = nodes.iter().find(|n| n.host == host && n.port == port).and_then(|n| n.dead_until);
+            let host_header = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+            list.push(Node { host: host.to_owned(), port, host_header, dead_until });
+        })?;
+        if list.is_empty() {
+            return Ok(nodes.len());
+        }
+        let now = nodes.get(*cur).and_then(|c| list.iter().position(|n| n.host == c.host && n.port == c.port));
+        *nodes = list;
+        match now {
+            Some(i) => *cur = i,
+            None => {
+                // The node connected to is gone: the next request opens a
+                // connection to one listed.
+                *cur = NEXT_NODE.fetch_add(1, Ordering::Relaxed) % nodes.len().max(1);
+                self.drop_io();
+            }
+        }
+        Ok(self.nodes.len())
     }
 
     // ---- the cluster ------------------------------------------------------------
@@ -908,8 +1063,7 @@ impl<S: Connect> Core<S> {
         let id = search.scroll_id.get(b, scratch);
         // The id is usually the same from page to page.
         if !id.is_empty() && cursor != id {
-            cursor.clear();
-            cursor.push_str(id);
+            set_id(cursor, id);
         }
         if !self.cursor.is_empty() {
             self.owes = Owes::Scroll;
@@ -958,6 +1112,268 @@ impl<S: Connect> Core<S> {
         if self.owes == Owes::Scroll {
             self.settle().await;
         }
+    }
+
+    // ---- point in time ----------------------------------------------------------
+
+    /// Opens a point in time on `index`; the answer's id.
+    async fn open_pit_now(&mut self, index: &str, keep_alive: Duration) -> Result<Span> {
+        let opensearch = self.opensearch == Some(true);
+        let secs = keep_alive.as_secs().max(1);
+        self.begin_index(
+            "POST",
+            index,
+            if opensearch { "/_search/point_in_time?keep_alive=" } else { "/_pit?keep_alive=" },
+        );
+        put_usize(&mut self.target, secs as usize);
+        self.target.push(b's');
+        self.call(false).await?;
+        let Core { io, page, scratch, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        scratch.clear();
+        let mut id = Span::default();
+        json::object(b, crate::result::start(b)?, |k, s, e| {
+            if k == b"id" || k == b"pit_id" {
+                id = Span::of(b, s, e, scratch)?;
+            }
+            Ok(())
+        })?;
+        if id.is_empty() {
+            return Err(Error::Protocol("a point in time with no id"));
+        }
+        Ok(id)
+    }
+
+    pub(crate) async fn open_pit(&mut self, index: &str, keep_alive: Duration) -> Result<&str> {
+        self.is_opensearch().await?;
+        self.ready().await?;
+        let id = self.open_pit_now(index, keep_alive).await?;
+        Ok(id.get(self.slice(self.page), &self.scratch))
+    }
+
+    pub(crate) async fn close_pit(&mut self, id: &str) -> Result<()> {
+        let opensearch = self.is_opensearch().await?;
+        self.ready().await?;
+        let path = pit_close_body(&mut self.body, id, opensearch);
+        self.begin("DELETE").extend_from_slice(path.as_bytes());
+        self.call(true).await.map(drop)
+    }
+
+    /// Opens a point in time on `index` and reads the first page of
+    /// `body`'s search in it.
+    pub(crate) async fn pit_search(&mut self, index: &str, body: &str, keep_alive: Duration) -> Result<()> {
+        let body = body.trim();
+        let (mut sorted, mut size, mut bad) = (false, None, false);
+        if !body.is_empty() {
+            let b = body.as_bytes();
+            let end = json::object(b, 0, |k, s, e| {
+                match k {
+                    b"sort" => sorted = true,
+                    b"size" => size = b.get(s..e).and_then(json::int),
+                    b"pit" | b"search_after" | b"scroll" => bad = true,
+                    _ => {}
+                }
+                Ok(())
+            })
+            .map_err(|_| Error::Usage("a search body that is not a JSON object"))?;
+            if end != b.len() {
+                return Err(Error::Usage("a search body that is not a JSON object"));
+            }
+            if bad {
+                return Err(Error::Usage("a point-in-time search sets its own pit and search_after"));
+            }
+        }
+        if size.is_some_and(|n| n <= 0) {
+            return Err(Error::Usage("a point-in-time search's size must be 1 or more"));
+        }
+        self.is_opensearch().await?;
+        self.ready().await?;
+        let id = self.open_pit_now(index, keep_alive).await?;
+        let Core { io, page, scratch, cursor, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        set_id(cursor, id.get(b, scratch));
+        self.owes = Owes::Pit;
+        self.keep_alive = keep_alive.as_secs().max(1);
+        let pb = &mut self.pit_body;
+        pb.clear();
+        if body.is_empty() {
+            pb.push(b'{');
+        } else {
+            // Without its closing brace.
+            pb.extend_from_slice(body.as_bytes().split_last().map(|(_, r)| r).unwrap_or_default());
+            while pb.last().is_some_and(u8::is_ascii_whitespace) {
+                pb.pop();
+            }
+        }
+        self.pit_members = pb.last() != Some(&b'{');
+        self.pit_sorted = sorted;
+        self.pit_sized = size.is_some();
+        self.pit_size = size.map_or(PIT_SIZE, |n| n as u64);
+        self.after.clear();
+        self.pit_done = false;
+        self.pit_page().await
+    }
+
+    /// Reads the next page of a point-in-time search.
+    async fn pit_page(&mut self) -> Result<()> {
+        self.owes = Owes::Nothing;
+        self.check()?;
+        let opensearch = self.opensearch == Some(true);
+        let b = &mut self.body;
+        b.clear();
+        reserve(b, self.pit_body.len() + self.cursor.len() + self.after.len() + 128);
+        b.extend_from_slice(&self.pit_body);
+        if self.pit_members {
+            b.push(b',');
+        }
+        b.extend_from_slice(b"\"pit\":{\"id\":");
+        json_string(b, &self.cursor);
+        b.extend_from_slice(b",\"keep_alive\":\"");
+        put_usize(b, self.keep_alive as usize);
+        b.extend_from_slice(b"s\"}");
+        if !self.pit_sorted {
+            // A total order, so that search_after misses no hit: the shard
+            // and the document on Elasticsearch, the document and its id
+            // on OpenSearch.
+            b.extend_from_slice(if opensearch {
+                b",\"sort\":[\"_doc\",{\"_id\":\"asc\"}]"
+            } else {
+                b",\"sort\":[\"_shard_doc\"]"
+            });
+        }
+        if !self.pit_sized {
+            b.extend_from_slice(b",\"size\":");
+            put_usize(b, self.pit_size as usize);
+        }
+        if !self.after.is_empty() {
+            b.extend_from_slice(b",\"search_after\":");
+            b.extend_from_slice(&self.after);
+        }
+        b.push(b'}');
+        self.begin("POST").extend_from_slice(b"/_search");
+        let r = self.call(true).await.map(drop);
+        // The point in time is still open, whatever the answer: it is
+        // closed before the next request.
+        self.owes = Owes::Pit;
+        r?;
+        let Core { io, page, hits, scratch, search, cursor, after, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        *search = SearchMeta::parse(b, hits, scratch)?;
+        let id = search.pit_id.get(b, scratch);
+        if !id.is_empty() && cursor != id {
+            set_id(cursor, id);
+        }
+        after.clear();
+        if let Some(last) = hits.last() {
+            let sort = last.sort(b).as_bytes();
+            reserve(after, sort.len());
+            after.extend_from_slice(sort);
+        }
+        self.pit_done = (self.hits.len() as u64) < self.pit_size || self.after.is_empty();
+        Ok(())
+    }
+
+    /// The point-in-time search's next page: the one in hand at first,
+    /// then each from the cluster. After the last, the point in time is
+    /// closed.
+    pub(crate) async fn pit_next(&mut self, first: bool) -> Result<Option<SearchResult<'_>>> {
+        if self.owes != Owes::Pit || self.cursor.is_empty() {
+            return Ok(None);
+        }
+        if !first {
+            if self.pit_done {
+                self.settle().await;
+                return Ok(None);
+            }
+            self.pit_page().await?;
+        }
+        if self.hits.is_empty() {
+            self.settle().await;
+            return Ok(None);
+        }
+        let Core { io, page, hits, scratch, search, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        Ok(Some(SearchResult { b, scratch, meta: *search, hits }))
+    }
+
+    pub(crate) async fn pit_close(&mut self) {
+        if self.owes == Owes::Pit {
+            self.settle().await;
+        }
+    }
+
+    // ---- many at once -----------------------------------------------------------
+
+    pub(crate) async fn mget(&mut self, index: &str, ids: &[&str]) -> Result<MgetResult<'_>> {
+        if ids.is_empty() {
+            return Err(Error::Usage("no id given"));
+        }
+        if index.trim().is_empty() {
+            return Err(Error::Usage("no index named"));
+        }
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        reserve(b, ids.iter().map(|i| i.len() + 3).sum::<usize>() + 16);
+        b.extend_from_slice(b"{\"ids\":[");
+        for (i, id) in ids.iter().enumerate() {
+            if i > 0 {
+                b.push(b',');
+            }
+            json_string(b, id);
+        }
+        b.extend_from_slice(b"]}");
+        self.begin_index("POST", index, "/_mget");
+        self.read_mget().await
+    }
+
+    pub(crate) async fn mget_docs(&mut self, docs: &[(&str, &str)]) -> Result<MgetResult<'_>> {
+        if docs.is_empty() {
+            return Err(Error::Usage("no id given"));
+        }
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        reserve(b, docs.iter().map(|(i, d)| i.len() + d.len() + 24).sum::<usize>() + 16);
+        b.extend_from_slice(b"{\"docs\":[");
+        for (i, (index, id)) in docs.iter().enumerate() {
+            if i > 0 {
+                b.push(b',');
+            }
+            b.extend_from_slice(b"{\"_index\":");
+            json_string(b, index);
+            b.extend_from_slice(b",\"_id\":");
+            json_string(b, id);
+            b.push(b'}');
+        }
+        b.extend_from_slice(b"]}");
+        self.begin("POST").extend_from_slice(b"/_mget");
+        self.read_mget().await
+    }
+
+    async fn read_mget(&mut self) -> Result<MgetResult<'_>> {
+        self.call(true).await?;
+        let Core { io, page, docs, scratch, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        mget_docs(b, docs, scratch)?;
+        Ok(MgetResult { b, scratch, docs })
+    }
+
+    pub(crate) async fn msearch(&mut self, searches: &mut MultiSearch) -> Result<MultiSearchResult<'_>> {
+        if searches.is_empty() {
+            return Err(Error::Usage("an empty multi-search"));
+        }
+        self.ready().await?;
+        self.begin("POST").extend_from_slice(b"/_msearch");
+        let status = self.exchange(Some(&searches.buf), true).await?;
+        searches.clear();
+        let Core { io, page, hits, scratch, answers, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(refused(status, b));
+        }
+        let took = msearch_ranges(b, answers)?;
+        Ok(MultiSearchResult { b, took, answers, hits, scratch })
     }
 
     // ---- bulk -------------------------------------------------------------------
@@ -1195,6 +1611,23 @@ impl<S: Connect> Core<S> {
     }
 }
 
+/// Writes the body that closes the point in time `id`; returns the path.
+fn pit_close_body(b: &mut Vec<u8>, id: &str, opensearch: bool) -> &'static str {
+    b.clear();
+    reserve(b, id.len() + 32);
+    if opensearch {
+        b.extend_from_slice(b"{\"pit_id\":[");
+        json_string(b, id);
+        b.extend_from_slice(b"]}");
+        "/_search/point_in_time"
+    } else {
+        b.extend_from_slice(b"{\"id\":");
+        json_string(b, id);
+        b.push(b'}');
+        "/_pit"
+    }
+}
+
 /// A number's decimal digits, on the stack.
 struct Digits {
     d: [u8; 20],
@@ -1262,6 +1695,26 @@ impl<S: Connect> RawScroll<'_, S> {
     pub(crate) async fn close(&mut self) {
         self.first = false;
         self.core.scroll_close().await;
+        self.core.hits.clear();
+    }
+}
+
+/// A point-in-time search, a page at a time.
+pub(crate) struct RawPit<'c, S> {
+    pub(crate) core: &'c mut Core<S>,
+    pub(crate) first: bool,
+    pub(crate) total: u64,
+}
+
+impl<S: Connect> RawPit<'_, S> {
+    pub(crate) async fn next(&mut self) -> Result<Option<SearchResult<'_>>> {
+        let first = std::mem::replace(&mut self.first, false);
+        self.core.pit_next(first).await
+    }
+
+    pub(crate) async fn close(&mut self) {
+        self.first = false;
+        self.core.pit_close().await;
         self.core.hits.clear();
     }
 }

@@ -60,6 +60,8 @@ pub(crate) struct Io<S> {
     /// means the future that waited was dropped part-way through an
     /// exchange, and where the connection stands is unknown.
     pub(crate) interrupted: bool,
+    /// Native encryption and checksums, once negotiated.
+    pub(crate) sec: Option<Box<crate::ano::Security>>,
 }
 
 impl<S: Transport> Io<S> {
@@ -82,6 +84,7 @@ impl<S: Transport> Io<S> {
             max_msg,
             resets: 0,
             interrupted: false,
+            sec: None,
         }
     }
 
@@ -123,6 +126,9 @@ impl<S: Transport> Io<S> {
 
     /// Sends the request in `wbuf` in data packets.
     pub(crate) async fn send(&mut self) -> Result<()> {
+        if self.sec.is_some() {
+            return self.send_sealed().await;
+        }
         let max = self.sdu.saturating_sub(HDR).max(1);
         let payload = self.wbuf.len().saturating_sub(HDR);
         self.interrupted = true;
@@ -151,6 +157,51 @@ impl<S: Transport> Io<S> {
             r
         };
         self.interrupted = false;
+        if self.wbuf.capacity() > BUF_KEEP {
+            self.wbuf.shrink_to(8 * 1024);
+        }
+        r.map_err(Error::Io)
+    }
+
+    /// [`send`](Self::send) with native encryption or checksums: each
+    /// packet's payload sealed on its own.
+    #[cold]
+    async fn send_sealed(&mut self) -> Result<()> {
+        let Some(sec) = self.sec.as_deref_mut() else {
+            return Err(Error::Protocol("no security negotiated"));
+        };
+        // A payload that fills a packet once sealed, in whole blocks.
+        let room = self.sdu.saturating_sub(HDR + sec.overhead());
+        let max = (room / 16 * 16).max(16);
+        self.out.clear();
+        let body = self.wbuf.get(HDR..).unwrap_or_default();
+        let mut chunks = body.chunks(max);
+        let n = chunks.len().max(1);
+        for _ in 0..n {
+            let chunk = chunks.next().unwrap_or_default();
+            let at = self.out.len();
+            self.out.extend_from_slice(&[0; HDR]);
+            self.out.extend_from_slice(chunk);
+            sec.seal(&mut self.out, at + HDR);
+            let len = self.out.len() - at;
+            let mut h = [0u8; 8];
+            if self.large {
+                h[..4].copy_from_slice(&(len as u32).to_be_bytes());
+            } else {
+                h[..2].copy_from_slice(&(len as u16).to_be_bytes());
+            }
+            h[4] = PKT_DATA;
+            if let Some(d) = self.out.get_mut(at..at + 8) {
+                d.copy_from_slice(&h);
+            }
+        }
+        self.interrupted = true;
+        let r = transport::write_all(&mut self.stream, &self.out).await;
+        self.interrupted = false;
+        self.out.clear();
+        if self.out.capacity() > BUF_KEEP {
+            self.out.shrink_to(0);
+        }
         if self.wbuf.capacity() > BUF_KEEP {
             self.wbuf.shrink_to(8 * 1024);
         }
@@ -235,9 +286,14 @@ impl<S: Transport> Io<S> {
         if u16::from_be_bytes([f0, f1]) & 0x40 != 0 {
             return Err(Error::Io(io::Error::new(io::ErrorKind::ConnectionAborted, "the server ended the session")));
         }
-        let n = e - (s + 2);
+        let mut n = e - (s + 2);
+        if n > 0 {
+            if let Some(sec) = self.sec.as_deref_mut() {
+                n = sec.open(self.inb.get_mut(s + 2..e).unwrap_or_default())?;
+            }
+        }
         self.room(n);
-        match (self.buf.get_mut(self.w..self.w + n), self.inb.get(s + 2..e)) {
+        match (self.buf.get_mut(self.w..self.w + n), self.inb.get(s + 2..s + 2 + n)) {
             (Some(dst), Some(src)) => dst.copy_from_slice(src),
             _ => return Err(Error::Protocol("packet out of bounds")),
         }
@@ -251,6 +307,9 @@ impl<S: Transport> Io<S> {
     #[cold]
     async fn reset(&mut self) -> Result<()> {
         self.send_packet(PKT_MARKER, &[1, 0, 2]).await?;
+        if let Some(sec) = self.sec.as_deref_mut() {
+            sec.reset()?;
+        }
         loop {
             let (typ, s, e) = self.packet().await?;
             match typ {

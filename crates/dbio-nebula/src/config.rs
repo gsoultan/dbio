@@ -40,6 +40,7 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) io_timeout: Option<Duration>,
     pub(crate) max_message: usize,
+    pub(crate) client_version: Option<String>,
     /// The host the next connection tries first, so connections spread
     /// over the hosts; shared by the config's clones.
     pub(crate) next: Arc<AtomicUsize>,
@@ -65,8 +66,18 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(10)),
             io_timeout: None,
             max_message: MAX_MESSAGE,
+            client_version: None,
             next: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Sends the client's version (`verifyClientVersion`) before logging
+    /// in, for a graph service that lets only versions it lists in
+    /// (`--enable_client_white_list`); `3.0.0` is the version the official
+    /// clients send. `None`, the default, sends none: a round trip saved.
+    pub fn client_version(&mut self, version: Option<&str>) -> &mut Self {
+        self.client_version = version.map(str::to_owned);
+        self
     }
 
     /// One graph service to connect to, in place of the others.
@@ -207,6 +218,7 @@ impl std::str::FromStr for Config {
                     _ => return Err(Error::Config("an invalid tls")),
                 },
                 "tls_ca" | "sslrootcert" => c.tls_ca = Some(PathBuf::from(v)),
+                "client_version" => c.client_version = Some(v.clone()).filter(|v| !v.is_empty()),
                 // The pool's settings, which the pool takes apart.
                 "pool_max_conns" | "pool_min_conns" | "pool_max_conn_lifetime" | "pool_max_conn_idle_time" => {}
                 _ => return Err(Error::Config("an unknown option")),

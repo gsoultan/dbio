@@ -17,9 +17,10 @@ for hit in found.hits() {
 
 | | |
 | :--- | :--- |
-| **Connect** | `http://user:pass@es1:9200,es2:9200/prefix` (`elasticsearch://`, `opensearch://` and their `s` forms too; `https` with the `tls` feature, `insecure=true` to skip the certificate check, `tls_ca`); HTTP basic, `api_key` or `bearer_token`; connect, read and dead-node timeouts, a bound on responses. Its own HTTP/1.1: one kept-alive connection to one node, clients spread over the nodes; a node that cannot be reached is passed over and the request sent to the next (any request that never left; a GET, HEAD, PUT or DELETE also on a failed connection or a 502, 503 or 504; never a POST twice) |
+| **Connect** | `http://user:pass@es1:9200,es2:9200/prefix` (`elasticsearch://`, `opensearch://` and their `s` forms too; `https` with the `tls` feature, `insecure=true` to skip the certificate check, `tls_ca`); HTTP basic, `api_key` or `bearer_token`; gzip both ways (`compression`: request bodies of 1 KiB or more packed, answers unpacked as read); sniffing the cluster's nodes (`sniff`, `sniff_on_start`, `sniff_interval`); connect, read and dead-node timeouts, a bound on responses. Its own HTTP/1.1: one kept-alive connection to one node, clients spread over the nodes; a node that cannot be reached is passed over and the request sent to the next (any request that never left; a GET, HEAD, PUT or DELETE also on a failed connection or a 502, 503 or 504; never a POST twice) |
 | **Documents** | `index` (with an id or the cluster's), `create`, `get` (the `_source`, or `None`), `update` (with upsert), `delete`, all with `Refresh`; `create_index`, `delete_index`, `index_exists`, `refresh` |
 | **Search** | `search` with the query DSL (hits with index, id, score, `_source` and the whole hit's JSON; total and its relation, max score, aggregations), `count`, `knn` (Elasticsearch's `knn` or OpenSearch's `knn` query, whichever the cluster is), `scroll` a page at a time, cleared at its end or before the next request if left |
+| **More search** | `pit_search`: every hit of a search, a page at a time, in a point in time paged by `search_after` (the shard's doc order on Elasticsearch, doc then `_id` on OpenSearch, unless the body sorts), closed at its end or before the next request if left; `open_pit` and `close_pit` for your own; `mget` and `mget_docs` (`_mget`), and a reusable `MultiSearch` sent as one `_msearch`, each answer read when asked for, a failed one as its error; `Json`, a typed reader for a hit's or a document's `_source` (`get`, `at`, `path`, `as_str`, `as_i64`, `as_f64`, `as_bool`, `iter`, `entries`), in place |
 | **Bulk** | a reusable `Bulk` of index, create, update and delete writes as NDJSON, sent in one request; each write's action, id, status, result and error |
 | **SQL** | Elasticsearch SQL or OpenSearch's SQL plugin: `query` (pages read by the cursor, rows read in place; the cursor closed if the rows are dropped), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, parameters as tuples or `&[&dyn ToSql]` (Elasticsearch) |
 | **More** | `request` for any other API, `info`, `ping`, `check_conn`, a pool. Documents and queries are JSON text, so any JSON writer will do; answers borrow the response until the next request |
@@ -205,9 +206,3 @@ func BenchmarkZZElastic(b *testing.B) {
 	})
 }
 ```
-
-## Still to come
-
-Point-in-time searches and `search_after`, `_msearch` and `_mget` helpers,
-gzip of request bodies, sniffing the cluster's nodes, and a typed reader for
-`_source`.

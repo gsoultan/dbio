@@ -19,10 +19,12 @@ let n: i64 = conn.execute_write(|tx| tx.query_scalar("MATCH (p:Person) RETURN co
 
 | | |
 | :--- | :--- |
-| **Connect** | `bolt://`, `neo4j://` and their `+s` and `+ssc` TLS forms; Bolt 5.0 to 5.4 and 4.4; basic, bearer and no auth, with a realm; database, routing context, connect and I/O timeouts, fetch size, user agent. TLS with the `tls` feature |
+| **Connect** | `bolt://`, `neo4j://` and their `+s` and `+ssc` TLS forms; Bolt 5.0 to 5.8 and 4.4; basic, bearer and no auth, with a realm, and `reauth` / `reauth_bearer` to log in again as another user on the same connection (Bolt 5.1 on); notification filters (`Config::notifications`: a lowest severity, classifications turned off); database, routing context, connect and I/O timeouts, fetch size, user agent. TLS with the `tls` feature |
 | **Queries** | `query` (records streamed batch by batch: RUN and the first PULL in one write, the next PULL when a batch is read), `execute` (the server discards the records; returns the summary and its counters), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, `query_with` and `execute_with` for an auto-commit query's database, bookmarks, mode, timeout, metadata and impersonated user. Parameters as tuples of `(name, value)`, a slice of `(&str, &dyn ToBolt)`, `Props` or a map |
 | **Transactions** | `begin` and `begin_with` (BEGIN goes out with the first query: no round trip of its own), `commit`, `rollback`, rollback on drop; `execute_write` and `execute_read` retry transient errors with backoff for up to `max_retry_time`; bookmarks |
 | **Types** | null, booleans, integers (checked into narrower ones), floats, strings, bytes, lists, maps; nodes, relationships and paths; date, time, local time, date-time (offset and zone, UTC per Bolt 5), local date-time, duration; 2D and 3D points. Strings, lists, maps and graph values are read in place |
+| **Cluster** | `route` asks a server for a database's routing table (`ROUTE`). `Cluster` (blocking and kinetio) reads each database's table from the routers, sends writes to the leader and spreads reads over the followers in turn, keeps idle connections to each member, chains its transactions with bookmarks so each sees the writes before it, drops a member that does not answer and reads the table again after a leader change; its `execute_write` and `execute_read` retry on another member. Once warm, a cluster transaction allocates nothing |
+| **Summaries** | `notifications` (warnings and hints, from Bolt 5.6's GQL status objects or the older notifications: code, GQL status, title, description, severity, classification, position; nothing is allocated when there are none), `plan` (the operator tree of an `EXPLAIN`, with each operator's arguments, and of a `PROFILE` with its rows, database hits and page cache counts), the server's GQL status on errors (Bolt 5.7 on) |
 | **More** | `ping` (RESET), the server's errors with their code (`is_retryable`, `is_security`), `last_bookmark`, `server_agent`, `check_conn`, a pool |
 
 ### Performance
@@ -192,10 +194,3 @@ func BenchmarkZZNeo4j(b *testing.B) {
 	})
 }
 ```
-
-## Still to come
-
-A cluster driver over the routing table (`ROUTE`, readers and writers,
-failover), Bolt 5.5 to 5.8 (telemetry, notification filters, GQL status
-objects), notifications in the summary, re-authentication on a pooled
-connection, and query plans and profiles.

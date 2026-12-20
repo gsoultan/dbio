@@ -29,7 +29,9 @@
 use crate::config::Config;
 use crate::conn::Core;
 use crate::error::{Error, Result};
+use crate::meta::{HostInfo, HostKind, MetaCore, PartInfo, SchemaInfo, SpaceInfo};
 use crate::row::{FromRow, Params, ResultSet, Row};
+use crate::scan::{ScanCore, ScanOptions};
 use crate::value::FromValue;
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
@@ -49,6 +51,40 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         self.core.drop_close();
+    }
+}
+
+/// A connection to the meta service: the cluster's spaces, schemas, hosts
+/// and partitions, and scans of a space straight from its storage hosts.
+#[derive(Debug)]
+pub struct Meta {
+    pub(crate) core: MetaCore<KStream>,
+    pub(crate) config: Config,
+}
+
+impl Meta {
+    meta_api!(async; awaiting);
+}
+
+impl Drop for Meta {
+    fn drop(&mut self) {
+        self.core.close();
+    }
+}
+
+/// A scan of a space's vertices or edges, a page at a time.
+#[derive(Debug)]
+pub struct Scan {
+    pub(crate) core: ScanCore<KStream>,
+}
+
+impl Scan {
+    scan_api!(async; awaiting);
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.core.close();
     }
 }
 

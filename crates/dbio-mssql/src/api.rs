@@ -30,6 +30,16 @@ macro_rules! conn_api {
             Ok(Conn { core: $aw!(Core::connect_config(&config))? })
         }
 
+        /// Opens another session on this connection, which must have been
+        /// made with MARS on ([`Config::mars`], `MultipleActiveResultSets=true`):
+        /// a connection of its own to the caller, to run statements on while
+        /// this one is in the middle of reading rows, sharing its socket and
+        /// login. Each session reads its own replies; their packets are
+        /// interleaved on the wire.
+        pub $($kw)? fn mars_session(&mut self) -> Result<Conn> {
+            Ok(Conn { core: $aw!(self.core.mars_session())? })
+        }
+
         /// Connects with a [`Config`].
         pub $($kw)? fn connect_config(config: &Config) -> Result<Conn> {
             Ok(Conn { core: $aw!(Core::connect_config(config))? })
@@ -146,6 +156,14 @@ macro_rules! conn_api {
             $aw!(self.core.close())
         }
 
+        /// Turns the connection into a change data capture stream over the
+        /// database's capture instances. CDC must be on for the database and
+        /// its tables, with SQL Server Agent running the capture job.
+        pub $($kw)? fn cdc_stream(mut self, opts: &CdcOptions) -> Result<CdcStream> {
+            let state = $aw!(CdcState::start(&mut self.core, opts))?;
+            Ok(CdcStream { conn: self, state })
+        }
+
         /// Starts a transaction, or a savepoint if one is already open.
         pub $($kw)? fn transaction(&mut self) -> Result<Transaction<'_>> {
             let depth = $aw!(self.core.begin(TxOptions::default()))?;
@@ -157,6 +175,23 @@ macro_rules! conn_api {
         pub $($kw)? fn transaction_with(&mut self, opts: TxOptions) -> Result<Transaction<'_>> {
             let depth = $aw!(self.core.begin(opts))?;
             Ok(Transaction { conn: self, depth, done: false })
+        }
+
+        /// Starts a bulk load (`INSERT BULK`) into `table` of the columns
+        /// named: add rows with [`BulkInsert::send`], end with
+        /// [`BulkInsert::finish`]. `table` goes into the SQL as it is, so
+        /// quote it as SQL needs. Dropped unfinished, the load is abandoned
+        /// and no row of it kept.
+        pub $($kw)? fn bulk_insert(&mut self, table: &str, columns: &[&str]) -> Result<BulkInsert<'_>> {
+            $aw!(self.core.bulk_begin(table, columns, BulkOptions::default()))?;
+            Ok(BulkInsert { conn: self })
+        }
+
+        /// [`bulk_insert`](Self::bulk_insert) with options: a table lock,
+        /// constraints checked, triggers fired, NULLs kept.
+        pub $($kw)? fn bulk_insert_with(&mut self, table: &str, columns: &[&str], opts: BulkOptions) -> Result<BulkInsert<'_>> {
+            $aw!(self.core.bulk_begin(table, columns, opts))?;
+            Ok(BulkInsert { conn: self })
         }
 
         /// Starts a batch: statements sent together in one request, each of
@@ -292,6 +327,59 @@ macro_rules! batch_results_api {
         /// Reads every result left, returning the first error.
         pub $($kw)? fn finish(mut self) -> Result<()> {
             $aw!(self.raw.finish())
+        }
+    };
+}
+
+macro_rules! bulk_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Adds a row: its values in the order the columns were named. Rows
+        /// go out in whole packets as they fill.
+        #[inline]
+        pub $($kw)? fn send<P: Params + ?Sized>(&mut self, row: &P) -> Result<()> {
+            $aw!(self.conn.core.bulk_row(row))
+        }
+
+        /// Sends the rest and ends the load, returning the rows copied.
+        pub $($kw)? fn finish(self) -> Result<u64> {
+            $aw!(self.conn.core.bulk_finish())
+        }
+    };
+}
+
+macro_rules! cdc_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// Waits for the next event, polling the change tables and waiting
+        /// on the server between polls that find nothing. The event's rows
+        /// are read from the stream's buffers: it borrows the stream until
+        /// the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Event<'_>> {
+            match $aw!(self.state.next(&mut self.conn.core, None))? {
+                Some(ev) => Ok(ev),
+                None => Err(Error::Protocol("a CDC wait ended without an event")),
+            }
+        }
+
+        /// Waits up to `timeout` for the next event; `None` if none came.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<Event<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            $aw!(self.state.next(&mut self.conn.core, Some(deadline)))
+        }
+
+        /// The lowest LSN the next poll reads from.
+        pub fn next_lsn(&self) -> Lsn {
+            self.state.from()
+        }
+
+        /// Whether the connection can no longer be used.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        /// Ends the stream and the session.
+        pub $($kw)? fn close(mut self) -> Result<()> {
+            $aw!(self.conn.core.close())
         }
     };
 }

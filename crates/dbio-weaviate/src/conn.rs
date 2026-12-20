@@ -5,6 +5,8 @@
 //! into the connection's buffer and parsed where it lies; what the client
 //! returns borrows it until the next request.
 
+use crate::admin::{BackupStatus, Reference, api_key, backup_status, check_segment};
+use crate::aggregate::{Aggregate, Groups, groups};
 use crate::config::{Config, Tls};
 use crate::error::{DbError, Error, Result, server_text};
 use crate::filter::{Where, check_name, check_uuid};
@@ -18,6 +20,7 @@ use crate::row::Cell;
 use crate::search::{GetRequest, HitPos, Hits, hits};
 use crate::value::json_string;
 use dbio_core::connect::Connect;
+use std::time::{Duration, Instant};
 
 /// The longest error body read.
 const MAX_ERROR: usize = 64 << 10;
@@ -112,7 +115,7 @@ pub(crate) fn refused(status: u16, b: &[u8]) -> Error {
         })
         .is_ok();
     let message = if parsed && !msg.is_empty() { server_text::<4000>(msg.as_bytes()) } else { server_text::<4000>(b) };
-    Error::Db(Box::new(DbError { status, message, graphql: false }))
+    Error::Db(Box::new(DbError { status, message, graphql: false, code: 0 }))
 }
 
 /// Appends `?tenant=...` or `&tenant=...`.
@@ -121,6 +124,41 @@ fn tenant(t: &mut Vec<u8>, tenant: &str, first: bool) {
         t.push(if first { b'?' } else { b'&' });
         t.extend_from_slice(b"tenant=");
         path_escape(t, tenant.as_bytes());
+    }
+}
+
+/// Waiting without the socket: between looks at a running backup.
+pub(crate) trait Pause {
+    /// Waits `d`.
+    fn pause(d: Duration) -> impl std::future::Future<Output = ()>;
+}
+
+/// The pause between looks at a running backup or restore.
+const BACKUP_POLL: Duration = Duration::from_millis(200);
+
+impl<S: Connect + Pause> Core<S> {
+    /// Waits for a backup or a restore to end, for `timeout` at most.
+    pub(crate) async fn wait_backup(
+        &mut self,
+        backend: &str,
+        id: &str,
+        restore: bool,
+        timeout: Duration,
+    ) -> Result<BackupStatus<'_>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let state = self.backup_state(backend, id, restore).await?.state;
+            if state.is_done() || Instant::now() >= deadline {
+                if !state.is_done() {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the backup did not end in time",
+                    )));
+                }
+                return self.backup_status();
+            }
+            S::pause(BACKUP_POLL).await;
+        }
     }
 }
 
@@ -681,6 +719,321 @@ impl<S: Connect> Core<S> {
         q.extend_from_slice(b"{meta{count}}}}");
         let data = self.graphql_call("").await?;
         count(self.slice(self.page), data, class.as_bytes())
+    }
+
+    pub(crate) async fn aggregate(&mut self, a: &Aggregate<'_>) -> Result<Groups<'_>> {
+        self.ready()?;
+        self.gql.clear();
+        a.write(&mut self.gql)?;
+        let data = self.graphql_call("").await?;
+        let Core { io, page, hits: positions, scratch, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        groups(b, data, a.class, positions)?;
+        Ok(Groups { page: b, groups: positions, next: 0, scratch })
+    }
+
+    // ---- references -------------------------------------------------------------
+
+    /// Begins `/v1/objects/{class}/{id}/references/{property}`.
+    fn begin_reference(&mut self, method: &'static str, r: &Reference<'_>) -> Result<()> {
+        r.check()?;
+        self.begin_object(method, r.class, r.id)?;
+        let t = &mut self.target;
+        t.extend_from_slice(b"/references/");
+        t.extend_from_slice(r.property.as_bytes());
+        tenant(t, r.tenant, true);
+        Ok(())
+    }
+
+    pub(crate) async fn reference(&mut self, method: &'static str, r: &Reference<'_>) -> Result<()> {
+        self.ready()?;
+        self.begin_reference(method, r)?;
+        self.body.clear();
+        r.write_beacon(&mut self.body);
+        self.done(true).await
+    }
+
+    pub(crate) async fn replace_references(&mut self, from: &Reference<'_>, to: &[(&str, &str)]) -> Result<()> {
+        self.ready()?;
+        self.begin_reference("PUT", from)?;
+        let b = &mut self.body;
+        b.clear();
+        b.push(b'[');
+        for (i, (class, id)) in to.iter().enumerate() {
+            let r = Reference { to_class: class, to_id: id, ..*from };
+            r.check()?;
+            if i > 0 {
+                b.push(b',');
+            }
+            r.write_beacon(b);
+        }
+        b.push(b']');
+        self.done(true).await
+    }
+
+    pub(crate) async fn batch_references(&mut self, refs: &[Reference<'_>]) -> Result<usize> {
+        if refs.is_empty() {
+            return Err(Error::Usage("an empty batch"));
+        }
+        self.ready()?;
+        let b = &mut self.body;
+        b.clear();
+        b.push(b'[');
+        for (i, r) in refs.iter().enumerate() {
+            r.check()?;
+            if i > 0 {
+                b.push(b',');
+            }
+            r.write_batch_item(b);
+        }
+        b.push(b']');
+        self.begin("POST").extend_from_slice(b"/v1/batch/references");
+        let b = self.call(true).await?;
+        // Each item's result has errors if it failed.
+        let mut failed = 0;
+        let mut n = 0;
+        json::array(b, json::ws(b, 0), |s, _| {
+            n += 1;
+            if b.get(s) == Some(&b'{') {
+                json::object(b, s, |k, s, _| {
+                    if k == b"result" && b.get(s) == Some(&b'{') {
+                        json::object(b, s, |k, s, _| {
+                            if k == b"errors" && b.get(s) == Some(&b'{') {
+                                failed += 1;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        if n != refs.len() {
+            return Err(Error::Protocol("a batch answer with another number of items"));
+        }
+        Ok(failed)
+    }
+
+    // ---- backups ----------------------------------------------------------------
+
+    fn begin_backup(&mut self, method: &'static str, backend: &str, id: &str, restore: bool) -> Result<()> {
+        check_segment(backend)?;
+        let t = self.begin(method);
+        t.extend_from_slice(b"/v1/backups/");
+        t.extend_from_slice(backend.as_bytes());
+        if !id.is_empty() {
+            check_segment(id)?;
+            t.push(b'/');
+            t.extend_from_slice(id.as_bytes());
+        }
+        if restore {
+            t.extend_from_slice(b"/restore");
+        }
+        Ok(())
+    }
+
+    fn backup_status(&mut self) -> Result<BackupStatus<'_>> {
+        let Core { io, page, scratch, .. } = self;
+        backup_status(io.as_ref().map(|io| io.slice(*page)).unwrap_or_default(), scratch)
+    }
+
+    pub(crate) async fn start_backup(
+        &mut self,
+        backend: &str,
+        id: &str,
+        include: &[&str],
+        exclude: &[&str],
+        restore: bool,
+    ) -> Result<BackupStatus<'_>> {
+        check_segment(id)?;
+        if !include.is_empty() && !exclude.is_empty() {
+            return Err(Error::Usage("a backup includes classes or excludes them, not both"));
+        }
+        self.ready()?;
+        let b = &mut self.body;
+        b.clear();
+        b.push(b'{');
+        if !restore {
+            b.extend_from_slice(b"\"id\":");
+            json_string(b, id);
+            b.push(b',');
+        }
+        for (key, names) in [("include", include), ("exclude", exclude)] {
+            if names.is_empty() {
+                continue;
+            }
+            b.push(b'"');
+            b.extend_from_slice(key.as_bytes());
+            b.extend_from_slice(b"\":[");
+            for (i, n) in names.iter().enumerate() {
+                check_name(n)?;
+                if i > 0 {
+                    b.push(b',');
+                }
+                json_string(b, n);
+            }
+            b.extend_from_slice(b"],");
+        }
+        if b.last() == Some(&b',') {
+            b.pop();
+        }
+        b.push(b'}');
+        if restore {
+            self.begin_backup("POST", backend, id, true)?;
+        } else {
+            self.begin_backup("POST", backend, "", false)?;
+        }
+        self.call(true).await?;
+        self.backup_status()
+    }
+
+    pub(crate) async fn backup_state(&mut self, backend: &str, id: &str, restore: bool) -> Result<BackupStatus<'_>> {
+        self.ready()?;
+        self.begin_backup("GET", backend, id, restore)?;
+        self.call(false).await?;
+        self.backup_status()
+    }
+
+    pub(crate) async fn cancel_backup(&mut self, backend: &str, id: &str) -> Result<()> {
+        self.ready()?;
+        self.begin_backup("DELETE", backend, id, false)?;
+        self.done(false).await
+    }
+
+    // ---- users and roles --------------------------------------------------------
+
+    fn begin_authz(&mut self, method: &'static str, head: &[u8], name: &str, tail: &[u8]) -> Result<()> {
+        let t = self.begin(method);
+        t.extend_from_slice(head);
+        if !name.is_empty() {
+            check_segment(name)?;
+            t.extend_from_slice(name.as_bytes());
+        }
+        t.extend_from_slice(tail);
+        Ok(())
+    }
+
+    async fn text(&mut self) -> Result<&str> {
+        let b = self.call(false).await?;
+        std::str::from_utf8(b).map_err(|_| Error::Protocol("a response that is not UTF-8"))
+    }
+
+    pub(crate) async fn create_role(&mut self, role: &str, permissions: &str) -> Result<()> {
+        check_segment(role)?;
+        self.ready()?;
+        self.begin_authz("POST", b"/v1/authz/roles", "", b"")?;
+        let p = permissions.trim();
+        if !p.starts_with('[') || json::value_end(p.as_bytes(), 0).is_err() {
+            return Err(Error::Usage("permissions are a JSON array"));
+        }
+        let b = &mut self.body;
+        b.clear();
+        b.extend_from_slice(b"{\"name\":");
+        json_string(b, role);
+        b.extend_from_slice(b",\"permissions\":");
+        b.extend_from_slice(p.as_bytes());
+        b.push(b'}');
+        self.done(true).await
+    }
+
+    pub(crate) async fn delete_role(&mut self, role: &str) -> Result<()> {
+        self.ready()?;
+        self.begin_authz("DELETE", b"/v1/authz/roles/", role, b"")?;
+        self.done(false).await
+    }
+
+    pub(crate) async fn roles(&mut self, role: &str) -> Result<Option<&str>> {
+        self.ready()?;
+        self.begin_authz("GET", if role.is_empty() { b"/v1/authz/roles" } else { b"/v1/authz/roles/" }, role, b"")?;
+        let status = self.status(false).await?;
+        let b = self.slice(self.page);
+        match status {
+            404 => Ok(None),
+            200..=299 => std::str::from_utf8(b).map(Some).map_err(|_| Error::Protocol("a response that is not UTF-8")),
+            _ => Err(refused(status, b)),
+        }
+    }
+
+    pub(crate) async fn role_permissions(&mut self, role: &str, permissions: &str, add: bool) -> Result<()> {
+        self.ready()?;
+        let tail: &[u8] = if add { b"/add-permissions" } else { b"/remove-permissions" };
+        self.begin_authz("POST", b"/v1/authz/roles/", role, tail)?;
+        let p = permissions.trim();
+        if !p.starts_with('[') || json::value_end(p.as_bytes(), 0).is_err() {
+            return Err(Error::Usage("permissions are a JSON array"));
+        }
+        let b = &mut self.body;
+        b.clear();
+        b.extend_from_slice(b"{\"permissions\":");
+        b.extend_from_slice(p.as_bytes());
+        b.push(b'}');
+        self.done(true).await
+    }
+
+    pub(crate) async fn user_roles_change(&mut self, user: &str, roles: &[&str], assign: bool) -> Result<()> {
+        self.ready()?;
+        let tail: &[u8] = if assign { b"/assign" } else { b"/revoke" };
+        self.begin_authz("POST", b"/v1/authz/users/", user, tail)?;
+        let b = &mut self.body;
+        b.clear();
+        b.extend_from_slice(b"{\"roles\":[");
+        for (i, r) in roles.iter().enumerate() {
+            check_segment(r)?;
+            if i > 0 {
+                b.push(b',');
+            }
+            json_string(b, r);
+        }
+        b.extend_from_slice(b"],\"userType\":\"db\"}");
+        self.done(true).await
+    }
+
+    pub(crate) async fn user_roles(&mut self, user: &str) -> Result<&str> {
+        self.ready()?;
+        self.begin_authz("GET", b"/v1/authz/users/", user, b"/roles/db")?;
+        self.text().await
+    }
+
+    pub(crate) async fn create_user(&mut self, user: &str) -> Result<&str> {
+        self.ready()?;
+        self.begin_authz("POST", b"/v1/users/db/", user, b"")?;
+        self.call(false).await?;
+        let Core { io, page, scratch, .. } = self;
+        api_key(io.as_ref().map(|io| io.slice(*page)).unwrap_or_default(), scratch)
+    }
+
+    pub(crate) async fn rotate_user_key(&mut self, user: &str) -> Result<&str> {
+        self.ready()?;
+        self.begin_authz("POST", b"/v1/users/db/", user, b"/rotate-key")?;
+        self.call(false).await?;
+        let Core { io, page, scratch, .. } = self;
+        api_key(io.as_ref().map(|io| io.slice(*page)).unwrap_or_default(), scratch)
+    }
+
+    pub(crate) async fn user_active(&mut self, user: &str, active: bool) -> Result<()> {
+        self.ready()?;
+        let tail: &[u8] = if active { b"/activate" } else { b"/deactivate" };
+        self.begin_authz("POST", b"/v1/users/db/", user, tail)?;
+        self.done(false).await
+    }
+
+    pub(crate) async fn delete_user(&mut self, user: &str) -> Result<()> {
+        self.ready()?;
+        self.begin_authz("DELETE", b"/v1/users/db/", user, b"")?;
+        self.done(false).await
+    }
+
+    pub(crate) async fn users(&mut self) -> Result<&str> {
+        self.ready()?;
+        self.begin_authz("GET", b"/v1/users/db", "", b"")?;
+        self.text().await
+    }
+
+    pub(crate) async fn own_info(&mut self) -> Result<&str> {
+        self.ready()?;
+        self.begin_authz("GET", b"/v1/users/own-info", "", b"")?;
+        self.text().await
     }
 
     // ---- the client -------------------------------------------------------------

@@ -12,6 +12,8 @@ pub(crate) struct StmtInfo {
     /// are refreshed in place from that, which allocates nothing when they
     /// have not changed.
     pub(crate) columns: Vec<Column>,
+    /// A read-only cursor is open on the server, with rows still to fetch.
+    pub(crate) cursor: bool,
 }
 
 struct Slot {

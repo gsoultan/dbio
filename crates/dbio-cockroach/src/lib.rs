@@ -16,6 +16,14 @@
 //! - **Reads in the past**: [`AsOf`] writes an `AS OF SYSTEM TIME` clause
 //!   (follower reads, a time, a time ago, bounded staleness), and
 //!   [`read_as_of`] runs a read-only transaction at that time.
+//! - **Change data capture**: [`ChangefeedStream`] reads a sinkless
+//!   changefeed (`CREATE CHANGEFEED ... WITH updated, diff, resolved`) and
+//!   hands its changes on in commit order once a resolved timestamp covers
+//!   them, each with the row before and after read in place as JSON, and the
+//!   resolved timestamp as the position to save. Tables of several column
+//!   families are put back together into one change per row; a feed that
+//!   breaks is started again from the last resolved timestamp. See
+//!   [`changefeed`].
 //!
 //! ```no_run
 //! use dbio_cockroach::{Conn, TxOptions, execute_tx};
@@ -52,12 +60,14 @@
 mod api;
 mod as_of;
 mod blocking;
+pub mod changefeed;
+pub mod json;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 mod retry;
 
 pub use as_of::AsOf;
-pub use blocking::{execute_tx, read_as_of};
+pub use blocking::{ChangefeedStream, execute_tx, read_as_of};
 pub use dbio_postgres as postgres;
 pub use dbio_postgres::{
     Config, Conn, DbError, Error, IsolationLevel, Manager, Pool, PoolConfig, PooledConn, Result, Row, Rows,

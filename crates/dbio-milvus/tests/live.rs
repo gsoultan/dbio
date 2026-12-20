@@ -2,8 +2,9 @@
 //! `milvus://root:Milvus@127.0.0.1:19530`.
 
 use dbio_milvus::{
-    CollectionOptions, Column, Config, Conn, ConsistencyLevel, Data, DataType, Error, Field, Floats, Id, Index,
-    LoadState, PoolConfig, Query, Schema, Search, SparseRef, SparseVector, Values, pool,
+    CollectionOptions, Column, Config, Conn, ConsistencyLevel, Data, DataType, Error, Field, Floats, Grant,
+    HybridSearch, Id, Index, LoadState, PoolConfig, Query, QueryIterator, Ranker, ResourceGroupConfig, Schema, Search,
+    SearchIterator, SparseRef, SparseVector, Values, pool,
 };
 use std::time::Duration;
 
@@ -373,4 +374,327 @@ fn errors_and_connections() {
         c.version().unwrap();
     }
     assert!(c.check_conn());
+}
+
+/// A loaded collection of 300 rows: `id` 0..300, `v` dense (dim 2, L2),
+/// `sv` sparse (IP), `g` a group.
+fn hybrid_fixture(c: &mut Conn) -> String {
+    let coll = name("hybrid");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "g", data_type: DataType::INT64, ..Default::default() },
+        Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 2, ..Default::default() },
+        Field { name: "sv", data_type: DataType::SPARSE_FLOAT_VECTOR, ..Default::default() },
+    ];
+    c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG).unwrap();
+    c.create_index(&coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).unwrap();
+    c.create_index(&coll, "sv", &Index { index_type: "SPARSE_INVERTED_INDEX", metric: "IP", ..Default::default() })
+        .unwrap();
+    c.load_collection(&coll).unwrap();
+    let ids: Vec<i64> = (0..300).collect();
+    let g: Vec<i64> = (0..300).map(|i| i % 3).collect();
+    let flat: Vec<f32> = (0..300).flat_map(|i| [i as f32, 0.0]).collect();
+    let idx: Vec<[u32; 1]> = (0..300).map(|i| [i as u32 % 7]).collect();
+    let vals: Vec<[f32; 1]> = (0..300).map(|i| [1.0 + i as f32 / 1000.0]).collect();
+    let sv: Vec<SparseVector<'_>> = (0..300).map(|i| SparseVector { indices: &idx[i], values: &vals[i] }).collect();
+    c.insert(
+        &coll,
+        "",
+        &[
+            Column::int64("id", &ids),
+            Column::int64("g", &g),
+            Column::float_vector("v", 2, &flat),
+            Column::sparse("sv", &sv),
+        ],
+    )
+    .unwrap();
+    coll
+}
+
+#[test]
+fn hybrid_search_and_iterators() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = hybrid_fixture(&mut c);
+    let dense: [&[f32]; 1] = [&[10.0, 0.0]];
+    let sparse = [SparseVector { indices: &[3], values: &[1.0] }];
+    let reqs = [
+        Search { field: "v", vectors: &dense, limit: 20, ..Default::default() },
+        Search { field: "sv", sparse: &sparse, limit: 20, filter: "id < 200", ..Default::default() },
+    ];
+    for ranker in [Ranker::Rrf(60), Ranker::Weighted(&[0.8, 0.2])] {
+        let mut hits = c
+            .hybrid_search(
+                &coll,
+                &HybridSearch { requests: &reqs, ranker, limit: 5, output_fields: &["g"], ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 5, "{ranker:?}");
+        let mut prev = f32::MAX;
+        while let Some(h) = hits.next() {
+            assert!(h.score <= prev);
+            prev = h.score;
+            let Id::Int(id) = h.id else { panic!() };
+            assert_eq!(h.fields.get::<i64>("g").unwrap(), id % 3);
+        }
+    }
+    // Usage errors are refused before anything is sent.
+    let bad = HybridSearch { requests: &reqs, ranker: Ranker::Weighted(&[1.0]), limit: 5, ..Default::default() };
+    assert!(matches!(c.hybrid_search(&coll, &bad).unwrap_err(), Error::Usage(_)));
+    let bad =
+        HybridSearch { requests: &reqs, ranker: Ranker::Weighted(&[f32::NAN, 1.0]), limit: 5, ..Default::default() };
+    assert!(matches!(c.hybrid_search(&coll, &bad).unwrap_err(), Error::Usage(_)));
+
+    // A query iterator reads every row once, in key order, filtered.
+    let mut it = QueryIterator::new("id", 64);
+    let q = Query { filter: "g != 1", output_fields: &["g"], ..Default::default() };
+    let mut got = Vec::new();
+    while let Some(page) = c.query_next(&coll, &q, &mut it).unwrap() {
+        for i in 0..page.len() {
+            got.push(page.row(i).get::<i64>("id").unwrap());
+        }
+    }
+    let want: Vec<i64> = (0..300).filter(|i| i % 3 != 1).collect();
+    assert_eq!(got, want);
+    assert!(it.is_done() && c.query_next(&coll, &q, &mut it).unwrap().is_none());
+    // With a limit, and again after a reset.
+    let mut it = QueryIterator::new("id", 30).limit(45);
+    let mut n = 0;
+    while let Some(page) = c.query_next(&coll, &Query::default(), &mut it).unwrap() {
+        n += page.len();
+    }
+    assert_eq!((n, it.seen()), (45, 45));
+    it.reset();
+    assert_eq!(c.query_next(&coll, &Query::default(), &mut it).unwrap().unwrap().len(), 30);
+
+    // A search iterator walks hits nearest first, none twice.
+    let mut it = SearchIterator::new(50).limit(170);
+    let s = Search { field: "v", vectors: &dense, limit: 1, ..Default::default() };
+    let mut seen = std::collections::HashSet::new();
+    let mut last = -1.0f32;
+    match c.search_next(&coll, &s, &mut it) {
+        Err(Error::Protocol(m)) if m.contains("2.5.8") => {}
+        first => {
+            let mut page = first.unwrap();
+            while let Some(mut hits) = page {
+                while let Some(h) = hits.next() {
+                    let Id::Int(id) = h.id else { panic!() };
+                    assert!(seen.insert(id), "{id} twice");
+                    assert!(h.score >= last - 1e-3, "{} after {last}", h.score);
+                    last = h.score;
+                }
+                page = c.search_next(&coll, &s, &mut it).unwrap();
+            }
+            assert_eq!(seen.len(), 170);
+            assert!(it.is_done());
+        }
+    }
+    let two: [&[f32]; 2] = [&[1.0, 0.0], &[2.0, 0.0]];
+    let mut it = SearchIterator::new(5);
+    assert!(
+        c.search_next(&coll, &Search { field: "v", vectors: &two, limit: 1, ..Default::default() }, &mut it).is_err()
+    );
+
+    // Aliases.
+    let a = name("alias");
+    c.create_alias(&coll, &a).unwrap();
+    assert_eq!(c.describe_alias(&a).unwrap(), coll);
+    assert_eq!(names(c.aliases(&coll).unwrap()), std::slice::from_ref(&a));
+    assert!(names(c.aliases("").unwrap()).contains(&a));
+    // Queries go through the alias.
+    let rows = c.query(&a, &Query { filter: "id == 7", output_fields: &["g"], ..Default::default() }).unwrap();
+    assert_eq!(rows.row(0).get::<i64>("g").unwrap(), 1);
+    let other = hybrid_fixture(&mut c);
+    c.alter_alias(&other, &a).unwrap();
+    assert_eq!(c.describe_alias(&a).unwrap(), other);
+    assert!(c.create_alias("", &a).is_err());
+    c.drop_alias(&a).unwrap();
+    assert!(c.describe_alias(&a).is_err());
+    c.drop_collection(&other).unwrap();
+    c.drop_collection(&coll).unwrap();
+}
+
+#[test]
+fn users_roles_and_privileges() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let user = name("user");
+    let role = name("role");
+    c.create_user(&user, "first-Pass1").unwrap();
+    assert!(names(c.users().unwrap()).contains(&user));
+    c.update_password(&user, "first-Pass1", "second-Pass2").unwrap();
+    // The new password logs in; the old one does not.
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.user(&user, "second-Pass2");
+    let good = Conn::connect_config(&cfg).and_then(|mut c| c.has_collection("x"));
+    cfg.user(&user, "first-Pass1");
+    let bad = Conn::connect_config(&cfg).and_then(|mut c| c.has_collection("x"));
+    // The embedded etcd of a test server may refuse a new user's reads;
+    // what matters is that the login itself passes, and the old one not.
+    let unauthenticated =
+        |r: &Result<bool, Error>| r.as_ref().err().and_then(|e| e.as_db()).is_some_and(|d| d.grpc_code == 16);
+    assert!(!unauthenticated(&good), "{good:?}");
+    assert!(unauthenticated(&bad), "{bad:?}");
+
+    c.create_role(&role).unwrap();
+    c.grant_role(&user, &role).unwrap();
+    {
+        let mut roles = c.roles(&role).unwrap();
+        let mut r = roles.next().unwrap().unwrap();
+        assert_eq!(r.name, role);
+        assert_eq!(r.next().unwrap(), Some(user.as_str()));
+        assert!(r.next().unwrap().is_none());
+        assert!(roles.next().unwrap().is_none());
+    }
+    {
+        let mut users = c.user_roles(&user).unwrap();
+        let mut m = users.next().unwrap().unwrap();
+        assert_eq!(m.name, user);
+        assert_eq!(m.next().unwrap(), Some(role.as_str()));
+    }
+    let g = Grant { role: &role, object: "Collection", object_name: "*", privilege: "Search", ..Default::default() };
+    c.grant_privilege(&g).unwrap();
+    {
+        let mut gs = c.grants(&role, "", "").unwrap();
+        let got = gs.next().unwrap().unwrap();
+        assert_eq!(
+            (got.role, got.object, got.object_name, got.privilege),
+            (role.as_str(), "Collection", "*", "Search")
+        );
+        assert!(!got.grantor.is_empty() && !got.db.is_empty());
+        assert!(gs.next().unwrap().is_none());
+    }
+    c.revoke_privilege(&g).unwrap();
+    assert!(c.grants(&role, "", "").unwrap().next().unwrap().is_none());
+    assert!(matches!(c.grant_privilege(&Grant { role: &role, ..Default::default() }).unwrap_err(), Error::Usage(_)));
+    c.revoke_role(&user, &role).unwrap();
+    {
+        let mut users = c.user_roles(&user).unwrap();
+        let mut m = users.next().unwrap().unwrap();
+        assert!(m.next().unwrap().is_none());
+    }
+    c.drop_role(&role, false).unwrap();
+    c.drop_user(&user).unwrap();
+    assert!(!names(c.users().unwrap()).contains(&user));
+}
+
+#[test]
+fn gzip_compression() {
+    let Some(u) = url() else { return };
+    let sep = if u.contains('?') { '&' } else { '?' };
+    let mut c = Conn::connect(&format!("{u}{sep}compress=gzip")).unwrap();
+    let coll = name("gzip");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 32, ..Default::default() },
+    ];
+    c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG).unwrap();
+    c.create_index(&coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).unwrap();
+    c.load_collection(&coll).unwrap();
+    // Large enough to be sent packed, and to come back packed.
+    let ids: Vec<i64> = (0..500).collect();
+    let flat: Vec<f32> = (0..500 * 32).map(|i| (i % 7) as f32).collect();
+    c.insert(&coll, "", &[Column::int64("id", &ids), Column::float_vector("v", 32, &flat)]).unwrap();
+    for _ in 0..3 {
+        let rs = c
+            .query(&coll, &Query { filter: "id >= 0", output_fields: &["v"], limit: 500, ..Default::default() })
+            .unwrap();
+        assert_eq!(rs.len(), 500);
+        let v = rs.column("v").unwrap();
+        assert_eq!(
+            v.iter().filter(|x| matches!(x, dbio_milvus::ValueRef::FloatVector(f) if f.len() == 32)).count(),
+            500
+        );
+    }
+    assert!(c.has_collection(&coll).unwrap());
+    c.drop_collection(&coll).unwrap();
+}
+
+#[test]
+fn resource_groups() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let rg = name("rg");
+    c.create_resource_group(&rg, &ResourceGroupConfig { requests: 0, limits: 1, ..Default::default() }).unwrap();
+    assert!(names(c.resource_groups().unwrap()).contains(&rg));
+    {
+        let g = c.resource_group(&rg).unwrap();
+        assert_eq!((g.name, g.available_nodes, g.limits), (rg.as_str(), 0, 1));
+    }
+    c.update_resource_group(&rg, &ResourceGroupConfig { requests: 0, limits: 2, ..Default::default() }).unwrap();
+    assert_eq!(c.resource_group(&rg).unwrap().limits, 2);
+    // The default group holds the one query node, and a loaded collection.
+    let coll = name("rgc");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 2, ..Default::default() },
+    ];
+    c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG).unwrap();
+    c.create_index(&coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).unwrap();
+    c.load_collection_in(&coll, 1, &["__default_resource_group"]).unwrap();
+    {
+        let g = c.resource_group("__default_resource_group").unwrap();
+        assert!(g.available_nodes >= 1);
+        let mut l = g.loaded_replicas();
+        let mut found = false;
+        while let Some((name, n)) = l.next().unwrap() {
+            found |= name == coll && n == 1;
+        }
+        assert!(found);
+    }
+    // No nodes in the new group to load onto.
+    c.release_collection(&coll).unwrap();
+    assert!(c.transfer_replica("__default_resource_group", &rg, &coll, 1).is_err());
+    assert!(c.resource_group("no_such_group").is_err());
+    c.drop_collection(&coll).unwrap();
+    // A group is dropped once it may hold no nodes.
+    c.update_resource_group(&rg, &ResourceGroupConfig::default()).unwrap();
+    c.drop_resource_group(&rg).unwrap();
+    assert!(!names(c.resource_groups().unwrap()).contains(&rg));
+}
+
+#[test]
+fn int8_vectors() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("i8");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "v", data_type: DataType::INT8_VECTOR, dim: 4, ..Default::default() },
+    ];
+    // Int8Vector came with Milvus 2.6.
+    if let Err(e) = c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG) {
+        let _ = c.drop_collection(&coll);
+        eprintln!("skipped: {e}");
+        return;
+    }
+    c.create_index(
+        &coll,
+        "v",
+        &Index { index_type: "HNSW", metric: "L2", params: r#"{"M": 8, "efConstruction": 64}"#, ..Default::default() },
+    )
+    .unwrap();
+    c.load_collection(&coll).unwrap();
+    let ids: Vec<i64> = (0..10).collect();
+    let rows: Vec<i8> = (0..40).map(|i| (i % 9) as i8 - 4).collect();
+    let mut flat = Vec::new();
+    dbio_milvus::int8_bytes(&rows, &mut flat);
+    c.insert(&coll, "", &[Column::int64("id", &ids), Column::byte_vector("v", DataType::INT8_VECTOR, 4, &flat)])
+        .unwrap();
+    let rs = c.query(&coll, &Query { filter: "id == 3", output_fields: &["v"], ..Default::default() }).unwrap();
+    assert_eq!(rs.len(), 1);
+    let v = rs.column("v").unwrap();
+    let got: Vec<i8> = v
+        .iter()
+        .flat_map(|x| match x {
+            dbio_milvus::ValueRef::ByteVector(b) => b.iter().map(|&b| b as i8).collect::<Vec<_>>(),
+            _ => panic!("a byte vector"),
+        })
+        .collect();
+    assert_eq!(got, rows[12..16]);
+    let q: &[u8] = &flat[12..16];
+    let s = Search { field: "v", bytes: &[q], byte_type: DataType::INT8_VECTOR, limit: 3, ..Default::default() };
+    let mut hits = c.search(&coll, &s).unwrap();
+    assert_eq!(hits.next().unwrap().id, Id::Int(3));
+    c.drop_collection(&coll).unwrap();
 }

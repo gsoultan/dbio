@@ -2,7 +2,7 @@
 
 use crate::auth;
 use crate::cache::{Cache, Statement, StmtInfo};
-use crate::config::{Config, Host, SslMode};
+use crate::config::{Compression, Config, Host, SslMode};
 use crate::error::{DbError, Error, Result};
 use crate::io::Io;
 use crate::proto::*;
@@ -23,7 +23,9 @@ const WANTED: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_PS_MULTI_RESULTS
     | CLIENT_PLUGIN_AUTH
     | CLIENT_PLUGIN_AUTH_LENENC
-    | CLIENT_DEPRECATE_EOF;
+    | CLIENT_DEPRECATE_EOF
+    | CLIENT_CONNECT_ATTRS
+    | CLIENT_LOCAL_FILES;
 
 /// The largest packet the client says it will send, as the server caps it.
 const MAX_PACKET: u32 = 1 << 30;
@@ -54,7 +56,7 @@ pub enum Head {
 /// `KILL QUERY` over a connection of its own.
 #[derive(Clone, Debug)]
 pub struct CancelToken {
-    config: Arc<Config>,
+    pub(crate) config: Arc<Config>,
     connection_id: u32,
 }
 
@@ -104,18 +106,22 @@ pub(crate) struct Core<S> {
     pub(crate) tx_depth: u32,
     /// Set while a transaction's `BEGIN` waits to go out with its first statement.
     pub(crate) pending_begin: bool,
+    /// The flags byte of the next COM_STMT_EXECUTE: 1 opens a cursor.
+    exec_flags: u8,
     /// The statements that start the transaction: an optional `SET
     /// TRANSACTION`, then `START TRANSACTION`.
     pub(crate) isolation_sql: &'static str,
     pub(crate) begin_sql: &'static str,
     pub(crate) caps: u32,
+    /// MariaDB's extended capabilities agreed: the metadata cache, or none.
+    pub(crate) mariadb_caps: u32,
     affected_rows: u64,
     last_insert_id: u64,
     warnings: u16,
     connection_id: u32,
     server_version: String,
     mariadb: bool,
-    config: Arc<Config>,
+    pub(crate) config: Arc<Config>,
     pub(crate) batch_buf: Vec<u8>,
     pub(crate) batch_slots: Vec<(Source, u8)>,
     /// Where each queued statement's packets end in `batch_buf`.
@@ -172,10 +178,32 @@ struct Handshake {
     connection_id: u32,
     nonce: Vec<u8>,
     caps: u32,
+    /// MariaDB's extended capabilities, which it sends where MySQL leaves
+    /// zeros, telling them apart by clearing CLIENT_LONG_PASSWORD.
+    mariadb_caps: u32,
     plugin: String,
 }
 
 /// `b` without its trailing NULs.
+/// The connection attributes: dbio's own, then the caller's.
+fn write_attributes(w: &mut Vec<u8>, config: &Config) {
+    let pid = std::process::id().to_string();
+    let own = [
+        ("_client_name", "dbio"),
+        ("_client_version", env!("CARGO_PKG_VERSION")),
+        ("_os", std::env::consts::OS),
+        ("_platform", std::env::consts::ARCH),
+        ("_pid", pid.as_str()),
+    ];
+    let pairs = own.into_iter().chain(config.attributes.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let mut body = Vec::new();
+    for (k, v) in pairs {
+        put_lenenc_bytes(&mut body, k.as_bytes());
+        put_lenenc_bytes(&mut body, v.as_bytes());
+    }
+    put_lenenc_bytes(w, &body);
+}
+
 fn trim_nuls(b: &[u8]) -> &[u8] {
     b.get(..b.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1)).unwrap_or_default()
 }
@@ -199,8 +227,15 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
     let mut nonce = vec![n0, n1, n2, n3, n4, n5, n6, n7];
     let mut caps = u16::from_le_bytes([c0, c1]) as u32;
     let mut plugin = String::new();
-    // charset (1), status (2), capabilities high (2), nonce length (1), reserved (10).
-    if let Some((&[_, _, _, h0, h1, nonce_len, ..], rest)) = rest.split_first_chunk::<16>() {
+    let mut mariadb_caps = 0;
+    // charset (1), status (2), capabilities high (2), nonce length (1),
+    // reserved (6), MariaDB's extended capabilities (4).
+    if let Some((&[_, _, _, h0, h1, nonce_len, _, _, _, _, _, _, m0, m1, m2, m3], rest)) =
+        rest.split_first_chunk::<16>()
+    {
+        if caps & CLIENT_LONG_PASSWORD == 0 {
+            mariadb_caps = u32::from_le_bytes([m0, m1, m2, m3]);
+        }
         caps |= (u16::from_le_bytes([h0, h1]) as u32) << 16;
         let mut rest = rest;
         if caps & CLIENT_SECURE_CONNECTION != 0 {
@@ -214,7 +249,7 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
             plugin = String::from_utf8_lossy(rest.get(..end).unwrap_or_default()).into_owned();
         }
     }
-    Ok(Handshake { version, connection_id, nonce, caps, plugin })
+    Ok(Handshake { version, connection_id, nonce, caps, mariadb_caps, plugin })
 }
 
 impl<S: Connect> Core<S> {
@@ -232,9 +267,11 @@ impl<S: Connect> Core<S> {
             broken: false,
             tx_depth: 0,
             pending_begin: false,
+            exec_flags: 0,
             isolation_sql: "",
             begin_sql: "",
             caps: 0,
+            mariadb_caps: 0,
             affected_rows: 0,
             last_insert_id: 0,
             warnings: 0,
@@ -277,6 +314,11 @@ impl<S: Connect> Core<S> {
         }
         conn.io.stream.set_timeout(config.io_timeout)?;
         conn.io.logged_in();
+        if conn.caps & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 {
+            conn.io.compress(true);
+        } else if conn.caps & CLIENT_COMPRESS != 0 {
+            conn.io.compress(false);
+        }
         Ok(conn)
     }
 
@@ -304,12 +346,22 @@ impl<S: Connect> Core<S> {
         if config.found_rows {
             caps |= CLIENT_FOUND_ROWS;
         }
+        match config.compress {
+            // zstd where the server has it (MySQL 8.0.18 and newer), else
+            // zlib.
+            Some(Compression::Zstd(_)) if h.caps & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 => {
+                caps |= CLIENT_ZSTD_COMPRESSION_ALGORITHM;
+            }
+            Some(_) => caps |= CLIENT_COMPRESS,
+            None => {}
+        }
         let unix = matches!(config.host, Host::Unix(_));
         let want_tls = !unix && config.ssl_mode != SslMode::Disabled && cfg!(feature = "tls");
         if want_tls && h.caps & CLIENT_SSL != 0 {
             caps |= CLIENT_SSL;
         }
         self.caps = caps & (h.caps | CLIENT_SSL);
+        self.mariadb_caps = h.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA;
         let required = !unix && config.ssl_mode != SslMode::Disabled && config.ssl_mode != SslMode::Preferred;
         if required && self.caps & CLIENT_SSL == 0 {
             return Err(if cfg!(feature = "tls") {
@@ -356,6 +408,16 @@ impl<S: Connect> Core<S> {
             w.extend_from_slice(plugin.as_bytes());
             w.push(0);
         }
+        if self.caps & CLIENT_CONNECT_ATTRS != 0 {
+            write_attributes(w, config);
+        }
+        if self.caps & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 {
+            let level = match config.compress {
+                Some(Compression::Zstd(l)) => l,
+                _ => 3,
+            };
+            w.push(level);
+        }
         self.io.finish(at, seq);
         self.io.flush().await?;
         self.authenticate(config, plugin, nonce, secure, key_asked).await
@@ -366,7 +428,8 @@ impl<S: Connect> Core<S> {
         w.extend_from_slice(&self.caps.to_le_bytes());
         w.extend_from_slice(&MAX_PACKET.to_le_bytes());
         w.push(self.config.collation);
-        w.extend_from_slice(&[0; 23]);
+        w.extend_from_slice(&[0; 19]);
+        w.extend_from_slice(&self.mariadb_caps.to_le_bytes());
     }
 
     /// A plugin's first answer to the nonce.
@@ -385,6 +448,9 @@ impl<S: Connect> Core<S> {
             auth::SHA256 => {
                 return self.full_answer(config, nonce, secure, true, key_asked).map(Option::unwrap_or_default);
             }
+            auth::ED25519 => auth::sign_ed25519(nonce, &config.password, &mut out)?,
+            // The salt is asked for with an empty packet; the answer follows it.
+            auth::PARSEC => {}
             auth::CLEARTEXT => {
                 if !config.allow_cleartext_passwords {
                     return Err(Error::Auth(
@@ -457,7 +523,9 @@ impl<S: Connect> Core<S> {
                         rest.iter().position(|&b| b == 0).ok_or_else(|| Error::Protocol("malformed auth switch"))?;
                     let (name, n) = rest.split_at(end);
                     plugin = String::from_utf8_lossy(name).into_owned();
-                    nonce = trim_nuls(n.get(1..).unwrap_or_default()).to_vec();
+                    // Kept whole: an Ed25519 or parsec nonce is random bytes,
+                    // and a last one can be zero.
+                    nonce = n.get(1..).unwrap_or_default().to_vec();
                     self.auth_answer(config, &plugin, &nonce, secure, &mut key_asked)?
                 }
                 Some(&AUTH_MORE) => {
@@ -467,6 +535,7 @@ impl<S: Connect> Core<S> {
                         (auth::CACHING_SHA2, [4]) => {
                             self.full_answer(config, &nonce, secure, false, &mut key_asked)?.unwrap_or_else(|| vec![2])
                         }
+                        (auth::PARSEC, salt) => auth::parsec(&nonce, salt, &config.password)?,
                         (auth::CACHING_SHA2 | auth::SHA256, key) => {
                             // A key the client did not ask for is refused: whoever
                             // stands between the two could send their own and read
@@ -668,10 +737,27 @@ impl<S: Connect> Core<S> {
             Some(_) => {
                 let mut at = 0;
                 let n = match lenenc_int(p, &mut at) {
-                    Ok(n) if at == p.len() && n > 0 && n < 4096 => n as usize,
+                    Ok(n) if n > 0 && n < 4096 => n as usize,
                     _ => return Err(self.fatal(Error::Protocol("malformed result header"))),
                 };
-                self.read_columns(n, src).await?;
+                // With MariaDB's metadata cache, a byte says whether the
+                // columns follow; a statement's come only when they change.
+                let follows = match (self.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA != 0, p.get(at..)) {
+                    (false, Some([])) => true,
+                    (true, Some([f])) => *f != 0,
+                    _ => return Err(self.fatal(Error::Protocol("malformed result header"))),
+                };
+                if follows {
+                    self.read_columns(n, src).await?;
+                } else {
+                    let known = match src {
+                        Source::Stmt(slot) => self.cache.info_mut(slot).map(|i| i.columns.len()).unwrap_or(0),
+                        Source::Text => 0,
+                    };
+                    if known != n {
+                        return Err(self.fatal(Error::Protocol("cached result columns that do not match")));
+                    }
+                }
                 Ok(Head::Rows)
             }
             None => Err(self.fatal(Error::Protocol("empty packet"))),
@@ -732,11 +818,15 @@ impl<S: Connect> Core<S> {
                 Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
                 _ => {
                     let mut at = 0;
-                    let n = lenenc_int(p, &mut at).map_err(|e| self.fatal(e))?;
-                    for _ in 0..n {
-                        self.recv().await?;
+                    let parsed = lenenc_int(p, &mut at);
+                    let cached = self.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA != 0 && p.get(at) == Some(&0);
+                    let n = parsed.map_err(|e| self.fatal(e))?;
+                    if !cached {
+                        for _ in 0..n {
+                            self.recv().await?;
+                        }
+                        self.skip_eof().await?;
                     }
-                    self.skip_eof().await?;
                     loop {
                         let (s, e) = self.recv().await?;
                         let p = self.io.body(s, e);
@@ -782,6 +872,77 @@ impl<S: Connect> Core<S> {
         Self::write_query(&mut self.io, sql.as_bytes());
         self.send(begins).await?;
         self.read_head(Source::Text).await
+    }
+
+    /// Runs a `LOAD DATA LOCAL INFILE` and sends `data` as the file, whatever
+    /// file the statement names: the server reads nothing but what the
+    /// caller hands over. Returns the rows loaded.
+    pub(crate) async fn load_local(&mut self, sql: &str, data: &mut dyn std::io::Read) -> Result<u64> {
+        /// What one packet of the file carries.
+        const CHUNK: usize = 256 * 1024;
+        self.check().await?;
+        let begins = self.write_begin();
+        Self::write_query(&mut self.io, sql.as_bytes());
+        self.send(begins).await?;
+        let (s, e) = self.recv().await?;
+        let p = self.io.body(s, e);
+        match p.first() {
+            Some(&LOCAL_INFILE) => {}
+            Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
+            Some(&OK) => {
+                let ok = parse_ok(p).map_err(|e| self.fatal(e))?;
+                self.set_ok(ok);
+                return Err(Error::Config("the statement is not a LOAD DATA LOCAL INFILE"));
+            }
+            _ => return Err(self.fatal(Error::Protocol("a result where LOAD DATA LOCAL INFILE was expected"))),
+        }
+        // The file, in packets, then an empty one. A read that fails still
+        // ends the file, so that the server answers and the connection
+        // stays in step; the error is returned after.
+        let mut failed = None;
+        loop {
+            let at = self.io.begin();
+            let start = self.io.wbuf.len();
+            self.io.wbuf.resize(start + CHUNK, 0);
+            let n = if failed.is_some() {
+                0
+            } else {
+                loop {
+                    match data.read(self.io.wbuf.get_mut(start..).unwrap_or_default()) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            failed = Some(e);
+                            break 0;
+                        }
+                    }
+                }
+            };
+            self.io.wbuf.truncate(start + n);
+            let seq = self.io.seq;
+            self.io.finish(at, seq);
+            if let Err(e) = self.io.flush().await {
+                return Err(self.fatal(e));
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let (s, e) = self.recv().await?;
+        let p = self.io.body(s, e);
+        let rows = match p.first() {
+            Some(&OK) => {
+                let ok = parse_ok(p).map_err(|e| self.fatal(e))?;
+                self.set_ok(ok);
+                ok.affected_rows
+            }
+            Some(&ERR) => return Err(Error::Db(Box::new(DbError::parse(p)))),
+            _ => return Err(self.fatal(Error::Protocol("unexpected reply to LOAD DATA LOCAL INFILE"))),
+        };
+        match failed {
+            Some(e) => Err(Error::Io(e)),
+            None => Ok(rows),
+        }
     }
 
     /// The cache slot for `sql`, prepared if it is not cached.
@@ -846,7 +1007,7 @@ impl<S: Connect> Core<S> {
         if ncols > 0 {
             self.skip_eof().await?;
         }
-        Ok(self.cache.insert(StmtInfo { id, sql: sql.into(), params, columns }, pin))
+        Ok(self.cache.insert(StmtInfo { id, sql: sql.into(), params, columns, cursor: false }, pin))
     }
 
     /// Writes a COM_STMT_EXECUTE for the statement in `slot`.
@@ -863,7 +1024,8 @@ impl<S: Connect> Core<S> {
         let w = &mut self.io.wbuf;
         w.push(COM_STMT_EXECUTE);
         w.extend_from_slice(&id.to_le_bytes());
-        w.extend_from_slice(&[0, 1, 0, 0, 0]); // no cursor; one iteration
+        // The flags (a cursor or none), then one iteration.
+        w.extend_from_slice(&[std::mem::take(&mut self.exec_flags), 1, 0, 0, 0]);
         if n > 0 {
             let nulls = w.len();
             w.resize(nulls + n.div_ceil(8), 0);
@@ -1012,6 +1174,90 @@ impl<S: Connect> Core<S> {
         let slot = self.cache.resolve(stmt)?;
         let info = self.cache.info(slot).ok()?;
         Some((info.params, &info.columns))
+    }
+
+    /// Sends bytes of parameter `param` of a prepared statement ahead of
+    /// its execute (COM_STMT_SEND_LONG_DATA, which has no reply): calls
+    /// append, and the execute, with [`LongData`](crate::LongData) in that
+    /// place, uses them and starts the next value afresh. The bytes go out
+    /// with the next command, or at once when much is buffered.
+    pub(crate) async fn send_long_data(&mut self, stmt: Statement, param: usize, data: &[u8]) -> Result<()> {
+        const CHUNK: usize = 1 << 20;
+        self.check().await?;
+        let slot = self.cache.resolve(stmt).ok_or(Error::Config("the statement was closed"))?;
+        let info = self.cache.info(slot)?;
+        let (id, n) = (info.id, info.params);
+        let param = u16::try_from(param)
+            .ok()
+            .filter(|&p| usize::from(p) < n)
+            .ok_or(Error::ParamCount { expected: n, got: param.saturating_add(1) })?;
+        for chunk in data.chunks(CHUNK) {
+            let seq = self.io.seq;
+            let at = self.io.begin();
+            let w = &mut self.io.wbuf;
+            w.push(COM_STMT_SEND_LONG_DATA);
+            w.extend_from_slice(&id.to_le_bytes());
+            w.extend_from_slice(&param.to_le_bytes());
+            w.extend_from_slice(chunk);
+            self.io.finish(at, 0);
+            self.io.seq = seq;
+            if self.io.wbuf.len() >= CHUNK {
+                if let Err(e) = self.io.flush().await {
+                    return Err(self.fatal(e));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a statement from `prepare` with a read-only cursor: the
+    /// server keeps the result, `fetch_cursor` reads it a batch at a time,
+    /// and the connection runs other statements in between.
+    pub(crate) async fn open_cursor<P: Params + ?Sized>(&mut self, stmt: Statement, params: &P) -> Result<()> {
+        if self.caps & CLIENT_DEPRECATE_EOF == 0 {
+            return Err(Error::Config("cursors need a server that has CLIENT_DEPRECATE_EOF (MySQL 5.7, MariaDB 10.2)"));
+        }
+        self.check().await?;
+        let slot = self.cache.resolve(stmt).ok_or(Error::Config("the statement was closed"))?;
+        self.cache.info_mut(slot)?.cursor = false;
+        self.exec_flags = CURSOR_TYPE_READ_ONLY;
+        let r = self.exec(slot, params).await;
+        self.exec_flags = 0;
+        match r? {
+            Head::Done => Err(Error::Config("a cursor needs a statement that returns rows")),
+            Head::Rows => {
+                // Only the columns come now; the result's end says whether
+                // the server kept the rows behind a cursor.
+                let extra = RawRows::new(self, Source::Stmt(slot)).finish().await?;
+                if extra != 0 || self.status & STATUS_CURSOR_EXISTS == 0 {
+                    return Err(Error::Protocol("the server sent rows in place of opening a cursor"));
+                }
+                self.cache.info_mut(slot)?.cursor = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Asks the cursor of `stmt` for up to `rows` more rows: none once it
+    /// has given them all.
+    pub(crate) async fn fetch_cursor(&mut self, stmt: Statement, rows: u32) -> Result<RawRows<'_, S>> {
+        self.check().await?;
+        let slot = self.cache.resolve(stmt).ok_or(Error::Config("the statement was closed"))?;
+        let info = self.cache.info(slot)?;
+        if !info.cursor {
+            let mut r = RawRows::new(self, Source::Stmt(slot));
+            r.done = true;
+            return Ok(r);
+        }
+        let id = info.id;
+        let at = self.io.begin();
+        let w = &mut self.io.wbuf;
+        w.push(COM_STMT_FETCH);
+        w.extend_from_slice(&id.to_le_bytes());
+        w.extend_from_slice(&rows.max(1).to_le_bytes());
+        self.io.finish(at, 0);
+        self.send(0).await?;
+        Ok(RawRows::new(self, Source::Stmt(slot)))
     }
 
     pub(crate) fn close_statement(&mut self, stmt: Statement) {
@@ -1211,6 +1457,13 @@ impl<'c, S: Connect> RawRows<'c, S> {
             self.done = true;
             let status = conn.end_status(s, e)?;
             conn.status = status;
+            // A cursor's rows are all fetched, or this was no cursor's.
+            if let Source::Stmt(slot) = self.src
+                && (status & STATUS_CURSOR_EXISTS == 0 || status & STATUS_LAST_ROW_SENT != 0)
+                && let Ok(info) = conn.cache.info_mut(slot)
+            {
+                info.cursor = false;
+            }
             if status & STATUS_MORE_RESULTS != 0 {
                 conn.drain_results().await?;
             }

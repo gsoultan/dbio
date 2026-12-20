@@ -217,6 +217,14 @@ impl Connect for KStream {
         matches!(self.inner, Inner::Tcp(_))
     }
 
+    #[cfg(feature = "tls")]
+    fn peer_certificate(&self) -> Option<&[u8]> {
+        match &self.inner {
+            Inner::Tls(t) => t.peer_certificate(),
+            _ => None,
+        }
+    }
+
     fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
         self.timeout = d;
         Ok(())
@@ -237,6 +245,21 @@ impl Connect for KStream {
         r.is_pending()
     }
 
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let r = match &mut self.inner {
+            Inner::Tcp(s) => s.poll_read(&mut cx, buf),
+            #[cfg(unix)]
+            Inner::Unix(s) => s.poll_read(&mut cx, buf),
+            #[cfg(feature = "tls")]
+            Inner::Tls(s) => s.poll_read(&mut cx, buf),
+        };
+        match r {
+            Poll::Ready(r) => r,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
     fn shutdown(&mut self) {
         let _ = match &mut self.inner {
             Inner::Tcp(s) => s.get_ref().shutdown(std::net::Shutdown::Both),
@@ -248,6 +271,10 @@ impl Connect for KStream {
                 s.sock.get_ref().shutdown(std::net::Shutdown::Both)
             }
         };
+    }
+
+    async fn sleep(d: Duration) {
+        kinetio::time::sleep(d).await;
     }
 }
 
@@ -304,6 +331,11 @@ mod tls {
     }
 
     impl TlsIo {
+        /// The server's certificate, once the handshake is done.
+        pub(super) fn peer_certificate(&self) -> Option<&[u8]> {
+            self.conn.peer_certificates().and_then(|c| c.first()).map(|c| c.as_ref())
+        }
+
         pub(super) fn new(
             options: &crate::tls::TlsOptions,
             server_name: &str,

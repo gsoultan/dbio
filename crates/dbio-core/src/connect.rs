@@ -36,6 +36,17 @@ pub trait Connect: Transport + Sized {
     /// Whether this is a plain TCP connection, which TLS can start on.
     fn is_tcp(&self) -> bool;
 
+    /// A second handle on a plain TCP connection's socket, for writing a
+    /// cancel from another thread; `None` where there is none to give.
+    fn try_clone_tcp(&self) -> Option<std::net::TcpStream> {
+        None
+    }
+
+    /// The server's certificate (DER), once TLS is up: for channel
+    /// binding (`tls-server-end-point`, RFC 5929). `None` without TLS.
+    #[cfg(feature = "tls")]
+    fn peer_certificate(&self) -> Option<&[u8]>;
+
     /// Fails reads and writes that wait longer than `d`.
     fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()>;
 
@@ -43,9 +54,18 @@ pub trait Connect: Transport + Sized {
     /// unasked, found without waiting. Used before lending an idle connection.
     fn idle_ok(&mut self) -> bool;
 
+    /// Reads what has arrived, without waiting: `WouldBlock` if nothing
+    /// has, `Ok(0)` at the end of the stream. For messages a server sends
+    /// unasked, such as a cache's invalidations.
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+
     /// Closes the connection without waiting, sending TLS close_notify
     /// first where it can.
     fn shutdown(&mut self);
+
+    /// Waits `d`: the thread sleeps on a blocking socket, the task on an
+    /// async one. For the pause between tries of a server search.
+    fn sleep(d: Duration) -> impl Future<Output = ()>;
 }
 
 impl Connect for crate::stream::Stream {
@@ -106,6 +126,21 @@ impl Connect for crate::stream::Stream {
         matches!(self, Self::Tcp(_))
     }
 
+    fn try_clone_tcp(&self) -> Option<std::net::TcpStream> {
+        match self {
+            Self::Tcp(s) => s.try_clone().ok(),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    fn peer_certificate(&self) -> Option<&[u8]> {
+        match self {
+            Self::Tls(s) => s.conn.peer_certificates().and_then(|c| c.first()).map(|c| c.as_ref()),
+            _ => None,
+        }
+    }
+
     fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
         self.set_timeouts(d)
     }
@@ -114,7 +149,15 @@ impl Connect for crate::stream::Stream {
         crate::stream::Stream::idle_ok(self)
     }
 
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        crate::stream::Stream::try_read(self, buf)
+    }
+
     fn shutdown(&mut self) {
         crate::stream::Stream::shutdown(self)
+    }
+
+    async fn sleep(d: Duration) {
+        std::thread::sleep(d);
     }
 }

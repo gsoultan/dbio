@@ -83,6 +83,7 @@ mod api;
 mod blocking;
 mod config;
 mod conn;
+mod doc;
 mod error;
 mod http;
 mod json;
@@ -93,11 +94,15 @@ mod result;
 mod row;
 mod value;
 
-pub use blocking::{Conn, Rows, Scroll};
+pub use blocking::{Conn, PitSearch, Rows, Scroll};
 pub use config::{Config, MAX_RESPONSE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
+pub use doc::Json;
 pub use error::{ConversionError, DbError, Error, Result};
 pub use pool::{Manager, Pool, PooledConn, pool};
-pub use result::{Bulk, BulkItem, BulkResult, Hit, Info, Refresh, SearchResult, WriteResult};
+pub use result::{
+    Bulk, BulkItem, BulkResult, Doc, Hit, Info, MgetResult, MultiSearch, MultiSearchResult, Refresh, SearchResult,
+    WriteResult,
+};
 pub use row::{Binder, Column, ColumnIndex, FromRow, Params, Row};
 pub use value::{FromValue, ToSql, Value};

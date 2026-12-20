@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<!-- Hadoop's side of a Kerberized HiveServer2 for the dbio-hive Kerberos
+     tests: security on, and principals of the default realm mapped to
+     their first component (dbio@DBIO.TEST is the user dbio). -->
+<configuration>
+  <property>
+    <name>hadoop.security.authentication</name>
+    <value>kerberos</value>
+  </property>
+  <property>
+    <name>hadoop.security.authorization</name>
+    <value>false</value>
+  </property>
+  <property>
+    <name>hadoop.security.auth_to_local</name>
+    <value>RULE:[1:$1@$0](.*@DBIO\.TEST)s/@.*//
+RULE:[2:$1@$0](.*@DBIO\.TEST)s/@.*//
+DEFAULT</value>
+  </property>
+</configuration>

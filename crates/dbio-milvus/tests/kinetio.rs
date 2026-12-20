@@ -4,8 +4,8 @@
 
 use dbio_milvus::kinetio::{Conn, pool};
 use dbio_milvus::{
-    CollectionOptions, Column, Config, ConsistencyLevel, DataType, Error, Field, Id, Index, PoolConfig, Query, Schema,
-    Search,
+    CollectionOptions, Column, Config, ConsistencyLevel, DataType, Error, Field, HybridSearch, Id, Index, PoolConfig,
+    Query, QueryIterator, Ranker, Schema, Search, SearchIterator,
 };
 use std::time::Duration;
 
@@ -66,6 +66,31 @@ fn insert_and_search() {
         let rs = c.query(&coll, &Query { output_fields: &["count(*)"], ..Default::default() }).await.unwrap();
         assert_eq!(rs.row(0).get::<i64>("count(*)").unwrap(), 30);
         assert!(c.describe_collection(&name("missing")).await.unwrap_err().is_not_found());
+        // Iterators, a hybrid search over one field twice, and an alias.
+        let mut it = QueryIterator::new("id", 7);
+        let mut all = Vec::new();
+        while let Some(page) =
+            c.query_next(&coll, &Query { filter: "n >= 3", ..Default::default() }, &mut it).await.unwrap()
+        {
+            for i in 0..page.len() {
+                all.push(page.row(i).get::<i64>("id").unwrap());
+            }
+        }
+        assert_eq!(all, (3..30).collect::<Vec<i64>>());
+        let mut it = SearchIterator::new(4).limit(10);
+        let s = Search { vectors: &[q], limit: 1, ..Default::default() };
+        let mut n = 0;
+        while let Some(h) = c.search_next(&coll, &s, &mut it).await.unwrap() {
+            n += h.len();
+        }
+        assert_eq!(n, 10);
+        let reqs = [s, Search { vectors: &[q], limit: 3, filter: "n > 7", ..Default::default() }];
+        let h = HybridSearch { requests: &reqs, ranker: Ranker::Weighted(&[1.0, 1.0]), limit: 3, ..Default::default() };
+        assert_eq!(c.hybrid_search(&coll, &h).await.unwrap().len(), 3);
+        let alias = name("alias");
+        c.create_alias(&coll, &alias).await.unwrap();
+        assert_eq!(c.describe_alias(&alias).await.unwrap(), coll);
+        c.drop_alias(&alias).await.unwrap();
         c.drop_collection(&coll).await.unwrap();
         c.close();
         assert!(c.is_closed());

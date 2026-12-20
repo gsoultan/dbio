@@ -2,7 +2,10 @@
 //! every point. The client must return an error or a result, never panic
 //! and never hang. A fake server answers each request from a script.
 
-use dbio_weaviate::{Batch, Config, Conn, GetRequest, NearVector, Object, Value, Where};
+use dbio_weaviate::{
+    Aggregate, BackupState, Batch, Config, Conn, Generate, GetRequest, Metrics, NearVector, Object, RefProperty,
+    Reference, Rerank, Value, Where,
+};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -16,6 +19,11 @@ const BODY: &[u8] = br#"{"data":{"Get":{"A":[{"_additional":{"certainty":0.99,"d
 
 /// A batch's answer.
 const BATCH: &[u8] = br#"[{"id":"a","result":{"status":"SUCCESS"}},{"id":"b\"","result":{"errors":{"error":[{"message":"bad \"n\""}]},"status":"FAILED"}}]"#;
+
+/// The answers of the aggregations, references, generate and rerank,
+/// backups and users.
+const EXTRA: &[u8] = br#"{"data":{"Get":{"A":[{"_additional":{"id":"a","generate":{"singleResult":"s\"1","groupedResult":"g","error":null},"rerank":[{"score":0.5}]},"r":[{"_additional":{"id":"r1"},"name":"x"},{"name":"y"}]}]},"Aggregate":{"A":[{"groupedBy":{"path":["c"],"value":"L"},"meta":{"count":2},"n":{"mean":1.5,"maximum":"2"},"t":{"topOccurrences":[{"occurs":2,"value":"a\"b"}]}}]}},"id":"b1","status":"SUCCESS","path":"/p","error":"e","apikey":"k\"1"}"#;
+const REFS: &[u8] = br#"[{"result":{}},{"result":{"errors":{"error":[{"message":"no"}]}}}]"#;
 
 fn ok(body: &[u8]) -> Vec<u8> {
     let mut r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len())
@@ -143,6 +151,59 @@ fn op(c: &mut Conn, op: usize) {
         5 => {
             let _ = c.batch_delete("A", &Where::eq(&["n"], 1), "", true);
             let _ = c.graphql("{x}", "");
+        }
+        7 => {
+            let f = [
+                Metrics { property: "n", metrics: &["mean", "maximum"] },
+                Metrics { property: "t", metrics: &["topOccurrences"] },
+            ];
+            let Ok(mut gs) = c.aggregate(&Aggregate { class: "A", fields: &f, group_by: &["c"], ..Default::default() })
+            else {
+                return;
+            };
+            let _ = (gs.len(), format!("{gs:?}"));
+            while let Ok(Some(mut g)) = gs.next() {
+                let _ = (g.count(), g.json().len(), format!("{g:?}"));
+                let _ = g.grouped_by().map(|v| format!("{v:?}"));
+                let _ = g.number("n", "mean");
+                let _ = g.number("n", "maximum");
+                let _ = g.metric("t", "x").map(|v| format!("{v:?}"));
+                let _ = g.top_occurrences("t", |v, n| {
+                    let _ = (format!("{v:?}"), n);
+                });
+            }
+        }
+        8 => {
+            let rp = [RefProperty { property: "r", class: "B", properties: &["name"] }];
+            let req = GetRequest {
+                class: "A",
+                references: &rp,
+                generate: Some(Generate { single_prompt: "p", ..Default::default() }),
+                rerank: Some(Rerank { property: "t", query: "" }),
+                ..Default::default()
+            };
+            let Ok(mut hits) = c.search(&req) else { return };
+            while let Ok(Some(h)) = hits.next() {
+                let _ = (h.generated, h.grouped, h.generate_error, h.rerank_score);
+                let _ = h.references("r", |id, json| {
+                    let _ = (id.len(), json.len());
+                });
+            }
+        }
+        9 => {
+            let _ = c.backup_status("filesystem", "b1").map(|s| format!("{s:?}"));
+            let _ = c.create_user("u").map(str::len);
+            let _ = c.roles().map(str::len);
+            let _ = c.role("r").map(|r| r.map(str::len));
+            let r = Reference {
+                class: "A",
+                id: "00000000-0000-0000-0000-000000000001",
+                property: "p",
+                to_class: "B",
+                to_id: "00000000-0000-0000-0000-000000000002",
+                tenant: "",
+            };
+            let _ = c.batch_references(&[r, r]);
         }
         _ => {
             let _ = c.meta().map(|m| format!("{m:?}"));
@@ -338,4 +399,97 @@ fn a_silent_server_times_out() {
     assert!(c.count("A", None, "").is_err());
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(!c.is_closed());
+}
+
+#[test]
+fn extra_answers_read() {
+    for (reply, refs) in [(ok(EXTRA), ok(REFS)), (chunked(EXTRA, 7), chunked(REFS, 3))] {
+        let (port, seen) =
+            serve(vec![ok(META), reply.clone(), reply.clone(), reply.clone(), reply.clone(), refs, ok(b""), ok(b"")]);
+        let mut c = Conn::connect_config(&config(port)).unwrap();
+        let f = [
+            Metrics { property: "n", metrics: &["mean", "maximum"] },
+            Metrics { property: "t", metrics: &["topOccurrences"] },
+        ];
+        {
+            let mut gs =
+                c.aggregate(&Aggregate { class: "A", fields: &f, group_by: &["c"], ..Default::default() }).unwrap();
+            let mut g = gs.next().unwrap().unwrap();
+            assert_eq!(g.count().unwrap(), 2);
+            assert_eq!(g.grouped_by().unwrap(), Value::Str("L"));
+            assert_eq!(g.number("n", "mean").unwrap(), Some(1.5));
+            assert!(g.number("n", "maximum").is_err());
+            let mut top = Vec::new();
+            g.top_occurrences("t", |v, n| top.push((format!("{v:?}"), n))).unwrap();
+            assert_eq!(top, [("Str(\"a\\\"b\")".to_string(), 2)]);
+        }
+        {
+            let rp = [RefProperty { property: "r", class: "B", properties: &["name"] }];
+            let req = GetRequest {
+                class: "A",
+                references: &rp,
+                generate: Some(Generate { single_prompt: "p", grouped_task: "t", grouped_properties: &[] }),
+                rerank: Some(Rerank { property: "t", query: "q" }),
+                ..Default::default()
+            };
+            let mut hits = c.search(&req).unwrap();
+            let h = hits.next().unwrap().unwrap();
+            assert_eq!((h.generated, h.grouped, h.generate_error, h.rerank_score), ("s\"1", "g", "", Some(0.5)));
+            let mut got = Vec::new();
+            h.references("r", |id, json| got.push((id.to_string(), json.to_string()))).unwrap();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0].0, "r1");
+            assert_eq!(got[1], ("".to_string(), r#"{"name":"y"}"#.to_string()));
+        }
+        let st = c.backup_status("filesystem", "b1").unwrap();
+        assert_eq!((st.id, st.state, st.path, st.error), ("b1", BackupState::Success, "/p", "e"));
+        assert_eq!(c.create_user("u1").unwrap(), "k\"1");
+        let r = Reference {
+            class: "A",
+            id: "00000000-0000-0000-0000-000000000001",
+            property: "p",
+            to_class: "B",
+            to_id: "00000000-0000-0000-0000-000000000002",
+            tenant: "t",
+        };
+        assert_eq!(c.batch_references(&[r, r]).unwrap(), 1);
+        c.add_reference(&r).unwrap();
+        c.assign_roles("u1", &["viewer"]).unwrap();
+        // Refused before anything is sent.
+        assert!(c.batch_references(&[]).is_err());
+        assert!(c.create_role("r/x", "[]").is_err());
+        assert!(c.create_role("r", "[").is_err());
+        assert!(c.create_backup("filesystem", "b", &["A"], &["B"]).is_err());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "GET /v1/meta HTTP/1.1",
+                "POST /v1/graphql HTTP/1.1",
+                "POST /v1/graphql HTTP/1.1",
+                "GET /v1/backups/filesystem/b1 HTTP/1.1",
+                "POST /v1/users/db/u1 HTTP/1.1",
+                "POST /v1/batch/references HTTP/1.1",
+                "POST /v1/objects/A/00000000-0000-0000-0000-000000000001/references/p?tenant=t HTTP/1.1",
+                "POST /v1/authz/users/u1/assign HTTP/1.1",
+            ]
+        );
+    }
+}
+
+#[test]
+fn extra_answers_broken() {
+    let f = fake();
+    for cut in 0..EXTRA.len() {
+        f.run(ok(&EXTRA[..cut]), [7 + cut % 3]);
+    }
+    for at in 0..EXTRA.len() {
+        for (k, b) in [b'"', b']', b'{', b',', b'\\', b'0', 0xff].into_iter().enumerate() {
+            let mut body = EXTRA.to_vec();
+            body[at] = b;
+            f.run(ok(&body), [7 + (at + k) % 3]);
+        }
+    }
+    for cut in 0..REFS.len() {
+        f.run(ok(&REFS[..cut]), [9]);
+    }
 }

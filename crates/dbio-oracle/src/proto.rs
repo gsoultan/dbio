@@ -29,12 +29,14 @@ pub(crate) const MAX_PACKET: usize = 1 << 24;
 pub(crate) const MSG_PROTOCOL: u8 = 1;
 pub(crate) const MSG_DATA_TYPES: u8 = 2;
 pub(crate) const MSG_FUNCTION: u8 = 3;
+pub(crate) const MSG_ONEWAY_FUNCTION: u8 = 26;
 pub(crate) const MSG_ERROR: u8 = 4;
 pub(crate) const MSG_ROW_HEADER: u8 = 6;
 pub(crate) const MSG_ROW_DATA: u8 = 7;
 pub(crate) const MSG_PARAMETER: u8 = 8;
 pub(crate) const MSG_STATUS: u8 = 9;
 pub(crate) const MSG_IO_VECTOR: u8 = 11;
+pub(crate) const MSG_LOB_DATA: u8 = 14;
 pub(crate) const MSG_WARNING: u8 = 15;
 pub(crate) const MSG_DESCRIBE: u8 = 16;
 pub(crate) const MSG_PIGGYBACK: u8 = 17;
@@ -51,12 +53,23 @@ pub(crate) const FN_COMMIT: u8 = 14;
 pub(crate) const FN_ROLLBACK: u8 = 15;
 pub(crate) const FN_REEXECUTE_AND_FETCH: u8 = 78;
 pub(crate) const FN_EXECUTE: u8 = 94;
+pub(crate) const FN_LOB_OP: u8 = 96;
 pub(crate) const FN_CLOSE_CURSORS: u8 = 105;
 pub(crate) const FN_AUTH_PHASE_TWO: u8 = 115;
 pub(crate) const FN_AUTH_PHASE_ONE: u8 = 118;
 pub(crate) const FN_PING: u8 = 147;
+pub(crate) const FN_SESSION_RELEASE: u8 = 163;
+/// A DRCP release that also ends the session.
+pub(crate) const DRCP_DEAUTHENTICATE: u32 = 2;
 
 // Execute options.
+/// LOB operations.
+pub(crate) const LOB_GET_LENGTH: u32 = 0x0001;
+pub(crate) const LOB_READ: u32 = 0x0002;
+pub(crate) const LOB_TRIM: u32 = 0x0020;
+pub(crate) const LOB_WRITE: u32 = 0x0040;
+pub(crate) const LOB_GET_CHUNK_SIZE: u32 = 0x4000;
+
 pub(crate) const OP_PARSE: u32 = 0x1;
 pub(crate) const OP_BIND: u32 = 0x8;
 pub(crate) const OP_DEFINE: u32 = 0x10;
@@ -66,6 +79,8 @@ pub(crate) const OP_COMMIT: u32 = 0x100;
 pub(crate) const OP_PLSQL_BIND: u32 = 0x400;
 pub(crate) const OP_NOT_PLSQL: u32 = 0x8000;
 pub(crate) const OP_PLSQL: u32 = 0x40000;
+/// Runs every row of an array DML and reports the rows that failed.
+pub(crate) const OP_BATCH_ERRORS: u32 = 0x80000;
 
 /// Oracle's data type codes.
 pub mod types {

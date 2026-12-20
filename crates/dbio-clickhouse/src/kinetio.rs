@@ -33,16 +33,18 @@
 //! on the socket, such as one a timeout cancels, leaves the connection
 //! closed: where its exchange stood is unknown.
 
+use crate::cdc::{Change, PollOptions, PollState};
 use crate::column::Column;
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
 use crate::error::{Error, Result};
+use crate::query::{ExternalTable, Progress, ServerLog};
 use crate::row::{FromRow, InsertRow, Params, Row};
 use crate::types::FromSql;
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
 use dbio_core::pool::PoolConfig;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A connection to ClickHouse on the kinetio runtime.
 #[derive(Debug)]
@@ -142,4 +144,30 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+macro_rules! sleep {
+    ($d:expr) => {
+        ::kinetio::time::sleep($d).await
+    };
+}
+
+impl Conn {
+    /// Turns the connection into a stream of a table's new rows, found by
+    /// polling; see [`cdc`](crate::cdc).
+    pub async fn poll_stream(self, opts: &PollOptions) -> Result<PollStream> {
+        PollStream::open(self, opts).await
+    }
+}
+
+/// A table's new rows as changes, found by polling; see
+/// [`cdc`](crate::cdc). It owns its connection.
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: PollState,
+}
+
+impl PollStream {
+    poll_api!(async; awaiting; awaiting; sleep);
 }

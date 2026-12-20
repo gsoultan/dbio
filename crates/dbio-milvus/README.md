@@ -33,8 +33,10 @@ while let Some(hit) = hits.next() {
 | | |
 | :--- | :--- |
 | **Connect** | `milvus://user:password@host:19530/database`, the gRPC port, or a `token` (`milvuss://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect, read and load timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection |
-| **Data** | `insert`, `upsert` and `delete` column by column from borrowed slices: booleans, integers, floats, doubles, `VarChar`, JSON (checked before it is sent), arrays, dense, binary, float16 and bfloat16 vectors, sparse vectors, nullable fields, dynamic fields |
-| **Search and query** | `search` with dense or sparse query vectors, a filter expression, output fields, partitions, offset, group-by and index parameters; `query` with a filter, limit and offset; `count(*)`. Hits and rows read in place, field by name or column by column |
+| **Compression** | gRPC gzip, off by default: `compress=gzip` in the URL or `Config::compress(true)`. Requests of a kilobyte or more go packed when that makes them smaller, and the server may answer packed; the packer keeps its table and both buffers between calls, so a warm connection allocates nothing. Packed answers are size-checked against `max_response_size` before they are unpacked, and their CRC is checked |
+| **Resource groups** | `create_resource_group`, `update_resource_group` (requests, limits, transfer order), `drop_resource_group`, `resource_groups`, `resource_group` (nodes, configuration and the replicas loaded there), `transfer_node`, `transfer_replica`, and `load_collection_in` to load a collection as so many replicas on given groups |
+| **Data** | `insert`, `upsert` and `delete` column by column from borrowed slices: booleans, integers, floats, doubles, `VarChar`, JSON (checked before it is sent), arrays, dense, binary, float16, bfloat16 and int8 vectors (`int8_bytes`; Milvus 2.6), sparse vectors, nullable fields, dynamic fields |
+| **Search and query** | `search` with dense, sparse or byte query vectors (`bytes` and `byte_type`: binary, float16, bfloat16, int8), a filter expression, output fields, partitions, offset, group-by and index parameters; `query` with a filter, limit and offset; `count(*)`. Hits and rows read in place, field by name or column by column |
 | **More** | collections, schemas, partitions, databases, indexes, load and release (`load_collection` waits, bounded), flush, `invoke` for any other call, `check_conn`, a pool |
 
 ### Performance
@@ -232,8 +234,53 @@ func itoa(i int) string {
 }
 ```
 
+## Hybrid search, iterators, aliases, users and roles
+
+`hybrid_search` runs several searches (a dense and a sparse field, say)
+and merges their hits with a ranker: `Ranker::Rrf(k)` or
+`Ranker::Weighted(&[..])`.
+
+```rust,no_run
+use dbio_milvus::{Conn, HybridSearch, Ranker, Search, SparseVector};
+# fn main() -> dbio_milvus::Result<()> {
+let mut c = Conn::connect("milvus://root:Milvus@127.0.0.1:19530")?;
+let dense: [&[f32]; 1] = [&[0.1, 0.2]];
+let sparse = [SparseVector { indices: &[3, 17], values: &[0.5, 0.2] }];
+let reqs = [
+    Search { field: "dense", vectors: &dense, limit: 20, ..Default::default() },
+    Search { field: "sparse", sparse: &sparse, limit: 20, ..Default::default() },
+];
+let mut hits = c.hybrid_search("docs", &HybridSearch { requests: &reqs, ranker: Ranker::Rrf(60), limit: 10, ..Default::default() })?;
+while let Some(h) = hits.next() {
+    println!("{} {}", h.id, h.score);
+}
+# Ok(()) }
+```
+
+Iterators page through results of any size. A `QueryIterator` reads the
+rows a query matches in primary-key order; a `SearchIterator` (Milvus 2.5.8
+or later) reads a search's hits best first. Both are plain state the caller
+keeps, passed to `query_next` and `search_next` for each page; later pages
+read the snapshot of the first, with no wait for the consistency level.
+
+```rust,no_run
+# use dbio_milvus::{Conn, Query, QueryIterator};
+# fn main() -> dbio_milvus::Result<()> {
+# let mut c = Conn::connect("milvus://127.0.0.1:19530")?;
+let mut it = QueryIterator::new("id", 1000);
+while let Some(page) = c.query_next("docs", &Query { filter: "year > 2000", ..Default::default() }, &mut it)? {
+    for i in 0..page.len() {
+        let _id: i64 = page.row(i).get("id")?;
+    }
+}
+# Ok(()) }
+```
+
+Aliases: `create_alias`, `alter_alias`, `drop_alias`, `describe_alias`,
+`aliases`. Users and roles: `create_user`, `update_password`, `drop_user`,
+`users`, `create_role`, `drop_role`, `grant_role`, `revoke_role`, `roles`,
+`user_roles`, `grant_privilege`, `revoke_privilege` and `grants`.
+
 ## Still to come
 
-Hybrid search across vector fields with rerankers, search and query
-iterators, aliases, users and roles, resource groups, bulk import, `int8`
-vectors, gRPC compression and several calls in flight on one connection.
+Bulk import and several calls in flight on one connection.

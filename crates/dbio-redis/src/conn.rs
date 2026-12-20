@@ -1,6 +1,8 @@
 //! The protocol core, written once and generic over the transport: the
 //! blocking and kinetio front ends both drive it.
 
+use crate::cache::Cache;
+use crate::cluster::Encoded;
 use crate::config::{Config, Host};
 use crate::error::{Error, Result, ServerError};
 use crate::io::Io;
@@ -10,7 +12,7 @@ use std::time::Duration;
 
 /// How many large arguments of one command are sent from where they lie;
 /// more are copied.
-const BIG_SLOTS: usize = 4;
+pub(crate) const BIG_SLOTS: usize = 4;
 
 /// Which kinds of subscription a subscriber used, to undo on drop.
 pub(crate) const SUB_CHANNELS: u8 = 1;
@@ -30,6 +32,12 @@ pub(crate) struct Core<S> {
     pub(crate) version: String,
     pub(crate) io_timeout: Option<Duration>,
     cur_timeout: Option<Duration>,
+    /// The database selected at login.
+    pub(crate) db: u32,
+    /// Replies kept on this side, with `CLIENT TRACKING` on.
+    pub(crate) cache: Option<Box<Cache>>,
+    /// Where a cached command is encoded.
+    cbuf: Vec<u8>,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -42,8 +50,30 @@ impl<S> std::fmt::Debug for Core<S> {
     }
 }
 
-async fn open<S: Connect>(config: &Config) -> Result<S> {
-    match &config.host {
+/// Who a connection logs in as.
+#[derive(Clone, Copy)]
+pub(crate) struct Login<'a> {
+    pub(crate) user: Option<&'a str>,
+    pub(crate) password: Option<&'a str>,
+    pub(crate) db: u32,
+    pub(crate) name: Option<&'a str>,
+    pub(crate) protocol: u8,
+}
+
+impl<'a> Login<'a> {
+    pub(crate) fn of(config: &'a Config) -> Self {
+        Login {
+            user: config.user.as_deref(),
+            password: config.password.as_deref(),
+            db: config.db,
+            name: config.client_name.as_deref(),
+            protocol: config.protocol,
+        }
+    }
+}
+
+async fn open<S: Connect>(config: &Config, host: &Host) -> Result<S> {
+    match host {
         Host::Tcp(h, port) => Ok(S::connect_tcp(h, *port, config.connect_timeout).await?),
         #[cfg(unix)]
         Host::Unix(path) => Ok(S::connect_unix(path).await?),
@@ -53,10 +83,10 @@ async fn open<S: Connect>(config: &Config) -> Result<S> {
 }
 
 #[cfg(feature = "tls")]
-async fn start_tls<S: Connect>(config: &Config, sock: S) -> Result<S> {
+async fn start_tls<S: Connect>(config: &Config, host: &Host, sock: S) -> Result<S> {
     use crate::config::Tls;
     use dbio_core::tls::{TlsError, TlsMode, TlsOptions};
-    let Host::Tcp(host, _) = &config.host else { return Err(Error::Config("TLS needs a TCP connection")) };
+    let Host::Tcp(host, _) = host else { return Err(Error::Config("TLS needs a TCP connection")) };
     let mode = match config.tls {
         Tls::Verify => TlsMode::VerifyFull,
         Tls::VerifyCa => TlsMode::VerifyCa,
@@ -79,12 +109,129 @@ async fn start_tls<S: Connect>(config: &Config, sock: S) -> Result<S> {
 }
 
 impl<S: Connect> Core<S> {
+    /// Connects to the server the config names: through its sentinels if
+    /// it has some, else to the first of its hosts that answers.
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
-        let mut stream: S = open(config).await?;
+        if config.sentinel.is_some() {
+            return Self::via_sentinel(config).await;
+        }
+        if config.hosts.len() <= 1 {
+            return Self::connect_at(config, &config.host, Login::of(config)).await;
+        }
+        let mut last = Error::Config("no host to connect to");
+        for (h, p) in &config.hosts {
+            match Self::connect_at(config, &Host::Tcp(h.clone(), *p), Login::of(config)).await {
+                Ok(c) => return Ok(c),
+                // A refused login is the same on every host.
+                Err(e @ Error::Server(_)) => return Err(e),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Asks the sentinels where the master (or a replica) is, connects to
+    /// it, and checks its role: a few rounds, for a failover under way.
+    async fn via_sentinel(config: &Config) -> Result<Self> {
+        let Some(sentinel) = &config.sentinel else { return Err(Error::Config("no sentinel")) };
+        let login = Login {
+            user: sentinel.user.as_deref(),
+            password: sentinel.password.as_deref(),
+            db: 0,
+            name: None,
+            protocol: config.protocol,
+        };
+        let want = if sentinel.replica { "slave" } else { "master" };
+        let mut last = Error::Config("no sentinel answered");
+        for round in 0..5u32 {
+            if round > 0 {
+                S::sleep(Duration::from_millis(250 << round.min(3))).await;
+            }
+            for (h, p) in config.tcp_hosts() {
+                let mut s = match Self::connect_at(config, &Host::Tcp(h, p), login).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
+                };
+                let addr = if sentinel.replica {
+                    s.sentinel_replica(&sentinel.master, round).await
+                } else {
+                    s.cmd::<Option<(String, String)>, _>(&(
+                        "SENTINEL",
+                        "GET-MASTER-ADDR-BY-NAME",
+                        sentinel.master.as_str(),
+                    ))
+                    .await
+                    .map(|a| a.and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))))
+                };
+                s.close_now();
+                let (host, port) = match addr {
+                    Ok(Some(a)) => a,
+                    Ok(None) => {
+                        last = Error::Config("the sentinels know no server of that name and role");
+                        continue;
+                    }
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
+                };
+                let mut c = match Self::connect_at(config, &Host::Tcp(host, port), Login::of(config)).await {
+                    Ok(c) => c,
+                    Err(e @ Error::Server(_)) => return Err(e),
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
+                };
+                match c.cmd::<crate::resp::Reply, _>(&("ROLE",)).await {
+                    Ok(r) if r.get(0).and_then(|v| v.as_bytes()) == Some(want.as_bytes()) => return Ok(c),
+                    Ok(_) => {
+                        last = Error::Config("the server the sentinels named has another role: a failover under way")
+                    }
+                    Err(e) => last = e,
+                }
+                c.close_now();
+            }
+        }
+        Err(last)
+    }
+
+    /// A replica of `master` the sentinel sees up, picked by `round` and
+    /// the clock.
+    async fn sentinel_replica(&mut self, master: &str, round: u32) -> Result<Option<(String, u16)>> {
+        let r: crate::resp::Reply = self.cmd(&("SENTINEL", "REPLICAS", master)).await?;
+        let mut up: Vec<(String, u16)> = Vec::new();
+        for rep in r.iter() {
+            let field = |k: &str| rep.field(k).and_then(|v| v.as_str());
+            let flags = field("flags").unwrap_or_default();
+            if flags.split(',').any(|f| matches!(f, "s_down" | "o_down" | "disconnected")) {
+                continue;
+            }
+            if let (Some(ip), Some(port)) = (field("ip"), field("port").and_then(|p| p.parse().ok())) {
+                up.push((ip.to_string(), port));
+            }
+        }
+        if up.is_empty() {
+            return Ok(None);
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos())
+            .wrapping_add(round);
+        let i = seed as usize % up.len();
+        Ok(up.into_iter().nth(i))
+    }
+
+    /// Connects to `host` and logs in as `login`.
+    pub(crate) async fn connect_at(config: &Config, host: &Host, login: Login<'_>) -> Result<Self> {
+        let mut stream: S = open(config, host).await?;
         stream.set_timeout(config.connect_timeout)?;
         #[cfg(feature = "tls")]
         if config.tls != crate::config::Tls::Off {
-            stream = start_tls(config, stream).await?;
+            stream = start_tls(config, host, stream).await?;
         }
         #[cfg(not(feature = "tls"))]
         if config.tls != crate::config::Tls::Off {
@@ -99,8 +246,11 @@ impl<S: Connect> Core<S> {
             version: String::new(),
             io_timeout: config.io_timeout,
             cur_timeout: config.connect_timeout,
+            db: login.db,
+            cache: None,
+            cbuf: Vec::new(),
         };
-        c.login(config).await?;
+        c.login(login).await?;
         c.io.max_reply = config.max_reply;
         c.set_timeout(config.io_timeout)?;
         Ok(c)
@@ -109,11 +259,11 @@ impl<S: Connect> Core<S> {
     /// Logs in with `HELLO 3`, and selects the database in the same write;
     /// a server without `HELLO` (before Redis 6) the RESP2 way, `AUTH`,
     /// `CLIENT SETNAME` and `SELECT` in one write.
-    async fn login(&mut self, config: &Config) -> Result<()> {
-        let user = config.user.as_deref().unwrap_or("default");
-        let name = config.client_name.as_deref();
+    async fn login(&mut self, config: Login<'_>) -> Result<()> {
+        let user = config.user.unwrap_or("default");
+        let name = config.name;
         if config.protocol == 3 {
-            match (&config.password, name) {
+            match (config.password, name) {
                 (Some(p), Some(n)) => self.push(&("HELLO", 3u32, "AUTH", user, p, "SETNAME", n))?,
                 (Some(p), None) => self.push(&("HELLO", 3u32, "AUTH", user, p))?,
                 (None, Some(n)) => self.push(&("HELLO", 3u32, "SETNAME", n))?,
@@ -144,8 +294,8 @@ impl<S: Connect> Core<S> {
             }
         }
         let mut n = 0;
-        if let Some(p) = &config.password {
-            match &config.user {
+        if let Some(p) = config.password {
+            match config.user {
                 Some(u) => self.push(&("AUTH", u, p))?,
                 None => self.push(&("AUTH", p))?,
             }
@@ -194,7 +344,135 @@ impl<S: dbio_core::transport::Transport> Core<S> {
             if self.io.body(s, e).first() != Some(&b'>') {
                 return Ok((s, e));
             }
+            self.on_push(s, e);
         }
+    }
+
+    /// A push between replies: an invalidation reaches the cache, the rest
+    /// are dropped.
+    #[cold]
+    #[inline(never)]
+    fn on_push(&mut self, s: usize, e: usize) {
+        if let Some(c) = self.cache.as_mut() {
+            c.invalidate(self.io.body(s, e));
+        }
+    }
+
+    /// Reads the pushes that have arrived, without waiting for more: the
+    /// invalidations a cache must see before it answers.
+    async fn drain_pushes(&mut self) -> Result<()>
+    where
+        S: Connect,
+    {
+        loop {
+            match self.io.poll_arrived() {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(e) => return Err(self.fatal(e)),
+            }
+            let (s, e) = match self.io.read_reply().await {
+                Ok(span) => span,
+                Err(e) => return Err(self.fatal(e)),
+            };
+            let body = self.io.body(s, e);
+            if body.first() != Some(&b'>') {
+                return Err(self.fatal(Error::Protocol("a reply nothing asked for")));
+            }
+            if let Some(c) = self.cache.as_mut() {
+                c.invalidate(body);
+            }
+        }
+    }
+
+    /// Turns client-side caching on: `CLIENT TRACKING ON`, and a cache of
+    /// up to `entries` replies, none over `max_reply` bytes.
+    pub(crate) async fn enable_cache(&mut self, entries: usize, max_reply: usize) -> Result<()>
+    where
+        S: Connect,
+    {
+        if !self.resp3 {
+            return Err(Error::Usage("client-side caching needs RESP3, from Redis 6 on"));
+        }
+        self.cmd::<(), _>(&("CLIENT", "TRACKING", "ON")).await?;
+        self.cache = Some(Box::new(Cache::new(entries, max_reply)));
+        Ok(())
+    }
+
+    pub(crate) async fn disable_cache(&mut self) -> Result<()>
+    where
+        S: Connect,
+    {
+        if self.cache.take().is_some() {
+            self.cmd::<(), _>(&("CLIENT", "TRACKING", "OFF")).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs a read-only command through the cache: its reply from memory
+    /// if the cache holds it and no invalidation has come for its key,
+    /// else from the server, then kept.
+    pub(crate) async fn cached<A: Args + ?Sized>(&mut self, args: &A) -> Result<&[u8]>
+    where
+        S: Connect,
+    {
+        self.check().await?;
+        if self.cache.is_none() {
+            return Err(Error::Usage("caching is off: call enable_cache first"));
+        }
+        self.drain_pushes().await?;
+        let mut cbuf = std::mem::take(&mut self.cbuf);
+        cbuf.clear();
+        let mut big: [(usize, &[u8]); BIG_SLOTS] = [(0, &[]); BIG_SLOTS];
+        let enc = resp::encode(&mut cbuf, &mut big, args);
+        let key = match enc {
+            Ok(0) => {
+                Encoded { buf: &cbuf, big: &[] }.key_index().and_then(|i| Encoded { buf: &cbuf, big: &[] }.arg_range(i))
+            }
+            Ok(_) => {
+                self.cbuf = cbuf;
+                return Err(Error::Usage("a cached command has no argument of 64 KiB or more"));
+            }
+            Err(e) => {
+                self.cbuf = cbuf;
+                return Err(e);
+            }
+        };
+        let Some((ks, ke)) = key else {
+            self.cbuf = cbuf;
+            return Err(Error::Usage("a cached command reads a key"));
+        };
+        let k = cbuf.get(ks..ke).unwrap_or_default();
+        let hit = self.cache.as_mut().is_some_and(|c| c.get(k, &cbuf).is_some());
+        if hit {
+            if let Some(c) = self.cache.as_mut() {
+                c.stats.hits += 1;
+            }
+            self.cbuf = cbuf;
+            let k = self.cbuf.get(ks..ke).unwrap_or_default();
+            return Ok(self.cache.as_mut().and_then(|c| c.get(k, &self.cbuf)).unwrap_or_default());
+        }
+        if !self.io.wbuf.is_empty() {
+            let w = self.io.flush().await;
+            if let Err(e) = w {
+                self.cbuf = cbuf;
+                return Err(self.fatal(e));
+            }
+        }
+        self.io.wbuf.extend_from_slice(&cbuf);
+        let r = self.send_and_read(&[], 0).await;
+        let (s, e) = match r {
+            Ok(span) => span,
+            Err(err) => {
+                self.cbuf = cbuf;
+                return Err(err);
+            }
+        };
+        let body = self.io.body(s, e);
+        if let Some(c) = self.cache.as_mut() {
+            c.put(cbuf.get(ks..ke).unwrap_or_default(), &cbuf, body);
+        }
+        self.cbuf = cbuf;
+        Ok(self.io.body(s, e))
     }
 
     /// Reads a reply and fails on an error reply.
@@ -292,17 +570,57 @@ impl<S: dbio_core::transport::Transport> Core<S> {
                 return Err(e);
             }
         };
-        let w = if nbig == 0 {
-            self.io.flush().await
-        } else {
-            self.io.flush_with(big.get(..nbig).unwrap_or_default()).await
-        };
+        self.send_and_read(big.get(..nbig).unwrap_or_default(), 0).await
+    }
+
+    /// Sends the write buffer, the large arguments after their places, and
+    /// reads the last of `skip + 1` replies, failing on an error reply.
+    #[inline]
+    async fn send_and_read(&mut self, big: &[(usize, &[u8])], skip: u32) -> Result<(usize, usize)> {
+        let w = if big.is_empty() { self.io.flush().await } else { self.io.flush_with(big).await };
         w.map_err(|e| self.fatal(e))?;
+        for _ in 0..skip {
+            self.read().await?;
+        }
         let (s, e) = self.read().await?;
         match error_of(self.io.body(s, e)) {
             Some(err) => Err(err),
             None => Ok((s, e)),
         }
+    }
+
+    /// Runs a command already encoded into `buf`, which takes the write
+    /// buffer's place: the buffers are swapped, not copied.
+    #[inline]
+    pub(crate) async fn command_encoded(
+        &mut self,
+        buf: &mut Vec<u8>,
+        big: &[(usize, &[u8])],
+    ) -> Result<(usize, usize)> {
+        self.check().await?;
+        if !self.io.wbuf.is_empty() {
+            let w = self.io.flush().await;
+            w.map_err(|e| self.fatal(e))?;
+        }
+        std::mem::swap(&mut self.io.wbuf, buf);
+        buf.clear();
+        self.send_and_read(big, 0).await
+    }
+
+    /// Runs a command after `ASKING`, in one write: a cluster's answer to
+    /// a slot being moved.
+    pub(crate) async fn command_asking<A: Args + ?Sized>(&mut self, args: &A) -> Result<(usize, usize)> {
+        self.check().await?;
+        self.push(&("ASKING",))?;
+        let mut big: [(usize, &[u8]); BIG_SLOTS] = [(0, &[]); BIG_SLOTS];
+        let nbig = match resp::encode(&mut self.io.wbuf, &mut big, args) {
+            Ok(n) => n,
+            Err(e) => {
+                self.io.wbuf.clear();
+                return Err(e);
+            }
+        };
+        self.send_and_read(big.get(..nbig).unwrap_or_default(), 1).await
     }
 
     #[inline]

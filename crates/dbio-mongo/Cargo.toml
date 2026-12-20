@@ -16,6 +16,14 @@ tls = ["dbio-core/tls"]
 # The async API on the kinetio runtime (Linux, macOS, Windows), on by
 # default. `default-features = false` builds the blocking API alone.
 kinetio = ["dbio-core/kinetio"]
+# Kerberos logins (authMechanism=GSSAPI, MongoDB Enterprise) through the
+# cross-krb5 crate; on Unix it links the system's Kerberos library
+# (libkrb5-dev to build).
+gssapi = ["dbio-core/gssapi"]
+# Client-side field level encryption (explicit, the local KMS): values
+# encrypted and decrypted by the client with AES-256-CBC and HMAC-SHA-512,
+# as every MongoDB driver reads them.
+csfle = ["dep:aes", "dep:getrandom"]
 
 [dependencies]
 dbio-core.workspace = true
@@ -24,6 +32,8 @@ sha1 = "0.11"
 sha2 = "0.11"
 hmac = "0.13"
 md-5 = "0.11"
+aes = { version = "0.8", optional = true }
+getrandom = { version = "0.2", optional = true }
 
 [dev-dependencies]
 # The shared timing loop and counting allocator, for examples/bench.rs.
@@ -34,3 +44,7 @@ kinetio = { workspace = true, default-features = true }
 [[example]]
 name = "bench"
 required-features = ["kinetio"]
+
+[[test]]
+name = "csfle"
+required-features = ["csfle"]

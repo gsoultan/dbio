@@ -32,6 +32,9 @@ jobs:
       # one at a time).
       RUST_TEST_THREADS: 1
       NEBULA_URL: nebula://root:nebula@127.0.0.1:9669/dbio_test
+      # The meta service, and through it the storage hosts, by the names
+      # the cluster gives them: added to /etc/hosts below.
+      NEBULA_META_URL: nebula://nmeta:9559
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
@@ -56,6 +59,9 @@ jobs:
         wait_for 'SHOW HOSTS' 'ONLINE'
         ngql 'CREATE SPACE IF NOT EXISTS dbio_test(partition_num=1, replica_factor=1, vid_type=FIXED_STRING(32))'
         wait_for 'USE dbio_test; YIELD 1' 'Got 1 rows'
+        for n in nmeta nstorage; do
+          echo "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $n) $n" | sudo tee -a /etc/hosts
+        done
     - run: cargo clippy -p dbio-nebula --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-nebula --all-features
     - run: cargo clippy -p dbio-nebula --all-targets -- -D warnings

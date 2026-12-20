@@ -2,7 +2,8 @@
 //! allocator; skipped unless QDRANT_URL is set.
 
 use dbio_qdrant::{
-    Batch, CollectionConfig, Condition, Conn, Filter, Point, PointId, Range, Search, Value, VectorParams,
+    Batch, CollectionConfig, Condition, Conn, FieldType, Filter, Fusion, Input, Point, PointId, Prefetch, Query,
+    QueryKind, Range, Search, ShardKey, ShardKeyOptions, Value, VectorParams,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -81,6 +82,10 @@ fn steady_state_allocates_nothing() {
     steady_state(&url);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url);
+    // Shard keys need a server in distributed mode.
+    if let Some(url) = std::env::var("QDRANT_CLUSTER_URL").ok().filter(|u| !u.is_empty()) {
+        shard_keyed(&url);
+    }
 }
 
 fn steady_state(url: &str) {
@@ -89,6 +94,8 @@ fn steady_state(url: &str) {
     let coll = f.coll.as_str();
     let range = [Condition::range("n", Range { lt: Some(50.0), ..Default::default() })];
     let filter = Filter { must: &range, ..Default::default() };
+    c.create_field_index(coll, "n", FieldType::Integer).unwrap();
+    c.create_alias(&format!("{coll}_a"), coll).unwrap();
     let n = allocs(|i| {
         let payload = [("n", Value::Int(i as i64)), ("name", Value::from(&f.names[i]))];
         c.upsert(
@@ -122,6 +129,46 @@ fn steady_state(url: &str) {
         assert!(total > 0);
     });
     assert_eq!(n, 0, "search");
+    let n = allocs(|i| {
+        let v: &[f32] = &f.vectors[i];
+        let pre = [
+            Prefetch { query: Some(QueryKind::Nearest(Input::Dense(v))), limit: 10, ..Default::default() },
+            Prefetch { filter: Some(&filter), limit: 10, ..Default::default() },
+        ];
+        let q = Query {
+            prefetch: &pre,
+            query: Some(QueryKind::Fusion(Fusion::Rrf)),
+            limit: 5,
+            with_payload: true,
+            ..Default::default()
+        };
+        let mut hits = c.query(coll, &q).unwrap();
+        let mut k = 0;
+        while let Some(h) = hits.next().unwrap() {
+            k += h.get::<&str>("name").unwrap().len();
+        }
+        assert!(k > 0);
+        let qs = [
+            Query {
+                query: Some(QueryKind::Nearest(Input::Id(PointId::Num(i as u64)))),
+                limit: 3,
+                ..Default::default()
+            },
+            Query { query: Some(QueryKind::OrderBy { key: "n", descending: true }), limit: 3, ..Default::default() },
+        ];
+        let mut b = c.query_batch(coll, &qs).unwrap();
+        while let Some(mut p) = b.next().unwrap() {
+            assert!(p.next().unwrap().is_some());
+        }
+        let q = Query { query: Some(QueryKind::Nearest(Input::Dense(v))), limit: 3, ..Default::default() };
+        let mut gs = c.query_groups(coll, &q, "n", 1).unwrap();
+        while let Some(mut g) = gs.next().unwrap() {
+            assert!(g.hits.next().unwrap().is_some());
+        }
+        let mut a = c.collection_aliases(coll).unwrap();
+        assert!(a.next().unwrap().is_some());
+    });
+    assert_eq!(n, 0, "query");
     let n = allocs(|_| assert_eq!(c.count(coll, Some(&filter), true).unwrap(), 50));
     assert_eq!(n, 0, "count");
     let n = allocs(|i| {
@@ -153,7 +200,61 @@ fn steady_state(url: &str) {
     assert_eq!(n, 0, "set payload");
     let n = allocs(|_| assert!(!c.health().unwrap().is_empty()));
     assert_eq!(n, 0, "health");
+    // gRPC compression: a batch sent gzipped, and pages that come back
+    // gzipped, allocate nothing either.
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let mut z = Conn::connect(&format!("{url}{sep}compress=gzip")).unwrap();
+    let mut batch = Batch::new();
+    let n = allocs(|i| {
+        for j in 0..100 {
+            let payload = [("n", Value::Int(j as i64)), ("name", Value::from(&f.names[(i + j) % 100]))];
+            batch
+                .add(&Point {
+                    id: PointId::Num(j as u64),
+                    vector: &f.vectors[j],
+                    payload: &payload,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(z.upsert_batch(coll, &mut batch, true).unwrap().completed);
+        let mut page = z.scroll(coll, None, None, 100, true).unwrap();
+        let mut total = 0;
+        while let Some(p) = page.next().unwrap() {
+            total += p.get::<&str>("name").unwrap().len();
+        }
+        assert!(total > 400);
+    });
+    assert_eq!(n, 0, "gzip");
     c.delete_collection(coll).unwrap();
+}
+
+/// Calls routed by shard key, where the server runs in distributed mode.
+fn shard_keyed(url: &str) {
+    let mut c = Conn::connect(url).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let coll = format!("dbio_alloc_shard_{nanos}");
+    c.create_collection(&CollectionConfig {
+        name: &coll,
+        vectors: Some(VectorParams { size: 4, ..Default::default() }),
+        custom_sharding: true,
+        ..Default::default()
+    })
+    .unwrap();
+    if c.create_shard_key(&coll, ShardKey::Keyword("a"), &ShardKeyOptions::default()).is_err() {
+        c.delete_collection(&coll).unwrap();
+        return;
+    }
+    c.set_shard_keys(&[ShardKey::Keyword("a")], None).unwrap();
+    let v = [1.0f32, 0.5, 0.25, 0.125];
+    let n = allocs(|i| {
+        c.upsert(&coll, &[Point { id: PointId::Num(i as u64), vector: &v, ..Default::default() }], true).unwrap();
+        assert!(c.count(&coll, None, true).unwrap() > 0);
+        let s = Search { vector: &v, limit: 3, ..Default::default() };
+        assert!(c.search(&coll, &s).unwrap().next().unwrap().is_some());
+    });
+    assert_eq!(n, 0, "shard keys");
+    c.delete_collection(&coll).unwrap();
 }
 
 #[cfg(feature = "kinetio")]
@@ -195,6 +296,17 @@ fn kinetio_steady_state(url: &str) {
                 assert!(h.get::<i64>("n").unwrap() < 50);
             }
             assert_eq!(c.count(coll, None, true).await.unwrap(), 100);
+            let v: &[f32] = &f.vectors[i];
+            let pre = [Prefetch { query: Some(QueryKind::Nearest(Input::Dense(v))), limit: 10, ..Default::default() }];
+            let q =
+                Query { prefetch: &pre, query: Some(QueryKind::Fusion(Fusion::Dbsf)), limit: 5, ..Default::default() };
+            assert!(c.query(coll, &q).await.unwrap().next().unwrap().is_some());
+            let qs = [q, q];
+            let mut b = c.query_batch(coll, &qs).await.unwrap();
+            while b.next().unwrap().is_some() {}
+            let mut gs = c.query_groups(coll, &Query { limit: 2, ..Default::default() }, "n", 1).await.unwrap();
+            while gs.next().unwrap().is_some() {}
+            let _ = c.aliases().await.unwrap().next().unwrap();
             for j in 0..10 {
                 batch
                     .add(&Point { id: PointId::Num(j), vector: &f.vectors[j as usize], ..Default::default() })

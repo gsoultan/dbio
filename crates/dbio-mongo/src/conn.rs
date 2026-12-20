@@ -8,12 +8,14 @@
 
 use crate::auth::{self, Hash, Scram};
 use crate::bson::{Array, Doc, DocBuf, DocIter, Document, ToBson, Writer, iter_at};
-use crate::config::{Config, Mechanism, Tls, W};
-use crate::error::{DbError, Error, Result, WriteError, code};
-use crate::io::{HEADER, Io};
-use crate::options::{FindOptions, ServerInfo, UpdateOptions, UpdateResult};
-use crate::saslprep;
+use crate::config::{Compressor, Config, Mechanism, ReadMode, Tls, W};
+use crate::error::{DbError, Error, Labels, Result, WriteError, code};
+use crate::io::{BUF_KEEP, HEADER, Io};
+use crate::options::{FindOptions, ServerInfo, TransactionOptions, UpdateOptions, UpdateResult};
+use crate::topology::Hello;
 use dbio_core::connect::Connect;
+use dbio_core::saslprep;
+use std::time::{Duration, Instant};
 
 const OP_MSG: i32 = 2013;
 const OP_COMPRESSED: i32 = 2012;
@@ -24,10 +26,31 @@ const MIN_WIRE_VERSION: i32 = 8;
 
 /// Which concern a command carries from the configuration.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Concern {
+pub(crate) enum Concern {
     None,
     Read,
     Write,
+    /// A write the server can be asked again without applying it twice:
+    /// it carries the session and a transaction number when writes are
+    /// retried.
+    RetryWrite,
+}
+
+/// Whether a failed command is sent once more, on a new connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retry {
+    No,
+    Read,
+    Write,
+}
+
+/// Where the connection's session stands with a transaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Txn {
+    None,
+    /// Started, no command sent in it yet.
+    Starting,
+    Active,
 }
 
 pub(crate) struct Core<S> {
@@ -38,18 +61,58 @@ pub(crate) struct Core<S> {
     body: (usize, usize),
     pub(crate) server: ServerInfo,
     /// A cursor to kill with the next request, and its namespace.
-    kill_id: i64,
-    kill_ns: String,
+    pub(crate) kill_id: i64,
+    pub(crate) kill_ns: String,
     /// The request id of a kill written ahead of the request: its reply
     /// comes first.
     kill_req: i32,
     /// The namespace of the cursor being read, `db.collection`.
-    cur_ns: String,
+    pub(crate) cur_ns: String,
     wc: Option<DocBuf>,
     rc: Option<DocBuf>,
     pub(crate) default_db: String,
     /// Whether the server offers SCRAM-SHA-256 for the user.
     sha256: bool,
+    /// The configuration it was opened with, for a change stream that
+    /// resumes on a new connection, and a retry.
+    pub(crate) config: Option<std::sync::Arc<Config>>,
+    /// The server session's id, made when the connection opens where the
+    /// server keeps sessions.
+    pub(crate) lsid: [u8; 16],
+    pub(crate) sessions: bool,
+    /// The session's last transaction number: each retryable write and
+    /// each transaction takes the next.
+    pub(crate) txn_number: i64,
+    pub(crate) txn: Txn,
+    /// The transaction's read concern level, and the write concern its
+    /// commit carries, as a document; empty for the connection's own.
+    txn_rc: String,
+    txn_wc: Vec<u8>,
+    /// The number of a transaction dropped before its end, aborted with the
+    /// next request; 0 for none.
+    pub(crate) owed_abort: i64,
+    abort_req: i32,
+    /// Whether writes carry the session, to be retried.
+    retry_writes: bool,
+    /// Whether the last command written carries it.
+    retry_armed: bool,
+    /// `$readPreference`, sent with reads where the server needs one.
+    rp: Option<DocBuf>,
+    /// What the hello said of the replica set, and how fast it came.
+    pub(crate) topo: Hello,
+    pub(crate) rtt: Duration,
+    pub(crate) probed: Instant,
+    /// The compression the server agreed to, used once logged in.
+    agreed: Option<Compressor>,
+    /// GridFS: an upload's bytes not yet sent, and a bucket's collection
+    /// names, kept for the next.
+    pub(crate) grid: Vec<u8>,
+    pub(crate) grid_files: String,
+    /// The host this connection was opened to, as named: a Kerberos
+    /// login names the service on it.
+    #[cfg(feature = "gssapi")]
+    host: String,
+    pub(crate) grid_chunks: String,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -106,62 +169,142 @@ fn command_error(d: Doc<'_>) -> Option<Error> {
     let code = d.get::<Option<i32>>("code").ok().flatten().unwrap_or(0);
     let code_name = d.get::<Option<&str>>("codeName").ok().flatten().unwrap_or("");
     let message = d.get::<Option<&str>>("errmsg").ok().flatten().unwrap_or("the command failed");
-    Some(Error::Db(Box::new(DbError { code, code_name: code_name.into(), message: message.into() })))
+    let labels = labels_of(d);
+    Some(Error::Db(Box::new(DbError { code, code_name: code_name.into(), message: message.into(), labels })))
+}
+
+/// The labels of a reply, `errorLabels`.
+fn labels_of(d: Doc<'_>) -> Labels {
+    let mut labels = Labels::default();
+    if let Ok(Some(a)) = d.get::<Option<Array>>("errorLabels") {
+        for l in a.iter_as::<&str>().flatten() {
+            labels.add(l);
+        }
+    }
+    labels
+}
+
+/// Whether a write that failed with `e` may be sent again: the server
+/// says so with a label (4.4 and later), or, on 4.2, the network failed or
+/// the code is one of a stepping down.
+fn retryable_write(e: &Error, wire: i32) -> bool {
+    match e {
+        Error::Io(_) => true,
+        Error::Write(w) if !w.write_concern => false,
+        _ if wire >= 9 => e.labels().has(Labels::RETRYABLE_WRITE_ERROR),
+        _ => e.is_retryable(),
+    }
+}
+
+/// Writes the session id, `lsid: { id: UUID }`.
+#[inline]
+fn write_lsid(w: &mut Writer<'_>, lsid: &[u8; 16]) {
+    let s = w.open_document("lsid");
+    w.binary("id", 4, lsid);
+    w.close(s);
 }
 
 impl<S: Connect> Core<S> {
     // ---- connecting -------------------------------------------------------------
 
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
-        let mut hosts = config.hosts.clone();
-        let mut last = None;
-        let mut i = 0;
-        while let Some((host, port)) = hosts.get(i).cloned() {
-            i += 1;
-            let mut c = match Self::open(config, &host, port).await {
-                Ok(c) => c,
-                Err(e) => {
-                    last = Some(e);
-                    continue;
+        let mut c = if config.srv.is_empty() {
+            Self::select_until(config, &config.hosts).await?
+        } else {
+            // The seed list, and options, from DNS: read again at each
+            // connection, as they may change.
+            let mut resolved = config.clone();
+            crate::srv::resolve(&mut resolved)?;
+            Self::select_until(&resolved, &resolved.hosts).await?
+        };
+        if let Err(e) = c.ready(config).await {
+            c.close_now();
+            return Err(e);
+        }
+        Ok(c)
+    }
+
+    /// Logs in on the server found, and settles what its commands carry.
+    pub(crate) async fn ready(&mut self, config: &Config) -> Result<()> {
+        self.login(config).await?;
+        self.io.stream.set_timeout(config.io_timeout).map_err(Error::Io)?;
+        // Compression starts after the login, which must not be compressed.
+        self.io.compressor = self.agreed;
+        self.server.compressor = self.agreed;
+        let s = &self.server;
+        let in_cluster = !s.set_name.is_empty() || s.is_mongos;
+        if self.sessions {
+            dbio_core::random::fill_random(&mut self.lsid).map_err(Error::Io)?;
+            // A version 4 UUID.
+            if let (Some(a), Some(b)) = (self.lsid.get(6).copied(), self.lsid.get(8).copied()) {
+                if let Some(x) = self.lsid.get_mut(6) {
+                    *x = a & 0x0f | 0x40;
                 }
-            };
-            let s = &c.server;
-            if !config.replica_set.is_empty() && s.set_name != config.replica_set && !s.is_mongos {
-                c.close_now();
-                last = Some(Error::Config("a host that is not in the named replica set"));
-                continue;
+                if let Some(x) = self.lsid.get_mut(8) {
+                    *x = b & 0x3f | 0x80;
+                }
             }
-            if !config.direct && !s.writable {
-                // A secondary: follow its word on where the primary is.
-                let primary = std::mem::take(&mut c.cur_ns);
-                c.close_now();
-                if let Some((h, p)) = primary.rsplit_once(':') {
-                    if let Ok(p) = p.parse::<u16>() {
-                        let h = h.trim_start_matches('[').trim_end_matches(']');
-                        if !hosts.iter().any(|(a, b)| a == h && *b == p) {
-                            hosts.push((h.into(), p));
+        }
+        self.retry_writes = config.retry_writes && self.sessions && in_cluster && config.w != Some(W::Nodes(0));
+        let rp = &config.read_preference;
+        let mode = if s.is_mongos {
+            (rp.mode != ReadMode::Primary).then_some(rp.mode)
+        } else if config.direct || !s.writable {
+            // A server that is not the primary serves reads only to a
+            // command that says a secondary will do.
+            Some(if rp.mode == ReadMode::Primary { ReadMode::PrimaryPreferred } else { rp.mode })
+        } else {
+            None
+        };
+        self.rp = match mode {
+            None => None,
+            Some(m) => {
+                let mut buf = Vec::new();
+                let mut w = Writer::new(&mut buf);
+                let at = w.begin();
+                w.string("mode", m.name());
+                if s.is_mongos && m != ReadMode::Primary {
+                    if !rp.tag_sets.is_empty() {
+                        let a = w.open_array("tags");
+                        for (k, set) in rp.tag_sets.iter().enumerate() {
+                            let d = w.open_document(&k.to_string());
+                            for (name, v) in set {
+                                w.string(name, v);
+                            }
+                            w.close(d);
                         }
+                        w.close(a);
+                    }
+                    if let Some(t) = rp.max_staleness {
+                        w.int64("maxStalenessSeconds", t.as_secs().min(i64::MAX as u64) as i64);
                     }
                 }
-                last = Some(Error::Unsupported("no host is the writable primary"));
-                continue;
+                w.end(at);
+                w.result()?;
+                Some(DocBuf::from_bytes(buf)?)
             }
-            if let Err(e) = c.login(config).await {
-                c.close_now();
-                return Err(e);
-            }
-            if let Err(e) = c.io.stream.set_timeout(config.io_timeout) {
-                c.close_now();
-                return Err(Error::Io(e));
-            }
-            c.cur_ns.clear();
-            return Ok(c);
+        };
+        self.config = Some(std::sync::Arc::new(config.clone()));
+        Ok(())
+    }
+
+    /// Replaces the connection with a new one to the server the
+    /// configuration finds now, keeping the session.
+    #[cold]
+    async fn reconnect(&mut self) -> Result<()> {
+        let config = self.config.clone().ok_or(Error::Closed)?;
+        let mut fresh = Self::connect_config(&config).await?;
+        if self.sessions && fresh.sessions {
+            fresh.lsid = self.lsid;
+            fresh.txn_number = self.txn_number;
         }
-        Err(last.unwrap_or(Error::Config("no hosts")))
+        self.close_now();
+        *self = fresh;
+        Ok(())
     }
 
     /// Connects to one host and says hello.
-    async fn open(config: &Config, host: &str, port: u16) -> Result<Self> {
+    pub(crate) async fn open(config: &Config, host: &str, port: u16) -> Result<Self> {
         let mut stream = S::connect_tcp(host, port, config.connect_timeout).await?;
         stream.set_timeout(config.connect_timeout)?;
         if config.tls != Tls::Off {
@@ -181,11 +324,36 @@ impl<S: Connect> Core<S> {
             rc: None,
             default_db: config.default_db().into(),
             sha256: true,
+            config: None,
+            lsid: [0; 16],
+            sessions: false,
+            txn_number: 0,
+            txn: Txn::None,
+            txn_rc: String::new(),
+            txn_wc: Vec::new(),
+            owed_abort: 0,
+            abort_req: 0,
+            retry_writes: false,
+            retry_armed: false,
+            rp: None,
+            topo: Hello::default(),
+            rtt: Duration::ZERO,
+            probed: Instant::now(),
+            agreed: None,
+            grid: Vec::new(),
+            grid_files: String::new(),
+            #[cfg(feature = "gssapi")]
+            host: host.into(),
+            grid_chunks: String::new(),
         };
+        let t = Instant::now();
         if let Err(e) = c.hello(config).await {
             c.close_now();
             return Err(e);
         }
+        c.probed = Instant::now();
+        c.rtt = c.probed.saturating_duration_since(t);
+        c.server.address = format!("{host}:{port}");
         c.wc = write_concern(config)?;
         if !config.read_concern.is_empty() {
             c.rc = Some(DocBuf::from_doc(&crate::doc! { "level": config.read_concern.as_str() })?);
@@ -224,6 +392,13 @@ impl<S: Connect> Core<S> {
                 if !mechs_of.is_empty() {
                     w.string("saslSupportedMechs", &mechs_of);
                 }
+                if !config.compressors.is_empty() {
+                    let a = w.open_array("compression");
+                    for (k, c) in config.compressors.iter().enumerate() {
+                        w.string(["0", "1", "2", "3"].get(k).copied().unwrap_or("4"), c.name());
+                    }
+                    w.close(a);
+                }
             })?;
             match self.exchange(start).await {
                 Err(e) if !legacy && e.code() == Some(code::COMMAND_NOT_FOUND) => legacy = true,
@@ -231,6 +406,24 @@ impl<S: Connect> Core<S> {
                 Ok(()) => break,
             }
         }
+        self.read_hello(config)
+    }
+
+    /// Says hello again on a connection that has said it already, without
+    /// the client's metadata (which a server takes only once): for the
+    /// monitor.
+    pub(crate) async fn heartbeat(&mut self, config: &Config) -> Result<()> {
+        self.check()?;
+        let start = self.command("admin", Concern::None, |w| {
+            w.int32("hello", 1);
+            w.boolean("helloOk", true);
+        })?;
+        self.exchange(start).await?;
+        self.read_hello(config)
+    }
+
+    /// Reads a hello reply.
+    fn read_hello(&mut self, config: &Config) -> Result<()> {
         let d = doc_at(&self.io.buf, self.body);
         let s = &mut self.server;
         s.max_wire_version = d.get::<Option<i32>>("maxWireVersion")?.unwrap_or(0);
@@ -248,9 +441,18 @@ impl<S: Connect> Core<S> {
             d.get::<Option<bool>>("isWritablePrimary")?.or(d.get::<Option<bool>>("ismaster")?).unwrap_or(false)
                 || s.is_mongos;
         s.set_name = d.get::<Option<&str>>("setName")?.unwrap_or("").into();
-        // Where the primary is, kept for the host search.
-        self.cur_ns.clear();
-        self.cur_ns.push_str(d.get::<Option<&str>>("primary")?.unwrap_or(""));
+        s.secondary = d.get::<Option<bool>>("secondary")?.unwrap_or(false);
+        s.logical_session_timeout =
+            d.get::<Option<i64>>("logicalSessionTimeoutMinutes")?.map(|m| Duration::from_secs(m.max(0) as u64 * 60));
+        self.sessions = s.logical_session_timeout.is_some();
+        self.agreed = match d.get::<Option<Array>>("compression")? {
+            Some(a) => {
+                config.compressors.iter().copied().find(|c| a.iter_as::<&str>().any(|n| n.ok() == Some(c.name())))
+            }
+            None => None,
+        };
+        // The replica set as this member sees it, for the server search.
+        self.topo.read(d)?;
         self.sha256 = match d.get::<Option<Array>>("saslSupportedMechs")? {
             Some(a) => a.iter_as::<&str>().any(|m| matches!(m, Ok("SCRAM-SHA-256"))),
             None => true,
@@ -294,6 +496,7 @@ impl<S: Connect> Core<S> {
                     _ => Err(Error::Auth("PLAIN: the server wants more than the password")),
                 }
             }
+            Mechanism::Gssapi => self.gssapi(config).await,
             Mechanism::X509 => {
                 self.check()?;
                 let start = self.command("$external", Concern::None, |w| {
@@ -306,6 +509,60 @@ impl<S: Connect> Core<S> {
                 self.exchange(start).await
             }
         }
+    }
+
+    /// A Kerberos login (SASL GSSAPI) with the ticket in the credential
+    /// cache for `SERVICE_NAME/host`.
+    #[cfg(feature = "gssapi")]
+    async fn gssapi(&mut self, config: &Config) -> Result<()> {
+        use dbio_core::gss;
+        let k = &config.kerberos;
+        let host = if k.service_host.is_empty() { self.host.as_str() } else { k.service_host.as_str() };
+        let realm = (!k.service_realm.is_empty()).then_some(k.service_realm.as_str());
+        let target = gss::principal(&k.service_name, host, realm);
+        let user = (!config.user.is_empty()).then_some(config.user.as_str());
+        let kerr = |e: gss::Error| Error::Kerberos(e.0.into());
+        let (mut ctx, mut payload) = gss::Client::new(&target, user, gss::Options::default()).map_err(kerr)?;
+        self.check()?;
+        let start = self.command("$external", Concern::None, |w| {
+            w.int32("saslStart", 1);
+            w.string("mechanism", "GSSAPI");
+            w.binary("payload", 0, &payload);
+            w.int32("autoAuthorize", 1);
+        })?;
+        self.exchange(start).await?;
+        let conversation = self.reply().get::<i32>("conversationId")?;
+        // The context's tokens, then the security layer: a server that
+        // never finishes cannot keep the login going.
+        for _ in 0..10 {
+            let d = self.reply();
+            if d.get::<Option<bool>>("done")?.unwrap_or(false) {
+                return if ctx.is_complete() {
+                    Ok(())
+                } else {
+                    Err(Error::Auth("GSSAPI: the server was done before the context was"))
+                };
+            }
+            let theirs = d.get::<&[u8]>("payload")?;
+            payload = if ctx.is_complete() {
+                ctx.sasl_layer(theirs, &config.user).map_err(kerr)?
+            } else {
+                ctx.step(theirs).map_err(kerr)?
+            };
+            self.check()?;
+            let start = self.command("$external", Concern::None, |w| {
+                w.int32("saslContinue", 1);
+                w.int32("conversationId", conversation);
+                w.binary("payload", 0, &payload);
+            })?;
+            self.exchange(start).await?;
+        }
+        Err(Error::Auth("GSSAPI: the server never finished the conversation"))
+    }
+
+    #[cfg(not(feature = "gssapi"))]
+    async fn gssapi(&mut self, _config: &Config) -> Result<()> {
+        Err(Error::Unsupported("authMechanism=GSSAPI needs the gssapi feature"))
     }
 
     async fn scram(&mut self, hash: Hash, name: &str, db: &str, user: &str, password: &[u8]) -> Result<()> {
@@ -409,12 +666,41 @@ impl<S: Connect> Core<S> {
     #[inline]
     fn begin(&mut self) -> usize {
         self.io.wbuf.clear();
+        if self.io.wbuf.capacity() > BUF_KEEP {
+            self.io.wbuf.shrink_to(4096);
+        }
         self.kill_req = 0;
+        self.abort_req = 0;
+        self.retry_armed = false;
         if self.kill_id != 0 {
             self.write_kill();
         }
+        if self.owed_abort != 0 {
+            self.write_abort();
+        }
         let req = self.next_req();
         header(&mut self.io.wbuf, req, 0)
+    }
+
+    /// Writes the abort of a transaction dropped before its end, ahead of
+    /// the request.
+    #[cold]
+    fn write_abort(&mut self) {
+        let req = self.next_req();
+        self.abort_req = req;
+        let start = header(&mut self.io.wbuf, req, 0);
+        let mut w = Writer::new(&mut self.io.wbuf);
+        let at = w.begin();
+        w.int32("abortTransaction", 1);
+        write_lsid(&mut w, &self.lsid);
+        w.int64("txnNumber", self.owed_abort);
+        w.boolean("autocommit", false);
+        w.string("$db", "admin");
+        w.end(at);
+        let len = (self.io.wbuf.len() - start) as u32;
+        if let Some(l) = self.io.wbuf.get_mut(start..start + 4) {
+            l.copy_from_slice(&len.to_le_bytes());
+        }
     }
 
     #[cold]
@@ -440,19 +726,54 @@ impl<S: Connect> Core<S> {
     /// Starts a request and writes its command document: what `f` writes,
     /// the configured concern, and `$db`.
     #[inline]
-    fn command(&mut self, db: &str, concern: Concern, f: impl FnOnce(&mut Writer<'_>)) -> Result<usize> {
+    pub(crate) fn command(&mut self, db: &str, concern: Concern, f: impl FnOnce(&mut Writer<'_>)) -> Result<usize> {
         let start = self.begin();
         let mut w = Writer::new(&mut self.io.wbuf);
         let at = w.begin();
         f(&mut w);
-        match (concern, &self.rc, &self.wc) {
-            (Concern::Read, Some(rc), _) => w.document("readConcern", rc),
-            (Concern::Write, _, Some(wc)) => w.document("writeConcern", wc),
-            _ => {}
+        match self.txn {
+            Txn::Starting | Txn::Active => {
+                // A command of the transaction: its session and number;
+                // the first starts it, with its read concern.
+                write_lsid(&mut w, &self.lsid);
+                w.int64("txnNumber", self.txn_number);
+                if self.txn == Txn::Starting {
+                    w.boolean("startTransaction", true);
+                    if !self.txn_rc.is_empty() {
+                        let r = w.open_document("readConcern");
+                        w.string("level", &self.txn_rc);
+                        w.close(r);
+                    } else if let Some(rc) = &self.rc {
+                        w.document("readConcern", rc);
+                    }
+                }
+                w.boolean("autocommit", false);
+            }
+            Txn::None => {
+                match (concern, &self.rc, &self.wc) {
+                    (Concern::Read, Some(rc), _) => w.document("readConcern", rc),
+                    (Concern::Write | Concern::RetryWrite, _, Some(wc)) => w.document("writeConcern", wc),
+                    _ => {}
+                }
+                if concern == Concern::RetryWrite && self.retry_writes {
+                    self.txn_number += 1;
+                    self.retry_armed = true;
+                    write_lsid(&mut w, &self.lsid);
+                    w.int64("txnNumber", self.txn_number);
+                }
+                if concern == Concern::Read {
+                    if let Some(rp) = &self.rp {
+                        w.document("$readPreference", rp);
+                    }
+                }
+            }
         }
         w.string("$db", db);
         w.end(at);
         w.result()?;
+        if self.txn == Txn::Starting {
+            self.txn = Txn::Active;
+        }
         Ok(start)
     }
 
@@ -493,7 +814,7 @@ impl<S: Connect> Core<S> {
     /// Sends the request whose message starts at `start`, and reads its
     /// reply; a reply that says the command failed is an error.
     #[inline]
-    async fn exchange(&mut self, start: usize) -> Result<()> {
+    pub(crate) async fn exchange(&mut self, start: usize) -> Result<()> {
         let len = self.io.wbuf.len() - start;
         if len > self.server.max_message_size.max(1 << 20) {
             return Err(Error::Usage("a message larger than the server's maxMessageSizeBytes"));
@@ -514,12 +835,192 @@ impl<S: Connect> Core<S> {
                 return Err(self.fatal(e));
             }
         }
+        if self.abort_req != 0 {
+            self.owed_abort = 0;
+            let k = std::mem::take(&mut self.abort_req);
+            // Nor the abort's: the server ends the transaction anyway.
+            if let Err(e) = self.read_reply(k).await {
+                return Err(self.fatal(e));
+            }
+        }
         if let Err(e) = self.read_reply(req).await {
             return Err(self.fatal(e));
         }
         match command_error(doc_at(&self.io.buf, self.body)) {
             None => Ok(()),
             Some(e) => Err(e),
+        }
+    }
+
+    /// [`exchange`](Self::exchange), and once more on a new connection if
+    /// it fails in a way that `retry` allows to.
+    #[inline]
+    pub(crate) async fn exchange_retry(&mut self, start: usize, retry: Retry) -> Result<()> {
+        let e = match self.exchange(start).await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let again = match retry {
+            Retry::No => false,
+            Retry::Read => {
+                self.txn == Txn::None
+                    && self.config.as_ref().is_some_and(|c| c.retry_reads)
+                    && (e.is_retryable() || matches!(e, Error::Closed))
+            }
+            Retry::Write => self.retry_armed && retryable_write(&e, self.server.max_wire_version),
+        };
+        if !again {
+            return Err(e);
+        }
+        // Out of line, so the common path's future stays small.
+        Box::pin(self.retry(start, e)).await
+    }
+
+    /// Sends the request at `start` again on a new connection to the server
+    /// found now; the request is still in the write buffer as it was sent.
+    #[cold]
+    async fn retry(&mut self, start: usize, first: Error) -> Result<()> {
+        let mut msg = std::mem::take(&mut self.io.wbuf);
+        if start >= msg.len() {
+            return Err(first);
+        }
+        msg.drain(..start);
+        if self.reconnect().await.is_err() {
+            return Err(first);
+        }
+        let req = self.next_req();
+        if let Some(h) = msg.get_mut(4..8) {
+            h.copy_from_slice(&req.to_le_bytes());
+        }
+        self.io.wbuf = msg;
+        match self.exchange(0).await {
+            // Nothing of the write was done the second time: what the first
+            // try did is the answer.
+            Err(e) if e.labels().has(Labels::NO_WRITES_PERFORMED) => Err(first),
+            r => r,
+        }
+    }
+
+    // ---- transactions ---------------------------------------------------------
+
+    /// Starts a transaction: nothing is sent until its first command.
+    pub(crate) fn start_txn(&mut self, opts: &TransactionOptions<'_>) -> Result<()> {
+        self.check()?;
+        if !self.sessions || (self.server.set_name.is_empty() && !self.server.is_mongos) {
+            return Err(Error::Unsupported("transactions need a replica set or a sharded cluster"));
+        }
+        if self.txn != Txn::None {
+            return Err(Error::Usage("a transaction is already open on this connection"));
+        }
+        self.txn_rc.clear();
+        if let Some(l) = opts.read_concern {
+            self.txn_rc.push_str(l);
+        }
+        self.txn_wc.clear();
+        if opts.write_concern.is_some() || opts.journal.is_some() || opts.w_timeout.is_some() {
+            let mut w = Writer::new(&mut self.txn_wc);
+            let at = w.begin();
+            match opts.write_concern {
+                Some(W::Nodes(n)) => w.int32("w", (*n).min(i32::MAX as u32) as i32),
+                Some(W::Majority) => w.string("w", "majority"),
+                Some(W::Tag(t)) => w.string("w", t),
+                None => {}
+            }
+            if let Some(j) = opts.journal {
+                w.boolean("j", j);
+            }
+            if let Some(t) = opts.w_timeout {
+                w.int64("wtimeout", t.as_millis().min(i64::MAX as u128) as i64);
+            }
+            w.end(at);
+            w.result()?;
+        }
+        self.txn_number += 1;
+        self.txn = Txn::Starting;
+        Ok(())
+    }
+
+    /// Writes `commitTransaction` or `abortTransaction`; with `majority`,
+    /// the write concern of a commit sent again.
+    fn write_end(&mut self, name: &str, majority: bool) -> Result<usize> {
+        let start = self.begin();
+        let mut w = Writer::new(&mut self.io.wbuf);
+        let at = w.begin();
+        w.int32(name, 1);
+        write_lsid(&mut w, &self.lsid);
+        w.int64("txnNumber", self.txn_number);
+        w.boolean("autocommit", false);
+        if majority {
+            let c = w.open_document("writeConcern");
+            w.string("w", "majority");
+            w.int64("wtimeout", 10_000);
+            w.close(c);
+        } else if !self.txn_wc.is_empty() {
+            if let Ok(d) = Doc::from_bytes(&self.txn_wc) {
+                w.document("writeConcern", &d);
+            }
+        } else if let Some(wc) = &self.wc {
+            w.document("writeConcern", wc);
+        }
+        w.string("$db", "admin");
+        w.end(at);
+        w.result()?;
+        Ok(start)
+    }
+
+    /// Commits the transaction; one that ran nothing has nothing to commit.
+    /// A commit that fails on the network or as the primary steps down is
+    /// sent once more, on a new connection, as the server allows.
+    pub(crate) async fn commit_txn(&mut self) -> Result<()> {
+        match std::mem::replace(&mut self.txn, Txn::None) {
+            Txn::None => return Err(Error::Usage("no transaction is open")),
+            Txn::Starting => return Ok(()),
+            Txn::Active => {}
+        }
+        self.check()?;
+        let start = self.write_end("commitTransaction", false)?;
+        match self.exchange(start).await {
+            Err(e)
+                if self.config.is_some() && (retryable_write(&e, self.server.max_wire_version) || e.is_retryable()) =>
+            {
+                Box::pin(self.commit_again(e)).await
+            }
+            r => r,
+        }
+    }
+
+    #[cold]
+    async fn commit_again(&mut self, first: Error) -> Result<()> {
+        if (self.is_closed() || first.is_retryable()) && self.reconnect().await.is_err() {
+            return Err(first);
+        }
+        let start = self.write_end("commitTransaction", true)?;
+        self.exchange(start).await
+    }
+
+    /// Aborts the transaction. The server's answer is of no interest: a
+    /// transaction it no longer has is over too.
+    pub(crate) async fn abort_txn(&mut self) -> Result<()> {
+        match std::mem::replace(&mut self.txn, Txn::None) {
+            Txn::None => return Err(Error::Usage("no transaction is open")),
+            Txn::Starting => return Ok(()),
+            Txn::Active => {}
+        }
+        if self.check().is_err() {
+            return Ok(());
+        }
+        let start = self.write_end("abortTransaction", false)?;
+        match self.exchange(start).await {
+            Err(e) if e.is_fatal() => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// What dropping a transaction before its end does without waiting: it
+    /// is aborted with the connection's next request.
+    pub(crate) fn drop_txn(&mut self) {
+        if std::mem::replace(&mut self.txn, Txn::None) == Txn::Active && !self.is_closed() {
+            self.owed_abort = self.txn_number;
         }
     }
 
@@ -608,6 +1109,7 @@ impl<S: Connect> Core<S> {
                     message: e.get::<Option<&str>>("errmsg")?.unwrap_or("").into(),
                     n: before + n,
                     write_concern: false,
+                    labels: labels_of(d),
                 })));
             }
         }
@@ -618,6 +1120,7 @@ impl<S: Connect> Core<S> {
                 message: e.get::<Option<&str>>("errmsg")?.unwrap_or("").into(),
                 n: before + n,
                 write_concern: true,
+                labels: labels_of(d),
             })));
         }
         Ok(UpdateResult { matched: n, modified, upserted })
@@ -704,7 +1207,7 @@ impl<S: Connect> Core<S> {
     ) -> Result<RawCursor<'_, S>> {
         self.check()?;
         let start = self.write_find(db, coll, filter, o, false)?;
-        self.exchange(start).await?;
+        self.exchange_retry(start, Retry::Read).await?;
         let (id, batch) = self.cursor_reply(true, true)?;
         Ok(RawCursor::new(self, id, batch, o.batch_size))
     }
@@ -718,7 +1221,7 @@ impl<S: Connect> Core<S> {
     ) -> Result<Option<Doc<'_>>> {
         self.check()?;
         let start = self.write_find(db, coll, filter, o, true)?;
-        self.exchange(start).await?;
+        self.exchange_retry(start, Retry::Read).await?;
         let (_, (s, e)) = self.cursor_reply(true, false)?;
         let batch = Array::from_bytes(self.io.buf.get(s..e).unwrap_or_default())?;
         batch.docs().next().transpose()
@@ -743,14 +1246,14 @@ impl<S: Connect> Core<S> {
 
     pub(crate) async fn insert_one<D: Document + ?Sized>(&mut self, db: &str, coll: &str, doc: &D) -> Result<()> {
         self.check()?;
-        let start = self.command(db, Concern::Write, |w| {
+        let start = self.command(db, Concern::RetryWrite, |w| {
             w.string("insert", coll);
             w.boolean("ordered", true);
         })?;
         let sec = self.seq("documents");
         self.seq_doc(doc)?;
         self.end_seq(sec);
-        self.exchange(start).await?;
+        self.exchange_retry(start, Retry::Write).await?;
         self.write_result(0, 0).map(|_| ())
     }
 
@@ -768,7 +1271,7 @@ impl<S: Connect> Core<S> {
         let max_batch = self.server.max_write_batch_size.max(1);
         loop {
             let Some(first) = carry.take().or_else(|| it.next()) else { break };
-            let start = self.command(db, Concern::Write, |w| {
+            let start = self.command(db, Concern::RetryWrite, |w| {
                 w.string("insert", coll);
                 w.boolean("ordered", ordered);
             })?;
@@ -787,7 +1290,7 @@ impl<S: Connect> Core<S> {
                 count += 1;
             }
             self.end_seq(sec);
-            self.exchange(start).await?;
+            self.exchange_retry(start, Retry::Write).await?;
             match self.write_result(index, total) {
                 Ok(r) => total += r.matched,
                 Err(Error::Write(e)) => {
@@ -826,7 +1329,9 @@ impl<S: Connect> Core<S> {
         U: ToBson + ?Sized,
     {
         self.check()?;
-        let start = self.command(db, Concern::Write, |w| {
+        // An update of many documents is no retryable write.
+        let concern = if multi { Concern::Write } else { Concern::RetryWrite };
+        let start = self.command(db, concern, |w| {
             w.string("update", coll);
             w.boolean("ordered", true);
         })?;
@@ -853,7 +1358,7 @@ impl<S: Connect> Core<S> {
         w.end(at);
         w.result()?;
         self.end_seq(sec);
-        self.exchange(start).await?;
+        self.exchange_retry(start, Retry::Write).await?;
         self.write_result(0, 0)
     }
 
@@ -865,7 +1370,8 @@ impl<S: Connect> Core<S> {
         many: bool,
     ) -> Result<u64> {
         self.check()?;
-        let start = self.command(db, Concern::Write, |w| {
+        let concern = if many { Concern::Write } else { Concern::RetryWrite };
+        let start = self.command(db, concern, |w| {
             w.string("delete", coll);
             w.boolean("ordered", true);
         })?;
@@ -877,7 +1383,7 @@ impl<S: Connect> Core<S> {
         w.end(at);
         w.result()?;
         self.end_seq(sec);
-        self.exchange(start).await?;
+        self.exchange_retry(start, Retry::Write).await?;
         self.write_result(0, 0).map(|r| r.matched)
     }
 
@@ -895,7 +1401,7 @@ impl<S: Connect> Core<S> {
         U: ToBson + ?Sized,
     {
         self.check()?;
-        let start = self.command(db, Concern::Write, |w| {
+        let start = self.command(db, Concern::RetryWrite, |w| {
             w.string("findAndModify", coll);
             w.document("query", filter);
             match update {
@@ -911,7 +1417,7 @@ impl<S: Connect> Core<S> {
                 None => w.boolean("remove", true),
             }
         })?;
-        self.exchange(start).await?;
+        self.exchange_retry(start, Retry::Write).await?;
         let d = self.reply();
         if let Some(e) = d.get::<Option<Doc>>("writeConcernError")? {
             return Err(Error::Write(Box::new(WriteError {
@@ -920,6 +1426,7 @@ impl<S: Connect> Core<S> {
                 message: e.get::<Option<&str>>("errmsg")?.unwrap_or("").into(),
                 n: 0,
                 write_concern: true,
+                labels: labels_of(d),
             })));
         }
         d.get::<Option<Doc>>("value")
@@ -932,13 +1439,40 @@ impl<S: Connect> Core<S> {
         filter: Option<&F>,
     ) -> Result<u64> {
         self.check()?;
-        let start = self.command(db, Concern::Read, |w| {
-            w.string("count", coll);
-            if let Some(f) = filter {
-                w.document("query", f);
-            }
-        })?;
-        self.exchange(start).await?;
+        if let Some(filter) = filter {
+            // Counted by an aggregation, as the specification's
+            // countDocuments: the `count` command answers an empty filter
+            // from the collection's metadata, which counts documents of
+            // transactions not committed, and has no place in a
+            // transaction.
+            let start = self.command(db, Concern::Read, |w| {
+                w.string("aggregate", coll);
+                let p = w.open_array("pipeline");
+                let m = w.open_document("0");
+                w.document("$match", filter);
+                w.close(m);
+                let g = w.open_document("1");
+                let gd = w.open_document("$group");
+                w.int32("_id", 1);
+                let n = w.open_document("n");
+                w.int32("$sum", 1);
+                w.close(n);
+                w.close(gd);
+                w.close(g);
+                w.close(p);
+                let c = w.open_document("cursor");
+                w.close(c);
+            })?;
+            self.exchange_retry(start, Retry::Read).await?;
+            let (_, (s, e)) = self.cursor_reply(true, false)?;
+            let batch = Array::from_bytes(self.io.buf.get(s..e).unwrap_or_default())?;
+            return match batch.docs().next().transpose()? {
+                Some(d) => d.get("n"),
+                None => Ok(0),
+            };
+        }
+        let start = self.command(db, Concern::Read, |w| w.string("count", coll))?;
+        self.exchange_retry(start, Retry::Read).await?;
         self.reply().get("n")
     }
 
@@ -955,7 +1489,7 @@ impl<S: Connect> Core<S> {
             w.string("key", field);
             w.document("query", filter);
         })?;
-        self.exchange(start).await?;
+        self.exchange_retry(start, Retry::Read).await?;
         self.reply().get("values")
     }
 
@@ -976,7 +1510,12 @@ impl<S: Connect> Core<S> {
             }
             w.close(c);
         })?;
-        self.exchange(start).await?;
+        // A pipeline that writes, with $out or $merge, is not read again.
+        let writes = {
+            let b = self.io.wbuf.get(start..).unwrap_or_default();
+            b.windows(6).any(|x| x == b"$merge") || b.windows(5).any(|x| x == b"$out\0")
+        };
+        self.exchange_retry(start, if writes { Retry::No } else { Retry::Read }).await?;
         let (id, batch) = self.cursor_reply(true, true)?;
         Ok(RawCursor::new(self, id, batch, batch_size))
     }
@@ -1049,6 +1588,18 @@ pub(crate) struct RawCursor<'c, S> {
     batch: (usize, usize),
     pos: usize,
     batch_size: u32,
+}
+
+impl<S> RawCursor<'_, S> {
+    /// [`abandon`](Self::abandon), for a holder without the transport's
+    /// bound.
+    pub(crate) fn abandon_any(&mut self) {
+        if self.id != 0 && !(self.core.broken || self.core.io.interrupted) {
+            self.core.kill_id = self.id;
+            std::mem::swap(&mut self.core.kill_ns, &mut self.core.cur_ns);
+        }
+        self.id = 0;
+    }
 }
 
 impl<'c, S: Connect> RawCursor<'c, S> {

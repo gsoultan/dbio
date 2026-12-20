@@ -27,6 +27,17 @@ pub enum Tls {
     Insecure,
 }
 
+/// How a connection finds its server through Redis Sentinel.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Sentinel {
+    /// The name the sentinels monitor the master under.
+    pub(crate) master: String,
+    pub(crate) user: Option<String>,
+    pub(crate) password: Option<String>,
+    /// A replica rather than the master.
+    pub(crate) replica: bool,
+}
+
 /// The largest reply accepted by default: 1 GiB.
 pub const DEFAULT_MAX_REPLY: usize = 1 << 30;
 
@@ -38,7 +49,15 @@ pub const DEFAULT_MAX_REPLY: usize = 1 << 30;
 /// - `unix://[user[:password]@]/path/to/redis.sock[?db=N&...]`
 ///
 /// `redis://password@host` is the default user's password, as most clients
-/// read it. The options are `db`, `protocol` (`2` or `3`), `client_name`,
+/// read it.
+///
+/// Several hosts, `redis://h1:6379,h2:6379`, are tried in turn by a
+/// connection, and are the seeds of a [`Cluster`](crate::Cluster). With
+/// `redis+sentinel://s1:26379,s2:26379/mymaster[/db]` (or `rediss+sentinel`)
+/// the hosts are sentinels, asked where the master named `mymaster` is
+/// (or a replica, with `sentinel_role=replica`); `sentinel_user` and
+/// `sentinel_password` log in to them, the URL's own user and password to
+/// the server. The options are `db`, `protocol` (`2` or `3`), `client_name`,
 /// `connect_timeout` and `io_timeout` (`5s`, `250ms`, or seconds),
 /// `tls` (`true` or `insecure`), `tls_ca`, `tls_cert`, `tls_key` and
 /// `max_reply_size` (bytes); `pool_*` options are left to the pool.
@@ -47,6 +66,9 @@ pub const DEFAULT_MAX_REPLY: usize = 1 << 30;
 #[derive(Clone)]
 pub struct Config {
     pub(crate) host: Host,
+    /// Every host the URL names, the first being `host`.
+    pub(crate) hosts: Vec<(String, u16)>,
+    pub(crate) sentinel: Option<Sentinel>,
     pub(crate) user: Option<String>,
     pub(crate) password: Option<String>,
     pub(crate) db: u32,
@@ -59,12 +81,16 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) io_timeout: Option<Duration>,
     pub(crate) max_reply: usize,
+    /// In a cluster, read-only commands go to a replica of their slot.
+    pub(crate) replica_reads: bool,
 }
 
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("host", &self.host)
+            .field("hosts", &self.hosts)
+            .field("sentinel", &self.sentinel.as_ref().map(|s| (&s.master, s.replica)))
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("db", &self.db)
@@ -74,6 +100,7 @@ impl std::fmt::Debug for Config {
             .field("connect_timeout", &self.connect_timeout)
             .field("io_timeout", &self.io_timeout)
             .field("max_reply", &self.max_reply)
+            .field("replica_reads", &self.replica_reads)
             .finish_non_exhaustive()
     }
 }
@@ -90,6 +117,8 @@ impl Config {
     pub fn new() -> Self {
         Config {
             host: Host::Tcp("localhost".into(), 6379),
+            hosts: Vec::new(),
+            sentinel: None,
             user: None,
             password: None,
             db: 0,
@@ -102,12 +131,57 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(10)),
             io_timeout: None,
             max_reply: DEFAULT_MAX_REPLY,
+            replica_reads: false,
         }
     }
 
     /// The server's host and port.
     pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
         self.host = Host::Tcp(host.into(), port);
+        self.hosts.clear();
+        self
+    }
+
+    /// Several servers: a connection tries them in turn, and a
+    /// [`Cluster`](crate::Cluster) starts from them. With
+    /// [`sentinel`](Self::sentinel), the sentinels.
+    pub fn hosts(&mut self, hosts: &[(&str, u16)]) -> &mut Self {
+        self.hosts = hosts.iter().map(|&(h, p)| (h.to_string(), p)).collect();
+        if let Some((h, p)) = self.hosts.first() {
+            self.host = Host::Tcp(h.clone(), *p);
+        }
+        self
+    }
+
+    /// Finds the server through Redis Sentinel: the [`hosts`](Self::hosts)
+    /// are sentinels, asked where the master they call `master` is. A
+    /// connection checks with `ROLE` that the server it reaches is one.
+    pub fn sentinel(&mut self, master: &str) -> &mut Self {
+        let s = self.sentinel.get_or_insert_with(|| Sentinel {
+            master: String::new(),
+            user: None,
+            password: None,
+            replica: false,
+        });
+        s.master = master.to_string();
+        self
+    }
+
+    /// The user and password the sentinels take, if they ask for one.
+    pub fn sentinel_auth(&mut self, user: Option<&str>, password: &str) -> &mut Self {
+        if let Some(s) = &mut self.sentinel {
+            s.user = user.map(str::to_string);
+            s.password = Some(password.to_string());
+        }
+        self
+    }
+
+    /// Connects to one of the master's replicas, picked at random among
+    /// those the sentinels see up, rather than to the master.
+    pub fn sentinel_replica(&mut self, replica: bool) -> &mut Self {
+        if let Some(s) = &mut self.sentinel {
+            s.replica = replica;
+        }
         self
     }
 
@@ -187,6 +261,16 @@ impl Config {
         self
     }
 
+    /// In a [`Cluster`](crate::Cluster), sends read-only commands (`GET`,
+    /// `HGETALL`, `ZRANGE`, `EVAL_RO` and the rest) to a replica of their
+    /// key's slot, in turn, after `READONLY`; to the master when the slot
+    /// has none or its replicas cannot be reached. A replica may be behind
+    /// its master. URL: `read_from=replica`.
+    pub fn replica_reads(&mut self, on: bool) -> &mut Self {
+        self.replica_reads = on;
+        self
+    }
+
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "db" => self.db = value.parse().map_err(|_| Error::Config("db is not a number"))?,
@@ -220,6 +304,33 @@ impl Config {
             "max_reply_size" => {
                 self.max_reply = value.parse::<usize>().map_err(|_| Error::Config("max_reply_size is not a number"))?;
                 self.max_reply = self.max_reply.max(1024);
+            }
+            "sentinel_user" | "sentinel_username" => {
+                if let Some(s) = &mut self.sentinel {
+                    s.user = Some(value.into());
+                }
+            }
+            "sentinel_password" => {
+                if let Some(s) = &mut self.sentinel {
+                    s.password = Some(value.into());
+                }
+            }
+            "sentinel_role" => {
+                let replica = match value {
+                    "master" | "primary" => false,
+                    "replica" | "slave" => true,
+                    _ => return Err(Error::Config("sentinel_role is master or replica")),
+                };
+                if let Some(s) = &mut self.sentinel {
+                    s.replica = replica;
+                }
+            }
+            "read_from" | "readfrom" => {
+                self.replica_reads = match value.to_ascii_lowercase().as_str() {
+                    "master" | "primary" => false,
+                    "replica" | "replica_preferred" | "slave" => true,
+                    _ => return Err(Error::Config("read_from is master or replica")),
+                }
             }
             k if k.starts_with("pool_") => {}
             _ => return Err(Error::Config("unknown option")),
@@ -260,9 +371,19 @@ impl std::str::FromStr for Config {
         let (scheme, rest) =
             s.split_once("://").ok_or_else(|| Error::Config("a URL needs a scheme, such as redis://"))?;
         let mut c = Config::new();
+        let mut sentinel = false;
         let unix = match scheme.to_ascii_lowercase().as_str() {
             "redis" | "valkey" => false,
             "rediss" | "valkeys" => {
+                c.tls = Tls::Verify;
+                false
+            }
+            "redis+sentinel" => {
+                sentinel = true;
+                false
+            }
+            "rediss+sentinel" => {
+                sentinel = true;
                 c.tls = Tls::Verify;
                 false
             }
@@ -301,7 +422,19 @@ impl std::str::FromStr for Config {
             c.host = Host::Unix(path.into());
         } else {
             let p = path.trim_matches('/');
-            if !p.is_empty() {
+            if sentinel {
+                // The master's name, then the database.
+                let (name, db) = p.split_once('/').unwrap_or((p, ""));
+                if name.is_empty() {
+                    return Err(Error::Config("a sentinel URL names the master: redis+sentinel://host/name"));
+                }
+                c.sentinel(&decode(name)?);
+                if !db.is_empty() {
+                    c.db = db
+                        .parse()
+                        .map_err(|_| Error::Config("the path is the master's name and the database number"))?;
+                }
+            } else if !p.is_empty() {
                 c.db = p.parse().map_err(|_| Error::Config("the path is the database number"))?;
             }
         }
@@ -331,7 +464,34 @@ impl Config {
         Ok(())
     }
 
+    /// One host, or several separated by commas.
     fn tcp_host(&mut self, s: &str) -> Result<()> {
+        self.hosts.clear();
+        for h in s.split(',') {
+            self.one_host(h)?;
+            if let Host::Tcp(h, p) = &self.host {
+                self.hosts.push((h.clone(), *p));
+            }
+        }
+        if let Some((h, p)) = self.hosts.first() {
+            self.host = Host::Tcp(h.clone(), *p);
+        }
+        if self.hosts.len() == 1 {
+            self.hosts.clear();
+        }
+        Ok(())
+    }
+
+    /// Every host to try: the list, or the one host.
+    pub(crate) fn tcp_hosts(&self) -> Vec<(String, u16)> {
+        match (&self.host, self.hosts.is_empty()) {
+            (_, false) => self.hosts.clone(),
+            (Host::Tcp(h, p), true) => vec![(h.clone(), *p)],
+            (Host::Unix(_), true) => Vec::new(),
+        }
+    }
+
+    fn one_host(&mut self, s: &str) -> Result<()> {
         let parse = |p: &str| p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| Error::Config("invalid port"));
         let (h, port) = if let Some(rest) = s.strip_prefix('[') {
             let (h, after) = rest.split_once(']').ok_or_else(|| Error::Config("unclosed [ in host"))?;
@@ -383,6 +543,22 @@ mod tests {
         assert_eq!(c.host, Host::Unix("/run/redis.sock".into()));
         assert_eq!(c.db, 3);
         assert_eq!(c.password.as_deref(), Some("pw"));
+
+        let c: Config = "redis://u:p@a:7000,b,[::1]:7002".parse().unwrap();
+        assert_eq!(c.host, Host::Tcp("a".into(), 7000));
+        assert_eq!(c.hosts, [("a".into(), 7000), ("b".into(), 6379), ("::1".into(), 7002)]);
+        assert!(c.sentinel.is_none());
+
+        let c: Config =
+            "redis+sentinel://:pw@s1:26379,s2:26380/my%20master/2?sentinel_password=sp&sentinel_role=replica"
+                .parse()
+                .unwrap();
+        let s = c.sentinel.as_ref().unwrap();
+        assert_eq!((s.master.as_str(), s.password.as_deref(), s.replica), ("my master", Some("sp"), true));
+        assert_eq!(c.hosts.len(), 2);
+        assert_eq!((c.db, c.password.as_deref()), (2, Some("pw")));
+        assert!("redis+sentinel://s1/".parse::<Config>().is_err());
+        assert!("redis+sentinel://s1/m?sentinel_role=boss".parse::<Config>().is_err());
     }
 
     #[test]

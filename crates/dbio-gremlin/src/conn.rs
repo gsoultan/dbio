@@ -1,7 +1,8 @@
 //! The connection core: the WebSocket upgrade, requests and their replies,
 //! written once over any transport.
 
-use crate::config::{Config, Tls};
+use crate::bytecode::Bytecode;
+use crate::config::{Config, Tls, check_headers};
 use crate::error::{Error, Result, ServerError, status};
 use crate::graphson::{Bindings, FromValue, Value, base64, decode, value_at};
 use crate::io::{Io, OP_BINARY, OP_CLOSE, OP_PING};
@@ -39,6 +40,27 @@ pub(crate) struct Core<S> {
     repeat: u64,
     repeat_at: usize,
     bulk: u64,
+    /// The session the requests run in, and whether the server commits
+    /// each of them.
+    session: Option<[u8; 36]>,
+    manage_transaction: bool,
+    /// Whether a request has gone in the session, so the server has it.
+    session_sent: bool,
+}
+
+/// A request: a script, a traversal's bytecode, the end of a transaction,
+/// or the end of a session.
+pub(crate) enum Req<'a, B: ?Sized> {
+    Eval(&'a str, &'a B),
+    Bytecode(&'a Bytecode),
+    Tx(&'static str),
+    Close,
+}
+
+impl<'a> Req<'a, ()> {
+    pub(crate) fn traversal(b: &'a Bytecode) -> Self {
+        Req::Bytecode(b)
+    }
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -83,6 +105,9 @@ impl<S: Connect> Core<S> {
             repeat: 0,
             repeat_at: 0,
             bulk: 0,
+            session: None,
+            manage_transaction: false,
+            session_sent: false,
         };
         c.io.deadline = deadline;
         let r = async {
@@ -109,24 +134,35 @@ impl<S: Connect> Core<S> {
         nonce[8..].copy_from_slice(&self.io.rng.next().to_le_bytes());
         let mut key = Vec::with_capacity(24);
         base64(&mut key, nonce.iter().copied());
+        let host = if config.host.contains(':') {
+            format!("[{}]:{}", config.host, config.port)
+        } else {
+            format!("{}:{}", config.host, config.port)
+        };
+        // Headers that sign the request, made for this connect.
+        let mut signed = Vec::new();
+        if let Some(aws) = &config.aws {
+            let keys = match &aws.keys {
+                Some(k) => k.clone(),
+                None => crate::sigv4::Keys::from_env()
+                    .ok_or(Error::Config("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set"))?,
+            };
+            signed = crate::sigv4::sign(aws, &keys, &host, &config.path, std::time::SystemTime::now());
+        }
+        if let Some(f) = &config.signer {
+            signed.extend((f.0)(&host, &config.path));
+        }
+        check_headers(&signed)?;
         let mut req = std::mem::take(&mut self.io.wbuf);
         req.clear();
         req.extend_from_slice(b"GET ");
         req.extend_from_slice(config.path.as_bytes());
         req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-        if config.host.contains(':') {
-            req.push(b'[');
-            req.extend_from_slice(config.host.as_bytes());
-            req.push(b']');
-        } else {
-            req.extend_from_slice(config.host.as_bytes());
-        }
-        req.push(b':');
-        write_int(&mut req, config.port as i128);
+        req.extend_from_slice(host.as_bytes());
         req.extend_from_slice(b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
         req.extend_from_slice(&key);
         req.extend_from_slice(b"\r\nSec-WebSocket-Version: 13\r\n");
-        for (k, v) in &config.headers {
+        for (k, v) in config.headers.iter().chain(&signed) {
             req.extend_from_slice(k.as_bytes());
             req.extend_from_slice(b": ");
             req.extend_from_slice(v.as_bytes());
@@ -200,7 +236,7 @@ impl<S: Connect> Core<S> {
 
     /// Starts a request's message: the format, then the request up to its
     /// arguments.
-    fn begin_request(&mut self, op: &str) {
+    fn begin_request(&mut self, op: &str, processor: &str) {
         self.io.begin();
         let w = &mut self.io.wbuf;
         w.push(MIME.len() as u8);
@@ -209,24 +245,69 @@ impl<S: Connect> Core<S> {
         w.extend_from_slice(&self.id);
         w.extend_from_slice(b"\"},\"op\":\"");
         w.extend_from_slice(op.as_bytes());
-        w.extend_from_slice(b"\",\"processor\":\"\",\"args\":{");
+        w.extend_from_slice(b"\",\"processor\":\"");
+        w.extend_from_slice(processor.as_bytes());
+        w.extend_from_slice(b"\",\"args\":{");
+        if let Some(id) = &self.session {
+            w.extend_from_slice(b"\"session\":\"");
+            w.extend_from_slice(id);
+            w.extend_from_slice(b"\",");
+        }
     }
 
-    fn write_eval<B: Bindings + ?Sized>(&mut self, script: &str, bindings: &B) -> Result<()> {
-        self.begin_request("eval");
+    /// Writes a request, whole.
+    fn write_request<B: Bindings + ?Sized>(&mut self, req: &Req<'_, B>) -> Result<()> {
+        let in_session = self.session.is_some();
+        match *req {
+            Req::Eval(script, bindings) => {
+                self.begin_request("eval", if in_session { "session" } else { "" });
+                let w = &mut self.io.wbuf;
+                w.extend_from_slice(b"\"gremlin\":");
+                write_str(w, script);
+                w.extend_from_slice(b",\"language\":\"gremlin-groovy\"");
+                if in_session {
+                    w.extend_from_slice(if self.manage_transaction {
+                        b",\"manageTransaction\":true".as_slice()
+                    } else {
+                        b",\"manageTransaction\":false".as_slice()
+                    });
+                }
+                if bindings.count() > 0 {
+                    w.extend_from_slice(b",\"bindings\":");
+                    bindings.encode(w)?;
+                }
+                if !self.traversal_source.is_empty() {
+                    w.extend_from_slice(b",\"aliases\":{\"g\":");
+                    write_str(w, &self.traversal_source);
+                    w.push(b'}');
+                }
+            }
+            Req::Bytecode(_) | Req::Tx(_) => {
+                if let Req::Bytecode(b) = req {
+                    b.check()?;
+                }
+                self.begin_request("bytecode", if in_session { "session" } else { "traversal" });
+                let w = &mut self.io.wbuf;
+                w.extend_from_slice(b"\"gremlin\":");
+                match *req {
+                    Req::Bytecode(b) => crate::graphson::ToValue::to_value(b, w)?,
+                    Req::Tx(what) => Bytecode::write_tx(w, what),
+                    _ => {}
+                }
+                // The traversal source the bytecode is run on.
+                w.extend_from_slice(b",\"aliases\":{\"g\":");
+                write_str(w, if self.traversal_source.is_empty() { "g" } else { &self.traversal_source });
+                w.push(b'}');
+            }
+            Req::Close => {
+                self.begin_request("close", "session");
+                // The comma after the session goes.
+                self.io.wbuf.pop();
+                self.io.wbuf.extend_from_slice(b"}}");
+                return Ok(());
+            }
+        }
         let w = &mut self.io.wbuf;
-        w.extend_from_slice(b"\"gremlin\":");
-        write_str(w, script);
-        w.extend_from_slice(b",\"language\":\"gremlin-groovy\"");
-        if bindings.count() > 0 {
-            w.extend_from_slice(b",\"bindings\":");
-            bindings.encode(w)?;
-        }
-        if !self.traversal_source.is_empty() {
-            w.extend_from_slice(b",\"aliases\":{\"g\":");
-            write_str(w, &self.traversal_source);
-            w.push(b'}');
-        }
         if let Some(ms) = self.evaluation_timeout_ms {
             w.extend_from_slice(b",\"evaluationTimeout\":{\"@type\":\"g:Int64\",\"@value\":");
             write_int(w, ms as i128);
@@ -238,7 +319,8 @@ impl<S: Connect> Core<S> {
 
     /// The answer to the server's challenge: SASL PLAIN.
     fn write_auth(&mut self) {
-        self.begin_request("authentication");
+        // The session's id goes with the answer too.
+        self.begin_request("authentication", if self.session.is_some() { "session" } else { "" });
         let w = &mut self.io.wbuf;
         w.extend_from_slice(b"\"saslMechanism\":\"PLAIN\",\"sasl\":\"");
         let plain = std::iter::once(0).chain(self.user.bytes()).chain(std::iter::once(0)).chain(self.password.bytes());
@@ -246,8 +328,8 @@ impl<S: Connect> Core<S> {
         w.extend_from_slice(b"\"}}");
     }
 
-    /// Sends a script and reads its first reply.
-    pub(crate) async fn submit<B: Bindings + ?Sized>(&mut self, script: &str, bindings: &B) -> Result<()> {
+    /// Sends a request and reads its first reply.
+    pub(crate) async fn submit<B: Bindings + ?Sized>(&mut self, req: Req<'_, B>) -> Result<()> {
         self.check()?;
         if self.streaming {
             // The results of the request before were let go of part-way.
@@ -258,9 +340,12 @@ impl<S: Connect> Core<S> {
         self.empty();
         self.bulk = 0;
         self.new_id();
-        self.write_eval(script, bindings)?;
+        self.write_request(&req)?;
         if let Err(e) = self.io.send_frame(OP_BINARY).await {
             return Err(self.fatal(e));
+        }
+        if self.session.is_some() {
+            self.session_sent = true;
         }
         let mut answered = false;
         loop {
@@ -377,10 +462,9 @@ impl<S: Connect> Core<S> {
 
     pub(crate) async fn query_opt<T: for<'a> FromValue<'a>, B: Bindings + ?Sized>(
         &mut self,
-        script: &str,
-        bindings: &B,
+        req: Req<'_, B>,
     ) -> Result<Option<T>> {
-        self.submit(script, bindings).await?;
+        self.submit(req).await?;
         let Some(at) = self.next().await? else { return Ok(None) };
         let v = T::from_value(self.value(at)?)?;
         if self.next().await?.is_some() {
@@ -391,10 +475,9 @@ impl<S: Connect> Core<S> {
 
     pub(crate) async fn query_all<T: for<'a> FromValue<'a>, B: Bindings + ?Sized>(
         &mut self,
-        script: &str,
-        bindings: &B,
+        req: Req<'_, B>,
     ) -> Result<Vec<T>> {
-        self.submit(script, bindings).await?;
+        self.submit(req).await?;
         let mut out = Vec::new();
         while let Some(at) = self.next().await? {
             out.push(T::from_value(self.value(at)?)?);
@@ -402,16 +485,11 @@ impl<S: Connect> Core<S> {
         Ok(out)
     }
 
-    pub(crate) async fn for_each<B: Bindings + ?Sized, F>(
-        &mut self,
-        script: &str,
-        bindings: &B,
-        mut f: F,
-    ) -> Result<u64>
+    pub(crate) async fn for_each<B: Bindings + ?Sized, F>(&mut self, req: Req<'_, B>, mut f: F) -> Result<u64>
     where
         F: FnMut(Value<'_>) -> Result<()>,
     {
-        self.submit(script, bindings).await?;
+        self.submit(req).await?;
         let mut n = 0;
         while let Some(at) = self.next().await? {
             f(self.value(at)?)?;
@@ -420,13 +498,58 @@ impl<S: Connect> Core<S> {
         Ok(n)
     }
 
-    pub(crate) async fn execute<B: Bindings + ?Sized>(&mut self, script: &str, bindings: &B) -> Result<u64> {
-        self.submit(script, bindings).await?;
+    pub(crate) async fn execute<B: Bindings + ?Sized>(&mut self, req: Req<'_, B>) -> Result<u64> {
+        self.submit(req).await?;
         let mut n = 0;
         while self.next().await?.is_some() {
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Starts a session: the requests after run in it, one after another,
+    /// with the variables they leave.
+    pub(crate) fn begin_session(&mut self, manage_transaction: bool) -> Result<()> {
+        self.check()?;
+        if self.session.is_some() {
+            return Err(Error::Usage("a session is already open on this connection"));
+        }
+        let id = self.id;
+        self.new_id();
+        self.session = Some(self.id);
+        self.id = id;
+        self.manage_transaction = manage_transaction;
+        self.session_sent = false;
+        Ok(())
+    }
+
+    /// Commits or rolls back the session's transaction.
+    pub(crate) async fn end_tx(&mut self, what: &'static str) -> Result<()> {
+        if self.session.is_none() {
+            return Err(Error::Usage("a transaction needs a session: call begin_session first"));
+        }
+        self.execute(Req::<()>::Tx(what)).await.map(drop)
+    }
+
+    /// Ends the session: the server closes it, rolling back what it has
+    /// not committed.
+    pub(crate) async fn end_session(&mut self) -> Result<()> {
+        if self.session.is_none() {
+            return Ok(());
+        }
+        let r = if self.session_sent { self.execute(Req::<()>::Close).await.map(drop) } else { self.check() };
+        self.session = None;
+        self.session_sent = false;
+        if r.is_err() {
+            // Where the session stands is unknown: closing the connection
+            // ends it on the server.
+            self.close_now();
+        }
+        r
+    }
+
+    pub(crate) fn in_session(&self) -> bool {
+        self.session.is_some()
     }
 
     /// The value at `at` in the reply being served.

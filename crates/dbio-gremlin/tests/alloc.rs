@@ -1,7 +1,7 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless GREMLIN_URL is set.
 
-use dbio_gremlin::{Config, Conn, List, Map, Vertex};
+use dbio_gremlin::{Bytecode, Config, Conn, List, Map, P, Vertex};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -118,6 +118,27 @@ fn steady_state(cfg: &Config, label: &str) {
     assert_eq!(n, 0, "results let go of");
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
+    // Bytecode, rebuilt each time in a buffer kept from the last.
+    let mut t = Bytecode::new();
+    let n = allocs(|i| {
+        t.clear().step("V", &[]).step("has", &[&label, &"age", &P::gt(&i.min(40))]).step("values", &[&"age"]);
+        assert_eq!(c.traverse_one::<i64>(&t).unwrap(), 41);
+    });
+    assert_eq!(n, 0, "bytecode");
+    let n = allocs(|_| {
+        t.clear().step("inject", &[&1, &2, &3]);
+        let mut r = c.traverse(&t).unwrap();
+        while r.next().unwrap().is_some() {}
+    });
+    assert_eq!(n, 0, "bytecode results");
+    // Requests in a session.
+    c.begin_session(true).unwrap();
+    let n = allocs(|i| {
+        let v: i64 = c.query_one("x + 1", &(("x", i),)).unwrap();
+        assert_eq!(v, i + 1);
+    });
+    assert_eq!(n, 0, "in a session");
+    c.end_session().unwrap();
 }
 
 #[cfg(feature = "kinetio")]
@@ -125,6 +146,7 @@ fn kinetio_steady_state(cfg: &Config, label: &str) {
     use dbio_gremlin::kinetio::Conn;
     kinetio::block_on(async {
         let mut c = Conn::connect_config(cfg).await.unwrap();
+        let mut t = Bytecode::new();
         // Warm, then count, by hand: the closures of `allocs` cannot await.
         for round in 0..2 {
             if round == 1 {
@@ -144,6 +166,8 @@ fn kinetio_steady_state(cfg: &Config, label: &str) {
                 assert_eq!(vertex(r.next_as().await.unwrap().unwrap()), 41);
                 assert_eq!(c.execute(MANY, &()).await.unwrap(), 300);
                 c.ping().await.unwrap();
+                t.clear().step("V", &[]).step("has", &[&label, &"age", &P::gt(&i)]).step("values", &[&"age"]);
+                assert_eq!(c.traverse_one::<i64>(&t).await.unwrap(), 41);
             }
             ON.store(false, Ordering::SeqCst);
         }

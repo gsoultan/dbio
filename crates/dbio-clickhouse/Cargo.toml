@@ -15,10 +15,12 @@ default = ["kinetio"]
 tls = ["dbio-core/tls"]
 # The async API on the kinetio runtime (Linux, macOS, Windows), on by
 # default. `default-features = false` builds the blocking API alone.
-kinetio = ["dbio-core/kinetio"]
+kinetio = ["dbio-core/kinetio", "dep:kinetio"]
 
 [dependencies]
 dbio-core.workspace = true
+# The runtime's timer, for a poll stream's wait between polls.
+kinetio = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The shared timing loop and counting allocator, for examples/bench.rs.

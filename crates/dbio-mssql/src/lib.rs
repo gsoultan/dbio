@@ -45,6 +45,13 @@
 //! whole session, and `encrypt=disable` nothing, for a server without TLS.
 //! The server's certificate is verified unless `TrustServerCertificate=true`.
 //!
+//! # Change data capture
+//!
+//! [`Conn::cdc_stream`] turns a connection into a [`CdcStream`] over the
+//! database's CDC tables: changes read in place in commit order, DDL, and
+//! commits whose LSN is what to save to resume. See [`cdc`]. CDC must be on
+//! for the database and its tables, and SQL Server Agent running.
+//!
 //! # Safety
 //!
 //! Parameters are always bound on the server, never interpolated. Every
@@ -70,32 +77,46 @@
 // it calls `Error`'s drop glue: measurable per row. `ok_or_else` builds nothing.
 #![allow(clippy::unnecessary_lazy_evaluations)]
 
+#[cfg(feature = "always-encrypted")]
+pub mod ae;
 #[macro_use]
 mod api;
 mod batch;
 mod blocking;
+mod browser;
+mod bulk;
 mod cache;
+pub mod cdc;
+mod codepage;
 mod config;
 mod conn;
 mod error;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+mod mars;
 mod pool;
 mod proto;
 mod row;
+mod spatial;
 #[cfg(feature = "tls")]
 mod tls;
+mod tvp;
 mod tx;
+mod typed;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, Conn, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, BulkInsert, CancelToken, CdcStream, Conn, Rows, Transaction};
+pub use bulk::BulkOptions;
 pub use config::{Config, DEFAULT_STATEMENT_CACHE, Encrypt};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, number};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
+pub use spatial::{HierarchyId, Spatial};
+pub use tvp::TableValue;
 pub use tx::{IsolationLevel, TxOptions};
+pub use typed::Typed;
 pub use types::{
     Collation, Date, DateTime, DateTimeOffset, Decimal, FromSql, Guid, Kind, Param, Time, ToSql, TypeInfo,
 };

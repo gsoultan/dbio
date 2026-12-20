@@ -180,7 +180,86 @@ fn steady_state_allocates_nothing() {
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
 
+    // A whole bulk load: the columns read, INSERT BULK, rows over several
+    // packets, the end.
+    let bulk = format!("{table}_bulk");
+    c.execute(
+        &format!("DROP TABLE IF EXISTS {bulk}; CREATE TABLE {bulk} (id int, name nvarchar(64), amount decimal(12,2))"),
+        &(),
+    )
+    .unwrap();
+    let n = allocs(|i| {
+        let mut b = c.bulk_insert(&bulk, &["id", "name", "amount"]).unwrap();
+        for k in 0..1000 {
+            b.send(&(i * 1000 + k, "customer", f64::from(k) * 1.5)).unwrap();
+        }
+        assert_eq!(b.finish().unwrap(), 1000);
+    });
+    assert_eq!(n, 0, "bulk load");
+    c.execute(&format!("DROP TABLE {bulk}"), &()).unwrap();
+
+    // A table-valued parameter of 100 rows.
+    let tvp_type = format!("dbo.{table}_tvp");
+    c.execute(&format!("IF TYPE_ID('{tvp_type}') IS NOT NULL DROP TYPE {tvp_type}"), &()).unwrap();
+    c.execute(&format!("CREATE TYPE {tvp_type} AS TABLE (id int, name nvarchar(64))"), &()).unwrap();
+    let rows: Vec<(i32, &str)> = (0..100).map(|i| (i, "customer")).collect();
+    let n = allocs(|_| {
+        let tvp = dbio_mssql::TableValue::new(&tvp_type, &rows);
+        let k: i32 = c.query_scalar("SELECT COUNT(*) FROM @p1", &(tvp,)).unwrap();
+        assert_eq!(k, 100);
+    });
+    assert_eq!(n, 0, "table-valued parameter");
+    c.execute(&format!("DROP TYPE {tvp_type}"), &()).unwrap();
+
+    // geometry and hierarchyid read in place and written as text.
+    let mut text = String::with_capacity(256);
+    let n = allocs(|_| {
+        let mut rows = c
+            .query(
+                "SELECT geometry::STGeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 0))', 0), hierarchyid::Parse('/1/2.5/')",
+                &(),
+            )
+            .unwrap();
+        let row = rows.next().unwrap().unwrap();
+        text.clear();
+        row.get::<dbio_mssql::Spatial<'_>, _>(0).unwrap().write_wkt(&mut text).unwrap();
+        row.get::<dbio_mssql::HierarchyId<'_>, _>(1).unwrap().write_path(&mut text).unwrap();
+        assert_eq!(text, "POLYGON ((0 0, 10 0, 10 10, 0 0))/1/2.5/");
+    });
+    assert_eq!(n, 0, "spatial");
+
+    // With a cancel token out, and a cancel between statements.
+    let token = c.cancel_token().unwrap();
+    let n = allocs(|i| {
+        let v: i32 = c.query_scalar("SELECT @p1 + 1", &(i,)).unwrap();
+        assert_eq!(v, i + 1);
+        assert!(!token.cancel().unwrap());
+    });
+    assert_eq!(n, 0, "cancel token");
+    drop(token);
+
     c.execute(&format!("DROP TABLE {table}"), &()).unwrap();
+
+    // MARS: two sessions on one connection, statements on one while the
+    // other is in the middle of its rows.
+    let mut mcfg = cfg.clone();
+    mcfg.mars(true);
+    let mut a = Conn::connect_config(&mcfg).unwrap();
+    let mut b = a.mars_session().unwrap();
+    let n = allocs(|i| {
+        let mut rows = a.query(concat!("SELECT TOP (50) 1 FROM ", tally!()), &()).unwrap();
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            k += r.get::<i32, _>(0).unwrap();
+            if k == 25 {
+                let v: i32 = b.query_scalar("SELECT @p1 + 1", &(i,)).unwrap();
+                assert_eq!(v, i + 1);
+            }
+        }
+        assert_eq!(k, 50);
+    });
+    assert_eq!(n, 0, "mars");
+    drop((a, b));
 
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);
@@ -227,6 +306,18 @@ fn kinetio_steady_state(cfg: &dbio_mssql::Config) {
             tx.execute("SELECT @p1", &(i,)).await.unwrap();
             tx.commit().await.unwrap();
         });
+        let bulk = format!("dbio_alloc_kbulk_{}", std::process::id());
+        c.execute(&format!("DROP TABLE IF EXISTS {bulk}; CREATE TABLE {bulk} (id int, name nvarchar(64))"), &())
+            .await
+            .unwrap();
+        count!("kinetio bulk load", |i| {
+            let mut b = c.bulk_insert(&bulk, &["id", "name"]).await.unwrap();
+            for k in 0..1000 {
+                b.send(&(i * 1000 + k, "customer")).await.unwrap();
+            }
+            assert_eq!(b.finish().await.unwrap(), 1000);
+        });
+        c.execute(&format!("DROP TABLE {bulk}"), &()).await.unwrap();
         count!("kinetio batch", |_i| {
             let mut b = c.batch();
             for i in 0..10i32 {

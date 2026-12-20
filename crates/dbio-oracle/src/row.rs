@@ -17,6 +17,11 @@ pub struct Column {
     /// The type the column is fetched as, when it is not its own: `LONG`
     /// types for LOBs.
     pub(crate) define: u8,
+    /// An object or collection column's type: its owner and name, and its
+    /// description once looked up.
+    pub(crate) obj_schema: String,
+    pub(crate) obj_name: String,
+    pub(crate) object: Option<std::sync::Arc<crate::object::ObjectType>>,
 }
 
 impl Column {
@@ -125,6 +130,31 @@ impl<'r> Row<'r> {
         self.value(self.spans.get(idx)?)
     }
 
+    /// An object or collection column's value, unpacked; `None` for NULL.
+    pub fn object<I: ColumnIndex>(&self, idx: I) -> Result<Option<crate::object::Object>> {
+        let i = idx.index(self.columns).ok_or_else(|| Error::ColumnNotFound)?;
+        let (Some(col), Some(span)) = (self.columns.get(i), self.spans.get(i)) else {
+            return Err(Error::ColumnNotFound);
+        };
+        if col.info.ty != crate::types::types::OBJECT {
+            return Err(Error::Unsupported("an object from a column that holds none"));
+        }
+        let Some(ty) = &col.object else {
+            return Err(Error::Unsupported("an object of a type not described: one a cursor or OUT bind returned"));
+        };
+        match self.value(span) {
+            None if span.loc == Loc::Null => Ok(None),
+            None => Err(Error::Protocol("a value outside its row")),
+            Some(raw) => crate::object::unpack(ty, raw).map(Some),
+        }
+    }
+
+    /// The owner and name of an object or collection column's type.
+    pub fn object_type_name(&self, idx: usize) -> Option<(&'r str, &'r str)> {
+        let c = self.columns.get(idx)?;
+        (c.info.ty == crate::types::types::OBJECT).then(|| (c.obj_schema.as_str(), c.obj_name.as_str()))
+    }
+
     /// Whether a column is NULL.
     #[inline]
     pub fn is_null(&self, idx: usize) -> bool {
@@ -188,6 +218,8 @@ from_row_tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11);
 /// The buffers parameters are written into.
 pub struct Binds<'a> {
     pub(crate) meta: &'a mut Vec<u8>,
+    /// Each bind's type and character set form, for reading OUT binds back.
+    pub(crate) kinds: &'a mut Vec<(u8, u8)>,
     pub(crate) vals: &'a mut Vec<u8>,
     pub(crate) longs: &'a mut Vec<u8>,
     pub(crate) ctx: BindCtx,
@@ -197,7 +229,7 @@ impl Binds<'_> {
     /// Writes one parameter.
     #[inline(always)]
     pub fn bind<T: ToSql + ?Sized>(&mut self, v: &T) -> Result<()> {
-        v.to_sql(&mut Param { meta: self.meta, vals: self.vals, longs: self.longs, ctx: self.ctx })
+        v.to_sql(&mut Param { meta: self.meta, kinds: self.kinds, vals: self.vals, longs: self.longs, ctx: self.ctx })
     }
 }
 

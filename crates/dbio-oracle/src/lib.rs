@@ -43,6 +43,13 @@
 //! and 12c verifiers. TLS (`tls=verify`, the `tls` feature) wraps the whole
 //! session; Oracle's own native network encryption is not supported.
 //!
+//! # Change data capture
+//!
+//! [`Conn::logminer_stream`] turns a connection into a [`LogMinerStream`]
+//! that reads committed changes from the redo log with LogMiner, a
+//! transaction at a time, each ending with the position to save. See
+//! [`logminer`].
+//!
 //! # Safety
 //!
 //! Parameters are always bound on the server, never interpolated. Every
@@ -66,6 +73,7 @@
 #![warn(missing_docs)]
 #![allow(clippy::unnecessary_lazy_evaluations)]
 
+mod ano;
 #[macro_use]
 mod api;
 mod auth;
@@ -77,7 +85,10 @@ mod error;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+pub mod logminer;
 mod nego;
+pub mod object;
+mod oson;
 mod pool;
 mod proto;
 mod row;
@@ -85,11 +96,14 @@ mod tx;
 mod typerep;
 pub mod types;
 
-pub use blocking::{Conn, Rows, Transaction};
-pub use config::{Config, DEFAULT_PREFETCH_ROWS, DEFAULT_STATEMENT_CACHE, Role, Tls};
+pub use blocking::{Conn, Lob, LogMinerStream, Rows, Transaction};
+pub use config::{Config, DEFAULT_PREFETCH_ROWS, DEFAULT_STATEMENT_CACHE, NativeSecurity, Purity, Role, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
-pub use error::{ConversionError, DbError, Error, Result, code};
+pub use error::{BatchError, ConversionError, DbError, Error, Result, code};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row};
 pub use tx::{IsolationLevel, TxOptions};
-pub use types::{FromSql, IntervalDs, IntervalYm, Number, Param, Timestamp, TimestampTz, ToSql, TypeInfo};
+pub use types::{
+    FromSql, IntervalDs, IntervalYm, Number, Out, Param, RefCursor, Timestamp, TimestampTz, ToSql, TypeInfo, Vector,
+    VectorElement, VectorElements, VectorRef,
+};

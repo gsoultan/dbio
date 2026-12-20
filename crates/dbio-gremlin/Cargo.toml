@@ -21,6 +21,9 @@ kinetio = ["dbio-core/kinetio", "dep:kinetio"]
 dbio-core.workspace = true
 # The WebSocket handshake's accept key.
 sha1 = "0.11"
+# AWS Signature Version 4, for Neptune's IAM authentication.
+sha2 = "0.11"
+hmac = "0.13"
 kinetio = { workspace = true, optional = true }
 
 [dev-dependencies]

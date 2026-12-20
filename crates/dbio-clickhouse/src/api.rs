@@ -94,6 +94,45 @@ macro_rules! conn_api {
             Ok(Insert { conn: self, done: false })
         }
 
+        /// How far the last query got, as the server reported it: rows and
+        /// bytes read and written, and the time it took.
+        pub fn progress(&self) -> Progress {
+            self.core.progress_now()
+        }
+
+        /// The server's log lines for the last query, sent when the
+        /// `send_logs_level` setting asks for them; at most 10,000 are
+        /// kept, and [`server_logs_dropped`](Self::server_logs_dropped)
+        /// counts the rest.
+        pub fn server_logs(&self) -> &[ServerLog] {
+            self.core.server_logs().0
+        }
+
+        /// The log lines of the last query past the 10,000 kept.
+        pub fn server_logs_dropped(&self) -> u64 {
+            self.core.server_logs().1
+        }
+
+        /// Sends the next statement with this id rather than one the server
+        /// makes, so that it can be found in `system.processes` and
+        /// `system.query_log`, or stopped with
+        /// [`kill_query`](Self::kill_query) from another connection.
+        pub fn set_query_id(&mut self, id: &str) {
+            self.core.set_query_id(id)
+        }
+
+        /// Sends `table` with the next statement, which reads it by its name
+        /// as a temporary table. Several can be sent, under different names.
+        pub fn external_table(&mut self, table: &ExternalTable) -> Result<()> {
+            self.core.external_table(table)
+        }
+
+        /// Stops the query of id `id`, running on another connection
+        /// (`KILL QUERY ... SYNC`): whether one was found.
+        pub $($kw)? fn kill_query(&mut self, id: &str) -> Result<bool> {
+            $aw!(self.core.kill_query(id))
+        }
+
         /// The rows the last statement or insert wrote.
         pub fn affected_rows(&self) -> u64 {
             self.core.affected_rows()
@@ -155,6 +194,11 @@ macro_rules! rows_api {
             self.raw.columns()
         }
 
+        /// How far the query has got, as the server has reported it so far.
+        pub fn progress(&self) -> Progress {
+            self.raw.conn.progress_now()
+        }
+
         /// Reads to the end and returns how many rows the result had.
         pub $($kw)? fn finish(mut self) -> Result<u64> {
             $aw!(self.raw.finish())
@@ -190,6 +234,129 @@ macro_rules! insert_api {
         pub $($kw)? fn end(mut self) -> Result<u64> {
             self.done = true;
             $aw!(self.conn.core.insert_end())
+        }
+    };
+}
+
+/// A call of the front end's own method: as it is on the blocking API.
+macro_rules! now {
+    ($e:expr) => {
+        $e
+    };
+}
+
+/// A poll stream's methods.
+macro_rules! poll_api {
+    ($($kw:ident)?; $aw:ident; $own:ident; $sleep:ident) => {
+        pub(crate) $($kw)? fn open(mut conn: Conn, opts: &PollOptions) -> Result<Self> {
+            let mut state = PollState::new(opts)?;
+            let q = state.describe_sql();
+            let mut rows = $aw!(conn.core.query(&q, &()))?;
+            let r = state.describe(rows.columns(), opts);
+            $aw!(rows.finish())?;
+            r?;
+            if opts.starts_now() {
+                let q = state.last_sql();
+                let mut rows = $aw!(conn.core.query(&q, &()))?;
+                let r = match $aw!(rows.next())? {
+                    Some(row) => state.start_after(&row),
+                    None => Ok(()),
+                };
+                $aw!(rows.finish())?;
+                r?;
+            }
+            Ok(PollStream { conn, state })
+        }
+
+        /// The next change, polling until one comes.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Change<'_>> {
+            while !$own!(self.fill(None))? {}
+            self.take()
+        }
+
+        /// Waits up to about `timeout` for the next change; `None` if none
+        /// came. A poll under way when the time is up is read on.
+        pub $($kw)? fn next_timeout(&mut self, timeout: Duration) -> Result<Option<Change<'_>>> {
+            let deadline = Instant::now() + timeout;
+            if !$own!(self.fill(Some(deadline)))? {
+                return Ok(None);
+            }
+            self.take().map(Some)
+        }
+
+        fn take(&mut self) -> Result<Change<'_>> {
+            let r = self.state.row;
+            self.state.row += 1;
+            self.state.got += 1;
+            let row = self.conn.core.row(r);
+            self.state.take(row)
+        }
+
+        /// Makes a row ready: true, or false once `deadline` passed.
+        $($kw)? fn fill(&mut self, deadline: Option<Instant>) -> Result<bool> {
+            loop {
+                if self.conn.core.is_closed() {
+                    self.state.open = false;
+                    return Err(Error::Closed);
+                }
+                if self.state.open {
+                    if self.state.row < self.conn.core.result.rows {
+                        return Ok(true);
+                    }
+                    match $aw!(self.conn.core.next_block()) {
+                        Ok(true) => {
+                            self.state.row = 0;
+                            self.state.blocks += 1;
+                        }
+                        Ok(false) => self.state.ended(),
+                        Err(e) => {
+                            self.state.open = false;
+                            return Err(e);
+                        }
+                    }
+                    continue;
+                }
+                let now = Instant::now();
+                if let Some(t) = self.state.idle_until {
+                    if t > now {
+                        let until = deadline.map_or(t, |d| d.min(t));
+                        if until > now {
+                            $sleep!(until - now);
+                        }
+                        let now = Instant::now();
+                        if deadline.is_some_and(|d| now >= d) && now < t {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    self.state.idle_until = None;
+                }
+                if deadline.is_some_and(|d| now >= d) {
+                    return Ok(false);
+                }
+                self.state.build();
+                let rows = $aw!(self.conn.core.query(&self.state.sql, &()))?;
+                let done = rows.done;
+                self.state.started();
+                if done {
+                    self.state.ended();
+                }
+            }
+        }
+
+        /// Whether the connection is closed.
+        pub fn is_closed(&self) -> bool {
+            self.conn.is_closed()
+        }
+
+        /// The connection back, the poll under way read to its end.
+        pub $($kw)? fn into_conn(mut self) -> Result<Conn> {
+            if self.state.open {
+                self.state.open = false;
+                $aw!(self.conn.core.drain_result(self.state.blocks))?;
+            }
+            Ok(self.conn)
         }
     };
 }

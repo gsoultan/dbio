@@ -32,6 +32,10 @@ impl Span {
         Ok(Span { scratch: false, s: (s + 1) as u32, e: (e - 1) as u32 })
     }
 
+    pub(crate) fn is_empty(self) -> bool {
+        self.s == self.e
+    }
+
     pub(crate) fn get<'a>(self, b: &'a [u8], scratch: &'a [u8]) -> &'a str {
         let from = if self.scratch { scratch } else { b };
         from.get(self.s as usize..self.e as usize).and_then(|t| std::str::from_utf8(t).ok()).unwrap_or_default()
@@ -222,7 +226,15 @@ pub(crate) struct HitPos {
     id: Span,
     score: Option<f64>,
     source: (u32, u32),
+    sort: (u32, u32),
     raw: (u32, u32),
+}
+
+impl HitPos {
+    /// The hit's `sort` values, as JSON.
+    pub(crate) fn sort(self, b: &[u8]) -> &str {
+        raw(b, self.sort)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -234,6 +246,7 @@ pub(crate) struct SearchMeta {
     max_score: Option<f64>,
     aggregations: (u32, u32),
     pub(crate) scroll_id: Span,
+    pub(crate) pit_id: Span,
 }
 
 impl SearchMeta {
@@ -251,6 +264,7 @@ impl SearchMeta {
                 b"took" => m.took = int(b, s, e).max(0) as u64,
                 b"timed_out" => m.timed_out = b.get(s) == Some(&b't'),
                 b"_scroll_id" => m.scroll_id = Span::of(b, s, e, scratch)?,
+                b"pit_id" => m.pit_id = Span::of(b, s, e, scratch)?,
                 b"aggregations" => m.aggregations = (s as u32, e as u32),
                 b"hits" if b.get(s) == Some(&b'{') => {
                     json::object(b, s, |k, s, e| {
@@ -276,6 +290,7 @@ impl SearchMeta {
                                             b"_id" => h.id = Span::of(b, s, e, scratch)?,
                                             b"_score" => h.score = float(b, s, e),
                                             b"_source" => h.source = (s as u32, e as u32),
+                                            b"sort" => h.sort = (s as u32, e as u32),
                                             _ => {}
                                         }
                                         Ok(())
@@ -376,6 +391,7 @@ impl<'a> SearchResult<'a> {
             id: h.id.get(self.b, self.scratch),
             score: h.score,
             source: raw(self.b, h.source),
+            sort: raw(self.b, h.sort),
             raw: raw(self.b, h.raw),
         }
     }
@@ -398,9 +414,19 @@ pub struct Hit<'a> {
     pub score: Option<f64>,
     /// Its `_source`, as JSON; empty if the search left it out.
     pub source: &'a str,
+    /// Its `sort` values, as a JSON array, for `search_after`; empty if
+    /// the search was not sorted.
+    pub sort: &'a str,
     /// The whole hit, as JSON, for `sort`, `fields`, `highlight` and the
     /// rest.
     pub raw: &'a str,
+}
+
+impl<'a> Hit<'a> {
+    /// Its `_source`, to read typed values from without copying.
+    pub fn json(&self) -> crate::Json<'a> {
+        crate::Json::new(self.source)
+    }
 }
 
 /// How many documents a count matched.
@@ -671,9 +697,366 @@ impl Bulk {
     }
 }
 
+// ---- many at once -----------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DocPos {
+    index: Span,
+    id: Span,
+    found: bool,
+    version: i64,
+    source: (u32, u32),
+    error: (u32, u32),
+    raw: (u32, u32),
+}
+
+/// Reads an `_mget`'s answer, its documents' positions into `docs`.
+pub(crate) fn mget_docs(b: &[u8], docs: &mut Vec<DocPos>, scratch: &mut Vec<u8>) -> Result<()> {
+    docs.clear();
+    scratch.clear();
+    json::object(b, start(b)?, |k, s, _| {
+        if k != b"docs" {
+            return Ok(());
+        }
+        json::array(b, s, |s, e| {
+            let mut d = DocPos { raw: (s as u32, e as u32), ..DocPos::default() };
+            json::object(b, s, |k, s, e| {
+                match k {
+                    b"_index" => d.index = Span::of(b, s, e, scratch)?,
+                    b"_id" => d.id = Span::of(b, s, e, scratch)?,
+                    b"found" => d.found = b.get(s) == Some(&b't'),
+                    b"_version" => d.version = int(b, s, e),
+                    b"_source" => d.source = (s as u32, e as u32),
+                    b"error" => d.error = (s as u32, e as u32),
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            docs.push(d);
+            Ok(())
+        })
+        .map(drop)
+    })?;
+    Ok(())
+}
+
+/// The documents an `_mget` asked for. It borrows the response until the
+/// client's next request.
+#[derive(Clone, Copy)]
+pub struct MgetResult<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) scratch: &'a [u8],
+    pub(crate) docs: &'a [DocPos],
+}
+
+impl<'a> MgetResult<'a> {
+    /// How many documents were asked for.
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Whether none were.
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// The `i`th document asked for.
+    pub fn doc(&self, i: usize) -> Option<Doc<'a>> {
+        self.docs.get(i).map(|d| self.make(d))
+    }
+
+    /// The documents, in the order asked for.
+    pub fn docs(&self) -> impl ExactSizeIterator<Item = Doc<'a>> + '_ {
+        self.docs.iter().map(|d| self.make(d))
+    }
+
+    /// The whole answer, as JSON.
+    pub fn json(&self) -> &'a str {
+        std::str::from_utf8(self.b).unwrap_or_default()
+    }
+
+    fn make(&self, d: &DocPos) -> Doc<'a> {
+        Doc {
+            index: d.index.get(self.b, self.scratch),
+            id: d.id.get(self.b, self.scratch),
+            found: d.found,
+            version: d.version,
+            source: raw(self.b, d.source),
+            error: raw(self.b, d.error),
+            raw: raw(self.b, d.raw),
+        }
+    }
+}
+
+impl std::fmt::Debug for MgetResult<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MgetResult").field("docs", &self.len()).finish_non_exhaustive()
+    }
+}
+
+/// A document an `_mget` asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Doc<'a> {
+    /// Its index.
+    pub index: &'a str,
+    /// Its id.
+    pub id: &'a str,
+    /// Whether it is there.
+    pub found: bool,
+    /// Its version, if found.
+    pub version: i64,
+    /// Its `_source`, as JSON; empty if not found.
+    pub source: &'a str,
+    /// Why it could not be read, as JSON, such as a missing index; empty if
+    /// it could.
+    pub error: &'a str,
+    /// The whole entry, as JSON.
+    pub raw: &'a str,
+}
+
+impl<'a> Doc<'a> {
+    /// Its `_source`, to read typed values from without copying.
+    pub fn json(&self) -> crate::Json<'a> {
+        crate::Json::new(self.source)
+    }
+}
+
+/// Searches for one `_msearch` request, gathered as the NDJSON the cluster
+/// takes. Its buffer is kept when they are sent, so one reused allocates
+/// only as the batches grow.
+#[derive(Clone, Debug, Default)]
+pub struct MultiSearch {
+    pub(crate) buf: Vec<u8>,
+    pub(crate) n: usize,
+}
+
+impl MultiSearch {
+    /// No searches.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// No searches, with room for `bytes`.
+    pub fn with_capacity(bytes: usize) -> Self {
+        MultiSearch { buf: Vec::with_capacity(bytes), n: 0 }
+    }
+
+    /// How many searches it holds.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Whether it holds none.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// How many bytes they take.
+    pub fn size(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Empties it, keeping its buffer.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.n = 0;
+    }
+
+    /// Adds a search of `index` (several separated by commas, or `""` for
+    /// all) with `body`, the query DSL as JSON, or `""` for all documents.
+    pub fn add(&mut self, index: &str, body: &str) -> &mut Self {
+        let b = &mut self.buf;
+        if index.is_empty() {
+            b.extend_from_slice(b"{}\n");
+        } else {
+            b.extend_from_slice(b"{\"index\":");
+            crate::value::json_string(b, index);
+            b.extend_from_slice(b"}\n");
+        }
+        self.body(body);
+        self
+    }
+
+    /// Adds a search with `header`, the JSON of its header line, such as
+    /// `{"index":"books","routing":"r1"}`, and `body`.
+    pub fn add_with(&mut self, header: &str, body: &str) -> &mut Self {
+        self.line(if header.trim().is_empty() { "{}" } else { header });
+        self.body(body);
+        self
+    }
+
+    fn body(&mut self, body: &str) {
+        self.line(if body.trim().is_empty() { "{}" } else { body });
+        self.n += 1;
+    }
+
+    /// Appends JSON as one line: a line break can only be white space
+    /// between JSON's tokens, so it is written as a space.
+    fn line(&mut self, json: &str) {
+        let b = &mut self.buf;
+        let at = b.len();
+        b.extend_from_slice(json.as_bytes());
+        for c in b.get_mut(at..).unwrap_or_default() {
+            if *c == b'\n' || *c == b'\r' {
+                *c = b' ';
+            }
+        }
+        b.push(b'\n');
+    }
+
+    /// The NDJSON gathered.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+/// Reads an `_msearch`'s answer: where each search's answer is; returns
+/// how long it took.
+pub(crate) fn msearch_ranges(b: &[u8], answers: &mut Vec<(u32, u32)>) -> Result<u64> {
+    answers.clear();
+    let mut took = 0;
+    json::object(b, start(b)?, |k, s, e| {
+        match k {
+            b"took" => took = int(b, s, e).max(0) as u64,
+            b"responses" => {
+                json::array(b, s, |s, e| {
+                    if b.get(s) != Some(&b'{') {
+                        return Err(BAD);
+                    }
+                    answers.push((s as u32, e as u32));
+                    Ok(())
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(took)
+}
+
+/// The answers to an `_msearch`, one per search, in order. It borrows the
+/// response until the client's next request.
+pub struct MultiSearchResult<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) took: u64,
+    pub(crate) answers: &'a [(u32, u32)],
+    pub(crate) hits: &'a mut Vec<HitPos>,
+    pub(crate) scratch: &'a mut Vec<u8>,
+}
+
+impl MultiSearchResult<'_> {
+    /// How long the searches took, in milliseconds.
+    pub fn took(&self) -> u64 {
+        self.took
+    }
+
+    /// How many answers there are.
+    pub fn len(&self) -> usize {
+        self.answers.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.answers.is_empty()
+    }
+
+    /// The `i`th search's answer, read now; it lives until the next call.
+    /// A search that failed is its error.
+    pub fn get(&mut self, i: usize) -> Result<SearchResult<'_>> {
+        let &(s, e) = self.answers.get(i).ok_or(Error::Usage("no such search"))?;
+        let b = self.b.get(s as usize..e as usize).ok_or(BAD)?;
+        let mut status = 200u16;
+        let mut failed = false;
+        json::object(b, 0, |k, s, e| {
+            match k {
+                b"status" => status = u16::try_from(int(b, s, e)).unwrap_or(500),
+                b"error" => failed = true,
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if failed || !(200..300).contains(&status) {
+            return Err(crate::conn::refused(if (200..300).contains(&status) { 500 } else { status }, b));
+        }
+        let meta = SearchMeta::parse(b, self.hits, self.scratch)?;
+        Ok(SearchResult { b, scratch: self.scratch, meta, hits: self.hits })
+    }
+
+    /// The whole answer, as JSON.
+    pub fn json(&self) -> &str {
+        std::str::from_utf8(self.b).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for MultiSearchResult<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiSearchResult").field("answers", &self.len()).finish_non_exhaustive()
+    }
+}
+
+/// Calls `f` with the host and port of each node `GET /_nodes/http` lists,
+/// from `publish_address`: `ip:port`, `name/ip:port` or `[v6]:port`.
+pub(crate) fn publish_addresses(b: &[u8], mut f: impl FnMut(&str, u16)) -> Result<()> {
+    json::object(b, start(b)?, |k, s, _| {
+        if k != b"nodes" || b.get(s) != Some(&b'{') {
+            return Ok(());
+        }
+        json::object(b, s, |_, s, _| {
+            if b.get(s) != Some(&b'{') {
+                return Ok(());
+            }
+            json::object(b, s, |k, s, _| {
+                if k != b"http" || b.get(s) != Some(&b'{') {
+                    return Ok(());
+                }
+                json::object(b, s, |k, s, e| {
+                    if k == b"publish_address"
+                        && let Some((host, port)) = b.get(s + 1..e.saturating_sub(1)).and_then(parse_address)
+                    {
+                        f(host, port);
+                    }
+                    Ok(())
+                })
+                .map(drop)
+            })
+            .map(drop)
+        })
+        .map(drop)
+    })?;
+    Ok(())
+}
+
+/// The host and port of a publish address.
+fn parse_address(a: &[u8]) -> Option<(&str, u16)> {
+    let a = std::str::from_utf8(a).ok()?;
+    if a.contains('\\') || a.contains('"') {
+        return None;
+    }
+    let a = a.rsplit('/').next()?;
+    let (host, port) = a.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    (!host.is_empty()).then_some((host, port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses() {
+        assert_eq!(parse_address(b"10.0.0.1:9200"), Some(("10.0.0.1", 9200)));
+        assert_eq!(parse_address(b"es1/10.0.0.1:9201"), Some(("10.0.0.1", 9201)));
+        assert_eq!(parse_address(b"[::1]:9200"), Some(("::1", 9200)));
+        assert_eq!(parse_address(b"h/[fe80::1]:1"), Some(("fe80::1", 1)));
+        for bad in [&b""[..], b":9200", b"h", b"h:x", b"h:99999", b"a\\b:1", b"\xff:1"] {
+            assert_eq!(parse_address(bad), None, "{bad:?}");
+        }
+        let b = br#"{"nodes":{"a":{"http":{"publish_address":"x/1.2.3.4:5"}},"b":{"http":{}},"c":5}}"#;
+        let mut seen = Vec::new();
+        publish_addresses(b, |h, p| seen.push((h.to_owned(), p))).unwrap();
+        assert_eq!(seen, [("1.2.3.4".to_owned(), 5)]);
+    }
 
     #[test]
     fn search() {

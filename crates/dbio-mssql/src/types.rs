@@ -19,9 +19,10 @@
 //! Every string of the protocol is UTF-16; `nvarchar` values are converted
 //! to UTF-8 as the row is read, into a buffer the connection reuses, so
 //! `&str` borrows it and nothing is allocated. `varchar` is read in the
-//! column's collation: ASCII, UTF-8 (the `_UTF8` collations) and
-//! Windows-1252 (Latin1 collations); another code page fails the
-//! conversion: cast such a column to `nvarchar`.
+//! column's collation: ASCII, UTF-8 (the `_UTF8` collations), Windows-1252
+//! (Latin1 collations) and the other single-byte code pages (874, 1250,
+//! 1251, 1253 to 1258, 437, 850); a double-byte one (932, 936, 949, 950)
+//! fails the conversion: cast such a column to `nvarchar`.
 
 use crate::error::{Error, Result};
 use crate::proto::{put_uint, put_utf16, types as ty, utf16_len};
@@ -73,6 +74,20 @@ pub enum Kind {
 pub struct Collation(pub(crate) [u8; 5]);
 
 impl Collation {
+    /// A collation from the five bytes TDS sends: the LCID in the low 20
+    /// bits of the first four (little-endian), the flags in the next 8
+    /// (0x01 ignore case, 0x02 ignore accent, 0x04 ignore kana, 0x08 ignore
+    /// width, 0x10 binary, 0x20 binary2, 0x40 UTF-8), the version in the top
+    /// 4, then the sort order of a `SQL_` collation.
+    pub const fn from_bytes(b: [u8; 5]) -> Self {
+        Collation(b)
+    }
+
+    /// The five bytes TDS sends.
+    pub const fn to_bytes(self) -> [u8; 5] {
+        self.0
+    }
+
     fn lcid(&self) -> u32 {
         u32::from_le_bytes([self.0[0], self.0[1], self.0[2], self.0[3]]) & 0xf_ffff
     }
@@ -92,9 +107,25 @@ impl Collation {
         if self.sort_id() != 0 {
             return sort_code_page(self.sort_id());
         }
-        match self.lcid() & 0x3ff {
+        let lcid = self.lcid();
+        match lcid & 0x3ff {
             0x03 | 0x06 | 0x07 | 0x09 | 0x0a | 0x0b | 0x0c | 0x0f | 0x10 | 0x13 | 0x14 | 0x16 | 0x1d | 0x21 | 0x2d
-            | 0x36 | 0x3e | 0x56 => 1252,
+            | 0x36 | 0x38 | 0x3c | 0x3e | 0x41 | 0x52 | 0x56 | 0x62 | 0x6e => 1252,
+            0x05 | 0x0e | 0x15 | 0x18 | 0x1b | 0x1c | 0x24 => 1250,
+            // Serbian, Croatian and Bosnian share 0x1a: Cyrillic or Latin by
+            // sublanguage.
+            0x1a => match lcid & 0xffff {
+                0x0c1a | 0x1c1a | 0x201a | 0x301a => 1251,
+                _ => 1250,
+            },
+            0x02 | 0x19 | 0x22 | 0x23 | 0x2f | 0x3f | 0x40 | 0x44 | 0x50 | 0x6d | 0x85 => 1251,
+            0x08 => 1253,
+            0x1f | 0x2c | 0x43 => 1254,
+            0x0d => 1255,
+            0x01 | 0x20 | 0x29 | 0x8c => 1256,
+            0x25..=0x27 => 1257,
+            0x2a => 1258,
+            0x1e => 874,
             _ => 0,
         }
     }
@@ -147,8 +178,53 @@ pub(crate) fn char_to_utf8(b: &[u8], coll: Collation, out: &mut Vec<u8>) -> std:
             }
             Ok(true)
         }
-        _ => Err(()),
+        cp => {
+            let table = crate::codepage::high_table(cp).ok_or(())?;
+            let mut tmp = [0u8; 4];
+            for &c in b {
+                let ch = match c.checked_sub(0x80) {
+                    Some(i) => table.get(usize::from(i)).copied().unwrap_or(0xfffd),
+                    None => u16::from(c),
+                };
+                let ch = char::from_u32(u32::from(ch)).unwrap_or(char::REPLACEMENT_CHARACTER);
+                out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            }
+            Ok(true)
+        }
     }
+}
+
+/// Converts UTF-16 (little-endian, as a parameter carries it) to `varchar`
+/// bytes in the collation's code page, into `out`; a character the code
+/// page has not is `?`, as SQL Server converts it. `Err` is a code page the
+/// driver does not write.
+pub(crate) fn utf16_to_char(src: &[u8], coll: Collation, out: &mut Vec<u8>) -> std::result::Result<(), ()> {
+    let cp = coll.code_page();
+    let table = match cp {
+        65001 | 1252 => None,
+        cp => Some(crate::codepage::high_table(cp).ok_or(())?),
+    };
+    let units = src.chunks_exact(2).filter_map(|u| u.first_chunk::<2>().map(|&b| u16::from_le_bytes(b)));
+    let mut tmp = [0u8; 4];
+    for ch in char::decode_utf16(units) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if ch.is_ascii() {
+            out.push(ch as u8);
+            continue;
+        }
+        if cp == 65001 {
+            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            continue;
+        }
+        let c = u32::from(ch);
+        let high = match table {
+            None if (0xa0..=0xff).contains(&c) => Some(c as u8),
+            None => CP1252_HIGH.iter().position(|&h| u32::from(h) == c).map(|i| 0x80 + i as u8),
+            Some(t) => t.iter().position(|&h| u32::from(h) == c).map(|i| 0x80 + i as u8),
+        };
+        out.push(high.unwrap_or(b'?'));
+    }
+    Ok(())
 }
 
 /// A column's or a value's type, as TYPE_INFO describes it.
@@ -164,6 +240,8 @@ pub struct TypeInfo {
     pub(crate) plp: bool,
     /// `text`, `ntext` and `image`, whose values carry a text pointer first.
     pub(crate) text: bool,
+    /// Which CLR type a `UDT` is: geometry, geography, hierarchyid or other.
+    pub(crate) udt: u8,
 }
 
 impl TypeInfo {

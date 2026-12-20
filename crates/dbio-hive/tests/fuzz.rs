@@ -715,3 +715,414 @@ fn a_silent_server_is_bounded() {
         assert!(start.elapsed() < Duration::from_secs(4));
     }
 }
+
+/// How a fake HTTP server wraps each reply.
+#[derive(Clone, Copy, PartialEq)]
+enum Wrap {
+    Length,
+    /// Chunks of this many bytes.
+    Chunked(usize),
+}
+
+fn http_response(body: &[u8], wrap: Wrap, first: bool) -> Vec<u8> {
+    let mut out = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-thrift\r\n".to_vec();
+    if first {
+        out.extend_from_slice(b"Set-Cookie: hive.server2.auth=tok123; Path=/; HttpOnly\r\n");
+    }
+    match wrap {
+        Wrap::Length => {
+            out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+            out.extend_from_slice(body);
+        }
+        Wrap::Chunked(n) => {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+            for c in body.chunks(n.max(1)) {
+                out.extend_from_slice(format!("{:x};ext=1\r\n", c.len()).as_bytes());
+                out.extend_from_slice(c);
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b"0\r\nX-Trailer: 1\r\n\r\n");
+        }
+    }
+    out
+}
+
+/// Serves `steps` over HTTP, one per POST; checks each request's head
+/// (the login, and from the second on, the cookie). `answer` wraps the
+/// replies.
+fn serve_http(steps: Vec<Step>, wrap: Wrap, seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((sock, _)) = l.accept() else { return };
+        sock.set_read_timeout(Some(Duration::from_millis(1000))).unwrap();
+        let mut w = sock.try_clone().unwrap();
+        let mut r = BufReader::new(sock);
+        for (i, s) in steps.into_iter().enumerate() {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if r.read_exact(&mut b).is_err() {
+                    return;
+                }
+                head.push(b[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let n: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .map(|v| v.trim().parse().unwrap())
+                .unwrap();
+            let mut body = vec![0; n];
+            if r.read_exact(&mut body).is_err() {
+                return;
+            }
+            seen.lock().unwrap().push(head);
+            let Some((name, seq)) = request(&mut &body[..]) else { return };
+            if w.write_all(&http_response(&s(&name, seq), wrap, i == 0)).is_err() {
+                return;
+            }
+        }
+        let _ = w.shutdown(std::net::Shutdown::Write);
+    });
+    port
+}
+
+fn http_config(port: u16) -> Config {
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1", port)
+        .user("ada", "secret")
+        .transport(dbio_hive::Transport::Http)
+        .http_path("gateway/cliservice")
+        .http_header("X-Gateway", "1")
+        .connect_timeout(Some(Duration::from_secs(2)))
+        .io_timeout(Some(Duration::from_secs(2)));
+    cfg
+}
+
+#[test]
+fn the_http_transport_reads() {
+    for wrap in [Wrap::Length, Wrap::Chunked(1), Wrap::Chunked(7), Wrap::Chunked(4096)] {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = serve_http(script(false), wrap, seen.clone());
+        let mut c = Conn::connect_config(&http_config(port)).unwrap();
+        let mut rows = c.query("SELECT ?", &(1,)).unwrap();
+        let mut n = 0;
+        while let Some(r) = rows.next().unwrap() {
+            poke(&r);
+            n += 1;
+        }
+        assert_eq!(n, 3);
+        c.execute("SET x=1", &()).unwrap();
+        c.ping().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 9);
+        for (i, h) in seen.iter().enumerate() {
+            assert!(h.starts_with("POST /gateway/cliservice HTTP/1.1\r\n"), "{h}");
+            // ada:secret
+            assert!(h.contains("Authorization: Basic YWRhOnNlY3JldA==\r\n"), "{h}");
+            assert!(h.contains("X-Gateway: 1\r\n"), "{h}");
+            assert_eq!(h.contains("Cookie: hive.server2.auth=tok123\r\n"), i > 0, "{h}");
+        }
+    }
+}
+
+#[test]
+fn broken_http_replies_are_refused() {
+    let mut rng = Rng(0x0e77_9000_1111_0003);
+    let start = Instant::now();
+    for i in 0..400 {
+        let mut steps = script(false);
+        let which = rng.below(steps.len());
+        let bodies =
+            [open_session(), operation(true), metadata(), fetch(3), fetch(0), ok(), operation(false), ok(), info()];
+        let body = bodies[which].clone();
+        let seed = rng.next();
+        let wrap = if i % 2 == 0 { Wrap::Length } else { Wrap::Chunked(1 + rng.below(64)) };
+        // The response broken, head and all: the step returns raw bytes,
+        // so the server sends them as they are.
+        let broken: Step = Box::new(move |name: &str, seq: i32| {
+            let mut rng = Rng(seed | 1);
+            mutate(&mut rng, http_response(&reply(name, seq, &body), wrap, false))
+        });
+        steps.truncate(which);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = serve_http_raw(steps, broken, wrap, seen);
+        let Ok(mut c) = Conn::connect_config(&http_config(port)) else { continue };
+        if let Ok(mut rows) = c.query("SELECT ?", &(1,)) {
+            while let Ok(Some(r)) = rows.next() {
+                poke(&r);
+            }
+        }
+        let _ = c.execute("SET x=1", &());
+        let _ = c.ping();
+    }
+    assert!(start.elapsed() < Duration::from_secs(60));
+}
+
+/// Like `serve_http`, with a last step whose bytes go out unwrapped.
+fn serve_http_raw(
+    steps: Vec<Step>,
+    last: Step,
+    wrap: Wrap,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((sock, _)) = l.accept() else { return };
+        sock.set_read_timeout(Some(Duration::from_millis(1000))).unwrap();
+        let mut w = sock.try_clone().unwrap();
+        let mut r = BufReader::new(sock);
+        let n = steps.len();
+        let mut steps: Vec<Option<Step>> = steps.into_iter().map(Some).collect();
+        let mut last = Some(last);
+        for i in 0..=n {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if r.read_exact(&mut b).is_err() {
+                    return;
+                }
+                head.push(b[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .map(|v| v.trim().parse().unwrap())
+                .unwrap();
+            let mut body = vec![0; len];
+            if r.read_exact(&mut body).is_err() {
+                return;
+            }
+            seen.lock().unwrap().push(head);
+            let Some((name, seq)) = request(&mut &body[..]) else { return };
+            let out = match steps.get_mut(i).and_then(Option::take) {
+                Some(s) => http_response(&s(&name, seq), wrap, i == 0),
+                None => (last.take().unwrap())(&name, seq),
+            };
+            if w.write_all(&out).is_err() {
+                return;
+            }
+        }
+        let _ = w.shutdown(std::net::Shutdown::Write);
+        let mut sink = [0u8; 4096];
+        while let Ok(1..) = r.read(&mut sink) {}
+    });
+    port
+}
+
+#[test]
+fn http_refusals() {
+    // A 401 is a refused login.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return };
+        let mut b = [0u8; 4096];
+        let _ = s.read(&mut b);
+        let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 5\r\n\r\nnope!");
+    });
+    let e = Conn::connect_config(&http_config(port)).unwrap_err();
+    assert!(matches!(e, Error::Auth(_)), "{e:?}");
+    // A path or header that cannot go in a request.
+    let mut cfg = http_config(1);
+    cfg.http_path("a b");
+    assert!(matches!(Conn::connect_config(&cfg), Err(Error::Config(_))));
+    assert!("hive://h/db?transport=http".parse::<Config>().is_ok());
+    assert!("hive://h/db?transport=carrier-pigeon".parse::<Config>().is_err());
+}
+
+fn op_status(state: i32, progress: f64, has_rows: bool) -> Vec<u8> {
+    let mut t = T::default();
+    status(&mut t, 0);
+    t.f(I32, 2).i32(state);
+    if state == 5 {
+        t.f(STRING, 3).s("42S02").f(I32, 4).i32(10001).f(STRING, 5).s("Table not found");
+    }
+    t.f(BOOL, 9).byte(has_rows as u8);
+    t.f(STRUCT, 10).f(LIST, 1).list(STRING, 0).f(DOUBLE, 3).double(progress).stop();
+    t.f(I64, 11).i64(-1);
+    t.stop().take()
+}
+
+/// A log batch: one string column.
+fn log_batch(lines: &[&str]) -> Vec<u8> {
+    let mut t = T::default();
+    status(&mut t, 0);
+    t.f(STRUCT, 3).f(I64, 1).i64(0).f(LIST, 2).list(STRUCT, 0);
+    t.f(LIST, 3).list(STRUCT, 1).f(STRUCT, 7).f(LIST, 1).list(STRING, lines.len() as i32);
+    for l in lines {
+        t.s(l);
+    }
+    t.f(STRING, 2).b(&[]).stop().stop();
+    t.stop().stop().take()
+}
+
+#[test]
+fn submitted_statements_poll_log_and_fail() {
+    for framed in [true, false] {
+        let steps = vec![
+            step(framed, open_session()),
+            step(framed, operation(false)),
+            step(framed, op_status(1, 0.25, false)),
+            step(framed, op_status(1, f64::NAN, false)),
+            step(framed, op_status(2, 1.0, true)),
+            step(framed, log_batch(&["INFO  : one", "INFO  : two"])),
+            step(framed, log_batch(&[])),
+            step(framed, metadata()),
+            step(framed, fetch(3)),
+            step(framed, fetch(0)),
+            // The next statement closes the last one, and fails as it runs.
+            step(framed, ok()),
+            step(framed, operation(false)),
+            step(framed, op_status(5, 0.0, false)),
+            // One past its timeout.
+            step(framed, ok()),
+            step(framed, operation(false)),
+            step(framed, op_status(8, 0.0, false)),
+            step(framed, ok()),
+        ];
+        let port = serve(framed, SASL_OK.to_vec(), steps);
+        let mut c = Conn::connect_config(&config(framed, port)).unwrap();
+        assert!(matches!(c.poll(), Err(Error::Usage(_))));
+        c.submit("SELECT 1", &()).unwrap();
+        let mut seen = Vec::new();
+        c.wait(|st| seen.push((st.state, st.progress))).unwrap();
+        use dbio_hive::OpState::{Finished, Running};
+        assert_eq!(seen, [(Running, Some(0.25)), (Running, None), (Finished, Some(1.0))]);
+        let mut lines = Vec::new();
+        assert_eq!(c.logs(|l| lines.push(l.to_owned())).unwrap(), 2);
+        assert_eq!(lines, ["INFO  : one", "INFO  : two"]);
+        // The rows of a statement whose handle said none, but whose status
+        // said it has them.
+        let mut rows = c.results().unwrap();
+        let mut n = 0;
+        while rows.next().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 3);
+        c.submit("SELECT x", &()).unwrap();
+        let e = c.wait(|_| {}).unwrap_err();
+        assert!(matches!(&e, Error::Db(d) if d.sql_state == "42S02" && d.message == "Table not found"), "{e:?}");
+        c.submit("SELECT y", &()).unwrap();
+        let e = c.wait(|_| {}).unwrap_err();
+        assert!(matches!(&e, Error::Db(d) if d.sql_state == "HYT00"), "{e:?}");
+        c.cancel().unwrap();
+        assert!(!c.is_closed());
+    }
+}
+
+/// `fetch(n)`'s batch with its columns serialized as the server's tasks
+/// write them: compact Thrift in the row set's binaryColumns.
+fn fetch_compact(n: i32) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn zz(out: &mut Vec<u8>, v: i64) {
+        varint(out, ((v << 1) ^ (v >> 63)) as u64);
+    }
+    fn bin(out: &mut Vec<u8>, b: &[u8]) {
+        varint(out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+    let nulls: Vec<u8> =
+        (0..(n + 7) / 8).map(|k| (0..8).filter(|b| (k * 8 + b) % 3 == 2).fold(0, |a, b| a | 1 << b)).collect();
+    let mut c = Vec::new();
+    for (_, id) in COLS.iter().chain([("udt", 14)].iter()) {
+        let (kind, elem) = match id {
+            0 => (1u8, 1u8),
+            1 => (2, 3),
+            2 => (3, 4),
+            3 => (4, 5),
+            4 => (5, 6),
+            6 => (6, 7),
+            9 => (8, 8),
+            _ => (7, 8),
+        };
+        // The union's field, by its id as a delta from 0.
+        c.push(kind << 4 | 12);
+        c.push(1 << 4 | 9);
+        if n < 15 {
+            c.push((n as u8) << 4 | elem);
+        } else {
+            c.push(0xF0 | elem);
+            varint(&mut c, n as u64);
+        }
+        for r in 0..n {
+            match (kind, id) {
+                (1, _) => c.push(if r & 1 == 1 { 1 } else { 2 }),
+                (2, _) => c.push((-r) as u8),
+                (3, _) => zz(&mut c, -300 * r as i64),
+                (4, _) => zz(&mut c, 70_000 * r as i64),
+                (5, _) => zz(&mut c, -(1 << 40) * r as i64),
+                (6, _) => c.extend_from_slice(&(r as f64 + 0.5).to_le_bytes()),
+                (8, _) => bin(&mut c, &[0xff, r as u8]),
+                (_, 15) => bin(&mut c, b"12.50"),
+                (_, 8) => bin(&mut c, b"2024-01-02 03:04:05.5"),
+                (_, 17) => bin(&mut c, b"2024-02-29"),
+                _ => bin(&mut c, "héllo".as_bytes()),
+            }
+        }
+        c.push(1 << 4 | 8);
+        bin(&mut c, &nulls);
+        c.push(0);
+        c.push(0);
+    }
+    let mut t = T::default();
+    status(&mut t, 0);
+    t.f(BOOL, 2).byte(0);
+    t.f(STRUCT, 3).f(I64, 1).i64(0).f(LIST, 2).list(STRUCT, 0);
+    t.f(STRING, 4).b(&c).f(I32, 5).i32(COLS.len() as i32 + 1);
+    t.stop().stop().take()
+}
+
+#[test]
+fn serialized_columns_read_as_any_others() {
+    for framed in [true, false] {
+        let mut steps = script(framed);
+        steps[3] = step(framed, fetch_compact(3));
+        let port = serve(framed, SASL_OK.to_vec(), steps);
+        let mut c = Conn::connect_config(&config(framed, port)).unwrap();
+        let mut rows = c.query("SELECT ?", &(1,)).unwrap();
+        let mut n = 0;
+        while let Some(r) = rows.next().unwrap() {
+            poke(&r);
+            if n == 1 {
+                assert!(r.get::<bool, _>("b").unwrap());
+                assert_eq!(r.get::<i8, _>("t").unwrap(), -1);
+                assert_eq!(r.get::<i16, _>("s").unwrap(), -300);
+                assert_eq!(r.get::<i32, _>("i").unwrap(), 70_000);
+                assert_eq!(r.get::<i64, _>("l").unwrap(), -(1 << 40));
+                assert_eq!(r.get::<f64, _>("d").unwrap(), 1.5);
+                assert_eq!(r.get::<&str, _>("str").unwrap(), "héllo");
+                assert_eq!(r.get::<&[u8], _>("bin").unwrap(), [0xff, 1]);
+                assert_eq!(r.get::<f64, _>("dec").unwrap(), 12.5);
+                assert_eq!(r.get::<Date, _>("dt").unwrap(), Date::new(2024, 2, 29).unwrap());
+            }
+            if n == 2 {
+                assert!(r.is_null(0) && r.is_null(6));
+            }
+            n += 1;
+        }
+        assert_eq!(n, 3);
+        c.execute("SET x=1", &()).unwrap();
+        c.ping().unwrap();
+    }
+    // Broken, they are refused.
+    let mut rng = Rng(0xc0ff_ee00_0000_0005);
+    for i in 0..300 {
+        let framed = i % 2 == 0;
+        let mut steps = script(framed);
+        let rows = 1 + rng.below(20) as i32;
+        let body = mutate(&mut rng, fetch_compact(rows));
+        steps[3] = step(framed, body);
+        steps.truncate(4);
+        exercise(framed, serve(framed, SASL_OK.to_vec(), steps));
+    }
+}

@@ -24,6 +24,15 @@
 //! # Ok::<(), dbio_redis::Error>(())
 //! ```
 //!
+//! # Clusters, sentinels and caching
+//!
+//! [`Cluster`] sends each command to the master of its key's slot and
+//! follows the cluster as slots move and masters fail over. A
+//! `redis+sentinel://` URL finds the master through Redis Sentinel.
+//! [`Conn::enable_cache`] keeps replies on the client, dropped when the
+//! server says their key changed, and `kinetio::SharedConn` pipelines the
+//! commands of many tasks on one connection.
+//!
 //! # Blocking and async
 //!
 //! [`Conn`] blocks the calling thread. With the `kinetio` feature,
@@ -67,6 +76,9 @@
 #[macro_use]
 mod api;
 mod blocking;
+mod cache;
+pub mod cdc;
+pub mod cluster;
 mod config;
 mod conn;
 mod error;
@@ -75,8 +87,14 @@ mod io;
 pub mod kinetio;
 mod pool;
 pub mod resp;
+pub mod search;
+#[cfg(feature = "kinetio")]
+mod shared;
 
-pub use blocking::{Conn, Pipeline, Replies, Subscriber};
+pub use blocking::{
+    Cluster, ClusterPipeline, ClusterReplies, Conn, EntryStream, KeyspaceStream, Pipeline, Replies, Subscriber,
+};
+pub use cache::CacheStats;
 pub use config::{Config, DEFAULT_MAX_REPLY, Host, Tls};
 pub use conn::{Message, MessageKind};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};

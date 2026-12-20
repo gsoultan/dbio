@@ -47,7 +47,7 @@ fn read_request(s: &mut TcpStream) -> Option<String> {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if buf.len() >= p + 4 + len {
-                return head.lines().next().map(str::to_owned);
+                return Some(String::from_utf8_lossy(&buf).into_owned());
             }
         }
         match s.read(&mut b) {
@@ -58,7 +58,7 @@ fn read_request(s: &mut TcpStream) -> Option<String> {
 }
 
 /// A server that answers requests with `script`, in order, on one
-/// connection, then hangs up; it records the request lines.
+/// connection, then hangs up; it records the requests.
 fn serve(script: Vec<Vec<u8>>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -88,7 +88,7 @@ fn config(port: u16) -> Config {
     cfg
 }
 
-const OPS: usize = 6;
+const OPS: usize = 10;
 
 /// Runs operation `op`, reading all it can.
 fn op(c: &mut Conn, op: usize) {
@@ -121,6 +121,25 @@ fn op(c: &mut Conn, op: usize) {
         4 => {
             let _ = c.collections();
             let _ = c.databases();
+        }
+        6 => {
+            let _ = c.create_documents("c", "[{}]", &WriteOptions::default()).map(|b| format!("{b:?}"));
+            let _ = c.import("c", "{}\n", &dbio_arangodb::ImportOptions::default()).map(|s| format!("{s:?}"));
+        }
+        7 => {
+            let opts = dbio_arangodb::TransactionOptions { write: &["c"], ..Default::default() };
+            if c.begin_transaction(&opts).is_ok() {
+                let _ = c.read_document("c", "k");
+                let _ = c.commit();
+            }
+        }
+        8 => {
+            let opts = dbio_arangodb::TransactionOptions::default();
+            let _ = c.js_transaction("function () { return 1; }", "", &opts).map(str::len);
+        }
+        9 => {
+            let _ = c.views().map(|v| format!("{v:?}"));
+            let _ = c.view_properties("v").map(str::len);
         }
         _ => {
             let _ = c.version();
@@ -215,7 +234,8 @@ fn a_cursor_left_open_is_deleted() {
     let mut cur = c.query("RETURN 1", &()).unwrap();
     cur.next().unwrap();
     c.close().unwrap();
-    let seen = seen.lock().unwrap().clone();
+    let seen: Vec<String> =
+        seen.lock().unwrap().iter().map(|r| r.lines().next().unwrap_or_default().to_owned()).collect();
     assert_eq!(
         seen,
         [
@@ -325,4 +345,55 @@ fn a_silent_server_times_out() {
     assert!(c.query("RETURN 1", &()).is_err());
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(!c.is_closed());
+}
+
+#[test]
+fn hostile_batches_transactions_and_views() {
+    let f = fake();
+    for body in [
+        &br#"{"result":{"id":"a\r\nx-y: z"}}"#[..],
+        br#"{"result":{"id":7}}"#,
+        br#"{"result":{}}"#,
+        br#"{"result":"x"}"#,
+        br#"[{"error":true},{"error":"t"},1,[{"error":true}]]"#,
+        br#"[{"error":true"#,
+        br#"{"created":-1,"errors":1e99,"empty":"x","updated":[],"ignored":{}}"#,
+        br#"{"result":[{"name":1,"type":[]},2]}"#,
+        br#"{"result":{"a":[1,2,3]},"error":false}"#,
+        b"[]",
+        b"{}",
+    ] {
+        f.run(ok(body), 6..OPS);
+    }
+}
+
+#[test]
+fn a_transaction_id_goes_with_every_request() {
+    let (port, seen) = serve(vec![
+        ok(VERSION),
+        ok(br#"{"error":false,"code":201,"result":{"id":"123","status":"running"}}"#),
+        ok(br#"{"_key":"k","_id":"c/k","_rev":"r"}"#),
+        ok(br#"{"error":false,"result":{"id":"123","status":"committed"}}"#),
+        ok(br#"{"_key":"k","_id":"c/k","_rev":"r"}"#),
+    ]);
+    let mut c = Conn::connect_config(&config(port)).unwrap();
+    let opts = dbio_arangodb::TransactionOptions {
+        read: &["r"],
+        write: &["c"],
+        exclusive: &["x"],
+        wait_for_sync: true,
+        allow_implicit: true,
+        lock_timeout: Some(Duration::from_millis(1500)),
+        max_size: 1 << 20,
+    };
+    assert_eq!(c.begin_transaction(&opts).unwrap(), "123");
+    c.read_document("c", "k").unwrap();
+    c.commit().unwrap();
+    c.read_document("c", "k").unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(seen[1].contains(r#""collections":{"read":["r"],"write":["c"],"exclusive":["x"]},"waitForSync":true,"allowImplicit":true,"lockTimeout":1.500,"maxTransactionSize":1048576"#), "{}", seen[1]);
+    assert!(seen[2].contains("x-arango-trx-id: 123\r\n"), "{}", seen[2]);
+    assert!(seen[3].starts_with("PUT /_db/_system/_api/transaction/123 "), "{}", seen[3]);
+    assert!(!seen[4].contains("x-arango-trx-id"), "{}", seen[4]);
+    assert!(c.commit().is_err());
 }

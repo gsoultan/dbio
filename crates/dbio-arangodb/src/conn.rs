@@ -11,12 +11,13 @@ use crate::error::{DbError, Error, Result, server_text};
 use crate::http::{Head, Io, path_escape, put_usize};
 use crate::json;
 use crate::result::{
-    Batch, CollectionInfo, CollectionOptions, Document, EdgeDefinition, Meta, MetaPos, QueryOptions, WriteOptions, raw,
-    string_list, version,
+    Batch, Batched, CollectionInfo, CollectionOptions, Document, EdgeDefinition, ImportOptions, ImportStats, Meta,
+    MetaPos, OnDuplicate, QueryOptions, TransactionOptions, ViewInfo, WriteOptions, raw, string_list, version,
 };
 use crate::row::{BindVars, Binder, Cell, FromRow, Row, split};
 use crate::value::json_string;
 use dbio_core::connect::Connect;
+use std::fmt::Write as _;
 use std::time::Duration;
 
 /// How long closing a cursor may wait for the server.
@@ -63,6 +64,11 @@ pub(crate) struct Core<S> {
     cells: Vec<Cell>,
     keys: Vec<(u32, u32)>,
     cell_scratch: Vec<u8>,
+    /// Which coordinator the connection goes to: 0 the configuration's
+    /// host, then its failover ones.
+    at: usize,
+    /// The stream transaction the requests run in; empty when none.
+    trx: String,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -178,6 +184,8 @@ impl<S: Connect> Core<S> {
             cells: Vec::new(),
             keys: Vec::new(),
             cell_scratch: Vec::new(),
+            at: 0,
+            trx: String::new(),
         };
         core.set_database(&config.database.clone());
         Ok(core)
@@ -193,12 +201,48 @@ impl<S: Connect> Core<S> {
 
     // ---- the connection ---------------------------------------------------------
 
+    /// Opens the connection to the coordinator in use, or, if it cannot be
+    /// reached, to the next of the failover ones that can, in turn.
     async fn open(&mut self) -> Result<()> {
+        let n = 1 + self.config.failover.len();
+        let mut last = Error::Closed;
+        for step in 0..n {
+            let at = (self.at + step) % n;
+            match self.open_at(at).await {
+                Ok(()) => {
+                    if at != self.at {
+                        self.at = at;
+                        let (host, port) = self.endpoint(at);
+                        let host = host.to_owned();
+                        self.host.clear();
+                        if host.contains(':') {
+                            let _ = write!(self.host, "[{host}]:{port}");
+                        } else {
+                            let _ = write!(self.host, "{host}:{port}");
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn endpoint(&self, at: usize) -> (&str, u16) {
+        match at.checked_sub(1).and_then(|i| self.config.failover.get(i)) {
+            Some((h, p)) => (h, *p),
+            None => (&self.config.host, self.config.port),
+        }
+    }
+
+    async fn open_at(&mut self, at: usize) -> Result<()> {
+        let (host, port) = self.endpoint(at);
         let c = &self.config;
-        let mut stream = S::connect_tcp(&c.host, c.port, c.connect_timeout).await?;
+        let mut stream = S::connect_tcp(host, port, c.connect_timeout).await?;
         stream.set_timeout(c.connect_timeout)?;
         if c.tls != Tls::Off {
-            stream = start_tls(c, &c.host, stream).await?;
+            stream = start_tls(c, host, stream).await?;
         }
         stream.set_timeout(Some(c.read_timeout))?;
         self.io = Some(Io::new(stream, std::mem::take(&mut self.spare)));
@@ -250,6 +294,11 @@ impl<S: Connect> Core<S> {
         if !self.auth.is_empty() {
             r.extend_from_slice(b"Authorization: ");
             r.extend_from_slice(self.auth.as_bytes());
+            r.extend_from_slice(b"\r\n");
+        }
+        if !self.trx.is_empty() {
+            r.extend_from_slice(b"x-arango-trx-id: ");
+            r.extend_from_slice(self.trx.as_bytes());
             r.extend_from_slice(b"\r\n");
         }
         if !self.if_match.is_empty() {
@@ -840,6 +889,262 @@ impl<S: Connect> Core<S> {
 
     // ---- the client -------------------------------------------------------------
 
+    // ---- many documents at once ------------------------------------------------
+
+    /// Creates, replaces, updates or removes many documents in one request:
+    /// `docs` is a JSON array of documents (or, to remove, of keys or of
+    /// objects with `_key`).
+    pub(crate) async fn documents(
+        &mut self,
+        method: &'static str,
+        collection: &str,
+        docs: &str,
+        opts: &WriteOptions<'_>,
+    ) -> Result<Batched<'_>> {
+        if !docs.trim_start().starts_with('[') {
+            return Err(Error::Usage("documents are a JSON array"));
+        }
+        if !opts.if_match.is_empty() {
+            return Err(Error::Usage("a revision goes in each document's _rev, not in if_match"));
+        }
+        self.ready().await?;
+        self.begin_document(method, collection, None)?;
+        self.write_options(opts)?;
+        self.body.clear();
+        reserve(&mut self.body, docs.len());
+        self.body.extend_from_slice(docs.as_bytes());
+        Batched::parse(self.call(true).await?)
+    }
+
+    /// Imports JSON lines, one document a line, into a collection with
+    /// `/_api/import`.
+    pub(crate) async fn import(&mut self, collection: &str, lines: &str, opts: &ImportOptions) -> Result<ImportStats> {
+        check_name(collection)?;
+        self.ready().await?;
+        let t = self.begin("POST");
+        t.extend_from_slice(b"/_api/import?type=documents&details=false&collection=");
+        seg(t, collection);
+        t.extend_from_slice(match opts.on_duplicate {
+            OnDuplicate::Error => b"",
+            OnDuplicate::Replace => b"&onDuplicate=replace" as &[u8],
+            OnDuplicate::Update => b"&onDuplicate=update",
+            OnDuplicate::Ignore => b"&onDuplicate=ignore",
+        });
+        if opts.overwrite {
+            t.extend_from_slice(b"&overwrite=true");
+        }
+        if opts.complete {
+            t.extend_from_slice(b"&complete=true");
+        }
+        if opts.wait_for_sync {
+            t.extend_from_slice(b"&waitForSync=true");
+        }
+        self.body.clear();
+        reserve(&mut self.body, lines.len());
+        self.body.extend_from_slice(lines.as_bytes());
+        ImportStats::parse(self.call(true).await?)
+    }
+
+    // ---- transactions -----------------------------------------------------------
+
+    /// Writes `"collections":{...}` of a transaction's options.
+    fn write_collections(b: &mut Vec<u8>, opts: &TransactionOptions<'_>) -> Result<()> {
+        b.extend_from_slice(b"\"collections\":{");
+        let mut first = true;
+        for (name, list) in [("read", opts.read), ("write", opts.write), ("exclusive", opts.exclusive)] {
+            if list.is_empty() {
+                continue;
+            }
+            if !first {
+                b.push(b',');
+            }
+            first = false;
+            json_string(b, name);
+            b.extend_from_slice(b":[");
+            for (i, c) in list.iter().enumerate() {
+                check_name(c)?;
+                if i > 0 {
+                    b.push(b',');
+                }
+                json_string(b, c);
+            }
+            b.push(b']');
+        }
+        b.push(b'}');
+        if opts.wait_for_sync {
+            b.extend_from_slice(b",\"waitForSync\":true");
+        }
+        if opts.allow_implicit {
+            b.extend_from_slice(b",\"allowImplicit\":true");
+        }
+        if let Some(d) = opts.lock_timeout {
+            b.extend_from_slice(b",\"lockTimeout\":");
+            put_secs(b, d);
+        }
+        if opts.max_size > 0 {
+            b.extend_from_slice(b",\"maxTransactionSize\":");
+            put_usize(b, usize::try_from(opts.max_size).unwrap_or(usize::MAX));
+        }
+        Ok(())
+    }
+
+    /// Begins a stream transaction: every request after runs in it until
+    /// [`Core::commit`] or [`Core::abort`].
+    pub(crate) async fn begin_transaction(&mut self, opts: &TransactionOptions<'_>) -> Result<&str> {
+        if !self.trx.is_empty() {
+            return Err(Error::Usage("a transaction is already open"));
+        }
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        b.push(b'{');
+        Self::write_collections(b, opts)?;
+        b.push(b'}');
+        self.begin("POST").extend_from_slice(b"/_api/transaction/begin");
+        self.call(true).await?;
+        let Core { io, page, trx, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        let found = transaction_id(b, trx);
+        if found.is_err() || trx.is_empty() || !header_safe(trx) {
+            trx.clear();
+            return Err(found.err().unwrap_or(Error::Protocol("a transaction without an id")));
+        }
+        Ok(&self.trx)
+    }
+
+    /// Ends the stream transaction, committing it or aborting it. The
+    /// client leaves it whatever the server says.
+    pub(crate) async fn end_transaction(&mut self, commit: bool) -> Result<()> {
+        if self.trx.is_empty() {
+            return Err(Error::Usage("no transaction is open"));
+        }
+        self.ready().await?;
+        let id = std::mem::take(&mut self.trx);
+        let t = self.begin(if commit { "PUT" } else { "DELETE" });
+        t.extend_from_slice(b"/_api/transaction/");
+        seg(t, &id);
+        let r = self.call(false).await.map(drop);
+        // The id's room is kept for the next.
+        self.trx = id;
+        self.trx.clear();
+        r
+    }
+
+    pub(crate) fn transaction_id(&self) -> &str {
+        &self.trx
+    }
+
+    /// Runs a JavaScript transaction on the server: `action` is its
+    /// function's source, `params` JSON passed to it (empty for none).
+    /// Returns its result as JSON.
+    pub(crate) async fn js_transaction(
+        &mut self,
+        action: &str,
+        params: &str,
+        opts: &TransactionOptions<'_>,
+    ) -> Result<&str> {
+        if !self.trx.is_empty() {
+            return Err(Error::Usage("a stream transaction is open"));
+        }
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        reserve(b, action.len() + params.len() + 128);
+        b.push(b'{');
+        Self::write_collections(b, opts)?;
+        b.extend_from_slice(b",\"action\":");
+        json_string(b, action);
+        if !params.trim().is_empty() {
+            b.extend_from_slice(b",\"params\":");
+            b.extend_from_slice(params.as_bytes());
+        }
+        b.push(b'}');
+        self.begin("POST").extend_from_slice(b"/_api/transaction");
+        let r = self.call(true).await?;
+        let mut at = None;
+        json::object(r, crate::result::start(r)?, |k, s, e| {
+            if k == b"result" {
+                at = Some((s, e));
+            }
+            Ok(())
+        })?;
+        let (s, e) = at.unwrap_or((0, 0));
+        let text = r.get(s..e).unwrap_or(b"null");
+        std::str::from_utf8(text).map_err(|_| Error::Protocol("a response that is not UTF-8"))
+    }
+
+    // ---- views ------------------------------------------------------------------
+
+    /// Creates a view of `kind` (`arangosearch` or `search-alias`) with
+    /// `properties`, a JSON object such as `{"links":{...}}` (empty for
+    /// none).
+    pub(crate) async fn create_view(&mut self, name: &str, kind: &str, properties: &str) -> Result<()> {
+        check_name(name)?;
+        let props = properties.trim();
+        let inner = match props {
+            "" | "{}" => "",
+            p if p.starts_with('{') && p.ends_with('}') => p.get(1..p.len() - 1).unwrap_or_default().trim(),
+            _ => return Err(Error::Usage("view properties are a JSON object")),
+        };
+        self.ready().await?;
+        let b = &mut self.body;
+        b.clear();
+        b.extend_from_slice(b"{\"name\":");
+        json_string(b, name);
+        b.extend_from_slice(b",\"type\":");
+        json_string(b, kind);
+        if !inner.is_empty() {
+            b.push(b',');
+            b.extend_from_slice(inner.as_bytes());
+        }
+        b.push(b'}');
+        self.begin("POST").extend_from_slice(b"/_api/view");
+        self.call(true).await.map(drop)
+    }
+
+    pub(crate) async fn drop_view(&mut self, name: &str) -> Result<()> {
+        check_name(name)?;
+        self.ready().await?;
+        let t = self.begin("DELETE");
+        t.extend_from_slice(b"/_api/view/");
+        seg(t, name);
+        self.call(false).await.map(drop)
+    }
+
+    pub(crate) async fn views(&mut self) -> Result<Vec<ViewInfo>> {
+        self.ready().await?;
+        self.begin("GET").extend_from_slice(b"/_api/view");
+        ViewInfo::parse_list(self.call(false).await?)
+    }
+
+    /// A view's properties, as JSON.
+    pub(crate) async fn view_properties(&mut self, name: &str) -> Result<&str> {
+        check_name(name)?;
+        self.ready().await?;
+        let t = self.begin("GET");
+        t.extend_from_slice(b"/_api/view/");
+        seg(t, name);
+        t.extend_from_slice(b"/properties");
+        let r = self.call(false).await?;
+        std::str::from_utf8(r).map(str::trim).map_err(|_| Error::Protocol("a response that is not UTF-8"))
+    }
+
+    /// Changes some of a view's properties (`PATCH`), or all of them.
+    pub(crate) async fn update_view(&mut self, name: &str, properties: &str, replace: bool) -> Result<()> {
+        check_name(name)?;
+        if !properties.trim_start().starts_with('{') {
+            return Err(Error::Usage("view properties are a JSON object"));
+        }
+        self.ready().await?;
+        self.body.clear();
+        self.body.extend_from_slice(properties.as_bytes());
+        let t = self.begin(if replace { "PUT" } else { "PATCH" });
+        t.extend_from_slice(b"/_api/view/");
+        seg(t, name);
+        t.extend_from_slice(b"/properties");
+        self.call(true).await.map(drop)
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
     }
@@ -875,6 +1180,23 @@ impl<S: Connect> Core<S> {
 }
 
 /// Appends a duration in seconds, as ArangoDB takes them.
+/// The `result.id` of a transaction's begin.
+fn transaction_id(b: &[u8], out: &mut String) -> Result<()> {
+    out.clear();
+    json::object(b, crate::result::start(b)?, |k, s, _| {
+        if k == b"result" && b.get(s) == Some(&b'{') {
+            json::object(b, s, |k, s, e| {
+                if k == b"id" && b.get(s) == Some(&b'"') {
+                    json::set_str(b, s, e, out)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+    .map(drop)
+}
+
 fn put_secs(b: &mut Vec<u8>, d: Duration) {
     put_usize(b, d.as_secs() as usize);
     let ms = d.subsec_millis();

@@ -128,8 +128,9 @@ impl<'a> Column<'a> {
         Column { dim, ..Self::new(name, DataType::FLOAT_VECTOR, Data::FloatVector(flat)) }
     }
 
-    /// A `BinaryVector`, `Float16Vector` or `BFloat16Vector` column, the
-    /// rows' bytes one after the other.
+    /// A `BinaryVector`, `Float16Vector`, `BFloat16Vector` or `Int8Vector`
+    /// column, the rows' bytes one after the other (for `Int8Vector`, each
+    /// byte an `i8`, as [`int8_bytes`] gives them).
     pub fn byte_vector(name: &'a str, data_type: DataType, dim: u32, flat: &'a [u8]) -> Self {
         Column { dim, ..Self::new(name, data_type, Data::Bytes(flat)) }
     }
@@ -156,6 +157,7 @@ impl<'a> Column<'a> {
         let n = match self.data_type {
             DataType::BINARY_VECTOR => d.div_ceil(8),
             DataType::FLOAT16_VECTOR | DataType::BFLOAT16_VECTOR => 2 * d,
+            DataType::INT8_VECTOR => d,
             _ => 0,
         };
         if n == 0 {
@@ -196,7 +198,13 @@ impl<'a> Column<'a> {
                 | (DataType::JSON, Data::Json(_))
                 | (DataType::ARRAY, Data::Array(_))
                 | (DataType::FLOAT_VECTOR, Data::FloatVector(_))
-                | (DataType::BINARY_VECTOR | DataType::FLOAT16_VECTOR | DataType::BFLOAT16_VECTOR, Data::Bytes(_))
+                | (
+                    DataType::BINARY_VECTOR
+                        | DataType::FLOAT16_VECTOR
+                        | DataType::BFLOAT16_VECTOR
+                        | DataType::INT8_VECTOR,
+                    Data::Bytes(_),
+                )
                 | (DataType::SPARSE_FLOAT_VECTOR, Data::Sparse(_))
         );
         if !fits {
@@ -225,6 +233,7 @@ impl<'a> Column<'a> {
                     let f = match self.data_type {
                         DataType::BINARY_VECTOR => 3,
                         DataType::FLOAT16_VECTOR => 4,
+                        DataType::INT8_VECTOR => 7,
                         _ => 5,
                     };
                     proto::bytes(m, f, v);
@@ -647,7 +656,8 @@ pub enum ValueRef<'a> {
     Bytes(&'a [u8]),
     /// `FloatVector`.
     FloatVector(Floats<'a>),
-    /// `BinaryVector`, `Float16Vector` or `BFloat16Vector`: the row's bytes.
+    /// `BinaryVector`, `Float16Vector`, `BFloat16Vector` or `Int8Vector`
+    /// (each byte an `i8`): the row's bytes.
     ByteVector(&'a [u8]),
     /// `SparseFloatVector`.
     Sparse(SparseRef<'a>),
@@ -771,7 +781,7 @@ impl<'a> Values<'a> {
                     let flat = r.flat().ok_or(Error::Protocol("a float vector that is not packed"))?;
                     out = Values { raw: Raw::FloatVector(flat, 0), len: 0, elem: DataType::NONE };
                 }
-                3..=5 => out = Values { raw: Raw::ByteVector(v.bytes()?, 0), len: 0, elem: DataType::NONE },
+                3..=5 | 7 => out = Values { raw: Raw::ByteVector(v.bytes()?, 0), len: 0, elem: DataType::NONE },
                 6 => {
                     let m = v.bytes()?;
                     let mut len = 0;
@@ -797,7 +807,11 @@ impl<'a> Values<'a> {
                 out.len = b.len().checked_div(*size).unwrap_or(0);
             }
             Raw::ByteVector(b, size) => {
-                *size = if data_type == DataType::BINARY_VECTOR { d.div_ceil(8) } else { 2 * d };
+                *size = match data_type {
+                    DataType::BINARY_VECTOR => d.div_ceil(8),
+                    DataType::INT8_VECTOR => d,
+                    _ => 2 * d,
+                };
                 if (*size == 0 && !b.is_empty()) || (*size > 0 && b.len() % *size != 0) {
                     return Err(MALFORMED);
                 }
@@ -1212,6 +1226,8 @@ pub struct Hits<'a> {
     at: usize,
     query: usize,
     left: u64,
+    /// A search iterator's token and last bound.
+    iterator: Option<(&'a str, f32)>,
 }
 
 impl<'a> Hits<'a> {
@@ -1226,6 +1242,7 @@ impl<'a> Hits<'a> {
             at: 0,
             query: 0,
             left: 0,
+            iterator: None,
         }
     }
 
@@ -1234,9 +1251,22 @@ impl<'a> Hits<'a> {
         let mut scores = Repeated::EMPTY;
         let mut topks = Repeated::EMPTY;
         let mut ids = Ids::EMPTY;
+        let mut iterator = None;
         let mut f = Fields::new(b);
         while let Some((n, v)) = f.next()? {
             match n {
+                11 => {
+                    let (mut token, mut bound) = ("", 0.0);
+                    let mut f = Fields::new(v.bytes()?);
+                    while let Some((n, v)) = f.next()? {
+                        match n {
+                            1 => token = v.str()?,
+                            2 => bound = v.f32()?,
+                            _ => {}
+                        }
+                    }
+                    iterator = Some((token, bound));
+                }
                 4 => scores = Repeated::new(b, 4, Kind::Fixed32)?,
                 5 => ids = Ids::read(v.bytes()?)?,
                 6 => topks = Repeated::new(b, 6, Kind::Varint)?,
@@ -1268,7 +1298,13 @@ impl<'a> Hits<'a> {
             at: 0,
             query: 0,
             left: 0,
+            iterator,
         })
+    }
+
+    /// A search iterator's token and the last hit's score.
+    pub(crate) fn iterator(&self) -> Option<(&'a str, f32)> {
+        self.iterator
     }
 
     /// The number of query vectors answered.
@@ -1432,6 +1468,11 @@ impl<'a> FromValue<'a> for Values<'a> {
             v => wrong(&v, "Values"),
         }
     }
+}
+
+/// Appends `v`'s values as the bytes an `Int8Vector` column or query takes.
+pub fn int8_bytes(v: &[i8], out: &mut Vec<u8>) {
+    out.extend(v.iter().map(|&x| x as u8));
 }
 
 #[cfg(test)]

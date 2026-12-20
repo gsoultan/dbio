@@ -1,7 +1,7 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless CASSANDRA_URL is set.
 
-use dbio_cassandra::{BatchKind, Config, Conn, List, Row, Uuid};
+use dbio_cassandra::{BatchKind, Compressor, Config, Conn, List, Row, Session, Uuid};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -57,10 +57,65 @@ fn steady_state_allocates_nothing() {
     let mut cfg: Config = url.parse().unwrap();
     cfg.page_size(300);
     steady_state(&cfg);
+    session_steady_state(&cfg);
     cfg.compression(true);
+    steady_state(&cfg);
+    cfg.compressor(Some(Compressor::Snappy));
     steady_state(&cfg);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);
+    // Native protocol v5, its segments plain and compressed.
+    if v5() {
+        cfg.compressor(None).protocol_version(5);
+        session_steady_state(&cfg);
+        steady_state(&cfg);
+        cfg.compression(true);
+        steady_state(&cfg);
+        #[cfg(feature = "kinetio")]
+        kinetio_steady_state(&cfg);
+    }
+}
+
+/// Whether the node speaks native protocol v5 (Cassandra 4 and newer).
+fn v5() -> bool {
+    let Some(u) = std::env::var("CASSANDRA_URL").ok().filter(|u| !u.is_empty()) else { return false };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.protocol_version(5);
+    Conn::connect_config(&cfg).is_ok()
+}
+
+/// A session: the statement's route, its partition's token and the node's
+/// pool cost nothing once the session has seen the statement.
+fn session_steady_state(cfg: &Config) {
+    let s = Session::connect_config(cfg).unwrap();
+    let t = format!("salloc_{}", std::process::id());
+    s.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
+    s.execute(&format!("CREATE TABLE {t} (p int, id int, name text, PRIMARY KEY (p, id))"), &()).unwrap();
+    // The schema events the statements above caused are read, once the
+    // session next looks, before counting.
+    std::thread::sleep(Duration::from_millis(700));
+    s.execute("SELECT key FROM system.local", &()).unwrap();
+    let ins = format!("INSERT INTO {t} (p, id, name) VALUES (?, ?, ?)");
+    let one = format!("SELECT name FROM {t} WHERE p = ? AND id = ?");
+    let n = allocs(|i| {
+        assert!(s.execute(&ins, &(i, i, "name")).unwrap());
+        let v: String = s.query_scalar(&one, &(i, i)).unwrap();
+        assert_eq!(v, "name");
+    });
+    // query_scalar into a String allocates the String: one per call.
+    assert_eq!(n, 100, "session statements");
+    let n = allocs(|i| {
+        let mut c = s.conn_for(&one, &(i, i)).unwrap();
+        let mut rows = c.query(&one, &(i, i)).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap().get::<&str, _>(0).unwrap(), "name");
+    });
+    assert_eq!(n, 0, "session rows on a routed connection");
+    let n = allocs(|i| {
+        let k = s.for_each(&one, &(i, i), |r| r.get::<&str, _>(0).map(|_| ())).unwrap();
+        assert_eq!(k, 1);
+    });
+    assert_eq!(n, 0, "session for_each");
+    s.execute(&format!("DROP TABLE {t}"), &()).unwrap();
 }
 
 fn steady_state(cfg: &Config) {
@@ -194,5 +249,62 @@ fn kinetio_steady_state(cfg: &Config) {
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
         c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
+
+        let s = dbio_cassandra::kinetio::Session::connect_config(cfg).await.unwrap();
+        s.execute(&format!("CREATE TABLE {t} (p int, id int, name text, PRIMARY KEY (p, id))"), &()).await.unwrap();
+        kinetio::time::sleep(Duration::from_millis(700)).await;
+        s.execute("SELECT key FROM system.local", &()).await.unwrap();
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for i in 0..50 {
+                s.execute(ins_s(&t), &(i, i, "name")).await.unwrap();
+                let k = s.for_each(one_s(&t), &(i, i), |r| r.get::<&str, _>(0).map(|_| ())).await.unwrap();
+                assert_eq!(k, 1);
+            }
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio session");
+
+        // Speculative execution armed: the node is listed under two names,
+        // so each statement has a second node to go to, and the timer
+        // that would send it there costs nothing when the first answers.
+        let mut spec = cfg.clone();
+        let (h, p) = (cfg.hosts()[0].0.clone(), cfg.hosts()[0].1);
+        let other = if h == "127.0.0.1" { "localhost" } else { "127.0.0.1" };
+        spec.host(&h, p)
+            .add_host(other, p)
+            .discovery(false)
+            .idempotent(true)
+            .speculative_execution(Some(Duration::from_secs(5)));
+        let s2 = dbio_cassandra::kinetio::Session::connect_config(&spec).await.unwrap();
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for i in 0..50 {
+                s2.execute(ins_s(&t), &(i, i, "name")).await.unwrap();
+                s2.execute(one_s(&t), &(i, i)).await.unwrap();
+            }
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio session, speculative execution armed");
+        assert_eq!(s2.speculative_executions(), 0);
+        s.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
     });
+}
+
+#[cfg(feature = "kinetio")]
+fn ins_s(t: &str) -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| format!("INSERT INTO {t} (p, id, name) VALUES (?, ?, ?)"))
+}
+
+#[cfg(feature = "kinetio")]
+fn one_s(t: &str) -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| format!("SELECT name FROM {t} WHERE p = ? AND id = ?"))
 }

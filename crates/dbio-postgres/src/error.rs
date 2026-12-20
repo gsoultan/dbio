@@ -25,6 +25,9 @@ pub enum Error {
     /// Authentication failed on the client's side, before or without the
     /// server saying so: a method refused, a SCRAM exchange that does not verify.
     Auth(&'static str),
+    /// A Kerberos login failed on the client's side: the library's
+    /// message (no ticket, no such service principal).
+    Kerberos(Box<str>),
     /// A value could not be converted to or from the column's type.
     Conversion(Box<ConversionError>),
     /// The statement needs a different number of parameters than were given.
@@ -99,6 +102,7 @@ impl fmt::Display for Error {
             Error::Protocol(m) => write!(f, "protocol violation: {m}"),
             Error::Config(m) => write!(f, "invalid configuration: {m}"),
             Error::Auth(m) => write!(f, "authentication: {m}"),
+            Error::Kerberos(m) => write!(f, "Kerberos: {m}"),
             Error::Conversion(c) => {
                 write!(f, "cannot convert between {} and PostgreSQL type {}: {}", c.rust_type, c.oid, c.reason)
             }

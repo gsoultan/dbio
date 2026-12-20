@@ -17,9 +17,11 @@ while let Some(row) = rows.next()? {
 
 | | |
 | :--- | :--- |
-| **Connect** | `druid://user:pass@host:8888` to the router or a broker (plain HTTP; `druids://`, or `tls=true` or `insecure`, for HTTPS with the `tls` feature); HTTP basic for Druid's basic security; every other option a query context entry sent with each query (`sqlTimeZone`, `timeout`, `useCache`, ...); connect and read timeouts, bounds on a row and on other responses. Its own HTTP/1.1: one kept-alive connection, opened again when the server closes it |
+| **Connect** | `druid://user:pass@host:8888` to the router or a broker (plain HTTP; `druids://`, or `tls=true` or `insecure`, for HTTPS with the `tls` feature); HTTP basic for Druid's basic security, or Kerberos for `druid-kerberos` (SPNEGO with the `gssapi` feature, `kerberos_service=HTTP`, a fresh token on each request from the `kinit` ticket); every other option a query context entry sent with each query (`sqlTimeZone`, `timeout`, `useCache`, ...); connect and read timeouts, bounds on a row and on other responses. Its own HTTP/1.1: one kept-alive connection, opened again when the server closes it |
 | **Queries** | `query` (rows streamed and read a line at a time, so a result of any size takes the memory of its longest row), `execute`, `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. Parameters as Druid's typed `parameters`: tuples, or `&[&dyn ToSql]`. A result cut short by a failing query is an error, not a short result |
-| **Types** | `BOOLEAN`, the integer types (checked into narrower ones), `DOUBLE`, `FLOAT` and `DECIMAL` (NaN and the infinities too), `VARCHAR`, `TIMESTAMP` and `DATE` (to the millisecond, as `Timestamp`, with any offset `sqlTimeZone` gives), arrays and complex types as their JSON; parameters also take `SystemTime` and arrays of text and numbers; `Option` for NULL |
+| **Types** | `BOOLEAN`, the integer types (checked into narrower ones), `DOUBLE`, `FLOAT` and `DECIMAL` (NaN and the infinities too), `VARCHAR`, `TIMESTAMP` and `DATE` (to the millisecond, as `Timestamp`, with any offset `sqlTimeZone` gives), arrays and complex types as their JSON, read in place with `Json` (`get`, `at`, `path`, `iter`, `entries`, `as_i64`, `as_str`); parameters also take `SystemTime` and arrays of text and numbers; `Option` for NULL |
+| **Asynchronous** | the multi-stage engine's statements (`/druid/v2/sql/statements`): `submit` returns at once, `statement` and `wait_statement` (growing pauses, bounded) say where it stands and how many rows and pages it made, `results` and `results_page` stream them as a query's rows, `cancel_statement`; a failure is the server's error |
+| **Context** | the configuration's entries with every query, and a client's own over them: `set_context`, `set_context_json` (checked to be JSON), `remove_context`, `clear_context`; a pool clears them before lending a client again |
 | **More** | native JSON queries, SQL-based ingestion as a task (`submit_sql_task`, `task_status`, `wait_task`), `datasources`, `drop_datasource`, `cancel`; rows dropped part-way are read past when little is left, otherwise their connection is closed and the query cancelled; `ping`, `server_version`, `query_id`, `check_conn`, a pool |
 
 ### Performance
@@ -176,9 +178,7 @@ func BenchmarkZZDruid(b *testing.B) {
 }
 ```
 
-## Still to come
+## Not supported
 
-The multi-stage engine's asynchronous queries (`/druid/v2/sql/statements`,
-results paged from deep storage), Kerberos and other auth extensions, a
-typed reader for the JSON of arrays and complex types, and per-query context
-overrides.
+Authentication extensions other than basic security and Kerberos, such
+as a vendor's own: they need that vendor's SDK.

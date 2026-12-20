@@ -38,6 +38,8 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) read_timeout: Duration,
     pub(crate) max_response: usize,
+    /// Other coordinators, tried in turn when one cannot be reached.
+    pub(crate) failover: Vec<(String, u16)>,
 }
 
 impl Default for Config {
@@ -62,6 +64,7 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: Duration::from_secs(60),
             max_response: MAX_RESPONSE,
+            failover: Vec::new(),
         }
     }
 
@@ -69,6 +72,14 @@ impl Config {
     pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
         self.host = host.into();
         self.port = port;
+        self
+    }
+
+    /// Another coordinator of the same cluster: when the one in use
+    /// cannot be reached, the client opens its connection to the next, in
+    /// turn, and stays there.
+    pub fn failover(&mut self, host: &str, port: u16) -> &mut Self {
+        self.failover.push((host.into(), port));
         self
     }
 
@@ -126,10 +137,35 @@ impl Config {
     }
 }
 
+/// A `host:port`, `[v6]:port` or bare host of a URL; 8529 by default.
+fn host_port(hostport: &str, decode: &dyn Fn(&str, bool) -> Result<String>) -> Result<(String, u16)> {
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']').ok_or(Error::Config("a malformed IPv6 host"))?;
+            (host, after.strip_prefix(':'))
+        }
+        None => match hostport.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        },
+    };
+    let host = decode(host, false)?;
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b)) {
+        return Err(Error::Config("an invalid host"));
+    }
+    let port = match port {
+        Some(p) => p.parse().ok().filter(|&p| p != 0).ok_or(Error::Config("an invalid port"))?,
+        None => 8529,
+    };
+    Ok((host, port))
+}
+
 impl std::str::FromStr for Config {
     type Err = Error;
 
-    /// Parses `arangodb://user:pass@host:8529/database?options`. `arangodb`
+    /// Parses `arangodb://user:pass@host:8529/database?options`; several
+    /// coordinators, separated by commas (`host1:8529,host2:8529`), are
+    /// tried in turn. `arangodb`
     /// and `http` are plain HTTP, `arangodbs` and `https` HTTPS; the port is
     /// 8529 by default and the database `_system`. The options are
     /// `batch_size`, `tls` (`true`, or `insecure` to skip checking the
@@ -163,25 +199,14 @@ impl std::str::FromStr for Config {
             return Err(Error::Config("the path is the database"));
         }
         c.database(&db);
-        let (host, port) = match hostport.strip_prefix('[') {
-            Some(v6) => {
-                let (host, after) = v6.split_once(']').ok_or(Error::Config("a malformed IPv6 host"))?;
-                (host, after.strip_prefix(':'))
-            }
-            None => match hostport.rsplit_once(':') {
-                Some((h, p)) => (h, Some(p)),
-                None => (hostport, None),
-            },
-        };
-        let host = decode(host, false)?;
-        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b)) {
-            return Err(Error::Config("an invalid host"));
-        }
+        let mut hosts = hostport.split(',');
+        let (host, port) = host_port(hosts.next().unwrap_or_default(), &decode)?;
         c.host = host;
-        c.port = match port {
-            Some(p) => p.parse().ok().filter(|&p| p != 0).ok_or(Error::Config("an invalid port"))?,
-            None => 8529,
-        };
+        c.port = port;
+        for h in hosts {
+            let (host, port) = host_port(h, &decode)?;
+            c.failover.push((host, port));
+        }
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let k = decode(k, true)?;

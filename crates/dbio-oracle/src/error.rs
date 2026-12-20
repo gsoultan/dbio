@@ -25,6 +25,10 @@ pub enum Error {
     /// TLS or the logon failed on the client's side, or the server asked
     /// for something the driver does not offer.
     Auth(&'static str),
+    /// Kerberos failed on the client's side: no ticket, an unknown
+    /// service principal, or no `gssapi` feature. The connection is
+    /// closed.
+    Kerberos(Box<str>),
     /// A value could not be converted to or from the column's type.
     Conversion(Box<ConversionError>),
     /// A column the driver cannot read, such as an object type or a nested
@@ -38,6 +42,9 @@ pub enum Error {
     TooManyRows,
     /// The connection was closed, by this side or after an earlier error.
     Closed,
+    /// A [`RefCursor`](crate::RefCursor) the connection has moved past: one
+    /// from before its last statement, or one already opened.
+    CursorGone,
 }
 
 /// Why a conversion failed.
@@ -95,11 +102,13 @@ impl fmt::Display for Error {
             Error::Protocol(m) => write!(f, "protocol violation: {m}"),
             Error::Config(m) => write!(f, "invalid configuration: {m}"),
             Error::Auth(m) => write!(f, "logon: {m}"),
+            Error::Kerberos(m) => write!(f, "Kerberos: {m}"),
             Error::Conversion(c) => {
                 write!(f, "cannot convert between {} and Oracle type {}: {}", c.rust_type, c.column_type, c.reason)
             }
             Error::Unsupported(m) => write!(f, "not supported: {m}"),
             Error::ColumnNotFound => f.write_str("no such column"),
+            Error::CursorGone => f.write_str("the REF CURSOR is from an earlier statement, or already opened"),
             Error::NoRows => f.write_str("no rows in result"),
             Error::TooManyRows => f.write_str("more than one row in result"),
             Error::Closed => f.write_str("the connection is closed"),
@@ -133,6 +142,16 @@ pub struct DbError {
     pub message: String,
     /// Where in the statement parsing failed, if it did.
     pub position: u32,
+}
+
+/// A row of an array DML that failed, from
+/// [`Conn::execute_many_with_errors`](crate::Conn::execute_many_with_errors).
+#[derive(Debug, Default, Clone)]
+pub struct BatchError {
+    /// The row's place in the rows given, from 0.
+    pub row: usize,
+    /// Why it failed. Its position is 0.
+    pub error: DbError,
 }
 
 /// `ORA-` numbers a caller commonly branches on.

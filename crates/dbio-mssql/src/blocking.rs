@@ -1,6 +1,8 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
 use crate::batch::RawBatch;
+use crate::bulk::BulkOptions;
+use crate::cdc::{CdcOptions, CdcState, Event, Lsn};
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
 use crate::error::{Error, Result};
@@ -34,6 +36,60 @@ impl Conn {
         let v = f(&mut tx)?;
         tx.commit()?;
         Ok(v)
+    }
+}
+
+impl Conn {
+    /// A handle that cancels, from another thread, the statement this
+    /// connection runs at the time: the statement fails with
+    /// [`Error::Cancelled`] and the connection stays usable.
+    ///
+    /// Only a connection whose traffic after the login is not encrypted
+    /// can give one ([`Encrypt::Login`](crate::Encrypt::Login), the
+    /// default, or [`Encrypt::Off`](crate::Encrypt::Off)), since an
+    /// ATTENTION written beside a TLS stream would break it.
+    pub fn cancel_token(&mut self) -> Result<CancelToken> {
+        use dbio_core::connect::Connect;
+        let crate::io::Wire::Plain(s) = &self.core.io.stream else {
+            return Err(Error::Config("a cancel token needs a connection that is not encrypted"));
+        };
+        let Some(sock) = s.try_clone_tcp() else {
+            return Err(Error::Config("a cancel token needs a TCP connection"));
+        };
+        let shared = self.core.io.cancel.get_or_insert_with(Default::default).clone();
+        Ok(CancelToken { sock: std::sync::Arc::new(sock), shared })
+    }
+}
+
+/// Cancels the statement a [`Conn`] runs, from any thread; made by
+/// [`Conn::cancel_token`]. It outlives the connection harmlessly.
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    sock: std::sync::Arc<std::net::TcpStream>,
+    shared: std::sync::Arc<crate::io::CancelShared>,
+}
+
+impl CancelToken {
+    /// Asks the server to stop the statement that runs. Returns whether
+    /// one was running to stop; a statement that ends first is not
+    /// touched, nor is the one after.
+    pub fn cancel(&self) -> Result<bool> {
+        use crate::io::{ACTIVE, ATTENDED, header};
+        use crate::proto::{PKT_ATTENTION, STATUS_EOM};
+        use std::io::Write;
+        let pkt = header(PKT_ATTENTION, STATUS_EOM, crate::proto::HEADER, 1);
+        self.shared.lock(2);
+        let r = if self.shared.state() == ACTIVE {
+            let r = (&*self.sock).write_all(&pkt);
+            if r.is_ok() {
+                self.shared.set(ATTENDED);
+            }
+            r.map(|()| true)
+        } else {
+            Ok(false)
+        };
+        self.shared.unlock();
+        r.map_err(Error::Io)
     }
 }
 
@@ -110,6 +166,23 @@ impl Drop for Transaction<'_> {
     }
 }
 
+/// A bulk load under way, from [`Conn::bulk_insert`].
+pub struct BulkInsert<'c> {
+    conn: &'c mut Conn,
+}
+
+impl BulkInsert<'_> {
+    bulk_api!(; blocking);
+}
+
+impl Drop for BulkInsert<'_> {
+    fn drop(&mut self) {
+        if self.conn.core.bulk.open && blocking!(self.conn.core.bulk_abort()).is_err() {
+            self.conn.core.broken = true;
+        }
+    }
+}
+
 /// Statements queued to go out in one request, one round trip.
 ///
 /// Each statement runs on its own: one that fails does not stop those after
@@ -147,4 +220,19 @@ impl Drop for BatchResults<'_> {
     fn drop(&mut self) {
         let _ = blocking!(self.raw.finish());
     }
+}
+
+/// A change data capture stream, from [`Conn::cdc_stream`].
+///
+/// Changes come a transaction at a time, in commit order: each
+/// [`Event::Change`] with its row before and after, read with
+/// [`Row::get`](crate::Row::get), then [`Event::Commit`], whose position is
+/// what to save. Once warm, a poll and its changes allocate nothing.
+pub struct CdcStream {
+    conn: Conn,
+    state: CdcState,
+}
+
+impl CdcStream {
+    cdc_api!(; blocking);
 }

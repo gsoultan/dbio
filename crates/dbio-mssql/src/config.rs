@@ -32,6 +32,10 @@ pub enum Encrypt {
 pub struct Config {
     pub(crate) host: String,
     pub(crate) port: u16,
+    /// A named instance, whose port the browser service is asked for when
+    /// no port was given.
+    pub(crate) instance: Option<String>,
+    pub(crate) port_given: bool,
     pub(crate) user: String,
     pub(crate) password: String,
     pub(crate) database: String,
@@ -44,6 +48,16 @@ pub struct Config {
     pub(crate) packet_size: u16,
     pub(crate) statement_cache_capacity: usize,
     pub(crate) max_value_size: usize,
+    pub(crate) integrated: bool,
+    pub(crate) spn: String,
+    /// Always Encrypted, and the key store providers that open its keys.
+    pub(crate) column_encryption: bool,
+    /// MARS: sessions beside the first on the same connection.
+    pub(crate) mars: bool,
+    /// An Entra ID access token, in place of a user and password.
+    pub(crate) access_token: Option<String>,
+    #[cfg(feature = "always-encrypted")]
+    pub(crate) key_stores: Vec<(String, std::sync::Arc<dyn crate::ae::KeyStoreProvider>)>,
 }
 
 impl std::fmt::Debug for Config {
@@ -58,6 +72,9 @@ impl std::fmt::Debug for Config {
             .field("trust_server_certificate", &self.trust_server_certificate)
             .field("connect_timeout", &self.connect_timeout)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("column_encryption", &self.column_encryption)
+            .field("mars", &self.mars)
+            .field("access_token", &self.access_token.as_ref().map(|_| "<hidden>"))
             .finish_non_exhaustive()
     }
 }
@@ -78,6 +95,8 @@ impl Config {
         Self {
             host: "localhost".into(),
             port: 1433,
+            instance: None,
+            port_given: false,
             user: "sa".into(),
             password: String::new(),
             database: String::new(),
@@ -91,19 +110,106 @@ impl Config {
             packet_size: 32767,
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
             max_value_size: 256 << 20,
+            integrated: false,
+            spn: String::new(),
+            column_encryption: false,
+            mars: false,
+            access_token: None,
+            #[cfg(feature = "always-encrypted")]
+            key_stores: Vec::new(),
         }
     }
 
+    /// MARS (`MultipleActiveResultSets=true`): the connection is
+    /// multiplexed, so that [`Conn::mars_session`](crate::Conn::mars_session)
+    /// can open more sessions on it, each a connection of its own to use
+    /// while another reads its rows. Off by default, as in ADO.NET.
+    pub fn mars(&mut self, on: bool) -> &mut Self {
+        self.mars = on;
+        self
+    }
+
+    /// Logs in with a Microsoft Entra ID (Azure AD) access token for
+    /// `https://database.windows.net/`, as ADO.NET's
+    /// `SqlConnection.AccessToken`, in place of a user and password: from
+    /// a managed identity, a service principal or `az account
+    /// get-access-token --resource https://database.windows.net/`. The
+    /// server must take federated authentication (Azure SQL, or SQL Server
+    /// 2022 with Entra ID); the login goes over TLS.
+    pub fn access_token(&mut self, token: &str) -> &mut Self {
+        self.access_token = Some(token.to_owned());
+        self
+    }
+
+    /// Always Encrypted (`Column Encryption Setting=Enabled`): values of
+    /// encrypted columns are decrypted as they are read, and parameters
+    /// sent to them encrypted, with keys the key store providers open.
+    /// Needs the `always-encrypted` feature.
+    pub fn column_encryption(&mut self, on: bool) -> &mut Self {
+        self.column_encryption = on;
+        self
+    }
+
+    /// Registers the provider that opens column master keys of the key
+    /// store `name` (the `KEY_STORE_PROVIDER_NAME` of `CREATE COLUMN MASTER
+    /// KEY`), and turns Always Encrypted on.
+    #[cfg(feature = "always-encrypted")]
+    pub fn key_store_provider(
+        &mut self,
+        name: &str,
+        provider: std::sync::Arc<dyn crate::ae::KeyStoreProvider>,
+    ) -> &mut Self {
+        self.key_stores.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        self.key_stores.push((name.into(), provider));
+        self.column_encryption = true;
+        self
+    }
+
+    /// The host and port connected to.
+    pub fn address(&self) -> (&str, u16) {
+        (&self.host, self.port)
+    }
     /// The server's host and port.
     pub fn host(&mut self, host: &str, port: u16) -> &mut Self {
         self.host = host.trim_start_matches('[').trim_end_matches(']').into();
         self.port = port;
+        self.port_given = true;
+        self
+    }
+    /// A named instance on the host. Without a port of its own, the SQL
+    /// Server Browser service on the host (UDP 1434) is asked for it when
+    /// connecting, within the connect timeout.
+    pub fn named_instance(&mut self, name: &str) -> &mut Self {
+        self.instance = (!name.is_empty()).then(|| name.into());
+        self.port_given = false;
         self
     }
     /// The login name.
     pub fn user(&mut self, user: &str) -> &mut Self {
         self.user = user.into();
         self
+    }
+    /// Windows (integrated) authentication with Kerberos: the login is
+    /// the ticket in the credential cache (`kinit`; on Windows, the
+    /// logged-on user), not a user and password. Needs the `gssapi`
+    /// feature. The server's principal is [`Config::server_spn`].
+    pub fn integrated_security(&mut self, on: bool) -> &mut Self {
+        self.integrated = on;
+        self
+    }
+    /// The server's principal for integrated security; empty, the
+    /// default, is `MSSQLSvc/host:port`.
+    pub fn server_spn(&mut self, spn: &str) -> &mut Self {
+        self.spn = spn.into();
+        self
+    }
+    /// The principal integrated security asks a ticket for.
+    #[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+    pub(crate) fn service_principal(&self) -> String {
+        if !self.spn.is_empty() {
+            return self.spn.clone();
+        }
+        format!("MSSQLSvc/{}:{}", self.host, self.port)
     }
     /// The password.
     pub fn password(&mut self, password: &str) -> &mut Self {
@@ -144,7 +250,13 @@ impl Config {
         self
     }
     /// How long one read or write on the socket may block; `None` waits
-    /// for ever. A timeout closes the connection.
+    /// for ever. A statement whose reply does not come in time is
+    /// cancelled with an ATTENTION and fails with [`Error::Timeout`]; the
+    /// connection stays usable, and a transaction open at the time is
+    /// rolled back. The wait for the server to acknowledge the cancel has
+    /// the same bound; any other timeout closes the connection.
+    ///
+    /// [`Error::Timeout`]: crate::Error::Timeout
     pub fn io_timeout(&mut self, d: Option<Duration>) -> &mut Self {
         self.io_timeout = d;
         self
@@ -198,6 +310,18 @@ impl Config {
                 }
             }
             "trustservercertificate" | "trust server certificate" => self.trust_server_certificate = flag(value)?,
+            "multipleactiveresultsets" | "multiple active result sets" | "mars" => self.mars = flag(value)?,
+            "integrated security" | "trusted_connection" | "trusted connection" | "integratedsecurity" => {
+                self.integrated = value.eq_ignore_ascii_case("sspi") || flag(value)?;
+            }
+            "serverspn" | "server spn" => self.spn = value.into(),
+            "column encryption setting" | "columnencryption" | "column_encryption" => {
+                self.column_encryption = value.eq_ignore_ascii_case("enabled") || flag(value)?;
+            }
+            // go-mssqldb's choice of Kerberos library: this driver has one.
+            "authenticator" if value.eq_ignore_ascii_case("krb5") || value.eq_ignore_ascii_case("winsspi") => {
+                self.integrated = true;
+            }
             "certificate" | "rootcert" => self.root_cert = Some(value.into()),
             "connection timeout" | "connect timeout" | "dial timeout" => self.connect_timeout = secs(value)?,
             "io timeout" | "io_timeout" => self.io_timeout = secs(value)?,
@@ -215,13 +339,27 @@ impl Config {
         Ok(())
     }
 
-    /// `host`, `host,port` or `host:port`. A named instance, `host\name`,
-    /// needs the browser service, which the driver does not ask.
+    /// `host`, `host,port` or `host:port`; a named instance, `host\name`,
+    /// whose port the SQL Server Browser service is asked for unless one is
+    /// given too.
     fn server(&mut self, value: &str) -> Result<()> {
         let value = value.strip_prefix("tcp:").unwrap_or(value);
-        if value.contains('\\') {
-            return Err(Error::Config("a named instance needs its port: give host,port"));
-        }
+        let value = match value.split_once('\\') {
+            Some((host, rest)) => {
+                let (name, port) = rest.split_once(',').map_or((rest, None), |(n, p)| (n, Some(p)));
+                self.named_instance(name.trim());
+                match port {
+                    Some(p) => {
+                        self.port = p.trim().parse().map_err(|_| Error::Config("port is not a number"))?;
+                        self.port_given = true;
+                    }
+                    None => self.port_given = false,
+                }
+                self.host = host.trim().into();
+                return Ok(());
+            }
+            None => value,
+        };
         let (host, port) = match value.split_once(',') {
             Some((h, p)) => (h, Some(p.trim())),
             None if value.matches(':').count() == 1 => match value.split_once(':') {
@@ -233,6 +371,7 @@ impl Config {
         self.host = host.trim().trim_start_matches('[').trim_end_matches(']').into();
         if let Some(p) = port {
             self.port = p.parse().map_err(|_| Error::Config("port is not a number"))?;
+            self.port_given = true;
         }
         Ok(())
     }
@@ -250,13 +389,17 @@ impl Config {
             }
             None => authority,
         };
+        let mut given = false;
         if !host.is_empty() {
             let (h, p) = split_host_port(host)?;
             cfg.host(&dec(h)?, p.unwrap_or(1433));
+            given = p.is_some();
         }
-        if !path.trim_matches('/').is_empty() {
-            return Err(Error::Config("a named instance in the URL path needs its port instead"));
+        let path = path.trim_matches('/');
+        if !path.is_empty() {
+            cfg.named_instance(&dec(path)?);
         }
+        cfg.port_given = given;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let k = percent_decode(k, true).map_err(|_| Error::Config("bad percent-encoding"))?;
@@ -357,7 +500,19 @@ mod tests {
         let e = "sqlserver://u:hunter2@h?bogus=1".parse::<Config>().unwrap_err();
         assert!(!e.to_string().contains("hunter2"));
         assert!("sqlserver://u:p@h:notaport".parse::<Config>().is_err());
-        assert!("sqlserver://u:p@h/instance".parse::<Config>().is_err());
-        assert!("server=h\\inst".parse::<Config>().is_err());
+    }
+
+    #[test]
+    fn named_instances() {
+        let c: Config = "sqlserver://u:p@h/SQLEXPRESS".parse().unwrap();
+        assert_eq!((c.host.as_str(), c.instance.as_deref(), c.port_given), ("h", Some("SQLEXPRESS"), false));
+        let c: Config = "sqlserver://u:p@h:1500/SQLEXPRESS".parse().unwrap();
+        assert_eq!((c.port, c.instance.as_deref(), c.port_given), (1500, Some("SQLEXPRESS"), true));
+        let c: Config = "server=h\\inst;user id=u".parse().unwrap();
+        assert_eq!((c.host.as_str(), c.instance.as_deref(), c.port_given), ("h", Some("inst"), false));
+        let c: Config = "server=h\\inst,1501".parse().unwrap();
+        assert_eq!((c.port, c.instance.as_deref(), c.port_given), (1501, Some("inst"), true));
+        let c: Config = "server=h,1502".parse().unwrap();
+        assert_eq!((c.port, c.instance, c.port_given), (1502, None, true));
     }
 }

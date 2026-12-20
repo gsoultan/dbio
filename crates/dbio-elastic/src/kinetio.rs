@@ -26,9 +26,11 @@
 //! unknown; the client's next request opens another.
 
 use crate::config::Config;
-use crate::conn::{Core, RawRows, RawScroll};
+use crate::conn::{Core, RawPit, RawRows, RawScroll};
 use crate::error::{Error, Result};
-use crate::result::{Bulk, BulkResult, Info, Refresh, SearchResult, WriteResult};
+use crate::result::{
+    Bulk, BulkResult, Info, MgetResult, MultiSearch, MultiSearchResult, Refresh, SearchResult, WriteResult,
+};
 use crate::row::{Column, FromRow, Params, Row};
 use crate::value::FromValue;
 use dbio_core::kinetio::KStream;
@@ -74,6 +76,18 @@ pub struct Scroll<'c> {
 
 impl Scroll<'_> {
     scroll_api!(async; awaiting);
+}
+
+/// A point-in-time search, a page at a time.
+///
+/// Dropping it before the end closes the point in time before the
+/// client's next request, or when the client is closed.
+pub struct PitSearch<'c> {
+    pub(crate) raw: RawPit<'c, KStream>,
+}
+
+impl PitSearch<'_> {
+    pit_api!(async; awaiting);
 }
 
 /// Opens and readies connections for a kinetio [`Pool`].

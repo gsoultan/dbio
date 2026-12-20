@@ -101,7 +101,55 @@ macro_rules! conn_api {
         /// and waits until it is loaded, as long as the configuration's
         /// `load_timeout`. Every vector field needs an index first.
         pub $($kw)? fn load_collection(&mut self, collection: &str) -> Result<()> {
-            $aw!(self.core.load_collection(collection))
+            $aw!(self.core.load_collection(collection, 0, &[]))
+        }
+
+        /// Loads a collection as [`load_collection`](Self::load_collection)
+        /// does, as `replicas` copies (0 for the server's default) on the
+        /// query nodes of `resource_groups` (empty for the default group).
+        pub $($kw)? fn load_collection_in(
+            &mut self,
+            collection: &str,
+            replicas: u32,
+            resource_groups: &[&str],
+        ) -> Result<()> {
+            $aw!(self.core.load_collection(collection, replicas, resource_groups))
+        }
+
+        /// Creates a resource group.
+        pub $($kw)? fn create_resource_group(&mut self, name: &str, config: &ResourceGroupConfig<'_>) -> Result<()> {
+            $aw!(self.core.create_resource_group(name, config))
+        }
+
+        /// Changes a resource group's configuration.
+        pub $($kw)? fn update_resource_group(&mut self, name: &str, config: &ResourceGroupConfig<'_>) -> Result<()> {
+            $aw!(self.core.update_resource_group(name, config))
+        }
+
+        /// Drops a resource group, which must hold no nodes or replicas.
+        pub $($kw)? fn drop_resource_group(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.drop_resource_group(name))
+        }
+
+        /// The resource groups' names.
+        pub $($kw)? fn resource_groups(&mut self) -> Result<Names<'_>> {
+            $aw!(self.core.resource_groups())
+        }
+
+        /// A resource group: its nodes, configuration and loaded replicas.
+        pub $($kw)? fn resource_group(&mut self, name: &str) -> Result<ResourceGroup<'_>> {
+            $aw!(self.core.resource_group(name))
+        }
+
+        /// Moves `nodes` query nodes from one resource group to another.
+        pub $($kw)? fn transfer_node(&mut self, from: &str, to: &str, nodes: u32) -> Result<()> {
+            $aw!(self.core.transfer_node(from, to, nodes))
+        }
+
+        /// Moves `replicas` of a loaded collection's replicas from one
+        /// resource group to another.
+        pub $($kw)? fn transfer_replica(&mut self, from: &str, to: &str, collection: &str, replicas: u32) -> Result<()> {
+            $aw!(self.core.transfer_replica(from, to, collection, replicas))
         }
 
         /// Releases a loaded collection from memory.
@@ -171,6 +219,127 @@ macro_rules! conn_api {
         /// best first.
         pub $($kw)? fn search(&mut self, collection: &str, search: &Search<'_>) -> Result<Hits<'_>> {
             $aw!(self.core.search(collection, search))
+        }
+
+        /// Searches several vector fields at once (a dense and a sparse
+        /// field, say) and merges their hits with `search.ranker`.
+        pub $($kw)? fn hybrid_search(&mut self, collection: &str, search: &HybridSearch<'_>) -> Result<Hits<'_>> {
+            $aw!(self.core.hybrid_search(collection, search))
+        }
+
+        /// The next page of a search iterator: `search` (one query vector)
+        /// is run again past the hits `it` has seen. `None` once every hit
+        /// has been read. Needs Milvus 2.5.8 or later.
+        pub $($kw)? fn search_next(
+            &mut self,
+            collection: &str,
+            search: &Search<'_>,
+            it: &mut SearchIterator,
+        ) -> Result<Option<Hits<'_>>> {
+            $aw!(self.core.search_next(collection, search, it))
+        }
+
+        /// The next page of a query iterator: the rows `query` matches past
+        /// the last primary key `it` read, in key order. `None` once every
+        /// row has been read.
+        pub $($kw)? fn query_next(
+            &mut self,
+            collection: &str,
+            query: &Query<'_>,
+            it: &mut QueryIterator,
+        ) -> Result<Option<Results<'_>>> {
+            $aw!(self.core.query_next(collection, query, it))
+        }
+
+        /// Makes `alias` another name of `collection`.
+        pub $($kw)? fn create_alias(&mut self, collection: &str, alias: &str) -> Result<()> {
+            $aw!(self.core.create_alias(collection, alias))
+        }
+
+        /// Points `alias` at `collection` instead.
+        pub $($kw)? fn alter_alias(&mut self, collection: &str, alias: &str) -> Result<()> {
+            $aw!(self.core.alter_alias(collection, alias))
+        }
+
+        /// Drops `alias`.
+        pub $($kw)? fn drop_alias(&mut self, alias: &str) -> Result<()> {
+            $aw!(self.core.drop_alias(alias))
+        }
+
+        /// The collection `alias` names.
+        pub $($kw)? fn describe_alias(&mut self, alias: &str) -> Result<&str> {
+            $aw!(self.core.describe_alias(alias))
+        }
+
+        /// The aliases of `collection`, or of the database for `""`.
+        pub $($kw)? fn aliases(&mut self, collection: &str) -> Result<Names<'_>> {
+            $aw!(self.core.aliases(collection))
+        }
+
+        /// Creates a user.
+        pub $($kw)? fn create_user(&mut self, user: &str, password: &str) -> Result<()> {
+            $aw!(self.core.create_user(user, password))
+        }
+
+        /// Changes a user's password.
+        pub $($kw)? fn update_password(&mut self, user: &str, old: &str, new: &str) -> Result<()> {
+            $aw!(self.core.update_password(user, old, new))
+        }
+
+        /// Drops a user.
+        pub $($kw)? fn drop_user(&mut self, user: &str) -> Result<()> {
+            $aw!(self.core.drop_user(user))
+        }
+
+        /// The users' names.
+        pub $($kw)? fn users(&mut self) -> Result<Names<'_>> {
+            $aw!(self.core.users())
+        }
+
+        /// Creates a role.
+        pub $($kw)? fn create_role(&mut self, role: &str) -> Result<()> {
+            $aw!(self.core.create_role(role))
+        }
+
+        /// Drops a role; with `force`, even one that still has privileges.
+        pub $($kw)? fn drop_role(&mut self, role: &str, force: bool) -> Result<()> {
+            $aw!(self.core.drop_role(role, force))
+        }
+
+        /// Gives `user` the role `role`.
+        pub $($kw)? fn grant_role(&mut self, user: &str, role: &str) -> Result<()> {
+            $aw!(self.core.user_role(user, role, false))
+        }
+
+        /// Takes the role `role` from `user`.
+        pub $($kw)? fn revoke_role(&mut self, user: &str, role: &str) -> Result<()> {
+            $aw!(self.core.user_role(user, role, true))
+        }
+
+        /// The roles with their users: `role` alone, or all for `""`.
+        pub $($kw)? fn roles(&mut self, role: &str) -> Result<Members<'_>> {
+            $aw!(self.core.members(false, role))
+        }
+
+        /// The users with their roles: `user` alone, or all for `""`.
+        pub $($kw)? fn user_roles(&mut self, user: &str) -> Result<Members<'_>> {
+            $aw!(self.core.members(true, user))
+        }
+
+        /// Grants a privilege to a role.
+        pub $($kw)? fn grant_privilege(&mut self, grant: &Grant<'_>) -> Result<()> {
+            $aw!(self.core.privilege(grant, false))
+        }
+
+        /// Revokes a privilege from a role.
+        pub $($kw)? fn revoke_privilege(&mut self, grant: &Grant<'_>) -> Result<()> {
+            $aw!(self.core.privilege(grant, true))
+        }
+
+        /// The privileges granted to `role`, on objects of type `object`
+        /// named `object_name` (empty for any).
+        pub $($kw)? fn grants(&mut self, role: &str, object: &str, object_name: &str) -> Result<Grants<'_>> {
+            $aw!(self.core.grants(role, object, object_name))
         }
 
         /// Whether [`close`](Self::close) was called.

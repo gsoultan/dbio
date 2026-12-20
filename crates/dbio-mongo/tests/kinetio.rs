@@ -140,3 +140,95 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn change_stream() {
+    use dbio_mongo::watch::{ChangeStreamOptions, Op};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        if c.server_info().set_name.is_empty() && !c.server_info().is_mongos {
+            return;
+        }
+        let name = coll_name();
+        let mut o = ChangeStreamOptions::new();
+        o.max_await_time(Duration::from_millis(100));
+        let mut s = Conn::connect(&u).await.unwrap().watch(DB, &name, &o).await.unwrap();
+        c.collection(DB, &name).insert_many((1..=3).map(|i| doc! { "_id": i })).await.unwrap();
+        let mut ids = Vec::new();
+        while ids.len() < 3 {
+            let ev = s.next().await.unwrap().unwrap();
+            assert_eq!(ev.op(), Some(Op::Insert));
+            ids.push(ev.document_key().unwrap().get::<i32>("_id").unwrap());
+        }
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(s.next_timeout(Duration::from_millis(50)).await.unwrap().is_none());
+
+        // A wait dropped part-way leaves the stream closed, not half-read.
+        {
+            let fut = s.next();
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(s.next_timeout(Duration::from_millis(10)).await.is_err());
+        assert!(s.is_closed());
+        drop(s);
+        c.collection(DB, &name).drop().await.unwrap();
+    });
+}
+
+#[test]
+fn transactions_gridfs_and_compression() {
+    run(|u| async move {
+        let sep = if u.contains('?') { '&' } else { '?' };
+        let mut c = Conn::connect(&format!("{u}{sep}compressors=snappy")).await.unwrap();
+        assert!(c.server_info().compressor.is_some());
+        let name = coll_name();
+        c.collection(DB, &name).drop().await.unwrap();
+        if !c.server_info().set_name.is_empty() {
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &name).insert_one(&doc! { "_id": 1 }).await.unwrap();
+            tx.collection(DB, &name).insert_one(&doc! { "_id": 2 }).await.unwrap();
+            assert_eq!(tx.collection(DB, &name).count(&doc! {}).await.unwrap(), 2);
+            tx.commit().await.unwrap();
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &name).insert_one(&doc! { "_id": 3 }).await.unwrap();
+            tx.abort().await.unwrap();
+            {
+                let mut tx = c.transaction().unwrap();
+                tx.collection(DB, &name).insert_one(&doc! { "_id": 4 }).await.unwrap();
+            }
+            assert_eq!(c.collection(DB, &name).count(&doc! {}).await.unwrap(), 2);
+            // A future dropped in a transaction closes the connection; the
+            // server drops the transaction with it.
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &name).insert_one(&doc! { "_id": 5 }).await.unwrap();
+            let r = kinetio::time::timeout(
+                Duration::from_micros(1),
+                tx.collection(DB, &name).insert_many((100..20_000).map(|i| doc! { "_id": i, "s": "x".repeat(50) })),
+            )
+            .await;
+            assert!(r.is_err());
+            drop(tx);
+            assert!(c.is_closed());
+            let mut c2 = Conn::connect(&u).await.unwrap();
+            assert_eq!(c2.collection(DB, &name).count(&doc! {}).await.unwrap(), 2);
+            c = c2;
+        }
+        let bucket = coll_name();
+        let mut fs = c.gridfs(DB, &bucket).chunk_size(1024);
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let mut up = fs.open_upload("k").await.unwrap();
+        for part in data.chunks(3333) {
+            up.write(part).await.unwrap();
+        }
+        let id = up.finish().await.unwrap();
+        let mut out = Vec::new();
+        assert_eq!(fs.download(id, &mut out).await.unwrap(), Some(data.len() as u64));
+        assert!(out == data);
+        assert_eq!(fs.find_by_name("k", -1).await.unwrap(), Some(id));
+        fs.drop().await.unwrap();
+        c.collection(DB, &name).drop().await.unwrap();
+    });
+}

@@ -270,3 +270,104 @@ fn closed_connections_say_so() {
     let Some(c) = conn() else { return };
     drop(c);
 }
+
+#[test]
+fn async_statements_progress_logs_and_cancel() {
+    use dbio_hive::OpState;
+    let Some(mut c) = conn() else { return };
+    let t = table("async");
+    c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
+    c.execute(&format!("CREATE TABLE {t} (id INT, name STRING)"), &()).unwrap();
+    // An insert runs as a job: submitted, then waited on.
+    c.submit(&format!("INSERT INTO {t} VALUES (1, 'a'), (2, 'b'), (3, 'c')"), &()).unwrap();
+    let mut polls = 0;
+    c.wait(|st| {
+        polls += 1;
+        assert!(st.progress.is_none_or(|p| (0.0..=1.0).contains(&p)));
+    })
+    .unwrap();
+    assert!(polls >= 1);
+    // The log of what it did.
+    let mut lines = Vec::new();
+    let n = c.logs(|l| lines.push(l.to_owned())).unwrap();
+    assert_eq!(n as usize, lines.len());
+    assert!(n > 0 && lines.iter().any(|l| l.contains("INSERT")), "{lines:?}");
+    // A query's rows, after it is done.
+    c.submit(&format!("SELECT id, name FROM {t} WHERE id > ? ORDER BY id"), &(1,)).unwrap();
+    let st = c.poll().unwrap();
+    assert!(st.state.is_running() || st.state == OpState::Finished, "{st:?}");
+    let mut rows = c.results().unwrap();
+    let mut got = Vec::new();
+    while let Some(r) = rows.next().unwrap() {
+        got.push((r.get::<i32, _>(0).unwrap(), r.get::<String, _>(1).unwrap()));
+    }
+    assert_eq!(got, [(2, "b".to_string()), (3, "c".to_string())]);
+    // A failure shows when it is submitted (Hive compiles first) or when
+    // it is polled.
+    let e = c.submit("SELECT no_such_column FROM no_such_table", &()).and_then(|()| c.wait(|_| {})).unwrap_err();
+    assert!(matches!(e, Error::Db(_)), "{e:?}");
+    // A statement cancelled while it runs.
+    c.submit(&format!("SELECT count(*) FROM {t} a JOIN {t} b ON a.id <= b.id JOIN {t} c ON b.id <= c.id"), &())
+        .unwrap();
+    c.cancel().unwrap();
+    let st = c.poll();
+    assert!(matches!(&st, Ok(s) if s.state == OpState::Canceled), "{st:?}");
+    assert!(matches!(c.wait(|_| {}), Err(Error::Db(e)) if e.sql_state == "HY008"));
+    // Nothing open: the calls say so.
+    c.execute("SELECT 1", &()).unwrap();
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 2", &()).unwrap(), 2);
+    c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+    let mut fresh = conn().unwrap();
+    assert!(matches!(fresh.poll(), Err(Error::Usage(_))));
+}
+
+#[test]
+fn query_timeout() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.query_timeout(Some(Duration::from_secs(1)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    // A quick statement is not affected.
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 1", &()).unwrap(), 1);
+    // A job that runs longer is stopped by the server.
+    // A statement that runs longer is stopped by the server: Java's sleep
+    // is not cut short, but its result is refused.
+    const SLOW: &str = "SELECT reflect('java.lang.Thread', 'sleep', 2500L)";
+    let e = c.query_scalar::<String, _>(SLOW, &()).unwrap_err();
+    assert!(matches!(e, Error::Db(_)), "{e:?}");
+    c.submit(SLOW, &()).unwrap();
+    let e = c.wait(|_| {}).unwrap_err();
+    assert!(matches!(&e, Error::Db(d) if d.sql_state == "HYT00"), "{e:?}");
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 3", &()).unwrap(), 3);
+}
+
+/// The HTTP transport, against a server started with
+/// `hive.server2.transport.mode=http`, at HIVE_HTTP_URL.
+#[test]
+fn http_transport() {
+    let Some(u) = std::env::var("HIVE_HTTP_URL").ok().filter(|u| !u.is_empty()) else {
+        eprintln!("HIVE_HTTP_URL not set; skipping");
+        return;
+    };
+    let mut c = Conn::connect(&u).unwrap();
+    assert!(c.server_version().unwrap().contains("Hive"));
+    let t = table("http");
+    c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
+    c.execute(&format!("CREATE TABLE {t} (id INT, s STRING)"), &()).unwrap();
+    c.execute(&format!("INSERT INTO {t} VALUES (?, ?), (?, ?)"), &(1, "a", 2, "b")).unwrap();
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.fetch_size(1);
+    let mut small = Conn::connect_config(&cfg).unwrap();
+    let all: Vec<(i32, String)> = small.query_all(&format!("SELECT id, s FROM {t} ORDER BY id"), &()).unwrap();
+    assert_eq!(all, [(1, "a".to_string()), (2, "b".to_string())]);
+    c.submit(&format!("SELECT count(*) FROM {t}"), &()).unwrap();
+    c.wait(|_| {}).unwrap();
+    assert!(c.logs(|_| {}).unwrap() > 0);
+    assert_eq!(c.results().unwrap().next().unwrap().unwrap().get::<i64, _>(0).unwrap(), 2);
+    c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+    // A wrong path is the server's 404.
+    let mut bad: Config = u.parse().unwrap();
+    bad.http_path("nowhere");
+    assert!(Conn::connect_config(&bad).is_err());
+    c.close().unwrap();
+}

@@ -55,6 +55,18 @@ fn statements_and_rows() {
         let e = c.execute("SELEC 1", &()).await.unwrap_err();
         assert_eq!(e.name(), Some("SYNTAX_ERROR"));
         c.ping().await.unwrap();
+        let mut states = 0;
+        c.execute_with("SELECT count(*) FROM UNNEST(sequence(1, 9000))", &(), |_| states += 1).await.unwrap();
+        assert!(states >= 1);
+        assert_eq!(c.stats().state, dbio_trino::QueryState::Finished);
+        let mut rows = c.query("SELECT ARRAY['a', 'b']", &()).await.unwrap();
+        {
+            let r = rows.next().await.unwrap().unwrap();
+            let a: dbio_trino::Json = r.get(0).unwrap();
+            assert_eq!(a.at(1).and_then(|v| v.as_str()).as_deref(), Some("b"));
+        }
+        assert!(rows.next().await.unwrap().is_none());
+        assert_eq!(rows.stats().state, dbio_trino::QueryState::Finished);
         c.close().await.unwrap();
     });
 }

@@ -27,10 +27,13 @@
 //! cancels, leaves the connection closed, where its exchange stood being
 //! unknown; the client's next request opens another.
 
+use crate::admin::{BackupStatus, Reference};
+use crate::aggregate::{Aggregate, Groups};
 use crate::config::Config;
 use crate::conn::Core;
 use crate::error::{Error, Result};
 use crate::filter::Where;
+use crate::grpc::{DeleteMany, Deleted, GrpcBatch, GrpcBatchReply, GrpcCore, GrpcHits, GrpcSearch, GrpcTenants};
 use crate::result::{Batch, BatchResult, Meta, Object, Stored};
 use crate::search::{GetRequest, Hits};
 use dbio_core::kinetio::KStream;
@@ -51,6 +54,23 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         self.core.drop_close();
+    }
+}
+
+/// A client of Weaviate's gRPC API on the kinetio runtime. It stays on the
+/// core that opened it.
+#[derive(Debug)]
+pub struct GrpcConn {
+    pub(crate) core: GrpcCore<KStream>,
+}
+
+impl GrpcConn {
+    grpc_api!(async; awaiting);
+}
+
+impl Drop for GrpcConn {
+    fn drop(&mut self) {
+        self.core.close_now();
     }
 }
 
@@ -94,4 +114,10 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+impl crate::conn::Pause for KStream {
+    async fn pause(d: std::time::Duration) {
+        ::kinetio::time::sleep(d).await;
+    }
 }

@@ -73,6 +73,7 @@
 #[macro_use]
 mod api;
 mod blocking;
+pub mod cdc;
 mod cityhash;
 mod column;
 mod config;
@@ -84,14 +85,16 @@ pub mod kinetio;
 mod lz4;
 mod pool;
 mod proto;
+mod query;
 mod row;
 pub mod types;
 
-pub use blocking::{Conn, Insert, Rows};
+pub use blocking::{Conn, Insert, PollStream, Rows};
 pub use column::Column;
 pub use config::{Config, DEFAULT_MAX_BLOCK_SIZE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, code};
 pub use pool::{Manager, Pool, PooledConn, pool};
+pub use query::{ExternalTable, Progress, ServerLog};
 pub use row::{Binder, ColumnIndex, FromRow, InsertRow, Params, Row, RowWriter};
 pub use types::{Array, Date, Decimal, Enc, FromSql, Param, Timestamp, ToSql, Uuid, Value};

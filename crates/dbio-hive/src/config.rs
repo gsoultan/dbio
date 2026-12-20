@@ -39,7 +39,30 @@ pub enum Auth {
     Plain,
     /// No SASL (`hive.server2.authentication=NOSASL`): bare Thrift.
     NoSasl,
+    /// Kerberos (`hive.server2.authentication=KERBEROS`): SASL GSSAPI
+    /// with the ticket in the credential cache (`kinit`), to the service
+    /// principal [`Config::principal`] names. Needs the `gssapi` feature
+    /// and the binary transport. Framed like PLAIN (`sasl.qop=auth`).
+    Kerberos,
 }
+
+/// How the calls travel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transport {
+    /// Thrift on the socket (`hive.server2.transport.mode=binary`), the
+    /// default.
+    #[default]
+    Binary,
+    /// Each call an HTTP POST to the server's path
+    /// (`hive.server2.transport.mode=http`), for Knox and cloud gateways:
+    /// the login in a Basic `Authorization` header, the server's session
+    /// cookie sent back, the calls of one write sent as pipelined requests
+    /// on one kept-alive connection.
+    Http,
+}
+
+/// HiveServer2's default port for the HTTP transport.
+pub const DEFAULT_HTTP_PORT: u16 = 10001;
 
 /// How a connection is made and how its session starts.
 #[derive(Clone, Debug)]
@@ -57,6 +80,11 @@ pub struct Config {
     pub(crate) io_timeout: Option<Duration>,
     pub(crate) max_message: usize,
     pub(crate) fetch_size: u32,
+    pub(crate) query_timeout: Option<Duration>,
+    pub(crate) transport: Transport,
+    pub(crate) http_path: String,
+    pub(crate) http_headers: Vec<(String, String)>,
+    pub(crate) principal: String,
 }
 
 impl Default for Config {
@@ -83,6 +111,11 @@ impl Config {
             io_timeout: None,
             max_message: MAX_MESSAGE,
             fetch_size: FETCH_SIZE,
+            query_timeout: None,
+            transport: Transport::Binary,
+            http_path: "cliservice".into(),
+            http_headers: Vec::new(),
+            principal: String::new(),
         }
     }
 
@@ -104,6 +137,25 @@ impl Config {
     pub fn auth(&mut self, auth: Auth) -> &mut Self {
         self.auth = auth;
         self
+    }
+
+    /// The server's Kerberos principal, as `hive.server2.authentication.
+    /// kerberos.principal` names it (`hive/_HOST@REALM`; `_HOST` becomes
+    /// the host connected to). Empty, the default, is `hive/<host>` in the
+    /// default realm. Setting one sets [`Auth::Kerberos`].
+    pub fn principal(&mut self, principal: &str) -> &mut Self {
+        self.principal = principal.into();
+        self.auth = Auth::Kerberos;
+        self
+    }
+
+    /// The Kerberos service principal for this server.
+    #[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+    pub(crate) fn service_principal(&self) -> String {
+        if self.principal.is_empty() {
+            return format!("hive/{}", self.host);
+        }
+        self.principal.replace("_HOST", &self.host)
     }
 
     /// The database the session starts in; empty for the server's default.
@@ -153,6 +205,33 @@ impl Config {
         self
     }
 
+    /// How the calls travel: on the socket, or as HTTP requests.
+    pub fn transport(&mut self, t: Transport) -> &mut Self {
+        self.transport = t;
+        self
+    }
+
+    /// The HTTP transport's path, `cliservice` by default (`httpPath`).
+    pub fn http_path(&mut self, path: &str) -> &mut Self {
+        self.http_path = path.trim_start_matches('/').into();
+        self
+    }
+
+    /// A header sent with each request of the HTTP transport, such as a
+    /// gateway's token.
+    pub fn http_header(&mut self, name: &str, value: &str) -> &mut Self {
+        self.http_headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// How long the server lets each statement run before it cancels it
+    /// (`queryTimeout`, Hive 2.3 on), in whole seconds; `None` (the
+    /// default) for no limit. The URL option is `query_timeout`.
+    pub fn query_timeout(&mut self, d: Option<Duration>) -> &mut Self {
+        self.query_timeout = d.filter(|d| !d.is_zero());
+        self
+    }
+
     /// How many rows each fetch asks for.
     pub fn fetch_size(&mut self, n: u32) -> &mut Self {
         self.fetch_size = n.clamp(1, i32::MAX as u32);
@@ -166,7 +245,8 @@ impl std::str::FromStr for Config {
     /// Parses `hive://user:pass@host:10000/db?auth=NOSASL&fetch_size=5000`.
     /// `hive2://` and `spark://` are the same; `hives://` is TLS. The
     /// options are `auth` (`PLAIN`, `NONE`, `LDAP`, `CUSTOM` or `NOSASL`),
-    /// `fetch_size`, `max_message_size`, `connect_timeout`, `timeout`, `tls`
+    /// `transport` (`binary` or `http`, whose port is 10001 unless the URL
+    /// gives one), `http_path`, `query_timeout`, `fetch_size`, `max_message_size`, `connect_timeout`, `timeout`, `tls`
     /// (`true`, or `insecure` to skip checking the certificate), `tls_ca`
     /// and the pool's; any other is a Hive setting for the session.
     fn from_str(url: &str) -> Result<Self> {
@@ -223,13 +303,30 @@ impl std::str::FromStr for Config {
                     c.auth = match v.to_ascii_uppercase().as_str() {
                         "PLAIN" | "NONE" | "LDAP" | "CUSTOM" => Auth::Plain,
                         "NOSASL" => Auth::NoSasl,
-                        _ => return Err(Error::Config("auth is PLAIN or NOSASL")),
+                        "KERBEROS" | "GSSAPI" => Auth::Kerberos,
+                        _ => return Err(Error::Config("auth is PLAIN, NOSASL or KERBEROS")),
                     }
                 }
-                "transport" | "transportMode" => {
-                    if !v.eq_ignore_ascii_case("binary") {
-                        return Err(Error::Config("only the binary transport is supported"));
+                "transport" | "transportMode" | "transport_mode" => {
+                    c.transport = match v.to_ascii_lowercase().as_str() {
+                        "binary" => Transport::Binary,
+                        "http" => Transport::Http,
+                        _ => return Err(Error::Config("the transport is binary or http")),
+                    };
+                    if c.transport == Transport::Http && port.is_none() {
+                        c.port = DEFAULT_HTTP_PORT;
                     }
+                }
+                // As the Hive JDBC URL gives it: `principal=hive/_HOST@REALM`
+                // is a Kerberos login.
+                "principal" => {
+                    c.principal(&v);
+                }
+                "httpPath" | "http_path" => {
+                    c.http_path(&v);
+                }
+                "query_timeout" => {
+                    c.query_timeout(Some(duration(&v)?));
                 }
                 "fetch_size" => {
                     let n: u32 = v.parse().ok().filter(|&n| n > 0).ok_or(Error::Config("an invalid fetch_size"))?;
@@ -295,14 +392,23 @@ mod tests {
         let c: Config = "spark://[::1]?auth=nosasl&fetch_size=7&max_message_size=1000".parse().unwrap();
         assert_eq!((c.host.as_str(), c.port, c.auth), ("::1", DEFAULT_PORT, Auth::NoSasl));
         assert_eq!((c.fetch_size, c.max_message, c.database.as_str()), (7, 1000, ""));
+        let c: Config = "hive://hs2.example.com/d?principal=hive/_HOST@EX.COM".parse().unwrap();
+        assert_eq!((c.auth, c.service_principal().as_str()), (Auth::Kerberos, "hive/hs2.example.com@EX.COM"));
+        let c: Config = "hive://h/d?auth=KERBEROS".parse().unwrap();
+        assert_eq!((c.auth, c.service_principal().as_str()), (Auth::Kerberos, "hive/h"));
+        let c: Config = "hive://h/db?transport=http&httpPath=%2Fgw%2Fcliservice&query_timeout=30s".parse().unwrap();
+        assert_eq!((c.transport, c.port, c.http_path.as_str()), (Transport::Http, DEFAULT_HTTP_PORT, "gw/cliservice"));
+        assert_eq!(c.query_timeout, Some(Duration::from_secs(30)));
+        let c: Config = "hive://h:443/db?transportMode=HTTP".parse().unwrap();
+        assert_eq!((c.transport, c.port), (Transport::Http, 443));
         for bad in [
             "http://h",
             "h:10000",
             "hive://h:x",
             "hive://h:0",
             "hive://h/a/b",
-            "hive://h?auth=kerberos",
-            "hive://h?transport=http",
+            "hive://h?auth=ntlm",
+            "hive://h?transport=smoke",
             "hive://h?tls=maybe",
             "hive://h?fetch_size=0",
             "hive://%zz@h",

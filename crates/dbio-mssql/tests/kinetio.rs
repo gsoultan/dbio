@@ -200,16 +200,17 @@ fn cancelled_futures_close_the_connection() {
 }
 
 #[test]
-fn io_timeout_bounds_a_silent_server() {
+fn io_timeout_cancels_the_statement() {
     run(|u| async move {
         let mut cfg: dbio_mssql::Config = u.parse().unwrap();
         cfg.io_timeout(Some(Duration::from_millis(300)));
         let mut c = Conn::connect_config(&cfg).await.unwrap();
         let t = std::time::Instant::now();
         let r = c.execute("WAITFOR DELAY '00:00:05'", &()).await;
-        assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
+        assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
         assert!(t.elapsed() < Duration::from_secs(3));
-        assert!(c.is_closed());
+        assert!(!c.is_closed());
+        assert_eq!(c.query_scalar::<i32, _>("SELECT @@TRANCOUNT + 7", &()).await.unwrap(), 7);
     });
 }
 
@@ -268,5 +269,88 @@ fn whole_session_encrypted() {
             n += 1;
         }
         assert_eq!(n, 5000);
+    });
+}
+
+#[test]
+fn cdc_stream() {
+    run(|u| async move {
+        use dbio_mssql::cdc::{CdcOptions, Event, Op};
+        let mut c = Conn::connect(&u).await.unwrap();
+        let agent: Option<i32> = c
+            .query_scalar(
+                "SELECT COUNT(*) FROM sys.dm_server_services WHERE servicename LIKE 'SQL Server Agent%' AND status = 4",
+                &(),
+            )
+            .await
+            .ok();
+        if agent != Some(1) {
+            eprintln!("SQL Server Agent is not running; skipping");
+            return;
+        }
+        let on: bool =
+            c.query_scalar("SELECT is_cdc_enabled FROM sys.databases WHERE name = DB_NAME()", &()).await.unwrap();
+        if !on {
+            let _ = c.execute("EXEC sys.sp_cdc_enable_db", &()).await;
+        }
+        let t = table(&mut c, "id int PRIMARY KEY, name nvarchar(20) NULL").await;
+        let sql =
+            format!("EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'{t}', @role_name = NULL");
+        let mut tries = 0;
+        while let Err(e) = c.execute(&sql, &()).await {
+            tries += 1;
+            assert!(tries < 10 && e.to_string().contains("deadlock"), "{e}");
+            kinetio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let inst = format!("dbo_{t}");
+        let mut o = CdcOptions::new();
+        o.capture_instances(&[&inst]).poll_interval(Duration::from_millis(100));
+        let mut s = Conn::connect(&u).await.unwrap().cdc_stream(&o).await.unwrap();
+        c.execute(&format!("INSERT INTO {t} VALUES (1, N'a')"), &()).await.unwrap();
+        c.execute(&format!("UPDATE {t} SET name = N'b' WHERE id = 1"), &()).await.unwrap();
+        let mut ops = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while ops.len() < 2 && std::time::Instant::now() < deadline {
+            if let Some(Event::Change(ch)) = s.next_timeout(Duration::from_secs(1)).await.unwrap() {
+                ops.push((ch.op, ch.after.map(|r| r.get::<String, _>("name").unwrap())));
+            }
+        }
+        assert_eq!(ops, [(Op::Insert, Some("a".into())), (Op::Update, Some("b".into()))]);
+        // A wait dropped part way closes the stream rather than leaving it half-read.
+        let r = kinetio::time::timeout(Duration::from_millis(50), s.next()).await;
+        if r.is_err() {
+            assert!(s.is_closed());
+            assert!(s.next().await.is_err());
+        }
+        let _ = c
+            .execute(
+                &format!("EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N'{t}', @capture_instance = N'{inst}'"),
+                &(),
+            )
+            .await;
+        let _ = c.execute(&format!("DROP TABLE {t}"), &()).await;
+    });
+}
+
+#[test]
+fn bulk_insert() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let name = table(&mut c, "id INT NOT NULL, name NVARCHAR(50)").await;
+        let mut b = c.bulk_insert(&name, &["id", "name"]).await.unwrap();
+        for i in 0..10_000i32 {
+            b.send(&(i, "row")).await.unwrap();
+        }
+        assert_eq!(b.finish().await.unwrap(), 10_000);
+        // Dropped part-way: abandoned before the next request, nothing kept.
+        {
+            let mut b = c.bulk_insert(&name, &["id", "name"]).await.unwrap();
+            for i in 0..10_000i32 {
+                b.send(&(i, "dropped")).await.unwrap();
+            }
+        }
+        let n: i32 = c.query_scalar(&format!("SELECT COUNT(*) FROM {name}"), &()).await.unwrap();
+        assert_eq!(n, 10_000);
+        c.execute(&format!("DROP TABLE {name}"), &()).await.unwrap();
     });
 }

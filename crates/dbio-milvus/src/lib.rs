@@ -82,6 +82,7 @@
 )]
 #![warn(missing_docs)]
 
+mod admin;
 #[macro_use]
 mod api;
 mod blocking;
@@ -91,24 +92,29 @@ mod data;
 mod error;
 mod h2;
 mod hpack;
+mod iter;
 mod json;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 mod pool;
 mod proto;
+mod rg;
 mod schema;
 
+pub use admin::{Grant, Grants, Member, Members};
 pub use blocking::Conn;
 pub use config::{Config, DEFAULT_PORT, MAX_RESPONSE, Tls};
 pub use conn::{Query, Search};
 pub use data::{
     Column, ColumnRef, Data, FromValue, Hit, Hits, Id, Ids, IdsIter, Mutation, Results, Row, SparseRef, SparseVector,
-    ValueRef, Values, ValuesIter,
+    ValueRef, Values, ValuesIter, int8_bytes,
 };
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, code_name};
+pub use iter::{HybridSearch, QueryIterator, Ranker, SearchIterator};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use proto::Floats;
+pub use rg::{LoadedReplicas, ResourceGroup, ResourceGroupConfig};
 pub use schema::{
     CollectionInfo, CollectionOptions, ConsistencyLevel, DataType, Field, FieldInfo, Index, IndexInfo, Indexes,
     LoadState, Names, Pairs, Schema, SchemaInfo,

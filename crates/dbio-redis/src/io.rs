@@ -162,6 +162,32 @@ impl<S: Transport> Io<S> {
         Ok(())
     }
 
+    /// Reads whatever has arrived without waiting: whether anything is
+    /// now buffered.
+    pub(crate) fn poll_arrived(&mut self) -> Result<bool>
+    where
+        S: dbio_core::connect::Connect,
+    {
+        if self.rpos < self.rend {
+            return Ok(true);
+        }
+        self.rpos = 0;
+        self.rend = 0;
+        if self.rbuf.is_empty() {
+            self.rbuf.resize(READ_BUF, 0);
+        }
+        match self.stream.try_read(&mut self.rbuf) {
+            Ok(0) => Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into())),
+            Ok(n) => {
+                self.rend = n;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
     /// Whether a read that failed with `e` only timed out, having consumed
     /// nothing: the bytes of a reply read so far stay in the buffer.
     pub(crate) fn is_timeout(e: &Error) -> bool {

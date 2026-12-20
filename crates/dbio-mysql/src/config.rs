@@ -31,6 +31,16 @@ pub enum Host {
     Unix(PathBuf),
 }
 
+/// A compression algorithm of the compressed protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Compression {
+    /// zlib, which every MySQL and MariaDB server has.
+    Zlib,
+    /// zstd, at the level given (1 to 22) for what the server sends.
+    Zstd(u8),
+}
+
 /// Everything a connection needs. Build one with [`Config::new`] and the
 /// setters, or parse a URL (`mysql://user:pass@host:3306/db?...`) or a Go
 /// DSN (`user:pass@tcp(host:3306)/db?...`) with `str::parse`.
@@ -54,6 +64,8 @@ pub struct Config {
     pub(crate) allow_public_key_retrieval: bool,
     pub(crate) server_public_key: Option<PathBuf>,
     pub(crate) found_rows: bool,
+    pub(crate) attributes: Vec<(String, String)>,
+    pub(crate) compress: Option<Compression>,
 }
 
 impl std::fmt::Debug for Config {
@@ -103,6 +115,8 @@ impl Config {
             allow_public_key_retrieval: false,
             server_public_key: None,
             found_rows: false,
+            attributes: Vec::new(),
+            compress: None,
         }
     }
 
@@ -197,6 +211,32 @@ impl Config {
         self
     }
 
+    /// A connection attribute, which the server shows in
+    /// `performance_schema.session_connect_attrs`, beside those dbio sends
+    /// itself (`_client_name`, `_client_version`, `_os`, `_platform`,
+    /// `_pid`). `program_name` is the one tools show.
+    pub fn connection_attribute(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
+        self.attributes.push((key.into(), value.into()));
+        self
+    }
+
+    /// The compressed protocol (zlib), for a slow link: the server
+    /// compresses what it sends, which this client inflates; what the client
+    /// sends goes as it is. It costs CPU on both ends, so leave it off on a
+    /// fast network. [`compression`](Self::compression) picks zstd.
+    pub fn compress(&mut self, yes: bool) -> &mut Self {
+        self.compress = yes.then_some(Compression::Zlib);
+        self
+    }
+
+    /// The compressed protocol with the algorithm given, or none. zstd
+    /// needs MySQL 8.0.18 or newer; a server without it (MariaDB has zlib
+    /// only) is asked for zlib instead.
+    pub fn compression(&mut self, c: Option<Compression>) -> &mut Self {
+        self.compress = c;
+        self
+    }
+
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
         let flag = |v: &str| match v {
             "true" | "1" | "TRUE" | "True" => Ok(true),
@@ -248,6 +288,44 @@ impl Config {
             "allow-public-key-retrieval" | "allowPublicKeyRetrieval" => self.allow_public_key_retrieval = flag(value)?,
             "server-public-key" | "serverPubKey" => self.server_public_key = Some(value.into()),
             "found-rows" | "clientFoundRows" => self.found_rows = flag(value)?,
+            "compress" | "compression" => {
+                self.compress = match value {
+                    "zlib" => Some(Compression::Zlib),
+                    "zstd" => Some(Compression::Zstd(3)),
+                    _ => flag(value)?.then_some(Compression::Zlib),
+                }
+            }
+            // MySQL's own names: the first algorithm of the list this
+            // driver has.
+            "compression-algorithms" | "compression_algorithms" => {
+                self.compress = value
+                    .split(',')
+                    .find_map(|a| match a.trim() {
+                        "zlib" => Some(Some(Compression::Zlib)),
+                        "zstd" => Some(Some(Compression::Zstd(3))),
+                        "uncompressed" => Some(None),
+                        _ => None,
+                    })
+                    .flatten();
+            }
+            "zstd-compression-level" | "zstd_compression_level" | "zstd-level" => {
+                let l: u8 = value.parse().map_err(|_| Error::Config("zstd-compression-level is not a number"))?;
+                if !(1..=22).contains(&l) {
+                    return Err(Error::Config("zstd-compression-level is 1 to 22"));
+                }
+                if let Some(Compression::Zstd(x)) = &mut self.compress {
+                    *x = l;
+                } else {
+                    self.compress = Some(Compression::Zstd(l));
+                }
+            }
+            // key:value pairs separated by commas, as the Go driver has them.
+            "connection-attributes" | "connectionAttributes" => {
+                for pair in value.split(',').filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once(':').ok_or(Error::Config("a connection attribute is key:value"))?;
+                    self.connection_attribute(k.trim(), v.trim());
+                }
+            }
             "collation" => {
                 self.collation = match value {
                     "utf8mb4_general_ci" => 45,

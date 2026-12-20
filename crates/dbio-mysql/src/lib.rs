@@ -33,6 +33,16 @@
 //! the same write as its first statement, and a batch is one write and one
 //! round trip.
 //!
+//! # Change data capture
+//!
+//! [`binlog`] reads the binary log as a replica does: call
+//! [`Conn::binlog_stream`] with [`binlog::BinlogOptions`] and read
+//! [`binlog::Event`]s from the [`BinlogStream`]. Each transaction's rows
+//! come between its `Begin` and `Commit`; the commit's position (or the
+//! stream's GTID set) is what to save to resume after it. The server needs
+//! `log_bin` with `binlog_format = ROW`, and the user `REPLICATION SLAVE`
+//! and `REPLICATION CLIENT`.
+//!
 //! # Safety
 //!
 //! Parameters are always bound on the server, never interpolated. Every
@@ -63,10 +73,12 @@
 mod api;
 mod auth;
 mod batch;
+pub mod binlog;
 mod blocking;
 mod cache;
 mod config;
 mod conn;
+mod ed25519;
 mod error;
 mod io;
 #[cfg(feature = "kinetio")]
@@ -79,9 +91,9 @@ mod tls;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, Conn, Rows, Transaction};
+pub use blocking::{Batch, BatchResults, BinlogStream, Conn, Rows, Transaction};
 pub use cache::Statement;
-pub use config::{Config, DEFAULT_STATEMENT_CACHE, Host, SslMode};
+pub use config::{Compression, Config, DEFAULT_STATEMENT_CACHE, Host, SslMode};
 pub use conn::{CancelToken, StatementRef, ToStatement};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
@@ -89,4 +101,4 @@ pub use pool::{Manager, Pool, PooledConn, pool};
 pub use proto::{STATUS_AUTOCOMMIT, STATUS_IN_TRANS};
 pub use row::{Column, ColumnIndex, FromRow, Params, Row, Slots};
 pub use tx::{IsolationLevel, TxOptions};
-pub use types::{Date, DateTime, Decimal, FromSql, Time, ToSql};
+pub use types::{Date, DateTime, Decimal, FromSql, LongData, Time, ToSql};

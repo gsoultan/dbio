@@ -709,3 +709,401 @@ fn tls_to_a_plain_listener_fails_cleanly() {
     assert!(Conn::connect_config(&cfg).is_err());
     assert!(t.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn variant_columns() {
+    for mut c in conns() {
+        let t = table(&mut c, "id UInt32, v Variant(String, UInt64, Array(UInt8))");
+        c.execute(
+            &format!("INSERT INTO {t} VALUES (1, 'hi'), (2, 42), (3, NULL), (4, [1, 2, 3]), (5, 'there'), (6, 7)"),
+            &(),
+        )
+        .unwrap();
+        let mut rows = c.query(&format!("SELECT id, v, variantType(v) FROM {t} ORDER BY id"), &()).unwrap();
+        let mut seen = Vec::new();
+        while let Some(r) = rows.next().unwrap() {
+            let id: u32 = r.get(0).unwrap();
+            let v = r.value(1).unwrap();
+            let ty: &str = r.get(2).unwrap();
+            // Variant(Array(UInt8), String, UInt64): sorted by name.
+            let got = match v.variant() {
+                None => {
+                    assert!(v.is_null());
+                    assert_eq!(v.get::<Option<u64>>().unwrap(), None);
+                    "NULL".to_string()
+                }
+                Some((0, a)) => format!("{:?}", a.get::<Vec<u32>>().unwrap()),
+                Some((1, s)) => {
+                    assert_eq!(v.get::<&str>().unwrap(), s.get::<&str>().unwrap());
+                    s.get::<String>().unwrap()
+                }
+                Some((2, n)) => {
+                    assert_eq!(v.get::<u64>().unwrap(), n.get::<u64>().unwrap());
+                    assert!(v.get::<&str>().is_err());
+                    n.get::<u64>().unwrap().to_string()
+                }
+                Some(o) => panic!("{o:?}"),
+            };
+            seen.push((id, got, ty.to_string()));
+        }
+        drop(rows);
+        let want = [
+            (1, "hi", "String"),
+            (2, "42", "UInt64"),
+            (3, "NULL", "None"),
+            (4, "[1, 2, 3]", "Array(UInt8)"),
+            (5, "there", "String"),
+            (6, "7", "UInt64"),
+        ];
+        assert_eq!(seen.len(), want.len());
+        for ((id, got, ty), (wid, wgot, wty)) in seen.iter().zip(want) {
+            assert_eq!((*id, got.as_str(), ty.as_str()), (wid, wgot, wty));
+        }
+        // Many rows, over several blocks, inside an array too.
+        let n: u64 = c
+            .query_scalar(
+                "SELECT sum(if(variantType(v) = 'UInt64', 1, 0)) FROM (SELECT if(number % 3 = 0, number::Variant(String, UInt64), concat('s', toString(number))::Variant(String, UInt64)) AS v FROM numbers(200000))",
+                &(),
+            )
+            .unwrap();
+        let mut total = 0u64;
+        let mut strings = 0u64;
+        c.for_each(
+            "SELECT if(number % 3 = 0, number::Variant(String, UInt64), concat('s', toString(number))::Variant(String, UInt64)) FROM numbers(200000)",
+            &(),
+            |r| {
+                match r.value(0)?.variant() {
+                    Some((1, v)) => total += v.get::<u64>()?,
+                    Some((0, v)) => {
+                        strings += 1;
+                        assert!(!v.get::<&str>()?.is_empty());
+                    }
+                    _ => panic!("unexpected"),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(strings + n, 200000);
+        assert_eq!(total, (0..200000u64).filter(|i| i % 3 == 0).sum::<u64>());
+        // Inside an array: read through to each element's own type.
+        let a: Vec<Option<i64>> =
+            c.query_scalar("SELECT [1::Variant(String, Int64), NULL, 5::Variant(String, Int64)]", &()).unwrap();
+        assert_eq!(a, [Some(1), None, Some(5)]);
+        let mut out = Vec::new();
+        c.for_each(
+            "SELECT arrayJoin([1::Variant(String, Int64), NULL, 'x'::Variant(String, Int64), 5::Variant(String, Int64)])",
+            &(),
+            |r| {
+                out.push(match r.value(0)?.variant() {
+                    // Variant(Int64, String), as the server sorts them.
+                    Some((0, n)) => Some(n.get::<i64>()?.to_string()),
+                    Some((1, s)) => Some(s.get::<String>()?),
+                    _ => None,
+                });
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, [Some("1".into()), None, Some("x".into()), Some("5".into())]);
+        drop_table(&mut c, &t);
+    }
+}
+
+#[test]
+fn progress_logs_and_query_ids() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.setting("send_logs_level", "debug");
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let n: u64 = c.query_scalar("SELECT count() FROM numbers(3000000)", &()).unwrap();
+    assert_eq!(n, 3000000);
+    let p = c.progress();
+    assert_eq!(p.read_rows, 3000000, "{p:?}");
+    assert!(p.read_bytes >= 3000000 * 8, "{p:?}");
+    assert!(!c.server_logs().is_empty());
+    let l = &c.server_logs()[0];
+    assert!(!l.query_id.is_empty() && !l.host.is_empty() && !l.text.is_empty(), "{l:?}");
+    assert!((1..=9).contains(&l.priority));
+    assert!(l.time > std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000));
+
+    // The rows' progress as they are read.
+    let mut rows = c.query("SELECT number FROM numbers(1000000)", &()).unwrap();
+    let mut k = 0u64;
+    while rows.next().unwrap().is_some() {
+        k += 1;
+    }
+    assert_eq!(k, 1000000);
+    assert!(rows.progress().read_rows >= 1000000);
+    drop(rows);
+
+    // A query id of our own, then a fresh one from the server.
+    let id = format!("dbio-qid-{}", std::process::id());
+    c.set_query_id(&id);
+    let _: u8 = c.query_scalar("SELECT 1", &()).unwrap();
+    assert!(c.server_logs().iter().all(|l| l.query_id == id));
+    let _: u8 = c.query_scalar("SELECT 1", &()).unwrap();
+    assert!(c.server_logs().iter().all(|l| l.query_id != id));
+
+    // Writes counted.
+    let mut plain = Conn::connect(&u).unwrap();
+    let t = table(&mut plain, "x UInt64");
+    plain.execute(&format!("INSERT INTO {t} SELECT number FROM numbers(1234)"), &()).unwrap();
+    assert_eq!(plain.progress().written_rows, 1234);
+    drop_table(&mut plain, &t);
+
+    // A long query stopped from another connection.
+    let killer_url = u.clone();
+    let kid = format!("dbio-kill-{}", std::process::id());
+    let k2 = kid.clone();
+    let h = std::thread::spawn(move || {
+        let mut k = Conn::connect(&killer_url).unwrap();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(50));
+            if k.kill_query(&k2).unwrap() {
+                return true;
+            }
+        }
+        false
+    });
+    plain.set_query_id(&kid);
+    let r = plain.execute("SELECT sleepEachRow(0.5) FROM numbers(40) SETTINGS max_block_size = 1", &());
+    assert!(h.join().unwrap());
+    match r {
+        Err(Error::Db(e)) => assert_eq!(e.code, 394, "{e:?}"), // QUERY_WAS_CANCELLED
+        other => panic!("{other:?}"),
+    }
+    let v: u8 = plain.query_scalar("SELECT 1", &()).unwrap();
+    assert_eq!(v, 1);
+    // Quotes in an id do not break the statement.
+    assert!(!plain.kill_query("it's \\ odd").unwrap());
+}
+
+#[test]
+fn external_tables() {
+    use dbio_clickhouse::ExternalTable;
+    for mut c in conns() {
+        let mut ids = ExternalTable::new("ids", &[("id", "UInt64"), ("name", "String")]).unwrap();
+        for i in 0..1000u64 {
+            ids.append(&(i * 3, format!("n{i}"))).unwrap();
+        }
+        assert!(ids.append(&(1u64,)).is_err());
+        assert!(ids.append(&("x", "y")).is_err());
+        assert_eq!(ids.len(), 1000);
+        let mut other = ExternalTable::new("other", &[("v", "Nullable(Int32)")]).unwrap();
+        other.append(&(Some(5i32),)).unwrap();
+        other.append(&(None::<i32>,)).unwrap();
+        c.external_table(&ids).unwrap();
+        c.external_table(&other).unwrap();
+        assert!(c.external_table(&ids).is_err());
+        let n: u64 =
+            c.query_scalar("SELECT count() FROM numbers(3000) WHERE number IN (SELECT id FROM ids)", &()).unwrap();
+        assert_eq!(n, 1000);
+        // Sent once: the next query has none.
+        assert!(c.query_scalar::<u64, _>("SELECT count() FROM ids", &()).is_err());
+        // Two at once, and a table sent again.
+        c.external_table(&ids).unwrap();
+        c.external_table(&other).unwrap();
+        let (s, k): (String, u64) = c
+            .query_one("SELECT (SELECT name FROM ids WHERE id = 30), (SELECT count() FROM other WHERE v IS NULL)", &())
+            .unwrap();
+        assert_eq!((s.as_str(), k), ("n10", 1));
+        ids.clear();
+        ids.append(&(7u64, "seven")).unwrap();
+        c.external_table(&ids).unwrap();
+        let s: String = c.query_scalar("SELECT name FROM ids", &()).unwrap();
+        assert_eq!(s, "seven");
+        // An empty table, and with an execute.
+        ids.clear();
+        c.external_table(&ids).unwrap();
+        let n: u64 = c.query_scalar("SELECT count() FROM ids", &()).unwrap();
+        assert_eq!(n, 0);
+        assert!(ExternalTable::new("", &[("a", "UInt8")]).is_err());
+        assert!(ExternalTable::new("t", &[]).is_err());
+        assert!(ExternalTable::new("t", &[("a", "NoSuchType")]).is_err());
+    }
+}
+
+#[test]
+fn sparse_columns_arrive_dense() {
+    for mut c in conns() {
+        let t = format!("dbio_sparse_{}", std::process::id());
+        c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
+        c.execute(
+            &format!(
+                "CREATE TABLE {t} (id UInt64, v UInt64, s String) ENGINE = MergeTree ORDER BY id \
+                 SETTINGS ratio_of_defaults_for_sparse_serialization = 0.5"
+            ),
+            &(),
+        )
+        .unwrap();
+        c.execute(
+            &format!(
+                "INSERT INTO {t} SELECT number, if(number % 100 = 0, number, 0), if(number % 100 = 0, 'x', '') \
+                 FROM numbers(100000)"
+            ),
+            &(),
+        )
+        .unwrap();
+        c.execute(&format!("OPTIMIZE TABLE {t} FINAL"), &()).unwrap();
+        let kinds: String = c
+            .query_scalar(
+                "SELECT groupArray(serialization_kind)::String FROM system.parts_columns WHERE table = ? AND active",
+                &(t.as_str(),),
+            )
+            .unwrap();
+        assert!(kinds.contains("Sparse"), "{kinds}");
+        let (mut sum, mut xs) = (0u64, 0);
+        c.for_each(&format!("SELECT v, s FROM {t}"), &(), |r| {
+            sum += r.get::<u64, _>(0)?;
+            xs += (r.get::<&str, _>(1)? == "x") as u32;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((sum, xs), ((0..100000u64).filter(|i| i % 100 == 0).sum(), 1000));
+        drop_table(&mut c, &t);
+    }
+}
+
+#[test]
+fn dynamic_columns() {
+    for mut c in conns() {
+        let t = table(&mut c, "id UInt32, d Dynamic, j JSON");
+        c.execute(
+            &format!(
+                "INSERT INTO {t} VALUES (1, 'hi', '{{\"a\": 1, \"b\": {{\"c\": \"x\"}}}}'), (2, 42, '{{\"a\": 2.5}}'), (3, NULL, '{{}}'), (4, [1, 2, 3], '{{\"a\": [1, 2]}}'), (5, toDate('2024-03-01'), '{{\"b\": {{\"c\": \"y\"}}}}'), (6, true, '{{\"a\": 3}}')"
+            ),
+            &(),
+        )
+        .unwrap();
+        let mut rows = c.query(&format!("SELECT id, d, dynamicType(d), j.a, j.b.c FROM {t} ORDER BY id"), &()).unwrap();
+        let mut seen = Vec::new();
+        while let Some(r) = rows.next().unwrap() {
+            let id: u32 = r.get(0).unwrap();
+            let v = r.value(1).unwrap();
+            let ty: &str = r.get(2).unwrap();
+            let got = match v.dynamic() {
+                None => {
+                    assert!(v.is_null());
+                    assert_eq!(v.get::<Option<i64>>().unwrap(), None);
+                    "NULL".to_string()
+                }
+                Some((name, x)) => {
+                    assert_eq!(name, ty, "row {id}");
+                    match name {
+                        "String" => x.get::<String>().unwrap(),
+                        "Int64" => x.get::<i64>().unwrap().to_string(),
+                        "Bool" => x.get::<bool>().unwrap().to_string(),
+                        "Date" => format!("{:?}", x.get::<dbio_clickhouse::Date>().unwrap()),
+                        _ => format!("{:?}", x.get::<Vec<i64>>().unwrap()),
+                    }
+                }
+            };
+            // A JSON path read as its own Dynamic.
+            let a = r.value(3).unwrap();
+            let a = match a.dynamic() {
+                None => "NULL".to_string(),
+                Some(("Int64", x)) => x.get::<i64>().unwrap().to_string(),
+                Some(("Float64", x)) => x.get::<f64>().unwrap().to_string(),
+                Some((n, x)) => format!("{n}: {:?}", x.get::<Vec<Option<i64>>>().unwrap()),
+            };
+            let bc: Option<&str> = r.value(4).unwrap().get().unwrap();
+            seen.push((id, got, a, bc.map(str::to_string)));
+        }
+        drop(rows);
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen[0], (1, "hi".into(), "1".into(), Some("x".into())));
+        assert_eq!(seen[1], (2, "42".into(), "2.5".into(), None));
+        assert_eq!(seen[2], (3, "NULL".into(), "NULL".into(), None));
+        assert_eq!(seen[3].1, "[1, 2, 3]");
+        assert_eq!(seen[3].2, "Array(Nullable(Int64)): [Some(1), Some(2)]");
+        assert_eq!(seen[4].3.as_deref(), Some("y"));
+        assert_eq!(seen[5].1, "true");
+        // Read as it is, without asking its type.
+        let s: String = c.query_scalar(&format!("SELECT d FROM {t} WHERE id = 1"), &()).unwrap();
+        assert_eq!(s, "hi");
+        // Many rows over several blocks, each naming its own types.
+        let mut ints = 0u64;
+        let mut strs = 0u64;
+        let mut nulls = 0u64;
+        c.for_each(
+            "SELECT multiIf(number % 3 = 0, number::Dynamic, number % 3 = 1, toString(number)::Dynamic, NULL) FROM numbers(200000)",
+            &(),
+            |r| {
+                match r.value(0)?.dynamic() {
+                    Some(("UInt64", v)) => ints += v.get::<u64>()?,
+                    Some(("String", v)) => {
+                        strs += 1;
+                        assert!(!v.get::<&str>()?.is_empty());
+                    }
+                    None => nulls += 1,
+                    Some((n, _)) => panic!("{n}"),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ints, (0..200000u64).filter(|i| i % 3 == 0).sum::<u64>());
+        assert_eq!(strs + nulls, 200000 - (0..200000u64).filter(|i| i % 3 == 0).count() as u64);
+        // Inside an array and a map, with a type the server keeps in its
+        // shared variant once a column has more types than it tracks.
+        let a: Vec<Option<i64>> =
+            c.query_scalar("SELECT [toInt64(1)::Dynamic, NULL, toInt64(5)::Dynamic]", &()).unwrap();
+        assert_eq!(a, [Some(1), None, Some(5)]);
+        let mut n = 0;
+        c.for_each(
+            "SELECT map('k', d) FROM (SELECT number::Dynamic(max_types = 1) AS d FROM numbers(3) UNION ALL SELECT 'x'::Dynamic(max_types = 1))",
+            &(),
+            |r| {
+                let m: std::collections::BTreeMap<&str, dbio_clickhouse::Value<'_>> = r.get(0)?;
+                let (ty, x) = m.get("k").unwrap().dynamic().unwrap();
+                match ty {
+                    "String" => assert_eq!(x.get::<&str>()?, "x"),
+                    "UInt64" => assert!(x.get::<u64>()? < 3),
+                    _ => panic!("{ty}"),
+                }
+                assert_eq!(m.len(), 1);
+                n += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 4);
+        drop_table(&mut c, &t);
+    }
+}
+
+/// The server's blocks in ZSTD, the driver's in LZ4.
+#[test]
+fn zstd_compression() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.compress_zstd();
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let m: String = c.query_scalar("SELECT getSetting('network_compression_method')", &()).unwrap();
+    assert_eq!(m, "ZSTD");
+    let n: u64 = c.query_scalar("SELECT sum(number) FROM numbers(1000000)", &()).unwrap();
+    assert_eq!(n, 499999500000);
+    let mut k = 0u64;
+    c.for_each("SELECT number, toString(number) FROM numbers(300000)", &(), |r| {
+        let (a, b): (u64, &str) = (r.get(0)?, r.get(1)?);
+        assert_eq!(a.to_string(), b);
+        k += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(k, 300000);
+    let t = table(&mut c, "id UInt64, s String");
+    let mut ins = c.insert(&format!("INSERT INTO {t} (id, s) VALUES")).unwrap();
+    for i in 0..10000u64 {
+        ins.append(&(i, "zstd")).unwrap();
+    }
+    ins.end().unwrap();
+    let n: u64 = c.query_scalar(&format!("SELECT count() FROM {t} WHERE s = 'zstd'"), &()).unwrap();
+    assert_eq!(n, 10000);
+    drop_table(&mut c, &t);
+    let url_cfg: Config = format!("{u}{}compress=zstd", if u.contains('?') { '&' } else { '?' }).parse().unwrap();
+    let mut c = Conn::connect_config(&url_cfg).unwrap();
+    let m: String = c.query_scalar("SELECT getSetting('network_compression_method')", &()).unwrap();
+    assert_eq!(m, "ZSTD");
+}

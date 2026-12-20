@@ -32,6 +32,8 @@ use crate::conn::{Core, Names};
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::point::{Batch, Point, PointId, Points, Search};
+use crate::query::{AliasChange, Aliases, Batches, Groups, Query};
+use crate::shard::{ShardKey, ShardKeyOptions, ShardKeys, Snapshot, Snapshots};
 use crate::value::Value;
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
@@ -82,6 +84,9 @@ impl LocalManage for Manager {
     }
 
     fn is_reusable(&self, conn: &mut Conn) -> bool {
+        // Shard keys set by one borrower do not follow the client to the
+        // next.
+        conn.core.clear_shards();
         !conn.core.is_closed()
     }
 }

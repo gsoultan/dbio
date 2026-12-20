@@ -37,11 +37,11 @@ jobs:
       run: |
         # Standalone, with its etcd embedded and its storage local.
         printf 'listen-client-urls: http://0.0.0.0:2379\nadvertise-client-urls: http://0.0.0.0:2379\n' > "$RUNNER_TEMP/embedEtcd.yaml"
-        docker run -d --name milvus --security-opt seccomp:unconfined \
+        docker run -d --name milvus --security-opt seccomp:unconfined -e DEPLOY_MODE=STANDALONE \
           -e ETCD_USE_EMBED=true -e ETCD_DATA_DIR=/var/lib/milvus/etcd -e ETCD_CONFIG_PATH=/milvus/configs/embedEtcd.yaml \
           -e COMMON_STORAGETYPE=local -e COMMON_SECURITY_AUTHORIZATIONENABLED=true \
           -v "$RUNNER_TEMP/embedEtcd.yaml:/milvus/configs/embedEtcd.yaml" \
-          -p 19530:19530 -p 9091:9091 milvusdb/milvus:v2.5.4 milvus run standalone
+          -p 19530:19530 -p 9091:9091 milvusdb/milvus:v2.6.9 milvus run standalone
         for i in $(seq 120); do
           curl -sf http://127.0.0.1:9091/healthz >/dev/null && exit 0
           sleep 2

@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: pgvector/pgvector:pg17  # postgres:17 with pgvector
         env:
           POSTGRES_USER: dbio
           POSTGRES_PASSWORD: dbio
@@ -54,12 +54,17 @@ jobs:
         env:
           ACCEPT_EULA: "Y"
           MSSQL_SA_PASSWORD: Dbio_test1!
+          # Change data capture: the Developer edition, with SQL Server
+          # Agent to run the capture job.
+          MSSQL_PID: Developer
+          MSSQL_AGENT_ENABLED: "true"
         ports: ["1433:1433"]
         options: >-
           --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Dbio_test1!' -Q 'SELECT 1'" --health-interval 3s --health-timeout 5s --health-retries 40
     env:
       DATABASE_URL: postgres://dbio:dbio@127.0.0.1:5432/dbio_test?sslmode=disable
       MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3306/dbio_test
+      DBIO_MARIADB_PLUGINS: "1"
       # The login alone is encrypted (encrypt=false); the server's own
       # certificate is self-signed.
       MSSQL_URL: sqlserver://sa:Dbio_test1!@127.0.0.1:1433?database=dbio_test&TrustServerCertificate=true
@@ -69,11 +74,47 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Turn on logical replication on PostgreSQL
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U dbio -d dbio_test -c "ALTER SYSTEM SET wal_level = logical"
+          docker restart ${{ job.services.postgres.id }}
+          for i in $(seq 1 60); do docker exec ${{ job.services.postgres.id }} pg_isready -U dbio && break; sleep 1; done
+      - name: A Kerberos realm, and PostgreSQL logins by GSSAPI to the database dbio_krb
+        run: |
+          .github/kerberos/kdc.sh postgres/localhost
+          id=${{ job.services.postgres.id }}
+          docker cp "$RUNNER_TEMP/krb/postgres.keytab" $id:/etc/postgres.keytab
+          docker exec $id chown postgres /etc/postgres.keytab
+          docker exec $id sh -c 'f=/var/lib/postgresql/data/pg_hba.conf; { printf "host dbio_krb all 127.0.0.1/32 gss include_realm=0 krb_realm=DBIO.TEST\nhost dbio_krb all 0.0.0.0/0 gss include_realm=0 krb_realm=DBIO.TEST\nhost dbio_krb all ::1/128 gss include_realm=0 krb_realm=DBIO.TEST\n"; cat $f; } > /tmp/hba && cp /tmp/hba $f'
+          docker exec $id psql -U dbio -d dbio_test -c "ALTER SYSTEM SET krb_server_keyfile = '/etc/postgres.keytab'" -c "CREATE DATABASE dbio_krb OWNER dbio"
+          docker restart $id
+          for i in $(seq 1 60); do docker exec $id pg_isready -U dbio && break; sleep 1; done
+          echo "PG_KRB_URL=postgres://dbio@localhost:5432/dbio_krb?sslmode=disable" >> "$GITHUB_ENV"
+      - name: Turn on the row-based binary log on MariaDB, and let the test user replicate
+        run: |
+          id=${{ job.services.mariadb.id }}
+          docker exec $id sh -c 'printf "[mysqld]\nlog_bin=mysql-bin\nbinlog_format=ROW\nserver_id=1\n" > /etc/mysql/conf.d/binlog.cnf'
+          docker restart $id
+          for i in $(seq 1 60); do mysql -h 127.0.0.1 -P 3306 -uroot -proot -e "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
+          # MySQL 8.4 has the binary log on, row-based, by default.
+          for port in 3306 3307; do
+            mysql -h 127.0.0.1 -P $port -uroot -proot -e "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbio'@'%'"
+          done
       - name: Allow packets over 16 MiB on both MySQL servers
         run: |
           for port in 3306 3307; do
             mysql -h 127.0.0.1 -P $port -uroot -proot -e "SET GLOBAL max_allowed_packet = 67108864"
           done
+      - name: LOAD DATA LOCAL, connection attributes, and MariaDB's ed25519 and parsec users
+        run: |
+          for port in 3306 3307; do
+            mysql -h 127.0.0.1 -P $port -uroot -proot -e "SET GLOBAL local_infile = 1; GRANT SELECT ON performance_schema.* TO 'dbio'@'%'"
+          done
+          mysql -h 127.0.0.1 -P 3306 -uroot -proot -e "
+            INSTALL SONAME 'auth_ed25519'; INSTALL SONAME 'auth_parsec';
+            CREATE USER dbio_ed@'%' IDENTIFIED VIA ed25519 USING PASSWORD('sécret ed');
+            CREATE USER dbio_parsec@'%' IDENTIFIED VIA parsec USING PASSWORD('pässec');
+            GRANT ALL ON dbio_test.* TO dbio_ed@'%', dbio_parsec@'%'"
       - name: Create the SQL Server test database
         run: |
           docker exec "$(docker ps -qf ancestor=mcr.microsoft.com/mssql/server:2022-latest)" \

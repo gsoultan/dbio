@@ -21,6 +21,51 @@ pub enum SslMode {
     VerifyFull,
 }
 
+/// A protocol version as libpq names it: `3.0`, `3.2` or `latest`.
+fn protocol_minor(v: &str) -> Result<u16> {
+    match v {
+        "3.0" => Ok(0),
+        "3.2" | "latest" => Ok(2),
+        _ => Err(Error::Config("a protocol version is 3.0, 3.2 or latest")),
+    }
+}
+
+/// SCRAM channel binding: libpq's `channel_binding`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChannelBinding {
+    /// Never bind.
+    Disable,
+    /// Bind (SCRAM-SHA-256-PLUS) when the connection has TLS and the
+    /// server offers it.
+    #[default]
+    Prefer,
+    /// Bind or fail: the login must be SCRAM-SHA-256-PLUS over TLS, which
+    /// proves the server holds its certificate's key even when the
+    /// certificate is not checked.
+    Require,
+}
+
+/// Which server of several a connection takes: libpq's
+/// `target_session_attrs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TargetSessionAttrs {
+    /// The first that answers.
+    #[default]
+    Any,
+    /// One whose sessions can write: not a standby, and
+    /// `default_transaction_read_only` off.
+    ReadWrite,
+    /// One whose sessions are read-only: a standby, or
+    /// `default_transaction_read_only` on.
+    ReadOnly,
+    /// One that is not in recovery.
+    Primary,
+    /// One in recovery.
+    Standby,
+    /// A standby if there is one, else any.
+    PreferStandby,
+}
+
 /// Where a server listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Host {
@@ -43,13 +88,26 @@ pub struct Config {
     pub(crate) dbname: Option<String>,
     pub(crate) application_name: Option<String>,
     pub(crate) options: Option<String>,
+    pub(crate) replication: bool,
     pub(crate) ssl_mode: SslMode,
+    pub(crate) channel_binding: ChannelBinding,
     pub(crate) ssl_root_cert: Option<std::path::PathBuf>,
     pub(crate) ssl_cert: Option<std::path::PathBuf>,
     pub(crate) ssl_key: Option<std::path::PathBuf>,
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) statement_cache_capacity: usize,
     pub(crate) io_timeout: Option<Duration>,
+    pub(crate) target: TargetSessionAttrs,
+    pub(crate) load_balance: bool,
+    /// The Kerberos service name: the server's principal is
+    /// `krbsrvname/host`.
+    pub(crate) krb_srv_name: String,
+    /// A bearer token for an OAUTHBEARER login (PostgreSQL 18).
+    pub(crate) oauth_token: Option<String>,
+    /// The protocol's minor versions: the newest asked for, the oldest
+    /// taken (libpq's `max_protocol_version`, `min_protocol_version`).
+    pub(crate) max_protocol: u16,
+    pub(crate) min_protocol: u16,
 }
 
 impl std::fmt::Debug for Config {
@@ -58,11 +116,14 @@ impl std::fmt::Debug for Config {
             .field("hosts", &self.hosts)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("oauth_token", &self.oauth_token.as_ref().map(|_| "<redacted>"))
             .field("dbname", &self.dbname)
             .field("application_name", &self.application_name)
             .field("ssl_mode", &self.ssl_mode)
             .field("connect_timeout", &self.connect_timeout)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("target_session_attrs", &self.target)
+            .field("load_balance_hosts", &self.load_balance)
             .finish_non_exhaustive()
     }
 }
@@ -93,12 +154,18 @@ impl Config {
             dbname: env("PGDATABASE"),
             application_name: env("PGAPPNAME"),
             options: env("PGOPTIONS"),
+            replication: false,
             ssl_mode: match env("PGSSLMODE").as_deref() {
                 Some("disable" | "allow") => SslMode::Disable,
                 Some("require") => SslMode::Require,
                 Some("verify-ca") => SslMode::VerifyCa,
                 Some("verify-full") => SslMode::VerifyFull,
                 _ => SslMode::Prefer,
+            },
+            channel_binding: match env("PGCHANNELBINDING").as_deref() {
+                Some("disable") => ChannelBinding::Disable,
+                Some("require") => ChannelBinding::Require,
+                _ => ChannelBinding::Prefer,
             },
             ssl_root_cert: env("PGSSLROOTCERT").map(Into::into),
             ssl_cert: env("PGSSLCERT").map(Into::into),
@@ -110,7 +177,47 @@ impl Config {
                 .or(Some(DEFAULT_CONNECT_TIMEOUT)),
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE,
             io_timeout: None,
+            target: env("PGTARGETSESSIONATTRS").and_then(|v| parse_target(&v)).unwrap_or_default(),
+            load_balance: env("PGLOADBALANCEHOSTS").as_deref() == Some("random"),
+            krb_srv_name: env("PGKRBSRVNAME").unwrap_or_else(|| "postgres".into()),
+            oauth_token: None,
+            max_protocol: env("PGMAXPROTOCOLVERSION").and_then(|v| protocol_minor(&v).ok()).unwrap_or(0),
+            min_protocol: env("PGMINPROTOCOLVERSION").and_then(|v| protocol_minor(&v).ok()).unwrap_or(0),
         }
+    }
+
+    /// Which server of the hosts to take: `target_session_attrs`. Hosts are
+    /// tried in order (or shuffled, see
+    /// [`load_balance_hosts`](Self::load_balance_hosts)) until one is the
+    /// kind asked for.
+    pub fn target_session_attrs(&mut self, t: TargetSessionAttrs) -> &mut Self {
+        self.target = t;
+        self
+    }
+
+    /// Tries the hosts in a random order, to spread connections over them:
+    /// `load_balance_hosts=random`.
+    pub fn load_balance_hosts(&mut self, on: bool) -> &mut Self {
+        self.load_balance = on;
+        self
+    }
+
+    /// Command-line options for the server, as libpq's `options`: for
+    /// example `-c search_path=app`.
+    pub fn options(&mut self, options: &str) -> &mut Self {
+        self.options = Some(options.into());
+        self
+    }
+
+    /// The hosts, in the order given.
+    pub fn hosts(&self) -> &[Host] {
+        &self.hosts
+    }
+
+    /// Adds a host to try after the others.
+    pub fn add_host(&mut self, host: &str, port: u16) -> &mut Self {
+        self.hosts.push(host_of(host, port));
+        self
     }
 
     /// Replaces the hosts with one.
@@ -133,6 +240,34 @@ impl Config {
         self.dbname = Some(dbname.into());
         self
     }
+    /// Opens a logical replication connection (`replication=database`):
+    /// one that runs replication commands and streams a slot, with
+    /// [`Conn::start_replication`](crate::Conn::start_replication). It runs
+    /// only simple statements (`batch_execute`), not prepared ones.
+    pub fn replication(&mut self, on: bool) -> &mut Self {
+        self.replication = on;
+        self
+    }
+
+    /// The Kerberos service name (libpq's `krbsrvname`, `postgres` by
+    /// default) for a GSSAPI or SSPI login, which needs the `gssapi`
+    /// feature: the ticket for `krbsrvname/host` comes from the credential
+    /// cache (`kinit`), or on Windows from the logged-on user.
+    pub fn krb_srv_name(&mut self, name: &str) -> &mut Self {
+        self.krb_srv_name = name.into();
+        self
+    }
+
+    /// A bearer token for an OAuth login (SASL OAUTHBEARER, RFC 7628), as
+    /// PostgreSQL 18 takes with `hba` method `oauth`: one the application
+    /// got from its identity provider. When the server offers OAUTHBEARER
+    /// the token is sent; otherwise the login falls back to the password.
+    /// A refused token ends the login with the server's error.
+    pub fn oauth_token(&mut self, token: &str) -> &mut Self {
+        self.oauth_token = Some(token.into());
+        self
+    }
+
     /// `application_name`, shown in `pg_stat_activity`.
     pub fn application_name(&mut self, name: &str) -> &mut Self {
         self.application_name = Some(name.into());
@@ -141,6 +276,25 @@ impl Config {
     /// The TLS mode.
     pub fn ssl_mode(&mut self, mode: SslMode) -> &mut Self {
         self.ssl_mode = mode;
+        self
+    }
+    /// The newest protocol version to ask for, as a minor version of 3:
+    /// 0 (the default, as libpq 18) or 2 (PostgreSQL 18's 3.2, with
+    /// longer cancel keys). An older server answers with the version it
+    /// has, which is then used.
+    pub fn max_protocol_version(&mut self, minor: u16) -> &mut Self {
+        self.max_protocol = minor.min(2);
+        self
+    }
+    /// The oldest protocol version to accept (minor version of 3): a
+    /// server that offers only an older one is refused.
+    pub fn min_protocol_version(&mut self, minor: u16) -> &mut Self {
+        self.min_protocol = minor.min(2);
+        self
+    }
+    /// SCRAM channel binding (`channel_binding`, `PGCHANNELBINDING`).
+    pub fn channel_binding(&mut self, cb: ChannelBinding) -> &mut Self {
+        self.channel_binding = cb;
         self
     }
     /// A PEM file of root certificates to verify the server against, in
@@ -210,6 +364,29 @@ impl Config {
                 }
             }
             "options" => self.options = Some(value.into()),
+            "krbsrvname" => self.krb_srv_name = value.into(),
+            "max_protocol_version" => self.max_protocol = protocol_minor(value)?,
+            "min_protocol_version" => self.min_protocol = protocol_minor(value)?,
+            // The library is the platform's: GSSAPI on Unix, SSPI on
+            // Windows.
+            "gsslib" => {
+                if !matches!(value, "" | "gssapi" | "sspi") {
+                    return Err(Error::Config("gsslib is gssapi or sspi"));
+                }
+            }
+            // GSS encryption of the connection is not done; TLS is.
+            "gssencmode" => {
+                if !matches!(value, "disable" | "prefer") {
+                    return Err(Error::Config("gssencmode=require is not supported: use TLS"));
+                }
+            }
+            "replication" => {
+                self.replication = match value {
+                    "database" => true,
+                    "false" | "off" | "no" | "0" => false,
+                    _ => return Err(Error::Config("only replication=database (logical replication) is supported")),
+                }
+            }
             "sslmode" => {
                 self.ssl_mode = match value {
                     "disable" | "allow" => SslMode::Disable,
@@ -218,6 +395,14 @@ impl Config {
                     "verify-ca" => SslMode::VerifyCa,
                     "verify-full" => SslMode::VerifyFull,
                     _ => return Err(Error::Config("unknown sslmode")),
+                }
+            }
+            "channel_binding" => {
+                self.channel_binding = match value {
+                    "disable" => ChannelBinding::Disable,
+                    "prefer" => ChannelBinding::Prefer,
+                    "require" => ChannelBinding::Require,
+                    _ => return Err(Error::Config("unknown channel_binding")),
                 }
             }
             "sslrootcert" => self.ssl_root_cert = Some(value.into()),
@@ -231,13 +416,20 @@ impl Config {
                 self.statement_cache_capacity =
                     value.parse().map_err(|_| Error::Config("statement_cache_capacity is not a number"))?
             }
+            "target_session_attrs" => {
+                self.target = parse_target(value).ok_or(Error::Config(
+                    "target_session_attrs is not any, read-write, read-only, primary, standby or prefer-standby",
+                ))?
+            }
+            "load_balance_hosts" => {
+                self.load_balance = match value {
+                    "disable" => false,
+                    "random" => true,
+                    _ => return Err(Error::Config("load_balance_hosts is not disable or random")),
+                }
+            }
             // Accepted so that strings written for libpq parse, and ignored.
-            "client_encoding"
-            | "target_session_attrs"
-            | "keepalives"
-            | "keepalives_idle"
-            | "sslcompression"
-            | "gssencmode" => {}
+            "client_encoding" | "keepalives" | "keepalives_idle" | "sslcompression" => {}
             _ => return Err(Error::Config("unknown connection setting")),
         }
         Ok(())
@@ -378,9 +570,34 @@ fn split_host_port(s: &str) -> Result<(&str, Option<u16>)> {
     }
 }
 
+fn parse_target(v: &str) -> Option<TargetSessionAttrs> {
+    Some(match v {
+        "any" => TargetSessionAttrs::Any,
+        "read-write" => TargetSessionAttrs::ReadWrite,
+        "read-only" => TargetSessionAttrs::ReadOnly,
+        "primary" => TargetSessionAttrs::Primary,
+        "standby" => TargetSessionAttrs::Standby,
+        "prefer-standby" => TargetSessionAttrs::PreferStandby,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_attrs_and_load_balancing() {
+        let c: Config =
+            "postgres://u@a,b:5433/d?target_session_attrs=read-write&load_balance_hosts=random".parse().unwrap();
+        assert_eq!(c.target, TargetSessionAttrs::ReadWrite);
+        assert!(c.load_balance);
+        assert_eq!(c.hosts.len(), 2);
+        let c: Config = "host=a target_session_attrs=prefer-standby".parse().unwrap();
+        assert_eq!(c.target, TargetSessionAttrs::PreferStandby);
+        assert!("host=a target_session_attrs=writer".parse::<Config>().is_err());
+        assert!("host=a load_balance_hosts=yes".parse::<Config>().is_err());
+    }
 
     #[test]
     fn url() {

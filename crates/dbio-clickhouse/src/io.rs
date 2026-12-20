@@ -47,6 +47,9 @@ pub(crate) struct Io<S> {
     /// Scratch for compressing.
     zbuf: Vec<u8>,
     table: Vec<u32>,
+    /// ZSTD frames' decoder, made on the first, and what it decodes to.
+    zstd: Option<Box<dbio_core::zstd::Decoder>>,
+    zout: Vec<u8>,
     max_block: usize,
     /// Set while a read or write waits. Still set at the next call, it
     /// means the future that waited was dropped part-way through an
@@ -69,6 +72,8 @@ impl<S: Transport> Io<S> {
             wbuf: Vec::with_capacity(4096),
             zbuf: Vec::new(),
             table: Vec::new(),
+            zstd: None,
+            zout: Vec::new(),
             max_block,
             interrupted: false,
         }
@@ -151,11 +156,16 @@ impl<S: Transport> Io<S> {
     /// for at least `min_read`, keeping `buf[r..w]` and the pinned block.
     fn room(&mut self, n: usize, min_read: usize) -> Result<()> {
         let want = n.max(min_read);
-        if self.buf.len() - self.w >= want {
-            return Ok(());
-        }
         let from = self.r.min(self.pin);
         let kept = self.w - from;
+        // What the buffer must hold, the kept bytes and those wanted, does
+        // not depend on how far a read ran ahead of the rows (`kept + n` is
+        // the same whatever the socket gave), so it grows on the first
+        // reply that needs more, not on whichever read happens to fill it.
+        let need = kept.saturating_add(n).saturating_add(min_read);
+        if self.buf.len() - self.w >= want && self.buf.len() >= need {
+            return Ok(());
+        }
         if kept.saturating_add(n) > self.max_block.saturating_add(READ_BUF) {
             return Err(Error::Protocol("a block larger than the configured max_block_size"));
         }
@@ -167,9 +177,9 @@ impl<S: Transport> Io<S> {
             }
             self.w = kept;
         }
-        if self.buf.len() - self.w < want {
+        if self.buf.len() - self.w < want || self.buf.len() < need {
             // Grows with what arrives, never to what a length field claims.
-            let len = (kept + want).max(self.buf.len().saturating_mul(2));
+            let len = need.max(kept + want).max(self.buf.len().saturating_mul(2));
             self.buf.resize(len, 0);
         }
         Ok(())
@@ -228,8 +238,11 @@ impl<S: Transport> Io<S> {
         if self.r != self.w {
             return Err(Error::Protocol("a compressed block that ends inside a frame"));
         }
+        // At most MIN_READ is left (`fill_raw` reads no further), so the
+        // buffer is asked for MIN_READ whatever is left: how far the socket
+        // ran ahead does not decide whether it grows.
         let rest = self.rw - self.rr;
-        self.room(rest, 0)?;
+        self.room(rest, MIN_READ.saturating_sub(rest))?;
         if let (Some(dst), Some(src)) = (self.buf.get_mut(self.w..self.w + rest), self.raw.get(self.rr..self.rw)) {
             dst.copy_from_slice(src);
         }
@@ -268,7 +281,16 @@ impl<S: Transport> Io<S> {
                 METHOD_LZ4 => lz4::decode(dst, data).map_err(|_| Error::Protocol("a malformed LZ4 frame"))?,
                 METHOD_NONE if data.len() == plain => dst.copy_from_slice(data),
                 METHOD_NONE => return Err(Error::Protocol("an uncompressed frame of the wrong size")),
-                _ => return Err(Error::Protocol("a frame compressed with a method other than LZ4")),
+                METHOD_ZSTD => {
+                    let z = self.zstd.get_or_insert_with(Default::default);
+                    self.zout.clear();
+                    z.decompress(data, plain, &mut self.zout).map_err(|_| Error::Protocol("a malformed ZSTD frame"))?;
+                    dst.copy_from_slice(self.zout.get(..plain).unwrap_or_default());
+                    if self.zout.capacity() > 4 * READ_BUF.max(self.max_block.min(1 << 22)) {
+                        self.zout = Vec::new();
+                    }
+                }
+                _ => return Err(Error::Protocol("a frame compressed with a method other than LZ4 or ZSTD")),
             }
             self.w += plain;
             self.rr += FRAME_CHECKSUM + size;
@@ -291,8 +313,11 @@ impl<S: Transport> Io<S> {
             self.raw.resize(len, 0);
         }
         self.interrupted = true;
+        // Reads no more than MIN_READ past what is wanted, which bounds what
+        // `end_frames` puts back.
+        let end = n.saturating_add(MIN_READ).min(self.raw.len());
         while self.rw < n {
-            let room = self.raw.get_mut(self.rw..).unwrap_or_default();
+            let room = self.raw.get_mut(self.rw..end).unwrap_or_default();
             match transport::read(&mut self.stream, room).await {
                 Ok(0) => return Err(Error::Io(io::ErrorKind::UnexpectedEof.into())),
                 Ok(k) => self.rw += k,

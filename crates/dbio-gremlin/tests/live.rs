@@ -295,3 +295,176 @@ fn pool() {
         }
     });
 }
+
+#[test]
+fn bytecode_traversals() {
+    use dbio_gremlin::{Bytecode, Enum, P};
+    let Some(mut c) = conn() else { return };
+    let l = label("bc");
+    let mut t = Bytecode::new();
+    for (name, age) in [("ada", 36), ("bob", 25), ("cy", 41)] {
+        t.clear().step("addV", &[&l.as_str()]).step("property", &[&"name", &name]).step("property", &[&"age", &age]);
+        assert_eq!(c.traverse_execute(&t).unwrap(), 1);
+    }
+    // has(label, 'age', gt(30)).order().by('name', desc).values('name')
+    t.clear()
+        .step("V", &[])
+        .step("has", &[&l.as_str(), &"age", &P::gt(&30)])
+        .step("order", &[])
+        .step("by", &[&"name", &Enum::order("desc")])
+        .step("values", &[&"name"]);
+    assert_eq!(c.traverse_all::<String>(&t).unwrap(), ["cy", "ada"]);
+    // Text predicates, ranges and and/or.
+    t.clear().step("V", &[]).step("has", &[&l.as_str(), &"name", &P::starting_with(&"b")]).step("values", &[&"age"]);
+    assert_eq!(c.traverse_one::<i64>(&t).unwrap(), 25);
+    let (lo, hi) = (P::gte(&30), P::lt(&40));
+    t.clear().step("V", &[]).step("has", &[&l.as_str(), &"age", &P::and(&lo, &hi)]).step("count", &[]);
+    assert_eq!(c.traverse_one::<i64>(&t).unwrap(), 1);
+    t.clear().step("V", &[]).step("has", &[&l.as_str(), &"name", &P::within(&["ada", "cy", "zed"])]).step("count", &[]);
+    assert_eq!(c.traverse_one::<i64>(&t).unwrap(), 2);
+    t.clear().step("V", &[]).step("has", &[&l.as_str(), &"age", &P::between(&20, &37)]).step("count", &[]);
+    assert_eq!(c.traverse_one::<i64>(&t).unwrap(), 2);
+    // An anonymous traversal as an argument, and T tokens.
+    let mut adult = Bytecode::new();
+    adult.step("has", &[&"age", &P::gt(&30)]);
+    t.clear()
+        .step("V", &[])
+        .step("hasLabel", &[&l.as_str()])
+        .step("where", &[&adult])
+        .step("group", &[])
+        .step("by", &[&Enum::t("label")])
+        .step("by", &[&"name"]);
+    let n = c
+        .traverse_for_each(&t, |v| {
+            let m: Map = v.get()?;
+            assert_eq!(m.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(n, 1);
+    // A source instruction.
+    t.clear().source("withSideEffect", &[&"k", &7]).step("inject", &[&1]).step("select", &[&"k"]);
+    assert_eq!(c.traverse_one::<i64>(&t).unwrap(), 7);
+    // Results read one by one, through an anonymous traversal.
+    t.clear().step("V", &[]).step("hasLabel", &[&l.as_str()]).step("values", &[&"age"]).step(
+        "map",
+        &[&{
+            let mut b = Bytecode::new();
+            b.step("constant", &[&"x"]);
+            b
+        }],
+    );
+    let mut r = c.traverse(&t).unwrap();
+    let mut n = 0;
+    while let Some(v) = r.next().unwrap() {
+        assert_eq!(v.get::<&str>().unwrap(), "x");
+        n += 1;
+    }
+    assert_eq!(n, 3);
+    // A step the server does not know: its error, and the connection lives.
+    t.clear().step("V", &[]).step("noSuchStep", &[]);
+    let e = c.traverse_execute(&t).unwrap_err();
+    assert!(matches!(e, Error::Server(_)), "{e:?}");
+    // An empty traversal is refused before anything is sent.
+    t.clear();
+    assert!(matches!(c.traverse_execute(&t), Err(Error::Usage(_))));
+    assert_eq!(c.query_one::<i64, _>("1", &()).unwrap(), 1);
+    c.execute("g.V().hasLabel(l).drop()", &(("l", l.as_str()),)).unwrap();
+}
+
+#[test]
+fn sessions_keep_variables() {
+    let Some(mut c) = conn() else { return };
+    assert!(!c.in_session());
+    // Without a session, a script's variables are gone after it.
+    c.execute("x = 41", &()).unwrap();
+    assert!(c.query_one::<i64, _>("x + 1", &()).is_err());
+    c.begin_session(true).unwrap();
+    assert!(matches!(c.begin_session(true), Err(Error::Usage(_))));
+    assert!(c.in_session());
+    c.execute("x = 41", &()).unwrap();
+    assert_eq!(c.query_one::<i64, _>("x + 1", &()).unwrap(), 42);
+    // Bytecode runs in the session too.
+    let mut t = dbio_gremlin::Bytecode::new();
+    t.step("inject", &[&5]);
+    assert_eq!(c.traverse_one::<i64>(&t).unwrap(), 5);
+    c.end_session().unwrap();
+    assert!(!c.in_session());
+    assert!(c.query_one::<i64, _>("x + 1", &()).is_err());
+    // A session with nothing sent ends without a round trip; commit needs one.
+    c.begin_session(false).unwrap();
+    c.end_session().unwrap();
+    assert!(matches!(c.commit(), Err(Error::Usage(_))));
+    assert_eq!(c.query_one::<i64, _>("2", &()).unwrap(), 2);
+}
+
+/// Commit and rollback need a graph with transactions: a server started
+/// with conf/gremlin-server-transaction.yaml, at GREMLIN_TX_URL.
+#[test]
+fn transactions_commit_and_roll_back() {
+    let Some(u) = std::env::var("GREMLIN_TX_URL").ok().filter(|u| !u.is_empty()) else {
+        eprintln!("GREMLIN_TX_URL not set; skipping");
+        return;
+    };
+    let mut c = Conn::connect(&u).unwrap();
+    let mut other = Conn::connect(&u).unwrap();
+    let l = label("tx");
+    let count = "g.V().hasLabel(l).count()";
+    c.begin_session(false).unwrap();
+    c.execute("g.addV(l)", &(("l", l.as_str()),)).unwrap();
+    // Not seen outside the session before the commit.
+    assert_eq!(other.query_one::<i64, _>(count, &(("l", l.as_str()),)).unwrap(), 0);
+    c.commit().unwrap();
+    assert_eq!(other.query_one::<i64, _>(count, &(("l", l.as_str()),)).unwrap(), 1);
+    // Bytecode in the transaction, rolled back.
+    let mut t = dbio_gremlin::Bytecode::new();
+    t.step("addV", &[&l.as_str()]);
+    c.traverse_execute(&t).unwrap();
+    assert_eq!(c.query_one::<i64, _>(count, &(("l", l.as_str()),)).unwrap(), 2);
+    c.rollback().unwrap();
+    assert_eq!(c.query_one::<i64, _>(count, &(("l", l.as_str()),)).unwrap(), 1);
+    // What is left open when the session ends is rolled back.
+    c.execute("g.addV(l)", &(("l", l.as_str()),)).unwrap();
+    c.end_session().unwrap();
+    assert_eq!(other.query_one::<i64, _>(count, &(("l", l.as_str()),)).unwrap(), 1);
+    // A session that manages its transactions commits each request.
+    c.begin_session(true).unwrap();
+    c.execute("g.addV(l)", &(("l", l.as_str()),)).unwrap();
+    assert_eq!(other.query_one::<i64, _>(count, &(("l", l.as_str()),)).unwrap(), 2);
+    c.end_session().unwrap();
+    other.execute("g.V().hasLabel(l).drop()", &(("l", l.as_str()),)).unwrap();
+}
+
+#[test]
+fn upgrade_is_signed() {
+    let Some(u) = url() else { return };
+    let mut config: Config = u.parse().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let s = seen.clone();
+    config.sign_upgrade(move |host, path| {
+        *s.lock().unwrap() = format!("{host}{path}");
+        vec![("X-Test".into(), "1".into())]
+    });
+    // A Gremlin Server takes the extra headers, and Neptune's signature.
+    config.aws_sigv4("us-east-1", "neptune-db", "AKIDEXAMPLE", "secret", Some("token"));
+    let mut c = Conn::connect_config(&config).unwrap();
+    assert_eq!(c.query_one::<i64, _>("3", &()).unwrap(), 3);
+    assert!(seen.lock().unwrap().ends_with(":8182/gremlin"), "{}", seen.lock().unwrap());
+    // A header that cannot be written is refused.
+    config.sign_upgrade(|_, _| vec![("Bad Name".into(), "x".into())]);
+    assert!(matches!(Conn::connect_config(&config), Err(Error::Config(_))));
+}
+
+#[test]
+fn pooled_sessions_are_not_reused() {
+    let Some(u) = url() else { return };
+    let pool = dbio_gremlin::pool(&u, PoolConfig::default()).unwrap();
+    {
+        let mut c = pool.get().unwrap();
+        c.begin_session(true).unwrap();
+        c.execute("y = 1", &()).unwrap();
+    }
+    let mut c = pool.get().unwrap();
+    assert!(!c.in_session());
+    assert!(c.query_one::<i64, _>("y", &()).is_err());
+}

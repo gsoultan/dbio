@@ -184,7 +184,6 @@ impl<'a> Val<'a> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn f32(self) -> Result<f32> {
         match self {
             Val::I32(v) => Ok(f32::from_bits(v)),

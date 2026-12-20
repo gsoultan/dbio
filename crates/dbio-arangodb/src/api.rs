@@ -182,6 +182,96 @@ macro_rules! conn_api {
             $aw!(self.core.remove_document(collection, key, opts))
         }
 
+        /// Creates many documents in one request: `docs` is a JSON array of
+        /// them. Each succeeds or fails on its own; [`Batched::errors`]
+        /// counts the failures.
+        pub $($kw)? fn create_documents(&mut self, collection: &str, docs: &str, opts: &WriteOptions<'_>) -> Result<Batched<'_>> {
+            $aw!(self.core.documents("POST", collection, docs, opts))
+        }
+
+        /// Replaces many documents in one request: each has its `_key`.
+        pub $($kw)? fn replace_documents(&mut self, collection: &str, docs: &str, opts: &WriteOptions<'_>) -> Result<Batched<'_>> {
+            $aw!(self.core.documents("PUT", collection, docs, opts))
+        }
+
+        /// Updates many documents in one request: each patch has its `_key`.
+        pub $($kw)? fn update_documents(&mut self, collection: &str, patches: &str, opts: &WriteOptions<'_>) -> Result<Batched<'_>> {
+            $aw!(self.core.documents("PATCH", collection, patches, opts))
+        }
+
+        /// Removes many documents in one request: `keys` is a JSON array of
+        /// keys, or of objects with `_key` (and `_rev`).
+        pub $($kw)? fn remove_documents(&mut self, collection: &str, keys: &str, opts: &WriteOptions<'_>) -> Result<Batched<'_>> {
+            $aw!(self.core.documents("DELETE", collection, keys, opts))
+        }
+
+        /// Imports documents, one JSON object a line, with `/_api/import`:
+        /// the fastest way in for many.
+        pub $($kw)? fn import(&mut self, collection: &str, lines: &str, opts: &ImportOptions) -> Result<ImportStats> {
+            $aw!(self.core.import(collection, lines, opts))
+        }
+
+        /// Begins a stream transaction on the collections named: every
+        /// request of this client after it, AQL and documents alike, runs
+        /// in it until [`Conn::commit`] or [`Conn::abort`]. Returns its id.
+        pub $($kw)? fn begin_transaction(&mut self, opts: &TransactionOptions<'_>) -> Result<&str> {
+            $aw!(self.core.begin_transaction(opts))
+        }
+
+        /// Commits the stream transaction.
+        pub $($kw)? fn commit(&mut self) -> Result<()> {
+            $aw!(self.core.end_transaction(true))
+        }
+
+        /// Aborts the stream transaction.
+        pub $($kw)? fn abort(&mut self) -> Result<()> {
+            $aw!(self.core.end_transaction(false))
+        }
+
+        /// The stream transaction's id; empty when none is open.
+        pub fn transaction_id(&self) -> &str {
+            self.core.transaction_id()
+        }
+
+        /// Runs a JavaScript transaction on the server: `action` is a
+        /// function's source, `params` JSON handed to it (empty for none).
+        /// Returns what it returns, as JSON.
+        pub $($kw)? fn js_transaction(&mut self, action: &str, params: &str, opts: &TransactionOptions<'_>) -> Result<&str> {
+            $aw!(self.core.js_transaction(action, params, opts))
+        }
+
+        /// Creates a view: `kind` is `arangosearch` or `search-alias`,
+        /// `properties` a JSON object of its settings, such as its `links`
+        /// or `indexes` (empty for none).
+        pub $($kw)? fn create_view(&mut self, name: &str, kind: &str, properties: &str) -> Result<()> {
+            $aw!(self.core.create_view(name, kind, properties))
+        }
+
+        /// Drops a view.
+        pub $($kw)? fn drop_view(&mut self, name: &str) -> Result<()> {
+            $aw!(self.core.drop_view(name))
+        }
+
+        /// The database's views.
+        pub $($kw)? fn views(&mut self) -> Result<Vec<ViewInfo>> {
+            $aw!(self.core.views())
+        }
+
+        /// A view's properties, as JSON.
+        pub $($kw)? fn view_properties(&mut self, name: &str) -> Result<&str> {
+            $aw!(self.core.view_properties(name))
+        }
+
+        /// Changes the view properties given, leaving the others.
+        pub $($kw)? fn update_view(&mut self, name: &str, properties: &str) -> Result<()> {
+            $aw!(self.core.update_view(name, properties, false))
+        }
+
+        /// Sets a view's properties, all of them.
+        pub $($kw)? fn replace_view(&mut self, name: &str, properties: &str) -> Result<()> {
+            $aw!(self.core.update_view(name, properties, true))
+        }
+
         /// Creates a collection, of documents or of edges.
         pub $($kw)? fn create_collection(&mut self, name: &str, opts: &CollectionOptions) -> Result<()> {
             $aw!(self.core.create_collection(name, opts))

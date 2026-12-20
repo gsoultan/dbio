@@ -449,6 +449,7 @@ fn managed_transactions_retry() {
                 return Err(Error::Db(Box::new(DbError {
                     code: "Neo.TransientError.Transaction.DeadlockDetected".into(),
                     message: "test".into(),
+                    ..DbError::default()
                 })));
             }
             tx.query_scalar::<i64, _>(&format!("MATCH (n:{l}) RETURN count(n)"), &())
@@ -479,7 +480,7 @@ fn managed_transactions_retry() {
     let e = c2
         .execute_write(|_| -> dbio_neo4j::Result<()> {
             runs += 1;
-            Err(Error::Db(Box::new(DbError { code: "Neo.TransientError.General.Test".into(), message: String::new() })))
+            Err(Error::Db(Box::new(DbError { code: "Neo.TransientError.General.Test".into(), ..DbError::default() })))
         })
         .unwrap_err();
     assert!(e.is_retryable());
@@ -583,4 +584,123 @@ fn silent_server_times_out() {
     assert!(matches!(e, Error::Io(_)), "{e:?}");
     assert!(start.elapsed() < StdDuration::from_secs(3));
     drop(l);
+}
+
+#[test]
+fn notifications_and_their_filter() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    c.query("MATCH (a), (b) RETURN count(*) AS n", &()).unwrap().finish().unwrap();
+    let n = c.notifications();
+    assert!(n.iter().any(|n| n.code.ends_with("CartesianProduct")), "{n:?}");
+    let cp = n.iter().find(|n| n.code.ends_with("CartesianProduct")).unwrap();
+    assert!(!cp.title.is_empty() && !cp.description.is_empty());
+    assert_eq!(cp.severity, "INFORMATION");
+    assert_eq!(cp.classification, "PERFORMANCE");
+    assert_eq!(cp.position.map(|p| p.line), Some(1));
+    if c.protocol_version() >= (5, 6) {
+        assert_eq!(cp.gql_status, "03N90");
+    }
+    // The next query clears them.
+    c.execute("RETURN 1", &()).unwrap();
+    assert!(c.notifications().is_empty());
+    // Warnings only: the cartesian product, information, is not sent.
+    if c.protocol_version() >= (5, 2) {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.notifications(Some(dbio_neo4j::Severity::Warning), &[]);
+        let mut w = Conn::connect_config(&cfg).unwrap();
+        w.query("MATCH (a), (b) RETURN count(*) AS n", &()).unwrap().finish().unwrap();
+        assert!(w.notifications().is_empty(), "{:?}", w.notifications());
+        w.query("EXPLAIN MATCH (n:NoSuchLabelAnywhere) RETURN n", &()).unwrap().finish().unwrap();
+        assert!(w.notifications().iter().any(|n| n.severity == "WARNING"), "{:?}", w.notifications());
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.notifications(None, &["unrecognized"]);
+        let mut w = Conn::connect_config(&cfg).unwrap();
+        w.query("EXPLAIN MATCH (n:NoSuchLabelAnywhere) RETURN n", &()).unwrap().finish().unwrap();
+        assert!(w.notifications().iter().all(|n| n.classification != "UNRECOGNIZED"), "{:?}", w.notifications());
+    }
+}
+
+#[test]
+fn plans_and_profiles() {
+    let Some(mut c) = conn() else { return };
+    c.query("RETURN 1", &()).unwrap().finish().unwrap();
+    assert!(c.plan().is_none());
+    c.query("EXPLAIN MATCH (n) RETURN count(n)", &()).unwrap().finish().unwrap();
+    let p = c.plan().unwrap();
+    assert!(p.operator.starts_with("ProduceResults"), "{}", p.operator);
+    assert!(p.profile.is_none());
+    assert!(!p.children.is_empty());
+    assert!(p.args.iter().any(|(k, _)| k == "EstimatedRows"));
+    c.query("PROFILE MATCH (n) RETURN count(n)", &()).unwrap().finish().unwrap();
+    let p = c.plan().unwrap();
+    assert_eq!(p.profile.map(|p| p.rows), Some(1));
+    assert!(p.children.iter().any(|c| c.profile.is_some_and(|p| p.db_hits >= 0)));
+}
+
+#[test]
+fn logs_in_again_as_another_user() {
+    let Some(mut c) = conn() else { return };
+    if c.protocol_version() < (5, 1) {
+        return;
+    }
+    let me: String = c.query_scalar("SHOW CURRENT USER YIELD user", &()).unwrap();
+    let other = format!("dbio_reauth_{}", std::process::id());
+    let mut cfg = TxConfig { database: Some("system"), ..TxConfig::default() };
+    cfg.read_only = false;
+    c.execute_with(
+        &format!("CREATE OR REPLACE USER {other} SET PASSWORD 'other-pass-123' CHANGE NOT REQUIRED"),
+        &(),
+        &cfg,
+    )
+    .unwrap();
+    c.reauth(&other, "other-pass-123").unwrap();
+    let who: String = c.query_scalar("SHOW CURRENT USER YIELD user", &()).unwrap();
+    assert_eq!(who, other);
+    // A refused login closes the connection.
+    let e = c.reauth(&other, "wrong").unwrap_err();
+    assert!(e.as_db().is_some_and(|d| d.is_security()), "{e}");
+    assert!(c.is_closed());
+    let mut c = conn().unwrap();
+    assert_eq!(c.query_scalar::<String, _>("SHOW CURRENT USER YIELD user", &()).unwrap(), me);
+    c.execute_with(&format!("DROP USER {other}"), &(), &cfg).unwrap();
+}
+
+#[test]
+fn routes_and_runs_through_a_cluster() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let t = c.route("").unwrap();
+    assert!(!t.writers.is_empty() && !t.readers.is_empty() && !t.routers.is_empty(), "{t:?}");
+    assert!(t.ttl > StdDuration::ZERO);
+    assert!(!t.database.is_empty());
+    // Unknown databases are the server's error, and the connection stays.
+    assert!(c.route("no_such_database_here").is_err());
+    c.ping().unwrap();
+
+    let mut cl = dbio_neo4j::Cluster::connect(&u.replacen("bolt", "neo4j", 1)).unwrap();
+    let l = label();
+    for _ in 0..5 {
+        cl.execute_write("", |tx| tx.execute(&format!("CREATE (:{l})"), &())).unwrap();
+        // Each read sees the write before it, through the bookmark.
+        let n: i64 = cl.execute_read("", |tx| tx.query_scalar(&format!("MATCH (n:{l}) RETURN count(n)"), &())).unwrap();
+        assert!(n >= 1);
+    }
+    assert!(!cl.last_bookmark().is_empty());
+    let n: i64 = cl.execute_read("", |tx| tx.query_scalar(&format!("MATCH (n:{l}) RETURN count(n)"), &())).unwrap();
+    assert_eq!(n, 5);
+    // A function's own error is not retried.
+    let mut runs = 0;
+    let e = cl.execute_write("", |tx| {
+        runs += 1;
+        tx.execute("RETURN 1 +", &())
+    });
+    assert!(e.is_err());
+    assert_eq!(runs, 1);
+    let mut conn = cl.acquire(dbio_neo4j::AccessMode::Read, "").unwrap();
+    conn.ping().unwrap();
+    cl.release(conn);
+    assert_eq!(cl.routing_table("").unwrap().database, t.database);
+    // A seed that does not answer: no table.
+    assert!(dbio_neo4j::Cluster::connect("neo4j://127.0.0.1:1?connect_timeout=1s").is_err());
 }

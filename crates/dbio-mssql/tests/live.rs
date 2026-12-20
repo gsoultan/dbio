@@ -2,8 +2,8 @@
 //! e.g. `sqlserver://sa:secret@127.0.0.1:1433?database=dbio_test&TrustServerCertificate=true`.
 
 use dbio_mssql::{
-    Config, Conn, Date, DateTime, DateTimeOffset, Decimal, Encrypt, Error, Guid, IsolationLevel, PoolConfig, Time,
-    ToSql, TxOptions,
+    BulkOptions, Config, Conn, Date, DateTime, DateTimeOffset, Decimal, Encrypt, Error, Guid, IsolationLevel,
+    PoolConfig, TableValue, Time, ToSql, TxOptions,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -436,4 +436,357 @@ fn pool() {
     let pool = dbio_mssql::pool(&u, PoolConfig::default()).unwrap();
     let mut c = pool.get().unwrap();
     assert_eq!(c.query_scalar::<i32, _>("SELECT 1", &()).unwrap(), 1);
+}
+
+/// `varchar` in the single-byte code pages beyond Windows-1252, read as
+/// `String`, equals what the server converts to `nvarchar` itself.
+#[test]
+fn varchar_code_pages() {
+    let mut c = conn!();
+    for (collation, text) in [
+        ("Cyrillic_General_CI_AS", "Привет, мир № 1"),
+        ("Polish_CI_AS", "Zażółć gęślą jaźń"),
+        ("Greek_CI_AS", "Καλημέρα κόσμε"),
+        ("Turkish_CI_AS", "Işık ğüşöç İ"),
+        ("Hebrew_CI_AS", "שלום עולם"),
+        ("Arabic_CI_AS", "مرحبا بالعالم"),
+        ("Estonian_CI_AS", "Tere õhtust, šokolaad"),
+        ("Vietnamese_CI_AS", "Xin chào"),
+        ("Thai_CI_AS", "สวัสดีชาวโลก"),
+        ("SQL_Latin1_General_CP437_CI_AS", "Grüße ½ ░▒▓"),
+        ("SQL_Latin1_General_CP850_CI_AS", "Ça coûte 5 €"),
+        ("SQL_Latin1_General_CP1251_CI_AS", "Ещё"),
+    ] {
+        let t = table(&mut c, &format!("v varchar(100) COLLATE {collation}"));
+        c.execute(&format!("INSERT INTO {t} VALUES (@p1)"), &(text,)).unwrap();
+        let (got, want): (String, String) =
+            c.query_one(&format!("SELECT v, CAST(v AS nvarchar(100)) FROM {t}"), &()).unwrap();
+        assert_eq!(got, want, "{collation}");
+        c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+    }
+}
+
+/// A named instance found through the browser service: a stand-in for the
+/// service on 127.0.0.1:1434 answers with the test server's port.
+#[test]
+fn named_instance_through_the_browser() {
+    let Some(u) = url() else { return };
+    let base: Config = u.parse().unwrap();
+    let Ok(sock) = std::net::UdpSocket::bind("127.0.0.1:1434") else {
+        eprintln!("UDP 1434 is taken; skipping");
+        return;
+    };
+    let port: u16 = u
+        .split_once("@")
+        .and_then(|(_, h)| h.split(['?', '/']).next()?.rsplit_once(':')?.1.parse().ok())
+        .unwrap_or(1433);
+    let browser = std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        let (n, from) = sock.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x04DBIOTEST\0");
+        let text = format!("ServerName;X;InstanceName;DBIOTEST;IsClustered;No;Version;16.0;tcp;{port};;");
+        let mut r = vec![5];
+        r.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        r.extend_from_slice(text.as_bytes());
+        sock.send_to(&r, from).unwrap();
+    });
+    let mut cfg = base.clone();
+    cfg.host("127.0.0.1", 1).named_instance("DBIOTEST");
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 1", &()).unwrap(), 1);
+    browser.join().unwrap();
+    // No service answering: a bounded wait and an error.
+    let mut cfg = base.clone();
+    cfg.host("127.0.0.1", 1).named_instance("NOBODY").connect_timeout(Duration::from_millis(300));
+    let t = std::time::Instant::now();
+    assert!(Conn::connect_config(&cfg).is_err());
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+/// A statement that outlasts the I/O timeout is cancelled with an
+/// ATTENTION, and the connection goes on: alone, with rows half read, in a
+/// transaction (which is rolled back), and after a batch that began one.
+#[test]
+fn io_timeout_cancels_the_statement() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.io_timeout(Some(Duration::from_millis(400)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let wait = "WAITFOR DELAY '00:00:03'";
+
+    let t = std::time::Instant::now();
+    let r = c.execute(wait, &());
+    assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+    assert!(!c.is_closed());
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 1", &()).unwrap(), 1);
+    // A parameterized statement, then the same one again on its handle.
+    for _ in 0..2 {
+        let r = c.execute("WAITFOR DELAY @p1", &("00:00:03",));
+        assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    }
+    assert_eq!(c.query_scalar::<i64, _>("SELECT @p1 + 1", &(1i64,)).unwrap(), 2);
+
+    // Rows: the first arrives, the wait for the rest times out.
+    {
+        let mut rows = c.query(&format!("SELECT 1 AS a FROM {}; {wait}; SELECT 2", tally!()), &()).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        let mut err = None;
+        loop {
+            match rows.next() {
+                Ok(Some(_)) => {}
+                Ok(None) => match rows.next_result() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                },
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(matches!(err, Some(Error::Timeout)), "{err:?}");
+    }
+    assert_eq!(c.query_scalar::<i32, _>("SELECT 3", &()).unwrap(), 3);
+
+    // In a transaction: rolled back, and its commit says so.
+    let name = table(&mut c, "id INT");
+    {
+        let mut tx = c.transaction().unwrap();
+        tx.execute(&format!("INSERT INTO {name} VALUES (1)"), &()).unwrap();
+        assert!(matches!(tx.execute(wait, &()), Err(Error::Timeout)));
+        assert!(matches!(tx.execute("SELECT 1", &()), Err(Error::TxAborted)));
+        assert!(matches!(tx.commit(), Err(Error::TxAborted)));
+    }
+    assert_eq!(c.query_scalar::<i32, _>("SELECT @@TRANCOUNT", &()).unwrap(), 0);
+    assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 0);
+    // Rolled back by hand instead.
+    {
+        let mut tx = c.transaction().unwrap();
+        tx.execute(&format!("INSERT INTO {name} VALUES (1)"), &()).unwrap();
+        assert!(matches!(tx.execute(wait, &()), Err(Error::Timeout)));
+        tx.rollback().unwrap();
+    }
+    assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 0);
+
+    // A batch that began a transaction of its own before the wait.
+    let r = c.execute(&format!("BEGIN TRANSACTION; INSERT INTO {name} VALUES (2); {wait}"), &());
+    assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    assert_eq!(c.query_scalar::<i32, _>("SELECT @@TRANCOUNT", &()).unwrap(), 0);
+    assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 0);
+    // And one that committed it before.
+    let r = c.execute(&format!("BEGIN TRANSACTION; INSERT INTO {name} VALUES (3); COMMIT; {wait}"), &());
+    assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    assert_eq!(c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap(), 1);
+    c.execute(&format!("DROP TABLE {name}"), &()).unwrap();
+}
+
+/// Bulk copy: rows of every common type, strings longer than a packet,
+/// NULLs, decimals at fewer places, the server converting to the table's
+/// types; a load dropped part-way keeps nothing; a mismatch is refused.
+#[test]
+fn bulk_insert() {
+    let mut c = conn!();
+    let name = table(
+        &mut c,
+        "id INT NOT NULL, big BIGINT, name NVARCHAR(MAX), code VARCHAR(20), price DECIMAL(12,3), \
+         at DATETIME2(3), d DATE, ok BIT, f FLOAT, raw VARBINARY(MAX), g UNIQUEIDENTIFIER, small SMALLINT",
+    );
+    let cols = ["id", "big", "name", "code", "price", "at", "d", "ok", "f", "raw", "g", "small"];
+    let long = "é".repeat(10_000);
+    let at = DateTime {
+        date: Date { year: 2024, month: 2, day: 29 },
+        time: Time { hour: 13, minute: 14, second: 15, nanos: 123_000_000 },
+    };
+    let mut b = c.bulk_insert(&name, &cols).unwrap();
+    for i in 0..5000i32 {
+        let price: Decimal = if i % 2 == 0 { "12.5".parse().unwrap() } else { "7.125".parse().unwrap() };
+        let text: &str = if i == 7 { &long } else { "short" };
+        let raw: Option<Vec<u8>> = if i % 3 == 0 { None } else { Some(vec![i as u8; (i % 50) as usize]) };
+        b.send(&(
+            i,
+            if i % 5 == 0 { None } else { Some(i64::from(i) * 1_000_000_007) },
+            text,
+            format!("c{i}"),
+            price,
+            at,
+            at.date,
+            i % 2 == 0,
+            f64::from(i) / 4.0,
+            raw,
+            Guid([i as u8; 16]),
+            42i64,
+        ))
+        .unwrap();
+    }
+    assert_eq!(b.finish().unwrap(), 5000);
+    let n: i32 = c.query_scalar(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap();
+    assert_eq!(n, 5000);
+    let (big, text, code, price, ok, f, small): (Option<i64>, String, String, Decimal, bool, f64, i16) =
+        c.query_one(&format!("SELECT big, name, code, price, ok, f, small FROM {name} WHERE id = 7"), &()).unwrap();
+    assert_eq!(big, Some(7_000_000_049));
+    assert_eq!(text, long);
+    assert_eq!(code, "c7");
+    assert_eq!(price.to_string(), "7.125");
+    assert!(!ok);
+    assert_eq!(f, 1.75);
+    assert_eq!(small, 42);
+    let (big, raw, got_at): (Option<i64>, Option<Vec<u8>>, DateTime) =
+        c.query_one(&format!("SELECT big, raw, at FROM {name} WHERE id = 0"), &()).unwrap();
+    assert_eq!((big, raw), (None, None));
+    assert_eq!(got_at, at);
+    let raw: Vec<u8> = c.query_scalar(&format!("SELECT raw FROM {name} WHERE id = 49"), &()).unwrap();
+    assert_eq!(raw, vec![49u8; 49]);
+
+    // Dropped part-way, past several packets: nothing kept, and the
+    // connection goes on.
+    {
+        let mut b = c.bulk_insert(&name, &["id", "name"]).unwrap();
+        for i in 0..20_000i32 {
+            b.send(&(100_000 + i, "dropped")).unwrap();
+        }
+    }
+    let n: i32 = c.query_scalar(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap();
+    assert_eq!(n, 5000);
+
+    // Another type in a later row is refused, the row left out; the load
+    // goes on.
+    let mut b =
+        c.bulk_insert_with(&name, &["id", "name"], BulkOptions { table_lock: true, ..Default::default() }).unwrap();
+    b.send(&(1, "a")).unwrap();
+    assert!(matches!(b.send(&("x", "b")), Err(Error::Conversion(_))));
+    assert!(b.send(&(1,)).is_err());
+    b.send(&(2, "b")).unwrap();
+    assert_eq!(b.finish().unwrap(), 2);
+    // No rows: nothing sent at all.
+    assert_eq!(c.bulk_insert(&name, &["id"]).unwrap().finish().unwrap(), 0);
+    // A NULL in a NOT NULL column, a string too long, a number out of range.
+    let mut b = c.bulk_insert(&name, &["id", "code", "small"]).unwrap();
+    assert!(matches!(b.send(&(None::<i32>, "x", 1)), Err(Error::Conversion(_))));
+    assert!(matches!(b.send(&(1, "x".repeat(21), 1)), Err(Error::Conversion(_))));
+    assert!(matches!(b.send(&(1, "x", 40_000)), Err(Error::Conversion(_))));
+    assert_eq!(b.finish().unwrap(), 0);
+    // The server's own refusal: a column the table has not.
+    let mut b = c.bulk_insert(&name, &["nope"]).unwrap();
+    assert!(matches!(b.send(&(1,)), Err(Error::Db(_))));
+    assert!(b.finish().is_err());
+    // Dropped after the first row, with the rows not yet sent.
+    {
+        let mut b = c.bulk_insert(&name, &["id"]).unwrap();
+        b.send(&(77,)).unwrap();
+    }
+    // In a transaction rolled back, the rows go with it.
+    {
+        let mut tx = c.transaction().unwrap();
+        let mut b = tx.bulk_insert(&name, &["id"]).unwrap();
+        b.send(&(9_999_999,)).unwrap();
+        assert_eq!(b.finish().unwrap(), 1);
+        tx.rollback().unwrap();
+    }
+    let n: i32 = c.query_scalar(&format!("SELECT COUNT(*) FROM {name}"), &()).unwrap();
+    assert_eq!(n, 5002);
+    // Text into code pages, decimals rounded, dates at other precisions.
+    let other = table(
+        &mut c,
+        "a VARCHAR(10) COLLATE Latin1_General_CI_AS, b CHAR(4) COLLATE Cyrillic_General_CI_AS,          c VARCHAR(MAX) COLLATE Latin1_General_100_CI_AS_SC_UTF8, n NCHAR(3), m MONEY, sm SMALLMONEY,          dt DATETIME, sdt SMALLDATETIME, t TIME(0), dto DATETIMEOFFSET(2), r REAL, tiny TINYINT, bin BINARY(3)",
+    );
+    let cols = ["a", "b", "c", "n", "m", "sm", "dt", "sdt", "t", "dto", "r", "tiny", "bin"];
+    let at = DateTime {
+        date: Date { year: 2023, month: 12, day: 31 },
+        time: Time { hour: 23, minute: 59, second: 59, nanos: 999_999_900 },
+    };
+    let dto = DateTimeOffset { local: at, offset_minutes: 120 };
+    let mut b = c.bulk_insert(&other, &cols).unwrap();
+    b.send(&(
+        "€uro",
+        "Жук",
+        "日本€",
+        "é",
+        "12.34567".parse::<Decimal>().unwrap(),
+        3i32,
+        at,
+        at,
+        at.time,
+        dto,
+        1.5f64,
+        200i32,
+        vec![1u8],
+    ))
+    .unwrap();
+    b.send(&("", "", "", "", 0i64, 0i64, at.date, at.date, at.time, dto, 0i32, 0i32, Vec::<u8>::new())).unwrap();
+    assert_eq!(b.finish().unwrap(), 2);
+    let w = format!("FROM {other} WHERE a <> ''");
+    let text: (String, String, String, String, Decimal, Decimal, f32, u8, Vec<u8>) =
+        c.query_one(&format!("SELECT a, b, c, n, m, sm, r, tiny, bin {w}"), &()).unwrap();
+    assert_eq!((text.0.as_str(), text.1.as_str(), text.2.as_str(), text.3.as_str()), ("€uro", "Жук ", "日本€", "é  "));
+    assert_eq!((text.4.to_string(), text.5.to_string()), ("12.3457".to_string(), "3.0000".to_string()));
+    assert_eq!((text.6, text.7, text.8), (1.5, 200, vec![1, 0, 0]));
+    let times: (DateTime, DateTime, Time, DateTimeOffset) =
+        c.query_one(&format!("SELECT dt, sdt, t, dto {w}"), &()).unwrap();
+    let next = Date { year: 2024, month: 1, day: 1 };
+    let midnight = Time { hour: 0, minute: 0, second: 0, nanos: 0 };
+    assert_eq!(times.0, DateTime { date: next, time: midnight });
+    assert_eq!(times.1, DateTime { date: next, time: midnight });
+    assert_eq!(times.2, midnight);
+    assert_eq!(times.3.local, DateTime { date: next, time: midnight });
+    c.execute(&format!("DROP TABLE {name}; DROP TABLE {other}"), &()).unwrap();
+}
+
+/// Table-valued parameters: rows of several types, NULLs, a long string,
+/// decimals at several scales, an empty table, and the statement cached.
+#[test]
+fn table_valued_parameters() {
+    let mut c = conn!();
+    let ty_name = format!("dbio_tvp_{}", std::process::id());
+    c.execute(&format!("IF TYPE_ID('dbo.{ty_name}') IS NOT NULL DROP TYPE dbo.{ty_name}"), &()).unwrap();
+    c.execute(
+        &format!("CREATE TYPE dbo.{ty_name} AS TABLE (id INT NOT NULL, name NVARCHAR(MAX), price DECIMAL(12,3), code VARCHAR(10))"),
+        &(),
+    )
+    .unwrap();
+    let long = "x".repeat(9000);
+    let full = format!("dbo.{ty_name}");
+    for _ in 0..2 {
+        let rows: Vec<(i32, Option<&str>, Decimal, &str)> = vec![
+            (1, Some("one"), "1.5".parse().unwrap(), "a"),
+            (2, None, "2.125".parse().unwrap(), "b"),
+            (3, Some(&long), "3".parse().unwrap(), "c"),
+        ];
+        let tvp = TableValue::new(&full, &rows);
+        let (n, total, len): (i32, Decimal, i64) = c
+            .query_one(
+                "SELECT COUNT(*), SUM(price), SUM(CAST(LEN(name) AS bigint)) FROM @p1 WHERE id > @p2",
+                &(tvp, 0i32),
+            )
+            .unwrap();
+        assert_eq!((n, total.to_string().as_str(), len), (3, "6.625", 9003));
+        let names: Vec<(i32, Option<String>, String)> =
+            c.query_all("SELECT id, name, code FROM @p1 ORDER BY id", &(tvp,)).unwrap();
+        assert_eq!(names[1], (2, None, "b".to_string()));
+    }
+    let empty: [(i32, &str, Decimal, &str); 0] = [];
+    let n: i32 = c.query_scalar("SELECT COUNT(*) FROM @p1", &(TableValue::new(&full, &empty),)).unwrap();
+    assert_eq!(n, 0);
+    // A NULL in a NOT NULL column is the server's to refuse; the connection goes on.
+    let bad = [(None::<i32>, "x", Decimal::new(1, 0), "y")];
+    assert!(matches!(c.execute("SELECT * FROM @p1", &(TableValue::new(&full, &bad),)), Err(Error::Db(_))));
+    c.execute(&format!("DROP TYPE dbo.{ty_name}"), &()).unwrap();
+}
+
+#[test]
+fn access_token_reaches_the_server() {
+    let Some(u) = url() else { return };
+    let mut cfg: dbio_mssql::Config = u.parse().unwrap();
+    cfg.access_token("not-a-real-token");
+    // A server without Entra ID refuses the token, or the option: either
+    // way an answer, not a broken exchange.
+    match Conn::connect_config(&cfg) {
+        Err(e @ (Error::Db(_) | Error::Config(_))) => eprintln!("refused: {e}"),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("a made-up token was taken"),
+    }
 }

@@ -1,14 +1,14 @@
 //! The connection.
 
-use crate::auth::{Scram, md5_password};
+use crate::auth::{Binding, Scram, md5_password};
 use crate::cache::{Cache, Statement, StmtInfo};
-use crate::config::{Config, Host, SslMode};
+use crate::config::{ChannelBinding, Config, Host, SslMode, TargetSessionAttrs};
 use crate::error::{DbError, Error, Result};
 use crate::io::Io;
 use crate::proto;
 use crate::row::{Column, FromRow, Params, Row, Span, split_data_row};
 use crate::tx::TxOptions;
-use crate::types::{Format, binary_result};
+use crate::types::{Format, FromSql, binary_result};
 use dbio_core::buf::{BufMut, Reader};
 use dbio_core::connect::Connect;
 use std::collections::VecDeque;
@@ -95,9 +95,11 @@ pub(crate) struct Core<S> {
     /// transaction. They are skipped on the way to the next reply.
     pub(crate) owed: u32,
     host: Host,
-    io_timeout: Option<Duration>,
+    pub(crate) io_timeout: Option<Duration>,
     process_id: i32,
     secret: Vec<u8>,
+    /// The protocol's minor version in use (3.0 or 3.2).
+    pub(crate) protocol: u16,
     parameters: Vec<(Box<str>, Box<str>)>,
     notifications: VecDeque<Notification>,
     notice_handler: Option<NoticeHandler>,
@@ -159,26 +161,132 @@ async fn negotiate_tls<S: Connect>(config: &Config, host: &Host, mut stream: S) 
     }
 }
 
+/// What [`Core::fits`] found of a server.
+enum Fit {
+    Yes,
+    /// Not the kind preferred, but taken if no other is.
+    Later,
+    No(&'static str),
+}
+
+/// Shuffles the hosts' order, seeded by the clock: spreading connections
+/// needs no more than that.
+fn shuffle(v: &mut [usize]) {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+        | 1;
+    for i in (1..v.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
 impl<S: Connect> Core<S> {
-    /// Connects with a [`Config`], trying its hosts in order. A refusal that
-    /// another host would give too, a wrong password or a missing database,
-    /// stops there.
+    /// Connects with a [`Config`], trying its hosts in order (or shuffled,
+    /// with `load_balance_hosts`) until one is the kind
+    /// `target_session_attrs` asks for. A refusal that another host would
+    /// give too, a wrong password or a missing database, stops there.
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
+        let mut order: Vec<usize> = (0..config.hosts.len()).collect();
+        if config.load_balance {
+            shuffle(&mut order);
+        }
         let mut last = Error::Config("no hosts");
-        for host in &config.hosts {
+        // A primary, kept in case no standby answers: prefer-standby.
+        let mut held: Option<Self> = None;
+        for host in order.iter().filter_map(|&i| config.hosts.get(i)) {
             match Self::connect_host(config, host).await {
-                Ok(c) => return Ok(c),
+                Ok(mut c) => match c.fits(config.target).await {
+                    Ok(Fit::Yes) => {
+                        if let Some(mut h) = held.take() {
+                            let _ = h.close().await;
+                        }
+                        return Ok(c);
+                    }
+                    Ok(Fit::Later) if held.is_none() => held = Some(c),
+                    Ok(Fit::Later) => {
+                        let _ = c.close().await;
+                    }
+                    Ok(Fit::No(why)) => {
+                        let _ = c.close().await;
+                        last = Error::Config(why);
+                    }
+                    Err(e) => {
+                        let _ = c.close().await;
+                        last = e;
+                    }
+                },
                 Err(e) => {
-                    let final_ = matches!(&e, Error::Auth(_) | Error::Config(_))
+                    let final_ = matches!(&e, Error::Auth(_) | Error::Kerberos(_) | Error::Config(_))
                         || e.code().is_some_and(|c| c.starts_with("28") || c == "3D000");
                     if final_ {
+                        if let Some(mut h) = held.take() {
+                            let _ = h.close().await;
+                        }
                         return Err(e);
                     }
                     last = e;
                 }
             }
         }
-        Err(last)
+        match held {
+            Some(h) => Ok(h),
+            None => Err(last),
+        }
+    }
+
+    /// Whether the server logged into is the kind asked for. PostgreSQL 14
+    /// and later report `in_hot_standby` and `default_transaction_read_only`
+    /// at login, so it costs no round trip; an older server is asked.
+    async fn fits(&mut self, t: TargetSessionAttrs) -> Result<Fit> {
+        use TargetSessionAttrs::*;
+        if t == Any {
+            return Ok(Fit::Yes);
+        }
+        let standby = match self.parameter("in_hot_standby") {
+            Some(v) => v == "on",
+            None => {
+                self.query_opt::<(bool,), _>("SELECT pg_is_in_recovery()".statement(), &()).await?.is_some_and(|(b,)| b)
+            }
+        };
+        Ok(match t {
+            Any => Fit::Yes,
+            Primary if standby => Fit::No("no server is a primary"),
+            Standby if !standby => Fit::No("no server is a standby"),
+            PreferStandby if !standby => Fit::Later,
+            Primary | Standby | PreferStandby => Fit::Yes,
+            ReadWrite => {
+                if self.read_only(standby).await? {
+                    Fit::No("no server takes writes")
+                } else {
+                    Fit::Yes
+                }
+            }
+            ReadOnly => {
+                if self.read_only(standby).await? {
+                    Fit::Yes
+                } else {
+                    Fit::No("no server is read-only")
+                }
+            }
+        })
+    }
+
+    /// Whether a session here is read-only by default.
+    async fn read_only(&mut self, standby: bool) -> Result<bool> {
+        if standby {
+            return Ok(true);
+        }
+        Ok(match self.parameter("default_transaction_read_only") {
+            Some(v) => v == "on",
+            None => self
+                .query_opt::<(String,), _>("SHOW transaction_read_only".statement(), &())
+                .await?
+                .is_some_and(|(v,)| v == "on"),
+        })
     }
 
     async fn connect_host(config: &Config, host: &Host) -> Result<Self> {
@@ -210,6 +318,7 @@ impl<S: Connect> Core<S> {
             io_timeout: config.io_timeout,
             process_id: 0,
             secret: Vec::new(),
+            protocol: 0,
             parameters: Vec::new(),
             notifications: VecDeque::new(),
             notice_handler: None,
@@ -219,6 +328,11 @@ impl<S: Connect> Core<S> {
         conn.io.logged_in();
         Ok(conn)
     }
+}
+
+#[cfg(feature = "gssapi")]
+fn gss_error(e: dbio_core::gss::Error) -> Error {
+    Error::Kerberos(e.0.into())
 }
 
 impl<S: Connect> Core<S> {
@@ -238,11 +352,20 @@ impl<S: Connect> Core<S> {
         if let Some(o) = &config.options {
             params.push(("options", o));
         }
-        proto::startup(&mut self.io.wbuf, &params);
+        if config.replication {
+            params.push(("replication", "database"));
+        }
+        let ask = config.max_protocol.max(config.min_protocol);
+        self.protocol = ask;
+        proto::startup(&mut self.io.wbuf, ask, &params);
         self.flush().await?;
         let password =
             || config.password.as_deref().ok_or_else(|| Error::Auth("the server asks for a password and none is set"));
         let mut scram: Option<Scram> = None;
+        let mut sasl_done = false;
+        let mut oauth = false;
+        #[cfg(feature = "gssapi")]
+        let mut gss: Option<dbio_core::gss::Client> = None;
         loop {
             if deadline.is_some_and(|d| Instant::now() > d) {
                 return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
@@ -265,27 +388,75 @@ impl<S: Connect> Core<S> {
                             self.flush().await?;
                         }
                         10 => {
-                            let mut offered = false;
+                            let (mut offered, mut plus, mut bearer) = (false, false, false);
                             while let Some(m) = r.cstr() {
                                 if m.is_empty() {
                                     break;
                                 }
                                 offered |= m == b"SCRAM-SHA-256";
+                                plus |= m == b"SCRAM-SHA-256-PLUS";
+                                bearer |= m == b"OAUTHBEARER";
                             }
-                            if !offered {
-                                return Err(Error::Auth("the server offers no SASL mechanism this client knows"));
+                            if let (true, Some(token)) = (bearer, config.oauth_token.as_deref()) {
+                                if config.channel_binding == ChannelBinding::Require {
+                                    return Err(Error::Auth(
+                                        "channel_binding=require, but the server asks for an OAuth login",
+                                    ));
+                                }
+                                // A token is visible ASCII (RFC 6750's b64token).
+                                if !token.bytes().all(|b| b.is_ascii_graphic()) || token.is_empty() {
+                                    return Err(Error::Auth(
+                                        "an oauth_token with characters a bearer token cannot have",
+                                    ));
+                                }
+                                // RFC 7628: no channel binding, no authzid, then
+                                // the token as a key-value pair.
+                                oauth = true;
+                                let mut first = Vec::with_capacity(token.len() + 24);
+                                first.extend_from_slice(b"n,,\x01auth=Bearer ");
+                                first.extend_from_slice(token.as_bytes());
+                                first.extend_from_slice(b"\x01\x01");
+                                proto::sasl_initial(&mut self.io.wbuf, "OAUTHBEARER", &first);
+                                self.flush().await?;
+                                continue;
+                            }
+                            if bearer && !offered && !plus {
+                                return Err(Error::Auth(
+                                    "the server asks for an OAuth login and no oauth_token is set",
+                                ));
                             }
                             password()?;
-                            let (s, first) = Scram::start()?;
+                            let binding = self.binding(config.channel_binding, plus)?;
+                            if !offered && !matches!(binding, Binding::EndPoint(_)) {
+                                return Err(Error::Auth("the server offers no SASL mechanism this client knows"));
+                            }
+                            let mech = if matches!(binding, Binding::EndPoint(_)) {
+                                "SCRAM-SHA-256-PLUS"
+                            } else {
+                                "SCRAM-SHA-256"
+                            };
+                            let (s, first) = Scram::start(binding)?;
                             scram = Some(s);
-                            proto::sasl_initial(&mut self.io.wbuf, "SCRAM-SHA-256", first.as_bytes());
+                            sasl_done = true;
+                            proto::sasl_initial(&mut self.io.wbuf, mech, first.as_bytes());
                             self.flush().await?;
                         }
+                        // The token was refused: the server sends its error
+                        // status as JSON, the client ends the exchange with
+                        // a lone separator, and an ErrorResponse follows.
+                        11 if oauth => {
+                            proto::password(&mut self.io.wbuf, b"\x01", false);
+                            self.flush().await?;
+                        }
+                        // OAUTHBEARER has no server-final message.
+                        12 if oauth => return Err(Error::Protocol("a SASL final message in an OAuth login")),
                         11 => {
                             let s = scram
                                 .as_mut()
                                 .ok_or_else(|| Error::Protocol("SASL continue without a SASL exchange"))?;
-                            let reply = s.finish(password()?.as_bytes(), r.rest())?;
+                            // As the server ran it through SASLprep when the password was set.
+                            let prepared = dbio_core::saslprep::prepare(password()?);
+                            let reply = s.finish(prepared.as_bytes(), r.rest())?;
                             proto::password(&mut self.io.wbuf, reply.as_bytes(), false);
                             self.flush().await?;
                         }
@@ -295,20 +466,67 @@ impl<S: Connect> Core<S> {
                                 .ok_or_else(|| Error::Protocol("SASL final without a SASL exchange"))?
                                 .verify(r.rest())?;
                         }
-                        2 | 7 | 8 | 9 => return Err(Error::Auth("Kerberos and SSPI are not supported yet")),
+                        #[cfg(feature = "gssapi")]
+                        code @ (7 | 9) => {
+                            let host = match &self.host {
+                                Host::Tcp(h, _) => h.as_str(),
+                                Host::Unix(..) => "localhost",
+                            };
+                            let target = dbio_core::gss::principal(&config.krb_srv_name, host, None);
+                            let opts = dbio_core::gss::Options { negotiate: code == 9, no_mutual: false };
+                            let (c, token) = dbio_core::gss::Client::new(&target, None, opts).map_err(gss_error)?;
+                            gss = Some(c);
+                            proto::password(&mut self.io.wbuf, &token, false);
+                            self.flush().await?;
+                        }
+                        #[cfg(feature = "gssapi")]
+                        8 => {
+                            let c =
+                                gss.as_mut().ok_or_else(|| Error::Protocol("GSS continue without a GSS exchange"))?;
+                            let token = c.step(r.rest()).map_err(gss_error)?;
+                            if !token.is_empty() {
+                                proto::password(&mut self.io.wbuf, &token, false);
+                                self.flush().await?;
+                            }
+                        }
+                        #[cfg(not(feature = "gssapi"))]
+                        7..=9 => return Err(Error::Auth("Kerberos and SSPI need the gssapi feature")),
+                        2 => return Err(Error::Auth("Kerberos V5 (not GSSAPI) is not supported")),
                         _ => return Err(Error::Auth("unknown authentication method")),
                     }
                 }
                 b'K' => {
                     let mut r = Reader::new(body);
                     self.process_id = r.i32().ok_or_else(|| Error::Protocol("short BackendKeyData"))?;
-                    self.secret = r.rest().to_vec();
+                    let key = r.rest();
+                    // 4 bytes in protocol 3.0, up to 256 in 3.2.
+                    if key.len() < 4 || key.len() > 256 {
+                        return Err(Error::Protocol("a cancel key of a length the protocol does not allow"));
+                    }
+                    self.secret = key.to_vec();
                 }
                 b'S' => self.parameter_status(s, e),
                 b'N' => self.notice(s, e),
-                b'v' => {} // NegotiateProtocolVersion: a minor version or options declined.
+                b'v' => {
+                    // NegotiateProtocolVersion: the newest minor version the
+                    // server has, and any options it declined.
+                    let mut r = Reader::new(body);
+                    let newest = r.i32().ok_or_else(|| Error::Protocol("short NegotiateProtocolVersion"))?;
+                    let minor = u16::try_from(newest & 0xffff).unwrap_or(0);
+                    if minor > self.protocol {
+                        return Err(Error::Protocol("the server offered a newer protocol than was asked for"));
+                    }
+                    if minor < config.min_protocol {
+                        return Err(Error::Config("the server's protocol is older than min_protocol_version"));
+                    }
+                    self.protocol = minor;
+                }
                 b'E' => return Err(Error::Db(Box::new(DbError::parse(body)))),
                 b'Z' => {
+                    if config.channel_binding == ChannelBinding::Require && !sasl_done {
+                        // libpq's rule: without SCRAM there was nothing to bind.
+                        return Err(Error::Auth("channel_binding=require, but the server did not use SCRAM"));
+                    }
                     if scram.is_some() {
                         // A server that skips SASLFinal never proved it knew the password.
                         return Err(Error::Auth("SCRAM: the server never sent its signature"));
@@ -319,6 +537,36 @@ impl<S: Connect> Core<S> {
                 _ => return Err(Error::Protocol("unexpected message during login")),
             }
         }
+    }
+
+    /// How SCRAM binds to this connection's channel: to the server's
+    /// certificate when there is TLS, the server offers PLUS and binding
+    /// is not off.
+    fn binding(&self, mode: ChannelBinding, plus: bool) -> Result<Binding> {
+        if mode == ChannelBinding::Disable {
+            return Ok(Binding::None);
+        }
+        #[cfg(feature = "tls")]
+        if let Some(cert) = dbio_core::connect::Connect::peer_certificate(&self.io.stream) {
+            if !plus {
+                if mode == ChannelBinding::Require {
+                    return Err(Error::Auth("channel_binding=require, but the server offers no SCRAM-SHA-256-PLUS"));
+                }
+                return Ok(Binding::Unoffered);
+            }
+            return match crate::auth::end_point_hash(cert) {
+                Some(h) => Ok(Binding::EndPoint(h)),
+                None if mode == ChannelBinding::Require => {
+                    Err(Error::Auth("channel_binding=require, but the server certificate's hash is not one to bind to"))
+                }
+                None => Ok(Binding::None),
+            };
+        }
+        let _ = plus;
+        if mode == ChannelBinding::Require {
+            return Err(Error::Auth("channel_binding=require needs TLS"));
+        }
+        Ok(Binding::None)
     }
 
     // ---- plumbing ----------------------------------------------------------
@@ -360,13 +608,54 @@ impl<S: Connect> Core<S> {
         }
     }
 
+    /// [`recv`](Self::recv) with a deadline: `None` once it passes with no
+    /// whole message read. A message read in part stays buffered, so ending
+    /// the wait loses nothing.
+    pub(crate) async fn recv_by(&mut self, deadline: Option<Instant>) -> Result<Option<(u8, usize, usize)>> {
+        let Some(deadline) = deadline else { return self.recv().await.map(Some) };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() && !self.io.has_buffered() {
+                return Ok(None);
+            }
+            self.io.stream.set_timeout(Some(left.max(Duration::from_millis(1))))?;
+            let r = self.io.read_msg().await;
+            self.io.stream.set_timeout(self.io_timeout)?;
+            let (tag, s, e) = match r {
+                Ok(m) => m,
+                Err(Error::Io(e))
+                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                {
+                    self.io.interrupted = false;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.broken = true;
+                    return Err(err);
+                }
+            };
+            match tag {
+                b'N' => self.notice(s, e),
+                b'A' => self.notification(s, e),
+                b'S' => self.parameter_status(s, e),
+                _ if self.owed > 0 => {
+                    if tag == b'Z' {
+                        self.owed -= 1;
+                        self.status = self.io.byte(s).unwrap_or(b'I');
+                    }
+                }
+                _ => return Ok(Some((tag, s, e))),
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn body(&self, s: usize, e: usize) -> &[u8] {
         self.io.body(s, e)
     }
 
     #[cold]
-    fn notice(&mut self, s: usize, e: usize) {
+    pub(crate) fn notice(&mut self, s: usize, e: usize) {
         if let Some(h) = self.notice_handler.as_mut() {
             h(&DbError::parse(self.io.body(s, e)));
         }
@@ -384,7 +673,7 @@ impl<S: Connect> Core<S> {
     }
 
     #[cold]
-    fn parameter_status(&mut self, s: usize, e: usize) {
+    pub(crate) fn parameter_status(&mut self, s: usize, e: usize) {
         let mut r = Reader::new(self.io.body(s, e));
         let (Some(k), Some(v)) = (r.cstr(), r.cstr()) else { return };
         let (k, v) = (String::from_utf8_lossy(k), String::from_utf8_lossy(v));
@@ -653,6 +942,18 @@ impl<S: Connect> Core<S> {
             return Err(Error::TooManyRows);
         }
         first.transpose()
+    }
+
+    /// One row of one column, for the driver's own statements.
+    pub(crate) async fn scalar<R: for<'a> FromSql<'a>, P: Params + ?Sized>(
+        &mut self,
+        sql: &str,
+        params: &P,
+    ) -> Result<R> {
+        match self.query_opt::<(R,), P>(sql.statement(), params).await? {
+            Some((v,)) => Ok(v),
+            None => Err(Error::NoRows),
+        }
     }
 
     pub(crate) async fn for_each<P: Params + ?Sized, F>(
@@ -1016,6 +1317,88 @@ impl ToStatement for Statement {
 }
 
 /// The rows of a query over any transport, read as they are asked for.
+/// Where an owned query stream is: [`RawRows`] without the borrow, so a
+/// stream can own its connection and read a result that never ends, as a
+/// changefeed's does.
+#[derive(Debug)]
+pub(crate) struct StreamState {
+    slot: u32,
+    pub(crate) done: bool,
+    affected: u64,
+    err: Option<Error>,
+}
+
+impl StreamState {
+    pub(crate) fn new(slot: u32) -> Self {
+        Self { slot, done: false, affected: 0, err: None }
+    }
+
+    /// The next row; `None` at the end of the result, or when `deadline`
+    /// passes first (then `done` stays false).
+    pub(crate) async fn next<'a, S: Connect>(
+        &mut self,
+        conn: &'a mut Core<S>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Row<'a>>> {
+        if self.done {
+            return match self.err.take() {
+                Some(e) => Err(e),
+                None => Ok(None),
+            };
+        }
+        conn.check()?;
+        loop {
+            let (tag, s, e) = match conn.recv_by(deadline).await {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    self.done = true;
+                    return Err(e);
+                }
+            };
+            match tag {
+                b'D' => {
+                    let info = conn.cache.info(self.slot)?;
+                    let body = conn.io.body(s, e);
+                    if let Err(err) = split_data_row(body, info.columns.len(), &mut conn.spans) {
+                        conn.broken = true;
+                        self.done = true;
+                        return Err(err);
+                    }
+                    return Ok(Some(Row { body, spans: &conn.spans, columns: &info.columns }));
+                }
+                b'C' => self.affected = proto::rows_affected(conn.body(s, e)),
+                b'I' | b's' => {}
+                b'E' => {
+                    let err = DbError::parse(conn.body(s, e));
+                    self.err = Some(Error::Db(Box::new(err)));
+                }
+                b'Z' => {
+                    conn.status = conn.body(s, e).first().copied().unwrap_or(b'I');
+                    self.done = true;
+                    return match self.err.take() {
+                        Some(e) => Err(e),
+                        None => Ok(None),
+                    };
+                }
+                _ => {
+                    conn.broken = true;
+                    self.done = true;
+                    return Err(Error::Protocol("unexpected message in a result"));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn columns<'a, S>(&self, conn: &'a Core<S>) -> &'a [Column] {
+        conn.cache.info(self.slot).map_or(&[], |i| &i.columns)
+    }
+
+    pub(crate) fn rows_affected(&self) -> u64 {
+        self.affected
+    }
+}
+
 pub(crate) struct RawRows<'c, S> {
     pub(crate) conn: &'c mut Core<S>,
     slot: u32,

@@ -27,7 +27,7 @@
 //! unknown; the client's next request opens another.
 
 use crate::config::Config;
-use crate::conn::{Core, RawRows};
+use crate::conn::{Core, QueryStats, RawRows};
 use crate::error::{Error, Result};
 use crate::row::{Column, FromRow, Params, Row};
 use crate::value::FromValue;

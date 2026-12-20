@@ -2,8 +2,8 @@
 //! set, e.g. `oracle://dbio:pass@127.0.0.1:1521/FREEPDB1`.
 
 use dbio_oracle::{
-    Config, Conn, Error, IntervalDs, IntervalYm, IsolationLevel, Number, PoolConfig, Timestamp, TimestampTz, ToSql,
-    TxOptions,
+    Config, Conn, Error, IntervalDs, IntervalYm, IsolationLevel, Number, PoolConfig, RefCursor, Timestamp, TimestampTz,
+    ToSql, TxOptions,
 };
 
 fn url() -> Option<String> {
@@ -490,4 +490,488 @@ fn tls_to_a_plain_listener_fails_cleanly() {
     let r = Conn::connect_config(&cfg);
     assert!(r.is_err());
     assert!(t.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn out_binds() {
+    use dbio_oracle::Out;
+    let mut c = conn!();
+    // OUT of several types, IN OUT, and IN binds between them.
+    let sql = "BEGIN :1 := UPPER(:2); :3 := :3 * 2; :4 := :5 + 0.5; :6 := NULL; \
+               :7 := HEXTORAW('DEADBEEF'); :8 := TIMESTAMP '2024-02-29 13:14:15.5'; :9 := RPAD('x', 5000, 'y'); END;";
+    let p = (
+        Out::<String>::new(),
+        "abc",
+        21i64,
+        Out::<f64>::new(),
+        1.25f64,
+        Out::<String>::new(),
+        Out::<Vec<u8>>::new(),
+        Out::<Timestamp>::new(),
+        Out::<String>::new(),
+    );
+    for _ in 0..3 {
+        let row = c.call(sql, &p).unwrap();
+        assert_eq!(row.len(), 7);
+        assert_eq!(row.get::<String, _>(0).unwrap(), "ABC");
+        assert_eq!(row.get::<i64, _>(1).unwrap(), 42);
+        assert_eq!(row.get::<f64, _>(2).unwrap(), 1.75);
+        assert!(row.is_null(3));
+        assert_eq!(row.get::<Option<String>, _>(3).unwrap(), None);
+        assert_eq!(row.get::<Vec<u8>, _>(4).unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        let ts: Timestamp = row.get(5).unwrap();
+        assert_eq!((ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second), (2024, 2, 29, 13, 14, 15));
+        let long: String = row.get(6).unwrap();
+        assert_eq!(long.len(), 5000);
+        assert!(long.starts_with("xy"));
+    }
+    // A block with only IN binds gives an empty row; plain statements still work.
+    let row = c.call("DECLARE x NUMBER; BEGIN x := :1; END;", &(1i32,)).unwrap();
+    assert!(row.is_empty());
+    let n: i64 = c.query_scalar("SELECT 7 FROM dual", &()).unwrap();
+    assert_eq!(n, 7);
+    // An error in the block is returned, and the connection goes on.
+    let Err(e) = c.call("BEGIN :1 := 1 / 0; END;", &(Out::<i64>::new(),)) else { panic!("no error") };
+    assert_eq!(e.code(), Some(1476));
+    let row = c.call("BEGIN :1 := :1 || 'z'; END;", &("y",)).unwrap();
+    assert_eq!(row.get::<&str, _>(0).unwrap(), "yz");
+    // A stored procedure with OUT parameters.
+    c.execute(
+        "CREATE OR REPLACE PROCEDURE dbio_out_proc(a IN NUMBER, b OUT NUMBER, s IN OUT VARCHAR2) AS \
+         BEGIN b := a * 10; s := s || '!'; END;",
+        &(),
+    )
+    .unwrap();
+    let row = c.call("BEGIN dbio_out_proc(:1, :2, :3); END;", &(4i32, Out::<i64>::new(), "hi")).unwrap();
+    assert_eq!(row.get::<i64, _>(0).unwrap(), 40);
+    assert_eq!(row.get::<&str, _>(1).unwrap(), "hi!");
+    c.execute("DROP PROCEDURE dbio_out_proc", &()).unwrap();
+}
+
+#[test]
+fn ref_cursors_and_implicit_results() {
+    use dbio_oracle::Out;
+    let mut c = conn!();
+    let t = table(&mut c, "id NUMBER PRIMARY KEY, note CLOB, name VARCHAR2(20)");
+    c.execute(
+        &format!("INSERT INTO {t} SELECT level, TO_CLOB(RPAD('n', 3000, 'n')) || RPAD('m', 2000, 'm') || level, 'r' || level FROM dual CONNECT BY level <= 700"),
+        &(),
+    )
+    .unwrap();
+    let open =
+        format!("BEGIN OPEN :1 FOR SELECT id, note, name FROM {t} WHERE id <= :2 ORDER BY id; :3 := :2 * 2; END;");
+    for round in 0..3 {
+        let (cur, n): (RefCursor, i64) = {
+            let row = c.call(&open, &(Out::<RefCursor>::new(), 600i64, Out::<i64>::new())).unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        };
+        assert_eq!(n, 1200);
+        let mut rows = c.cursor_rows(cur).unwrap();
+        assert_eq!(rows.columns().len(), 3);
+        assert_eq!(rows.columns()[1].type_name(), "CLOB");
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            k += 1;
+            let id: i64 = r.get(0).unwrap();
+            let note: &str = r.get(1).unwrap();
+            let name: &str = r.get(2).unwrap();
+            assert_eq!(id, k);
+            assert_eq!(note.len(), 5000 + id.to_string().len());
+            assert_eq!(name, format!("r{id}"));
+        }
+        assert_eq!(k, 600, "round {round}");
+        drop(rows);
+        // Read once only, and only until the next statement.
+        assert!(matches!(c.cursor_rows(cur), Err(Error::CursorGone)));
+    }
+    // Rows dropped part-way, then the connection goes on.
+    let cur: RefCursor = c.call(&open, &(Out::<RefCursor>::new(), 600i64, Out::<i64>::new())).unwrap().get(0).unwrap();
+    {
+        let mut rows = c.cursor_rows(cur).unwrap();
+        assert!(rows.next().unwrap().is_some());
+    }
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 3 FROM dual", &()).unwrap(), 3);
+    // A cursor from before the last statement is gone.
+    let cur: RefCursor = c.call(&open, &(Out::<RefCursor>::new(), 1i64, Out::<i64>::new())).unwrap().get(0).unwrap();
+    c.execute("BEGIN NULL; END;", &()).unwrap();
+    assert!(matches!(c.cursor_rows(cur), Err(Error::CursorGone)));
+    // Cursors not read are closed: far more than OPEN_CURSORS allows.
+    for _ in 0..1000 {
+        c.call(&open, &(Out::<RefCursor>::new(), 1i64, Out::<i64>::new())).unwrap();
+    }
+    // An OUT cursor the block leaves unopened.
+    let e = c.call("DECLARE x NUMBER; BEGIN x := 1; END;", &()).unwrap();
+    assert!(e.is_empty());
+    match c.call("BEGIN IF 1 = 0 THEN OPEN :1 FOR SELECT 1 FROM dual; END IF; END;", &(Out::<RefCursor>::new(),)) {
+        Ok(row) => assert_eq!(row.get::<Option<RefCursor>, _>(0).unwrap(), None),
+        Err(e) => assert!(e.as_db().is_some(), "{e}"),
+    }
+
+    // Implicit results.
+    let block = format!(
+        "DECLARE c1 SYS_REFCURSOR; c2 SYS_REFCURSOR; BEGIN \
+         OPEN c1 FOR SELECT id FROM {t} WHERE id <= 3 ORDER BY id; DBMS_SQL.RETURN_RESULT(c1); \
+         OPEN c2 FOR SELECT name, id FROM {t} WHERE id BETWEEN 10 AND 11 ORDER BY id; DBMS_SQL.RETURN_RESULT(c2); END;"
+    );
+    for _ in 0..3 {
+        c.execute(&block, &()).unwrap();
+        let mut it = c.implicit_results();
+        assert_eq!(it.len(), 2);
+        let (a, b) = (it.next().unwrap(), it.next().unwrap());
+        let ids: Vec<(i64,)> = {
+            let mut v = Vec::new();
+            let mut rows = c.cursor_rows(a).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                v.push((r.get(0).unwrap(),));
+            }
+            v
+        };
+        assert_eq!(ids, vec![(1,), (2,), (3,)]);
+        let mut rows = c.cursor_rows(b).unwrap();
+        let r = rows.next().unwrap().unwrap();
+        assert_eq!((r.get::<&str, _>(0).unwrap(), r.get::<i64, _>(1).unwrap()), ("r10", 10));
+        let r = rows.next().unwrap().unwrap();
+        assert_eq!(r.get::<i64, _>(1).unwrap(), 11);
+        assert!(rows.next().unwrap().is_none());
+    }
+    // Implicit results not read are closed with the next statement.
+    for _ in 0..1000 {
+        c.execute(&block, &()).unwrap();
+    }
+    assert_eq!(c.query_scalar::<i64, _>(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap(), 700);
+    drop_table(&mut c, &t);
+}
+
+#[test]
+fn array_dml_and_batch_errors() {
+    let mut c = conn!();
+    let mut other = conn!();
+    let t = table(&mut c, "id NUMBER PRIMARY KEY, name VARCHAR2(10), note CLOB");
+    let ins = format!("INSERT INTO {t} (id, name) VALUES (:1, :2)");
+    let count = |c: &mut Conn| c.query_scalar::<i64, _>(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap();
+
+    // Many rows in one request, committed.
+    let rows: Vec<(i64, String)> = (1..=5000).map(|i| (i, format!("n{i}"))).collect();
+    assert_eq!(c.execute_many(&ins, &rows).unwrap(), 5000);
+    assert_eq!(count(&mut other), 5000);
+    let s: String = c.query_scalar(&format!("SELECT name FROM {t} WHERE id = 4321"), &()).unwrap();
+    assert_eq!(s, "n4321");
+    // More rows than one request carries.
+    let rows: Vec<(i64, Option<&str>)> = (10_001..=80_000).map(|i| (i, None)).collect();
+    assert_eq!(c.execute_many(&ins, &rows).unwrap(), 70_000);
+    assert_eq!(c.execute(&format!("DELETE FROM {t} WHERE id > 10000"), &()).unwrap(), 70_000);
+    // Rows whose bind types differ go in requests of their own.
+    let mixed: Vec<Vec<&(dyn ToSql + Sync)>> =
+        vec![vec![&6001i64, &"a"], vec![&6002i64, &Option::<i64>::None], vec![&6003i64, &"c"], vec![&6004i64, &7i64]];
+    assert_eq!(c.execute_many(&ins, &mixed).unwrap(), 4);
+    let s: String = c.query_scalar(&format!("SELECT name FROM {t} WHERE id = 6004"), &()).unwrap();
+    assert_eq!(s, "7");
+    // An UPDATE: rows affected across all rows; LONG values in rows.
+    let upd = format!("UPDATE {t} SET note = :1 WHERE id = :2");
+    let big = "x".repeat(40_000);
+    let ups = [(big.as_str(), 1i64), ("small", 2), (big.as_str(), 99_999)];
+    assert_eq!(c.execute_many(&upd, &ups).unwrap(), 2);
+    let n: i64 = c.query_scalar(&format!("SELECT LENGTH(note) FROM {t} WHERE id = 1"), &()).unwrap();
+    assert_eq!(n, 40_000);
+    // No rows.
+    assert_eq!(c.execute_many::<(i64, &str)>(&ins, &[]).unwrap(), 0);
+
+    // Outside a transaction a failure undoes the whole call.
+    let before = count(&mut c);
+    let e = c.execute_many(&ins, &[(7001i64, "a"), (1, "dup"), (7002, "b")]).unwrap_err();
+    assert_eq!(e.code(), Some(1));
+    assert_eq!(count(&mut c), before);
+    assert_eq!(count(&mut other), before);
+    assert!(!c.in_transaction());
+    // Even across requests of different bind types.
+    let mixed: Vec<Vec<&(dyn ToSql + Sync)>> = vec![vec![&7003i64, &"a"], vec![&7004i64, &1i64], vec![&2i64, &"dup"]];
+    assert!(c.execute_many(&ins, &mixed).is_err());
+    assert_eq!(count(&mut other), before);
+    // Inside one, the rows before the failure stay, until the rollback.
+    {
+        let mut tx = c.transaction().unwrap();
+        let e = tx.execute_many(&ins, &[(7001i64, "a"), (1, "dup")]).unwrap_err();
+        assert_eq!(e.code(), Some(1));
+        let n: i64 = tx.query_scalar(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap();
+        assert_eq!(n, before + 1);
+        tx.rollback().unwrap();
+    }
+    assert_eq!(count(&mut c), before);
+
+    // Batch errors: every row runs; the failures come back in order.
+    let rows = [(8001i64, "a"), (2, "dup"), (8002, "b"), (8003, "much too long name"), (8004, "d")];
+    for round in 0..3 {
+        let base = 8000 + round * 10;
+        let rows: Vec<(i64, &str)> =
+            rows.iter().map(|&(id, s)| (if id > 8000 { id - 8000 + base } else { id }, s)).collect();
+        let (n, errs) = c.execute_many_with_errors(&ins, &rows).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(errs.len(), 2);
+        assert_eq!((errs[0].row, errs[0].error.code), (1, 1));
+        assert_eq!((errs[1].row, errs[1].error.code), (3, 12899));
+        assert!(errs[1].error.message.contains("ORA-12899"), "{}", errs[1].error.message);
+    }
+    assert_eq!(count(&mut other), before + 9);
+    // None failing.
+    let (n, errs) = c.execute_many_with_errors(&ins, &[(9001i64, "z")]).unwrap();
+    assert_eq!((n, errs.len()), (1, 0));
+    // A PL/SQL block, many times.
+    let blk = format!("BEGIN INSERT INTO {t} (id, name) VALUES (:1, :2); END;");
+    assert_eq!(c.execute_many(&blk, &[(9101i64, "p"), (9102, "q")]).unwrap(), 2);
+    assert_eq!(count(&mut other), before + 12);
+    // A query is refused.
+    assert!(matches!(c.execute_many("SELECT :1 FROM dual", &[(1i32,)]), Err(Error::Unsupported(_))));
+    // The connection goes on.
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 3 FROM dual", &()).unwrap(), 3);
+    drop_table(&mut c, &t);
+}
+
+#[test]
+fn vectors() {
+    use dbio_oracle::{Vector, VectorRef};
+    let mut c = conn!();
+    if c.server_version().0 < 23 {
+        return;
+    }
+    let t = table(
+        &mut c,
+        "id NUMBER, v VECTOR(3, FLOAT32), w VECTOR(*, INT8), d VECTOR(*, FLOAT64), big VECTOR(*, FLOAT32)",
+    );
+    let ins = format!("INSERT INTO {t} VALUES (:1, :2, :3, :4, :5)");
+    let big: Vec<f32> = (0..2000).map(|i| i as f32 * 0.5).collect();
+    c.execute(
+        &ins,
+        &(1i32, Vector([1.5f32, 2.0, -3.25]), Vector(vec![1i8, -2, 127]), Vector(&[1e100f64, 0.1][..]), Vector(&big)),
+    )
+    .unwrap();
+    c.execute(
+        &ins,
+        &(2i32, None::<Vector<[f32; 3]>>, None::<Vector<Vec<i8>>>, None::<Vector<Vec<f64>>>, None::<Vector>),
+    )
+    .unwrap();
+    // A wrong number of dimensions is the server's error.
+    assert!(
+        c.execute(&ins, &(3i32, Vector([1f32]), None::<Vector>, None::<Vector>, None::<Vector>))
+            .unwrap_err()
+            .as_db()
+            .is_some()
+    );
+    assert!(
+        c.execute(&ins, &(3i32, Vector([f32::NAN, 1., 2.]), None::<Vector>, None::<Vector>, None::<Vector>)).is_err()
+    );
+    let q = format!("SELECT v, w, d, big FROM {t} ORDER BY id");
+    for _ in 0..3 {
+        let mut rows = c.query(&q, &()).unwrap();
+        assert_eq!(rows.columns()[0].type_name(), "VECTOR");
+        let r = rows.next().unwrap().unwrap();
+        assert_eq!(r.get::<Vector, _>(0).unwrap(), Vector(vec![1.5, 2.0, -3.25]));
+        assert_eq!(r.get::<Vector<Vec<i8>>, _>(1).unwrap().0, vec![1, -2, 127]);
+        assert_eq!(r.get::<Vector<Vec<f64>>, _>(2).unwrap().0, vec![1e100, 0.1]);
+        let b: VectorRef<'_> = r.get(3).unwrap();
+        assert_eq!(b.len(), 2000);
+        assert!(b.iter::<f32>().eq(big.iter().copied()));
+        let text: &str = r.get(0).unwrap();
+        assert!(text.starts_with('['), "{text}");
+        let r = rows.next().unwrap().unwrap();
+        assert!(r.is_null(0));
+        assert_eq!(r.get::<Option<Vector>, _>(0).unwrap(), None);
+        assert!(rows.next().unwrap().is_none());
+    }
+    // Similarity search, with the vector as a bind.
+    let id: i64 = c
+        .query_scalar(
+            &format!("SELECT id FROM {t} WHERE v IS NOT NULL ORDER BY VECTOR_DISTANCE(v, TO_VECTOR(:1), COSINE) FETCH FIRST 1 ROWS ONLY"),
+            &(Vector([1.5f32, 2.0, -3.0]),),
+        )
+        .unwrap();
+    assert_eq!(id, 1);
+    drop_table(&mut c, &t);
+}
+
+#[test]
+fn native_json() {
+    let mut c = conn!();
+    if c.server_version().0 < 21 {
+        return;
+    }
+    let t = table(&mut c, "id NUMBER, doc JSON");
+    let ins = format!("INSERT INTO {t} VALUES (:1, :2)");
+    let docs = [
+        r#"{"a":1,"b":[true,null,"xé",false],"c":{"d":1.5,"e":-12345678901234567890.123}}"#,
+        "[]",
+        "{}",
+        "42",
+        "\"str\"",
+        r#"{"z":"q\"uote\\\n\t\u0001"}"#,
+    ];
+    for (i, d) in docs.iter().enumerate() {
+        c.execute(&ins, &(i as i64, *d)).unwrap();
+    }
+    // Large: more than one chunk, many field names (two-byte ids), deep.
+    let mut big = String::from("{");
+    for i in 0..3000 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push_str(&format!("\"field_{i}\":[{i},\"value {i} {}\"]", "x".repeat(i % 50)));
+    }
+    big.push('}');
+    c.execute(&ins, &(100i64, big.as_str())).unwrap();
+    let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+    c.execute(&ins, &(101i64, deep.as_str())).unwrap();
+    c.execute(&ins, &(102i64, None::<&str>)).unwrap();
+    let q = format!("SELECT id, doc, JSON_SERIALIZE(doc RETURNING CLOB) FROM {t} ORDER BY id");
+    for _ in 0..2 {
+        let mut rows = c.query(&q, &()).unwrap();
+        assert_eq!(rows.columns()[1].type_name(), "JSON");
+        let mut n = 0;
+        while let Some(r) = rows.next().unwrap() {
+            n += 1;
+            let id: i64 = r.get(0).unwrap();
+            let ours: Option<&str> = r.get(1).unwrap();
+            let theirs: Option<String> = r.get(2).unwrap();
+            assert_eq!(ours, theirs.as_deref(), "document {id}");
+        }
+        assert_eq!(n, docs.len() + 3);
+    }
+    // Scalars of every type, through a query of its own.
+    let s: String = c
+        .query_scalar(
+            "SELECT JSON_OBJECT('d' VALUE DATE '2024-02-29', 't' VALUE TIMESTAMP '2024-02-29 13:14:15.25', \
+             'b' VALUE HEXTORAW('DEAD'), 'f' VALUE TO_BINARY_DOUBLE(1.5), 'g' VALUE TO_BINARY_FLOAT(2.5), \
+             'tz' VALUE TIMESTAMP '2024-02-29 13:14:15 +05:30', 'ym' VALUE INTERVAL '1-2' YEAR TO MONTH, \
+             'ds' VALUE INTERVAL '3 04:05:06.5' DAY TO SECOND RETURNING JSON) FROM dual",
+            &(),
+        )
+        .unwrap();
+    assert_eq!(
+        s,
+        r#"{"d":"2024-02-29T00:00:00","t":"2024-02-29T13:14:15.25","b":"DEAD","f":1.5,"g":2.5,"tz":"2024-02-29T13:14:15+05:30","ym":"P1Y2M","ds":"P3DT4H5M6.5S"}"#
+    );
+    // Through a REF CURSOR too.
+    let cur: dbio_oracle::RefCursor = c
+        .call(
+            &format!("BEGIN OPEN :1 FOR SELECT doc FROM {t} WHERE id = 0; END;"),
+            &(dbio_oracle::Out::<dbio_oracle::RefCursor>::new(),),
+        )
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let mut rows = c.cursor_rows(cur).unwrap();
+    assert_eq!(rows.next().unwrap().unwrap().get::<&str, _>(0).unwrap(), docs[0]);
+    drop(rows);
+    drop_table(&mut c, &t);
+}
+
+#[test]
+fn lob_streaming() {
+    let mut c = conn!();
+    let t = table(&mut c, "id NUMBER, b BLOB, t CLOB, n NCLOB");
+    c.execute(&format!("INSERT INTO {t} VALUES (1, HEXTORAW('0102030405'), 'héllo wörld €', N'ñandú €')"), &())
+        .unwrap();
+    c.execute(&format!("INSERT INTO {t} VALUES (2, EMPTY_BLOB(), EMPTY_CLOB(), EMPTY_CLOB())"), &()).unwrap();
+    c.execute(&format!("INSERT INTO {t} VALUES (3, NULL, NULL, NULL)"), &()).unwrap();
+
+    // Reads: whole, part, past the end.
+    let mut out = Vec::new();
+    {
+        let mut lob = c.lob(&format!("SELECT b FROM {t} WHERE id = 1"), &()).unwrap().unwrap();
+        assert_eq!(lob.len().unwrap(), 5);
+        assert!(lob.chunk_size().unwrap() > 0);
+        assert_eq!(lob.read(0, 100, &mut out).unwrap(), 5);
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+        out.clear();
+        assert_eq!(lob.read(1, 3, &mut out).unwrap(), 3);
+        assert_eq!(out, [2, 3, 4]);
+        out.clear();
+        assert_eq!(lob.read(100, 3, &mut out).unwrap(), 0);
+        assert!(out.is_empty());
+        assert_eq!(lob.read(0, 0, &mut out).unwrap(), 0);
+    }
+    for (col, want) in [("t", "héllo wörld €"), ("n", "ñandú €")] {
+        let mut lob = c.lob(&format!("SELECT {col} FROM {t} WHERE id = 1"), &()).unwrap().unwrap();
+        assert_eq!(lob.len().unwrap(), want.chars().count() as u64, "{col}");
+        out.clear();
+        lob.read(0, 1000, &mut out).unwrap();
+        assert_eq!(std::str::from_utf8(&out).unwrap(), want, "{col}");
+        out.clear();
+        assert_eq!(lob.read(1, 3, &mut out).unwrap(), 3, "{col}");
+        let part: String = want.chars().skip(1).take(3).collect();
+        assert_eq!(std::str::from_utf8(&out).unwrap(), part, "{col}");
+    }
+    // Empty and NULL LOBs, no row, a column that is not a LOB.
+    {
+        let mut lob = c.lob(&format!("SELECT t FROM {t} WHERE id = 2"), &()).unwrap().unwrap();
+        assert_eq!(lob.len().unwrap(), 0);
+        out.clear();
+        assert_eq!(lob.read(0, 10, &mut out).unwrap(), 0);
+    }
+    assert!(c.lob(&format!("SELECT b FROM {t} WHERE id = 3"), &()).unwrap().is_none());
+    assert!(c.lob(&format!("SELECT b FROM {t} WHERE id = 99"), &()).unwrap().is_none());
+    assert!(matches!(c.lob(&format!("SELECT id FROM {t}"), &()), Err(Error::Unsupported(_))));
+    // The connection is fine after.
+    assert_eq!(c.query_scalar::<i64, _>(&format!("SELECT COUNT(*) FROM {t}"), &()).unwrap(), 3);
+
+    // Writes in pieces larger than one packet, then trims.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let text = "ünïcode € ".repeat(9000);
+    let nchars = text.chars().count() as u64;
+    {
+        let mut tx = c.transaction().unwrap();
+        {
+            let mut lob = tx.lob(&format!("SELECT b FROM {t} WHERE id = 2 FOR UPDATE"), &()).unwrap().unwrap();
+            let chunk = lob.chunk_size().unwrap() as usize * 4;
+            for (i, part) in big.chunks(chunk).enumerate() {
+                lob.write((i * chunk) as u64, part).unwrap();
+            }
+            assert_eq!(lob.len().unwrap(), big.len() as u64);
+        }
+        for col in ["t", "n"] {
+            let mut lob = tx.lob(&format!("SELECT {col} FROM {t} WHERE id = 2 FOR UPDATE"), &()).unwrap().unwrap();
+            lob.write_str(0, &text).unwrap();
+            lob.write_str(nchars, "end").unwrap();
+            assert_eq!(lob.len().unwrap(), nchars + 3, "{col}");
+            lob.trim(nchars).unwrap();
+            assert_eq!(lob.len().unwrap(), nchars, "{col}");
+        }
+        tx.commit().unwrap();
+    }
+    // Read back in pieces, and as whole values.
+    {
+        let mut lob = c.lob(&format!("SELECT b FROM {t} WHERE id = 2"), &()).unwrap().unwrap();
+        out.clear();
+        let mut off = 0;
+        loop {
+            let n = lob.read(off, 65_536, &mut out).unwrap();
+            if n == 0 {
+                break;
+            }
+            off += n;
+        }
+        assert!(out == big);
+    }
+    for col in ["t", "n"] {
+        let mut lob = c.lob(&format!("SELECT {col} FROM {t} WHERE id = 2"), &()).unwrap().unwrap();
+        out.clear();
+        let mut off = 0;
+        loop {
+            let n = lob.read(off, 7_000, &mut out).unwrap();
+            if n == 0 {
+                break;
+            }
+            off += n;
+        }
+        assert!(std::str::from_utf8(&out).unwrap() == text, "{col}");
+        let whole: String = c.query_scalar(&format!("SELECT {col} FROM {t} WHERE id = 2"), &()).unwrap();
+        assert!(whole == text, "{col}");
+    }
+    let whole: Vec<u8> = c.query_scalar(&format!("SELECT b FROM {t} WHERE id = 2"), &()).unwrap();
+    assert!(whole == big);
+    // A write without the row locked fails, and the connection goes on.
+    {
+        let mut lob = c.lob(&format!("SELECT b FROM {t} WHERE id = 1"), &()).unwrap().unwrap();
+        assert!(matches!(lob.write(0, b"x"), Err(Error::Db(_))));
+    }
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 7 FROM dual", &()).unwrap(), 7);
+    drop_table(&mut c, &t);
 }

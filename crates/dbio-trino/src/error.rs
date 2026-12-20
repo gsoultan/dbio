@@ -32,6 +32,9 @@ pub enum Error {
     Config(&'static str),
     /// TLS failed on the client's side.
     Tls(&'static str),
+    /// Kerberos failed on the client's side: no ticket, an unknown
+    /// service principal, or no `gssapi` feature.
+    Kerberos(Box<str>),
     /// A value could not be converted to or from its Trino type.
     Conversion(Box<ConversionError>),
     /// The call cannot be made as it stands. The client is still good.
@@ -123,6 +126,7 @@ impl fmt::Display for Error {
             Error::Protocol(m) => write!(f, "trino: protocol: {m}"),
             Error::Config(m) => write!(f, "trino: configuration: {m}"),
             Error::Tls(m) => write!(f, "trino: TLS: {m}"),
+            Error::Kerberos(m) => write!(f, "trino: Kerberos: {m}"),
             Error::Conversion(c) => {
                 write!(f, "trino: cannot convert {} to {}: {}", c.trino_type, c.rust_type, c.reason)
             }

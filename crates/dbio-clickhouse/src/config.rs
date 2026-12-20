@@ -150,7 +150,17 @@ impl Config {
     /// on the CPU of both sides. Off unless set.
     pub fn compress(&mut self, on: bool) -> &mut Self {
         self.compress = on;
+        if !on {
+            self.settings.retain(|(n, _)| n != "network_compression_method");
+        }
         self
+    }
+    /// Compression on, the server's blocks in ZSTD, which packs tighter
+    /// than LZ4 for more CPU: for a slow link. The driver's own blocks, an
+    /// insert's, still go in LZ4, which the server reads as well.
+    pub fn compress_zstd(&mut self) -> &mut Self {
+        self.compress = true;
+        self.setting("network_compression_method", "ZSTD")
     }
     /// A setting sent with every query, such as `max_execution_time`.
     pub fn setting(&mut self, name: &str, value: &str) -> &mut Self {
@@ -200,13 +210,18 @@ impl Config {
             "tls_server_name" => self.tls_server_name = value.into(),
             "connect_timeout" | "dial_timeout" => self.connect_timeout = secs(value)?,
             "io_timeout" | "read_timeout" => self.io_timeout = secs(value)?,
-            "compress" => {
-                self.compress = match value.to_ascii_lowercase().as_str() {
-                    "true" | "1" | "lz4" => true,
-                    "false" | "0" | "none" | "" => false,
-                    _ => return Err(Error::Config("compress is lz4 or none")),
+            "compress" => match value.to_ascii_lowercase().as_str() {
+                "true" | "1" | "lz4" => {
+                    self.compress(true);
                 }
-            }
+                "zstd" => {
+                    self.compress_zstd();
+                }
+                "false" | "0" | "none" | "" => {
+                    self.compress(false);
+                }
+                _ => return Err(Error::Config("compress is lz4, zstd or none")),
+            },
             "username" | "user" => self.user = value.into(),
             "password" => self.password = value.into(),
             "database" => self.database = value.into(),
@@ -224,8 +239,10 @@ impl Config {
             | "conn_max_lifetime"
             | "connection_open_strategy" => {}
             "network_compression_method" => {
-                if !value.eq_ignore_ascii_case("lz4") {
-                    return Err(Error::Config("the driver compresses with lz4"));
+                if value.eq_ignore_ascii_case("zstd") {
+                    self.compress_zstd();
+                } else if !value.eq_ignore_ascii_case("lz4") {
+                    return Err(Error::Config("the driver compresses with lz4 or zstd"));
                 }
             }
             k => {
@@ -333,6 +350,9 @@ mod tests {
         assert!("clickhouse://u:p@h:notaport/d".parse::<Config>().is_err());
         assert!("clickhouse://u:p@a:1,b:2/d".parse::<Config>().is_err());
         assert!("postgres://u:p@h/d".parse::<Config>().is_err());
-        assert!("clickhouse://h/d?compress=zstd".parse::<Config>().is_err());
+        assert!("clickhouse://h/d?compress=brotli".parse::<Config>().is_err());
+        assert!("clickhouse://h/d?network_compression_method=brotli".parse::<Config>().is_err());
+        let z: Config = "clickhouse://h/d?compress=zstd".parse().unwrap();
+        assert!(z.compress && z.settings.iter().any(|(k, v)| k == "network_compression_method" && v == "ZSTD"));
     }
 }

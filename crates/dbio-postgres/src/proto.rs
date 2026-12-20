@@ -67,9 +67,9 @@ pub(crate) fn query_after_begin(w: &mut Vec<u8>, opts: &crate::tx::TxOptions, pa
     w.patch_len(at);
 }
 
-pub(crate) fn startup(w: &mut Vec<u8>, params: &[(&str, &str)]) {
+pub(crate) fn startup(w: &mut Vec<u8>, minor: u16, params: &[(&str, &str)]) {
     let at = w.reserve_len();
-    w.put_i32(196_608); // protocol 3.0
+    w.put_i32(196_608 + i32::from(minor)); // protocol 3.minor
     for (k, v) in params {
         w.put_cstr(k.as_bytes());
         w.put_cstr(v.as_bytes());

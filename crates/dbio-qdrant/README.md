@@ -28,6 +28,9 @@ while let Some(hit) = hits.next()? {
 | | |
 | :--- | :--- |
 | **Connect** | `qdrant://api-key@host:6334`, the gRPC port (`qdrants://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect and read timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection |
+| **Compression** | gRPC gzip, off by default: `compress=gzip` in the URL or `Config::compress(true)`. Requests of a kilobyte or more go packed when that makes them smaller, and the server may answer packed; the packer keeps its table and both buffers between calls, so a warm connection allocates nothing. Packed answers are size-checked against `max_response_size` before they are unpacked, and their CRC is checked |
+| **Custom sharding** | `CollectionConfig::custom_sharding`, then `create_shard_key` (a keyword or a number, with shard count, replication and placement), `delete_shard_key` and `shard_keys` (Qdrant 1.14 and newer). `set_shard_keys(&keys, fallback)` routes the point calls that follow (upserts, deletes, payload, get, search, query, groups, scroll, count) to those keys' shards; the selector is encoded once, and a pooled client forgets it when given back |
+| **Snapshots** | `create_snapshot`, `snapshots`, `delete_snapshot` for a collection, and `create_full_snapshot`, `full_snapshots`, `delete_full_snapshot` for the whole storage: name, time, size and checksum, read where they lie |
 | **Points** | `upsert` from borrowed `Point`s (dense, named and sparse vectors, payloads of JSON's kinds) or a reusable `Batch`, `get`, `delete`, `delete_where`, `set_payload`, `scroll` in pages, `count` |
 | **Search** | `search` near a vector, named or not, with a `Filter` (`must`, `should`, `must_not`: matches, ranges, ids, empty and null fields, nested filters), limit, offset, score threshold, HNSW `ef` or exact. Each hit's id, score, payload and vectors read in place |
 | **More** | collections (unnamed, named and sparse vectors), payload indexes, `health`, `invoke` for any other call, `check_conn`, a pool |
@@ -202,9 +205,41 @@ func BenchmarkZZQdrant(b *testing.B) {
 }
 ```
 
+## The Query API and aliases
+
+`Conn::query` runs Qdrant's universal query: nearest by a dense, sparse or
+multi-vector or by a stored point's id, recommend (average vector or best
+score), discover, context, order by a payload key, fusion (RRF or DBSF) and
+a random sample. `Prefetch` nests queries for hybrid search: each prefetch
+narrows the candidates the next one reranks, and fusion merges several.
+`query_batch` sends many queries in one request, `query_groups` groups the
+hits by a payload key. Queries are written from borrowed parts and read
+where they lie: once warm, none of them allocates.
+
+```rust,no_run
+use dbio_qdrant::{Conn, Fusion, Input, Prefetch, Query, QueryKind};
+# fn main() -> dbio_qdrant::Result<()> {
+let mut c = Conn::connect("qdrant://127.0.0.1:6334")?;
+let pre = [
+    Prefetch { query: Some(QueryKind::Nearest(Input::Dense(&[0.1, 0.2]))), using: "dense", limit: 20, ..Default::default() },
+    Prefetch {
+        query: Some(QueryKind::Nearest(Input::Sparse { indices: &[3, 17], values: &[0.5, 0.2] })),
+        using: "sparse",
+        limit: 20,
+        ..Default::default()
+    },
+];
+let q = Query { prefetch: &pre, query: Some(QueryKind::Fusion(Fusion::Rrf)), limit: 10, ..Default::default() };
+let mut hits = c.query("docs", &q)?;
+while let Some(h) = hits.next()? {
+    println!("{} {}", h.id, h.score);
+}
+# Ok(()) }
+```
+
+Aliases: `create_alias`, `rename_alias`, `delete_alias`, `update_aliases`
+(several changes at once, atomically), `aliases` and `collection_aliases`.
+
 ## Still to come
 
-The Query API (`Query`, hybrid and fusion queries, prefetch), recommend and
-discover, grouped search, batched searches in one call, payload from JSON
-text, snapshots, aliases, sharding keys, gRPC compression and several calls
-in flight on one connection.
+Payload from JSON text and several calls in flight on one connection.

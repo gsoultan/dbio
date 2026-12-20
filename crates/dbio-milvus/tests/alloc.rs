@@ -2,7 +2,8 @@
 //! allocator; skipped unless MILVUS_URL is set.
 
 use dbio_milvus::{
-    CollectionOptions, Column, Conn, ConsistencyLevel, DataType, Field, Id, Index, Query, Schema, Search, SparseVector,
+    CollectionOptions, Column, Conn, ConsistencyLevel, DataType, Field, HybridSearch, Id, Index, Query, QueryIterator,
+    Ranker, Schema, Search, SearchIterator, SparseVector,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,9 +12,19 @@ struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// Set on the test's own thread: libtest's notice that a test has run
+    /// over 60 seconds allocates on its main thread, and is not ours.
+    static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn counting() -> bool {
+    ON.load(Ordering::Relaxed) && MINE.try_with(|m| m.get()).unwrap_or(false)
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
+        if counting() {
             counted(l.size());
         }
         unsafe { System.alloc(l) }
@@ -22,7 +33,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
+        if counting() {
             counted(n);
         }
         unsafe { System.realloc(p, l, n) }
@@ -167,10 +178,15 @@ fn fixture(c: &mut Conn) -> Fixture {
     Fixture { coll, ids, flat, names }
 }
 
-// One test, so the counter sees one thread only.
+fn q_of(flat: &[f32], i: usize) -> &[f32] {
+    &flat[i * 4..i * 4 + 4]
+}
+
+// One test, counted on its own thread only.
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("MILVUS_URL").ok().filter(|u| !u.is_empty()) else { return };
+    MINE.with(|m| m.set(true));
     let mut c = Conn::connect(&url).unwrap();
     let f = fixture(&mut c);
     let coll = f.coll.as_str();
@@ -226,6 +242,57 @@ fn steady_state_allocates_nothing() {
         assert_eq!(v.len(), 4);
     });
     assert_eq!(n, 0, "query");
+    let weights = [0.6, 0.4];
+    let alias = format!("{coll}_a");
+    c.create_alias(coll, &alias).unwrap();
+    let mut qit = QueryIterator::new("id", 16);
+    let mut sit = SearchIterator::new(8).limit(24);
+    let mut extra = |c: &mut Conn, i: usize| {
+        let q: &[f32] = &f.flat[i * 4..i * 4 + 4];
+        let sq = [SparseVector { indices: &[3], values: &[1.0] }];
+        let reqs = [
+            Search { field: "v", vectors: &[q], limit: 10, ..Default::default() },
+            Search { field: "sv", sparse: &sq, limit: 10, ..Default::default() },
+        ];
+        let ranker = if i % 2 == 0 { Ranker::Rrf(60) } else { Ranker::Weighted(&weights) };
+        // Eventual consistency: the data is long written, and strong reads wait
+        // for the next time tick, slowing the test and nothing else.
+        let ev = Some(ConsistencyLevel::EVENTUALLY);
+        let h = HybridSearch {
+            requests: &reqs,
+            ranker,
+            limit: 5,
+            output_fields: &["n"],
+            consistency: ev,
+            ..Default::default()
+        };
+        let mut hits = c.hybrid_search(coll, &h).unwrap();
+        let mut k = 0;
+        while let Some(h) = hits.next() {
+            k += h.fields.get::<i64>("n").unwrap() + 1;
+        }
+        assert!(k > 0);
+        qit.reset();
+        let mut rows = 0;
+        let q = Query { filter: "n >= 10", output_fields: &["name"], consistency: ev, ..Default::default() };
+        while let Some(page) = c.query_next(coll, &q, &mut qit).unwrap() {
+            rows += page.len();
+        }
+        assert_eq!(rows, 90);
+        sit.reset();
+        let s = Search { field: "v", vectors: &[q_of(&f.flat, i)], limit: 1, consistency: ev, ..Default::default() };
+        let mut hits = 0;
+        while let Some(page) = c.search_next(coll, &s, &mut sit).unwrap() {
+            hits += page.len();
+        }
+        assert_eq!(hits, 24);
+        assert_eq!(c.describe_alias(&alias).unwrap(), coll);
+        assert!(c.aliases(coll).unwrap().next().unwrap().is_some());
+    };
+    extra(&mut c, 3);
+    let n = allocs(|i| extra(&mut c, i));
+    assert_eq!(n, 0, "hybrid search, iterators, aliases");
+    c.drop_alias(&alias).unwrap();
     let n = allocs(|i| {
         let _ = c.delete(coll, "", if i % 2 == 0 { "id == 99" } else { "id == 98" }).unwrap();
     });
@@ -236,6 +303,28 @@ fn steady_state_allocates_nothing() {
         assert!(!c.version().unwrap().is_empty());
     });
     assert_eq!(n, 0, "has_collection, load_state, version");
+    // gRPC compression: upserts sent gzipped, and results that come back
+    // gzipped, allocate nothing either.
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let mut z = Conn::connect(&format!("{url}{sep}compress=gzip")).unwrap();
+    let sv50 = sparse(50);
+    let n = allocs(|i| {
+        let r = i % 50;
+        let cols = [
+            Column::int64("id", &f.ids[r..r + 50]),
+            Column::varchar("name", &refs[r..r + 50]),
+            Column::int64("n", &f.ids[r..r + 50]),
+            Column::float_vector("v", 4, &f.flat[r * 4..(r + 50) * 4]),
+            Column::sparse("sv", &sv50),
+        ];
+        assert_eq!(z.upsert(coll, "", &cols).unwrap().count, 50);
+        let rs = z
+            .query(coll, &Query { filter: "id >= 0", output_fields: &["name", "v"], limit: 100, ..Default::default() })
+            .unwrap();
+        assert!(rs.len() >= 90);
+    });
+    assert_eq!(n, 0, "gzip");
+    drop(z);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url, &f);
     c.drop_collection(coll).unwrap();
@@ -250,6 +339,8 @@ fn kinetio_steady_state(url: &str, f: &Fixture) {
     let sv = sparse(10);
     kinetio::block_on(async move {
         let mut c = Conn::connect(&url).await.unwrap();
+        let mut qit = QueryIterator::new("id", 32);
+        let ev = Some(ConsistencyLevel::EVENTUALLY);
         // `allocs` takes a closure; the async runs are counted by hand.
         for i in 0..25 {
             if i == 5 {
@@ -275,6 +366,20 @@ fn kinetio_steady_state(url: &str, f: &Fixture) {
                 c.query(coll, &Query { filter: "id < 20", output_fields: &["n"], ..Default::default() }).await.unwrap();
             assert_eq!(rs.len(), 20);
             assert!(c.has_collection(coll).await.unwrap());
+            let sq = [SparseVector { indices: &[7], values: &[1.0] }];
+            let reqs = [
+                Search { field: "v", vectors: &[q], limit: 10, ..Default::default() },
+                Search { field: "sv", sparse: &sq, limit: 10, ..Default::default() },
+            ];
+            let h = HybridSearch { requests: &reqs, limit: 3, consistency: ev, ..Default::default() };
+            assert_eq!(c.hybrid_search(coll, &h).await.unwrap().len(), 3);
+            qit.reset();
+            let q = Query { output_fields: &["n"], consistency: ev, ..Default::default() };
+            let mut rows = 0;
+            while let Some(page) = c.query_next(coll, &q, &mut qit).await.unwrap() {
+                rows += page.len();
+            }
+            assert!(rows >= 98);
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");

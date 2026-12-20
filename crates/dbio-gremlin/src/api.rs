@@ -43,7 +43,7 @@ macro_rules! conn_api {
         /// are read and dropped at the connection's next call.
         #[inline]
         pub $($kw)? fn submit<B: Bindings + ?Sized>(&mut self, script: &str, bindings: &B) -> Result<Results<'_>> {
-            $aw!(self.core.submit(script, bindings))?;
+            $aw!(self.core.submit(Req::Eval(script, bindings)))?;
             Ok(Results { core: &mut self.core })
         }
 
@@ -54,7 +54,7 @@ macro_rules! conn_api {
             script: &str,
             bindings: &B,
         ) -> Result<T> {
-            $aw!(self.core.query_opt(script, bindings))?.ok_or(Error::NoRows)
+            $aw!(self.core.query_opt(Req::Eval(script, bindings)))?.ok_or(Error::NoRows)
         }
 
         /// Runs a script that returns at most one result.
@@ -64,7 +64,7 @@ macro_rules! conn_api {
             script: &str,
             bindings: &B,
         ) -> Result<Option<T>> {
-            $aw!(self.core.query_opt(script, bindings))
+            $aw!(self.core.query_opt(Req::Eval(script, bindings)))
         }
 
         /// Runs a script and collects its results.
@@ -73,7 +73,7 @@ macro_rules! conn_api {
             script: &str,
             bindings: &B,
         ) -> Result<Vec<T>> {
-            $aw!(self.core.query_all(script, bindings))
+            $aw!(self.core.query_all(Req::Eval(script, bindings)))
         }
 
         /// Calls `f` on each result, returning how many there were; the
@@ -82,13 +82,90 @@ macro_rules! conn_api {
         where
             F: FnMut(Value<'_>) -> Result<()>,
         {
-            $aw!(self.core.for_each(script, bindings, f))
+            $aw!(self.core.for_each(Req::Eval(script, bindings), f))
         }
 
         /// Runs a script for what it does, and returns how many results it
         /// had, without reading them.
         pub $($kw)? fn execute<B: Bindings + ?Sized>(&mut self, script: &str, bindings: &B) -> Result<u64> {
-            $aw!(self.core.execute(script, bindings))
+            $aw!(self.core.execute(Req::Eval(script, bindings)))
+        }
+
+        /// Runs a traversal sent as bytecode (op `bytecode`), the way
+        /// TinkerPop's language variants send one: no script for the server
+        /// to compile, and no script injection. The results come as
+        /// [`Conn::submit`]'s do.
+        #[inline]
+        pub $($kw)? fn traverse(&mut self, traversal: &Bytecode) -> Result<Results<'_>> {
+            $aw!(self.core.submit(Req::traversal(traversal)))?;
+            Ok(Results { core: &mut self.core })
+        }
+
+        /// Runs a traversal that must return exactly one result.
+        #[inline]
+        pub $($kw)? fn traverse_one<T: for<'a> FromValue<'a>>(&mut self, traversal: &Bytecode) -> Result<T> {
+            $aw!(self.core.query_opt(Req::traversal(traversal)))?.ok_or(Error::NoRows)
+        }
+
+        /// Runs a traversal that returns at most one result.
+        #[inline]
+        pub $($kw)? fn traverse_opt<T: for<'a> FromValue<'a>>(&mut self, traversal: &Bytecode) -> Result<Option<T>> {
+            $aw!(self.core.query_opt(Req::traversal(traversal)))
+        }
+
+        /// Runs a traversal and collects its results.
+        pub $($kw)? fn traverse_all<T: for<'a> FromValue<'a>>(&mut self, traversal: &Bytecode) -> Result<Vec<T>> {
+            $aw!(self.core.query_all(Req::traversal(traversal)))
+        }
+
+        /// Calls `f` on each of a traversal's results, returning how many
+        /// there were.
+        pub $($kw)? fn traverse_for_each<F>(&mut self, traversal: &Bytecode, f: F) -> Result<u64>
+        where
+            F: FnMut(Value<'_>) -> Result<()>,
+        {
+            $aw!(self.core.for_each(Req::traversal(traversal), f))
+        }
+
+        /// Runs a traversal for what it does, and returns how many results
+        /// it had, without reading them.
+        pub $($kw)? fn traverse_execute(&mut self, traversal: &Bytecode) -> Result<u64> {
+            $aw!(self.core.execute(Req::traversal(traversal)))
+        }
+
+        /// Starts a session: the scripts and traversals after it run in it,
+        /// in order, sharing the variables scripts leave, until
+        /// [`Conn::end_session`]. With `manage_transaction`, the server
+        /// commits each request's work (rolling it back if it fails);
+        /// without, the work stays in one transaction until
+        /// [`Conn::commit`] or [`Conn::rollback`]. Nothing is sent: the
+        /// server opens the session with its first request.
+        pub fn begin_session(&mut self, manage_transaction: bool) -> Result<()> {
+            self.core.begin_session(manage_transaction)
+        }
+
+        /// Commits the session's transaction (`g.tx().commit()`, as
+        /// bytecode).
+        pub $($kw)? fn commit(&mut self) -> Result<()> {
+            $aw!(self.core.end_tx("commit"))
+        }
+
+        /// Rolls the session's transaction back.
+        pub $($kw)? fn rollback(&mut self) -> Result<()> {
+            $aw!(self.core.end_tx("rollback"))
+        }
+
+        /// Closes the session on the server, which rolls back what was not
+        /// committed. The connection is then used without one. If the
+        /// server fails to close it, the connection is closed, which ends
+        /// the session too.
+        pub $($kw)? fn end_session(&mut self) -> Result<()> {
+            $aw!(self.core.end_session())
+        }
+
+        /// Whether a session is open (see [`Conn::begin_session`]).
+        pub fn in_session(&self) -> bool {
+            self.core.in_session()
         }
 
         /// Checks that the server answers: a WebSocket ping, and its pong.

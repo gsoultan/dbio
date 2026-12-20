@@ -10,33 +10,45 @@ is still to come for it, is in its crate's README.
 | 1 | PostgreSQL: core protocol, statement cache, transactions, batch, COPY, LISTEN/NOTIFY, cancel, pool, TLS | done |
 | 2 | MySQL and MariaDB: text and binary protocols, caching_sha2 and native auth, statement cache, transactions, batch, pool, TLS | done |
 | 3 | PostgreSQL and MySQL: async front ends on kinetio over the same protocol code, per-core pools; no third-party crates but cryptography and TLS | done |
-| 4 | PostgreSQL: logical replication (pgoutput), CDC source, `BASE_BACKUP` | |
-| 5 | MySQL binlog and CDC | |
+| 4 | PostgreSQL: logical replication (pgoutput) as a CDC source, slots, and the shared CDC shape in `dbio-core` (`BASE_BACKUP` still to come) | done |
+| 5 | MySQL and MariaDB: the binary log as a CDC source (positions and GTIDs, row images typed in place, checksums, heartbeats) | done |
 | 6 | SQL Server (TDS 7.4): SQL login, TLS, statement cache on `sp_prepexec`/`sp_execute`, transactions, batch, multiple results, pool, blocking and kinetio | done |
 | 7 | Redis (RESP3, client-side caching) | next |
 | 8 | ClickHouse (native protocol) | |
 | 9 | MongoDB, Cassandra/ScyllaDB, Oracle | |
 | 10 | Trino, Druid, Hive, Elasticsearch, vector databases, graph databases | |
+| 11 | MongoDB: change streams as a CDC source (collection, database and cluster; resume tokens, automatic resume, pre- and post-images) | done |
+| 12 | SQL Server: change data capture from the CDC tables (every capture instance, merged in commit order; DDL; resume from an LSN) | done |
+| 13 | CockroachDB: changefeeds as a CDC source (commit order from resolved timestamps, column families, restarts) | done |
+| 14 | Oracle: LogMiner as a CDC source (committed transactions in order, savepoint rollbacks, DDL and TRUNCATE, values read from the redo SQL) | done |
+| 15 | ScyllaDB: CDC log tables as a CDC source (generations and streams, windows behind the present, pre- and post-images) | done |
+| 16 | Redis: streams (`XREAD`, consumer groups) and keyspace notifications as CDC sources | done |
+| 17 | ClickHouse: polling CDC on cursor columns, as caduceus's (`ReplacingMergeTree` replaces and deletes, lag, resume from a position) | done |
+| 18 | Apache Cassandra: the commit log in `cdc_raw` as a CDC source (versions 6 to 8, LZ4, Snappy and Deflate, schema read again on new tables, resume and acknowledged-segment removal) | done |
 
-Still to come for PostgreSQL itself: protocol 3.2 negotiation, SASLprep of
-non-ASCII passwords, channel binding (SCRAM-SHA-256-PLUS), Kerberos and
-OAuth, `target_session_attrs`, range, multirange, geometric, network and
-pgvector types, multi-dimensional arrays, large objects, an allocation-free
+Done for PostgreSQL in this round: every built-in type in binary (network,
+time, geometry, ranges, multiranges, arrays of any dimension, numeric),
+`target_session_attrs` and `load_balance_hosts` over several hosts,
+SASLprep of non-ASCII passwords (in `dbio-core`, shared with MongoDB),
+pgvector (`vector`, `halfvec`, `sparsevec`) and `hstore`, and large
+objects.
+
+Done since: protocol 3.2 negotiation, channel binding
+(SCRAM-SHA-256-PLUS) and Kerberos. Still to come for PostgreSQL
+itself: OAuth, an allocation-free
 TLS path on rustls's unbuffered API, and a `database/sql`-style generic
 interface.
 
-Still to come for MySQL: `LOAD DATA LOCAL INFILE` for bulk loads, MariaDB's
-result-metadata cache and MySQL's optional result metadata (both save the
-column definitions each execution resends), `ed25519` and other MariaDB
-plugins, `COM_STMT_SEND_LONG_DATA`, cursors, connection attributes,
-compression, and `GEOMETRY` and `VECTOR` types.
+Done for MySQL in this round: `LOAD DATA LOCAL INFILE` from any reader,
+MariaDB's `client_ed25519` and `parsec` logins, connection attributes,
+`GEOMETRY` and `VECTOR` types, MariaDB's result-metadata cache (a
+statement's columns are sent again only when they change), and the
+compressed protocol (zlib, inflated in `dbio-core`).
 
-Still to come for SQL Server: cancelling a running statement (an ATTENTION
-packet), named instances through the browser service, Azure SQL's gateway
-redirection, Entra ID (Azure AD) and Windows logins, Always Encrypted,
-table-valued parameters, bulk copy (`INSERT BULK`), MARS, `varchar` in code
-pages other than ASCII, UTF-8 and Windows-1252, `geography`, `geometry`,
-`hierarchyid` and CLR types as more than bytes, and change tracking / CDC.
+Still to come for MySQL: MySQL's optional result metadata,
+`COM_STMT_SEND_LONG_DATA` and cursors. zstd compression is done (MySQL and MongoDB, read by a zstd decoder in `dbio-core`).
+
+Still to come for SQL Server: Entra ID logins by the driver itself (device code, managed identity): a token got elsewhere is taken.
 
 Not planned: Pebble. caduceus's Pebble driver wraps CockroachDB's embedded
 Go key-value store in-process; there is no wire protocol to port, and a

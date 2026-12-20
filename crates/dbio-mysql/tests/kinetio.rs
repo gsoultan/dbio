@@ -259,3 +259,47 @@ fn tls() {
         assert_eq!(n, 1000);
     });
 }
+
+#[test]
+fn binlog_stream() {
+    use dbio_mysql::binlog::{BinlogOptions, Event};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let t = table(&mut c, "id BIGINT PRIMARY KEY, note VARCHAR(10)").await;
+        let mut opts = BinlogOptions::new(0x6000_0000 | std::process::id() & 0xffff);
+        opts.heartbeat(Duration::from_secs(1)).server_timeout(Duration::from_secs(20));
+        let mut s = Conn::connect(&u).await.unwrap().binlog_stream(&opts).await.unwrap();
+        c.execute(format!("INSERT INTO {t} VALUES (1, 'a'), (2, 'b')").as_str(), &()).await.unwrap();
+        let mut ids = Vec::new();
+        loop {
+            match s.next_timeout(Duration::from_secs(10)).await.unwrap().expect("changes in time") {
+                Event::Rows(rows) if rows.table().name() == t => {
+                    for r in rows.iter() {
+                        ids.push(r.after.unwrap().get::<i64, _>("id").unwrap());
+                    }
+                }
+                Event::Commit(_) if !ids.is_empty() => break,
+                _ => {}
+            }
+        }
+        assert_eq!(ids, [1, 2]);
+        assert!(s.position().pos() > 4);
+
+        // A wait dropped part-way leaves the stream closed, not half-read.
+        // (Other tests write meanwhile: an event already buffered makes the
+        // poll ready, and then there is nothing to check.)
+        let pending = {
+            let fut = s.next();
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            fut.as_mut().poll(&mut cx).is_pending()
+        };
+        if pending {
+            assert!(s.next_timeout(Duration::from_millis(10)).await.is_err());
+            assert!(s.is_closed());
+        }
+        drop(s);
+        c.execute(format!("DROP TABLE {t}").as_str(), &()).await.unwrap();
+    });
+}

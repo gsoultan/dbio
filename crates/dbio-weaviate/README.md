@@ -33,6 +33,7 @@ while let Some(hit) = hits.next()? {
 | **Connect** | `weaviate://api-key@host:8080` (`http://` too; `weaviates://` or `https://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); API key as a bearer token, extra headers; connect and read timeouts, a bound on responses. Its own HTTP/1.1, one kept-alive connection |
 | **Objects** | `create`, `get` (a missing object is `None`), `exists`, `replace`, `merge`, `delete`, with tenants, vectors and named vectors; `Batch` with `batch_create` (each object's id and errors) and `batch_delete` by filter |
 | **Search** | `search` from a `GetRequest`: near a vector or an object, BM25, hybrid, filters (`Where`: comparisons, `And`, `Or`, arrays), limit, offset, `after`, autocut, tenant; written as GraphQL with names checked and values quoted. Each hit's id, distance, certainty, score and vector, and its properties read in place. `count`, `graphql` for a query of your own |
+| **gRPC** | `GrpcConn` (blocking, and `kinetio::GrpcConn`) on the gRPC port (`grpc_port`, 50051 by default), sharing the URL's host, API key, TLS and timeouts: `search` from a `GrpcSearch` (near a vector or an object, BM25, hybrid, the same `Where` filters, properties, vectors, sort, `after`, autocut, tenants), hits read in place (`GrpcHit::get`, `GrpcValue` with lists and nested objects); `batch` from a `GrpcBatch` (scalars and typed arrays, vectors and named vectors, tenants), failures by position; `delete_many` by filter, with a dry run; `tenants`. Optional gzip (`grpc_compress=gzip`). Once warm, batches and searches allocate nothing |
 | **More** | classes, properties, tenants, `meta`, `ping`, `request` for any other API, `check_conn`, a pool |
 
 ### Performance
@@ -213,8 +214,35 @@ func BenchmarkZZWeaviate(b *testing.B) {
 }
 ```
 
+## Aggregations, references, modules, backups and RBAC
+
+| | |
+| :--- | :--- |
+| **Aggregations** | `aggregate` from an `Aggregate`: the object count and any metrics of any properties (`mean`, `sum`, `minimum`, `maximum`, `median`, `mode`, `topOccurrences`, `totalTrue`, ...), of all objects or grouped by a property, filtered, near a vector with an object limit, per tenant. Each group's count, grouped value, metrics and top occurrences read in place |
+| **References** | `add_reference`, `delete_reference`, `replace_references`, `batch_references`; a search returns cross-referenced objects with `GetRequest::references`, read with `Hit::references` |
+| **Modules** | `GetRequest::generate` (a prompt per hit, a task over all) and `GetRequest::rerank`: `Hit::generated`, `Hit::grouped`, `Hit::rerank_score` |
+| **Backups** | `create_backup`, `backup_status`, `cancel_backup`, `restore_backup`, `restore_status`, and `wait_backup` with a bound |
+| **Users and roles** | `create_role` with permissions, `delete_role`, `roles`, `role`, `add_permissions`, `remove_permissions`; database users: `create_user` (returns its API key), `rotate_user_key`, `set_user_active`, `delete_user`, `users`, `assign_roles`, `revoke_roles`, `user_roles`, `own_info` |
+
+```rust
+use dbio_weaviate::{Aggregate, Conn, Metrics, Value};
+
+let mut conn = Conn::connect("weaviate://api-key@localhost:8080")?;
+let fields = [Metrics { property: "price", metrics: &["mean", "maximum"] }];
+let mut groups = conn.aggregate(&Aggregate { class: "Book", fields: &fields, group_by: &["city"], ..Default::default() })?;
+while let Some(mut g) = groups.next()? {
+    let n = g.count()?;
+    let mean = g.number("price", "mean")?;
+    if let Value::Str(city) = g.grouped_by()? {
+        println!("{city}: {n} books, {mean:?} on average");
+    }
+}
+```
+
+Tested against Weaviate 1.32 with the `backup-filesystem`,
+`generative-dummy` and `reranker-dummy` modules and RBAC on.
+
 ## Still to come
 
-The gRPC API (faster searches and batches), aggregations beyond count,
-references and cross-references in searches, generative and reranker
-modules, backups, and RBAC users and roles.
+Aggregations and reference batches over gRPC (the REST and GraphQL API here
+cover them).

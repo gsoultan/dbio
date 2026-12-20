@@ -27,16 +27,25 @@
 
 pub mod base64;
 pub mod buf;
+pub mod cdc;
 pub mod connect;
+#[cfg(feature = "gssapi")]
+pub mod gss;
+pub mod gzip;
 pub mod hash;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 #[cfg(feature = "kinetio")]
 pub mod local_pool;
+pub mod lz4;
 pub mod pool;
 pub mod random;
+pub mod saslprep;
+pub mod snappy;
 pub mod stream;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod transport;
 pub mod url;
+pub mod zlib;
+pub mod zstd;

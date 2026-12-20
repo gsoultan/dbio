@@ -32,6 +32,8 @@ impl Manage for Manager {
     }
 
     fn is_valid(&self, conn: &mut Conn, idle: Duration) -> bool {
+        // Context set by the last borrower is not the next one's.
+        conn.core.clear_context();
         !conn.is_closed() && (idle < CHECK_AFTER || conn.check_conn())
     }
 

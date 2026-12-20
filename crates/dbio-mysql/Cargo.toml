@@ -25,6 +25,7 @@ dbio-core.workspace = true
 # Only cryptography crates beyond dbio itself: the login scrambles and RSA.
 sha1 = "0.11"
 sha2 = "0.11"
+hmac = "0.13"
 rsa = { version = "0.9", optional = true }
 sha1_10 = { package = "sha1", version = "0.10", optional = true }
 rand_core = { version = "0.6", optional = true, default-features = false }

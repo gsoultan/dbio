@@ -148,6 +148,7 @@ fn config(host: &str, port: u16, compress: bool) -> Config {
         .password("dbio")
         .compress(compress)
         .insert_block_rows(16)
+        .setting("send_logs_level", "debug")
         .connect_timeout(Duration::from_millis(500))
         .io_timeout(Some(Duration::from_millis(500)));
     cfg
@@ -196,6 +197,37 @@ fn client(cfg: &Config) {
             }
         }
         step("rows", &());
+    }
+    {
+        // Variant columns, an external table, a query id, progress and logs.
+        let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64"), ("s", "String")]).unwrap();
+        for i in 0..5u64 {
+            ids.append(&(i, "x")).unwrap();
+        }
+        let _ = c.external_table(&ids);
+        c.set_query_id("dbio-fuzz");
+        if let Ok(mut rows) = c.query(
+            "SELECT multiIf(number % 3 = 0, number::Variant(String, UInt64, Array(UInt8)), \
+             number % 3 = 1, 'v'::Variant(String, UInt64, Array(UInt8)), NULL), \
+             [toInt64(number)::Variant(String, Int64), 'a'::Variant(String, Int64)], number IN (SELECT id FROM ids) \
+             FROM numbers(9) SETTINGS max_block_size = 4",
+            &(),
+        ) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(v) = r.value(0) {
+                    let _ = v.is_null();
+                    let _ = v.get::<Option<u64>>();
+                    if let Some((_, x)) = v.variant() {
+                        let _ = x.get::<&str>();
+                        let _ = x.get::<u64>();
+                    }
+                }
+                let _ = r.get::<Vec<Option<i64>>, _>(1);
+                let _ = r.get::<bool, _>(2);
+                let _ = rows.progress();
+            }
+        }
+        step("variant", &(c.progress(), c.server_logs().len()));
     }
     {
         let r = c

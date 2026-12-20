@@ -371,3 +371,109 @@ fn params_of_every_shape() {
     let nested: i64 = c.query_scalar("YIELD $m.k[1]", &(("m", Props(&[("k", &vec![5_i64, 6])])),)).unwrap();
     assert_eq!(nested, 6);
 }
+
+#[test]
+fn json_plans_and_client_version() {
+    let Some(mut c) = conn() else { return };
+    let j = c.execute_json("YIELD 1 AS one, 'a' AS s", &()).unwrap();
+    assert!(j.contains("\"one\"") && j.contains("\"errors\""), "{j}");
+    let j = c.execute_json("YIELD $x + 1 AS y", &(("x", 41_i64),)).unwrap();
+    assert!(j.contains("42"), "{j}");
+    let j = c.execute_json("YIELD nope(", &()).unwrap();
+    assert!(j.contains("SyntaxError") || j.contains("error"), "{j}");
+
+    let rs = c.execute("EXPLAIN YIELD 1 AS one", &()).unwrap();
+    let plan = rs.plan().unwrap().unwrap();
+    assert!(!plan.nodes.is_empty(), "{plan:?}");
+    assert_eq!(plan.format, "row");
+    assert!(plan.nodes.iter().any(|n| n.name == "Project"), "{plan:?}");
+    let rs = c.execute("PROFILE GO FROM 'probe' OVER knows YIELD dst(edge)", &()).unwrap();
+    let plan = rs.plan().unwrap().unwrap();
+    assert!(plan.nodes.iter().all(|n| !n.profiles.is_empty()), "{plan:?}");
+    let root = plan.nodes.first().unwrap();
+    assert!(root.dependencies.iter().all(|d| plan.node(*d).is_some()));
+    assert!(c.execute("YIELD 1", &()).unwrap().plan().unwrap().is_none());
+
+    let mut cfg: Config = url().unwrap().parse().unwrap();
+    cfg.client_version(Some("3.0.0"));
+    Conn::connect_config(&cfg).unwrap().ping().unwrap();
+    cfg.client_version(Some("0.0.1-nope"));
+    let e = Conn::connect_config(&cfg).unwrap_err();
+    assert!(matches!(e, Error::Db(_)), "{e}");
+}
+
+#[test]
+fn meta_and_storage_scans() {
+    let Some(mut c) = conn() else { return };
+    let Some(meta_url) = std::env::var("NEBULA_META_URL").ok().filter(|u| !u.is_empty()) else {
+        eprintln!("NEBULA_META_URL not set; skipping");
+        return;
+    };
+    let space = c.space().to_owned();
+    for i in 0..250 {
+        c.execute(&format!("INSERT VERTEX person(name, age) VALUES 'scan{i}':('n{i}', {i})"), &()).unwrap();
+    }
+    c.execute("INSERT EDGE knows(since) VALUES 'scan1'->'scan2':(2001), 'scan2'->'scan3'@7:(2002)", &()).unwrap();
+
+    let mut m = dbio_nebula::Meta::connect(&meta_url).unwrap();
+    let spaces = m.spaces().unwrap();
+    let id = spaces.iter().find(|(_, n)| *n == space).unwrap().0;
+    let info = m.space(&space).unwrap();
+    assert_eq!((info.id, info.name.as_str()), (id, space.as_str()));
+    assert!(info.partition_num >= 1 && info.replica_factor >= 1);
+    assert_eq!(info.vid_type.name(), "fixed_string");
+    assert!(m.space("dbio_no_such_space").is_err());
+    let tags = m.tags(id).unwrap();
+    let person = tags.iter().find(|t| t.name == "person").unwrap();
+    let cols: Vec<_> = person.columns.iter().map(|c| (c.name.as_str(), c.kind.name())).collect();
+    assert_eq!(cols, [("name", "string"), ("age", "int64")]);
+    assert!(m.edges(id).unwrap().iter().any(|e| e.name == "knows"));
+    let hosts = m.hosts(dbio_nebula::HostKind::Storage).unwrap();
+    assert!(hosts.iter().any(|h| h.online && h.role == "storage"), "{hosts:?}");
+    assert!(!m.hosts(dbio_nebula::HostKind::Meta).unwrap().is_empty());
+    let parts = m.parts(id).unwrap();
+    assert_eq!(parts.len(), info.partition_num as usize);
+    assert!(parts.iter().all(|p| !p.hosts.is_empty()));
+
+    // Every vertex, 64 a page.
+    let mut opts = dbio_nebula::ScanOptions::new();
+    opts.limit = 64;
+    let mut s = m.scan_vertices(&space, "person", opts).unwrap();
+    let (mut pages, mut seen) = (0, std::collections::BTreeSet::new());
+    while let Some(page) = s.next().unwrap() {
+        pages += 1;
+        assert!(page.len() <= 64);
+        assert_eq!(page.columns().len(), 3, "{:?}", page.columns());
+        for r in page.rows() {
+            let vid: String = r.get(0).unwrap();
+            let age: i64 = r.get(2).unwrap();
+            if let Some(n) = vid.strip_prefix("scan") {
+                assert_eq!(n.parse::<i64>().unwrap(), age);
+            }
+            seen.insert(vid);
+        }
+    }
+    assert!(pages >= 4, "{pages}");
+    assert!((0..250).all(|i| seen.contains(&format!("scan{i}"))));
+    assert_eq!(s.rows(), seen.len() as u64);
+    assert!(s.next().unwrap().is_none());
+
+    // One property; and the edges.
+    let mut opts = dbio_nebula::ScanOptions::new();
+    opts.props = vec!["name".into()];
+    let mut s = m.scan_vertices(&space, "person", opts).unwrap();
+    let page = s.next().unwrap().unwrap();
+    assert_eq!(page.columns().len(), 2);
+    let mut s = m.scan_edges(&space, "knows", dbio_nebula::ScanOptions::new()).unwrap();
+    let mut edges = Vec::new();
+    while let Some(page) = s.next().unwrap() {
+        for r in page.rows() {
+            let (src, rank, dst, since): (String, i64, String, i64) =
+                (r.get(0).unwrap(), r.get(2).unwrap(), r.get(3).unwrap(), r.get(4).unwrap());
+            edges.push((src, rank, dst, since));
+        }
+    }
+    assert!(edges.contains(&("scan1".into(), 0, "scan2".into(), 2001)), "{edges:?}");
+    assert!(edges.contains(&("scan2".into(), 7, "scan3".into(), 2002)), "{edges:?}");
+    assert!(m.scan_vertices(&space, "nope", dbio_nebula::ScanOptions::new()).is_err());
+}

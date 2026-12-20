@@ -88,7 +88,7 @@ impl TypeInfo {
 
     /// Whether values of the type are text.
     pub(crate) fn is_text(&self) -> bool {
-        matches!(self.ty, ty::VARCHAR | ty::CHAR | ty::LONG | ty::CLOB | ty::LONG_VARCHAR)
+        matches!(self.ty, ty::VARCHAR | ty::CHAR | ty::LONG | ty::CLOB | ty::LONG_VARCHAR | ty::VECTOR | ty::JSON)
     }
 
     /// Whether text of the type arrives in a character set other than
@@ -118,6 +118,7 @@ pub(crate) struct BindCtx {
 /// connection reuses.
 pub struct Param<'a> {
     pub(crate) meta: &'a mut Vec<u8>,
+    pub(crate) kinds: &'a mut Vec<(u8, u8)>,
     pub(crate) vals: &'a mut Vec<u8>,
     /// Values of `LONG` types, which go after all the others.
     pub(crate) longs: &'a mut Vec<u8>,
@@ -129,6 +130,7 @@ impl Param<'_> {
     /// text its character set.
     #[inline]
     fn describe(&mut self, typ: u8, max_len: u32, text: bool) {
+        self.kinds.push((typ, u8::from(text)));
         let m = &mut *self.meta;
         m.extend_from_slice(&[typ, 3, 0, 0]);
         put_ub(m, max_len as u64);
@@ -212,6 +214,86 @@ pub trait ToSql {
         let max = p.ctx.max_varchar;
         p.null(ty::VARCHAR, max, true);
         Ok(())
+    }
+}
+
+/// An OUT bind of a PL/SQL block, of the type `T` its value is read as:
+/// sent as NULL of `T`'s type, its value read back by
+/// [`Conn::call`](crate::Conn::call). An IN OUT bind is the value itself.
+///
+/// ```no_run
+/// # fn f(c: &mut dbio_oracle::Conn) -> dbio_oracle::Result<()> {
+/// use dbio_oracle::Out;
+/// let row = c.call("BEGIN :1 := UPPER(:2); :3 := :3 * 2; END;", &(Out::<String>::new(), "abc", 21i64))?;
+/// let (s, n): (String, i64) = (row.get(0)?, row.get(1)?);
+/// # Ok(()) }
+/// ```
+pub struct Out<T>(std::marker::PhantomData<fn() -> T>);
+
+impl<T> Out<T> {
+    /// An OUT bind read as `T`.
+    pub fn new() -> Self {
+        Out(std::marker::PhantomData)
+    }
+}
+
+impl<T> Default for Out<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Clone for Out<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Out<T> {}
+
+impl<T> std::fmt::Debug for Out<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Out<{}>", std::any::type_name::<T>())
+    }
+}
+
+impl<T: ToSql> ToSql for Out<T> {
+    #[inline]
+    fn to_sql(&self, p: &mut Param<'_>) -> Result<()> {
+        T::to_null(p)
+    }
+}
+
+/// A cursor a statement opened and handed back: a `REF CURSOR` OUT bind
+/// (`Out::<RefCursor>::new()`, read from [`Conn::call`](crate::Conn::call)'s
+/// row) or an implicit result (`DBMS_SQL.RETURN_RESULT`, from
+/// [`Conn::implicit_results`](crate::Conn::implicit_results)). Its rows are
+/// read with [`Conn::cursor_rows`](crate::Conn::cursor_rows) before the
+/// connection runs another statement; the cursors not read are closed then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefCursor {
+    pub(crate) idx: u32,
+    pub(crate) epoch: u32,
+}
+
+impl ToSql for RefCursor {
+    fn to_sql(&self, _: &mut Param<'_>) -> Result<()> {
+        Err(Error::Unsupported("a REF CURSOR as an IN bind"))
+    }
+    fn to_null(p: &mut Param<'_>) -> Result<()> {
+        p.null(ty::CURSOR, 1, false);
+        Ok(())
+    }
+}
+
+impl FromSql<'_> for RefCursor {
+    fn from_sql(t: &TypeInfo, raw: &[u8]) -> Result<Self> {
+        match (t.ty, raw) {
+            (ty::CURSOR, &[a, b, c, d, e, f, g, h]) => {
+                Ok(RefCursor { idx: u32::from_le_bytes([a, b, c, d]), epoch: u32::from_le_bytes([e, f, g, h]) })
+            }
+            _ => Err(wrong::<Self>(t)),
+        }
     }
 }
 
@@ -1100,7 +1182,7 @@ impl Timestamp {
         out[7..11].copy_from_slice(&self.nanosecond.to_be_bytes());
     }
 
-    fn decode(b: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(b: &[u8]) -> Option<Self> {
         let &[c, y, month, day, h, mi, s, ref rest @ ..] = b else { return None };
         let nanosecond = match rest {
             [a, b2, c2, d, ..] => u32::from_be_bytes([*a, *b2, *c2, *d]),
@@ -1408,6 +1490,218 @@ impl FromSql<'_> for IntervalYm {
             years: (u32::from_be_bytes([y0, y1, y2, y3]) as i64 - 0x8000_0000) as i32,
             months: (m as i16 - 60) as i8,
         })
+    }
+}
+
+// ---- VECTOR -------------------------------------------------------------------
+
+/// An element of a [`Vector`]: `f32` (`FLOAT32`), `f64` (`FLOAT64`) or
+/// `i8` (`INT8`).
+pub trait VectorElement: Copy + fmt::Debug + std::str::FromStr + sealed::Sealed {
+    #[doc(hidden)]
+    fn finite(self) -> bool;
+    #[doc(hidden)]
+    fn from_f64(f: f64) -> Option<Self>;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+    impl Sealed for i8 {}
+}
+
+impl VectorElement for f32 {
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
+    fn from_f64(f: f64) -> Option<Self> {
+        Some(f as f32)
+    }
+}
+impl VectorElement for f64 {
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
+    fn from_f64(f: f64) -> Option<Self> {
+        Some(f)
+    }
+}
+impl VectorElement for i8 {
+    fn finite(self) -> bool {
+        true
+    }
+    fn from_f64(f: f64) -> Option<Self> {
+        (f.fract() == 0.0 && (-128.0..=127.0).contains(&f)).then_some(f as i8)
+    }
+}
+
+/// A value of a `VECTOR` column (Oracle 23ai). It is sent as its text,
+/// `[1.5,2,-3]`, which the server converts to the column's format;
+/// `Vector(&slice)` sends a slice without copying it. Reading into a
+/// `Vector<Vec<E>>` allocates; [`VectorRef`] does not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vector<T = Vec<f32>>(pub T);
+
+thread_local! {
+    /// The text of a vector being sent, reused.
+    static VECTOR_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// What a [`Vector`] can be sent from: a `Vec`, slice or array of
+/// [`VectorElement`]s.
+pub trait VectorElements {
+    /// The element type.
+    type Elem: VectorElement;
+    /// The elements.
+    fn elements(&self) -> &[Self::Elem];
+}
+
+impl<E: VectorElement> VectorElements for Vec<E> {
+    type Elem = E;
+    fn elements(&self) -> &[E] {
+        self
+    }
+}
+impl<E: VectorElement> VectorElements for &[E] {
+    type Elem = E;
+    fn elements(&self) -> &[E] {
+        self
+    }
+}
+impl<E: VectorElement, const N: usize> VectorElements for [E; N] {
+    type Elem = E;
+    fn elements(&self) -> &[E] {
+        self
+    }
+}
+impl<E: VectorElement> VectorElements for &Vec<E> {
+    type Elem = E;
+    fn elements(&self) -> &[E] {
+        self
+    }
+}
+
+impl<T: VectorElements> ToSql for Vector<T> {
+    fn to_sql(&self, p: &mut Param<'_>) -> Result<()> {
+        use std::fmt::Write;
+        let v = self.0.elements();
+        if v.is_empty() || v.len() > 65_535 {
+            return Err(Error::conversion(
+                ty::VECTOR,
+                std::any::type_name::<Self>(),
+                "a vector holds 1 to 65535 elements",
+            ));
+        }
+        VECTOR_TEXT.with(|cell| {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return Err(Error::conversion(ty::VECTOR, std::any::type_name::<Self>(), "busy"));
+            };
+            s.clear();
+            s.push('[');
+            for (i, &x) in v.iter().enumerate() {
+                if !x.finite() {
+                    return Err(Error::conversion(
+                        ty::VECTOR,
+                        std::any::type_name::<Self>(),
+                        "a vector holds finite values only",
+                    ));
+                }
+                if i > 0 {
+                    s.push(',');
+                }
+                // Debug is the shortest text that reads back as the same value.
+                let _ = write!(s, "{x:?}");
+            }
+            s.push(']');
+            p.text(&s);
+            if s.capacity() > 1 << 20 {
+                *s = String::new();
+            }
+            Ok(())
+        })
+    }
+    fn to_null(p: &mut Param<'_>) -> Result<()> {
+        let max = p.ctx.max_varchar;
+        p.null(ty::VARCHAR, max, true);
+        Ok(())
+    }
+}
+
+impl<'a, E: VectorElement> FromSql<'a> for Vector<Vec<E>> {
+    fn from_sql(t: &TypeInfo, raw: &'a [u8]) -> Result<Self> {
+        let r = VectorRef::from_sql(t, raw)?;
+        let mut v = Vec::with_capacity(r.len());
+        r.copy_into(&mut v);
+        Ok(Vector(v))
+    }
+}
+
+/// A `VECTOR` read in place from its text: its elements are parsed as they
+/// are iterated, as `f32`, `f64` or `i8`.
+#[derive(Clone, Copy, Debug)]
+pub struct VectorRef<'a> {
+    body: &'a str,
+    len: usize,
+}
+
+impl<'a> VectorRef<'a> {
+    /// How many elements it has.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// The elements, read as `E`; one that does not fit `E` reads as its
+    /// default.
+    pub fn iter<E: VectorElement + Default>(&self) -> impl Iterator<Item = E> + 'a {
+        let body = self.body;
+        (!body.is_empty()).then_some(body).into_iter().flat_map(|b| b.split(',')).map(|s| parse_elem(s.trim()))
+    }
+    /// Replaces what `out` holds with the elements, reusing its room.
+    pub fn copy_into<E: VectorElement>(&self, out: &mut Vec<E>) {
+        out.clear();
+        if !self.body.is_empty() {
+            out.extend(
+                self.body.split(',').filter_map(|s| s.trim().parse::<E>().ok().or_else(|| elem_from_f64(s.trim()))),
+            );
+        }
+    }
+}
+
+/// An element written as `1.0E+000` read as an integer type.
+fn elem_from_f64<E: VectorElement>(s: &str) -> Option<E> {
+    E::from_f64(s.parse().ok()?)
+}
+
+fn parse_elem<E: VectorElement + Default>(s: &str) -> E {
+    s.parse().ok().or_else(|| elem_from_f64(s)).unwrap_or_default()
+}
+
+impl<'a> FromSql<'a> for VectorRef<'a> {
+    fn from_sql(t: &TypeInfo, raw: &'a [u8]) -> Result<Self> {
+        if !matches!(t.ty, ty::VECTOR) && !t.is_text() {
+            return Err(wrong::<Self>(t));
+        }
+        let s = std::str::from_utf8(raw).map_err(|_| bad::<Self>(t, "not UTF-8"))?.trim();
+        let body = s
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| bad::<Self>(t, "a vector is [x,y,...]"))?
+            .trim();
+        let mut len = 0;
+        if !body.is_empty() {
+            for e in body.split(',') {
+                let x: f64 = e.trim().parse().map_err(|_| bad::<Self>(t, "not a number"))?;
+                if !x.is_finite() {
+                    return Err(bad::<Self>(t, "not a finite number"));
+                }
+                len += 1;
+            }
+        }
+        Ok(VectorRef { body, len })
     }
 }
 

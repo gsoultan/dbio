@@ -17,10 +17,12 @@ while let Some(row) = rows.next()? {
 
 | | |
 | :--- | :--- |
-| **Connect** | `trino://user:pass@host:8443/catalog/schema` (HTTPS by default, with the `tls` feature; `ssl=false` or `http://` for plain HTTP), `presto://` for PrestoDB's headers; a password (HTTP basic, over HTTPS only) or a bearer token; the source, client tags, session properties and time zone; connect and poll timeouts, a bound on a page's size. Its own HTTP/1.1: one kept-alive connection, opened again when the coordinator closes it |
+| **Connect** | `trino://user:pass@host:8443/catalog/schema` (HTTPS by default, with the `tls` feature; `ssl=false` or `http://` for plain HTTP), `presto://` for PrestoDB's headers; a password (HTTP basic, over HTTPS only), a bearer token, or OAuth 2's external login (`external_auth`: the login URL handed to the application, the coordinator's token server polled, the token shared by every client of the `Config`), or Kerberos (SPNEGO with the `gssapi` feature: `KerberosRemoteServiceName`, `KerberosPrincipal`, `KerberosServicePrincipalPattern` as in the JDBC driver, a fresh token on each request from the `kinit` ticket); the source, client tags, session properties and time zone; connect and poll timeouts, a bound on a page's size. Its own HTTP/1.1: one kept-alive connection, opened again when the coordinator closes it |
 | **Queries** | `query` (pages followed as the rows are read), `execute` (to its end, returning the rows it changed), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. Parameters are prepared in the request's headers and run with `EXECUTE ... USING`, each a SQL literal: tuples, or `&[&dyn ToSql]`. A busy coordinator's 502, 503 and 504 are retried with pauses |
 | **Session** | what `USE`, `SET SESSION`, `SET ROLE`, `PREPARE`, `DEALLOCATE` and `START TRANSACTION` change comes back in headers, is kept, and goes with every later query: `catalog`, `schema` and `session_property` show it |
-| **Types** | `boolean`, the integer types (checked into narrower ones), `real` and `double` (NaN and the infinities too), `decimal` (as its text, every digit kept, or `f64`), the text types, `json`, `uuid`, `varbinary`, `date`, `timestamp` and `timestamp with time zone` (to the nanosecond, as `Date`, `Timestamp` and `TimestampTz`), `array`, `map` and `row` as their JSON, `Option` for NULL |
+| **Types** | `boolean`, the integer types (checked into narrower ones), `real` and `double` (NaN and the infinities too), `decimal` (as its text, every digit kept, or `f64`), the text types, `json`, `uuid`, `varbinary`, `date`, `timestamp` and `timestamp with time zone` (to the nanosecond, as `Date`, `Timestamp` and `TimestampTz`), `array`, `map` and `row` as their JSON, read in place with `Json` (`get`, `at`, `path`, `iter`, `entries`, `as_i64`, `as_str`), `Option` for NULL |
+| **Spooling** | `spooling(true)` (Trino 466 on): segments inline in the page are decoded from base64, spooled ones fetched from storage or the coordinator (redirects followed, their headers sent) over a second kept-alive connection, then acknowledged; a coordinator without spooling answers as before. The encodings asked for are `json+zstd`, `json+lz4` and `json` (or one, with `spooling_encoding` or `spooling=json+lz4` in the URL); compressed segments are read by the zstd and LZ4 decoders in `dbio-core`, the size the server gives held to what the bytes can hold and to `max_response`. Tested against Trino 484 spooling to S3 |
+| **Progress** | `execute_with` calls back with each page's stats (state, progress, splits, CPU and wall time, rows and bytes read, memory, spill); `stats()` on a client or its rows gives the last page's |
 | **More** | rows dropped part-way cancel the query before the next request, and a dropped or closed client cancels the one it was reading; `ping`, `server_version`, `query_id`, `update_type`, `check_conn`, a pool |
 
 ### Performance
@@ -176,8 +178,6 @@ func BenchmarkZZTrino(b *testing.B) {
 }
 ```
 
-## Still to come
+## Not supported
 
-OAuth 2 and Kerberos logins (a bearer token or a password today), spooled
-results (the protocol's segments, Trino 466 on), a progress callback from
-each page's stats, and a typed reader for the JSON of arrays, maps and rows.
+Nothing known.

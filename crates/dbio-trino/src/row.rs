@@ -117,7 +117,7 @@ pub(crate) fn split_row(
 }
 
 /// Decodes standard base64 into `out`; false if it is not.
-fn base64(s: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn base64(s: &[u8], out: &mut Vec<u8>) -> bool {
     let mut acc: u32 = 0;
     let mut bits = 0;
     let mut pad = 0;

@@ -3,7 +3,10 @@
 //! messages. The client must return an error or a result, never panic and
 //! never hang. A fake server answers each call from a script.
 
-use dbio_milvus::{Column, Config, Conn, Floats, Id, Query, Search, SparseRef, ValueRef, Values};
+use dbio_milvus::{
+    Column, Config, Conn, Floats, Grant, HybridSearch, Id, Query, QueryIterator, Ranker, Search, SearchIterator,
+    SparseRef, ValueRef, Values,
+};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -150,6 +153,84 @@ fn search_reply() -> Vec<u8> {
                 bytes(b, 6, &packed(&[1, 1]));
             }),
         );
+    })
+}
+
+fn iter_reply() -> Vec<u8> {
+    msg(|b| {
+        bytes(b, 1, &[]);
+        bytes(
+            b,
+            2,
+            &msg(|b| {
+                uint(b, 1, 1);
+                uint(b, 2, 2);
+                columns(b, 3);
+                bytes(b, 4, &floats(&[0.9, 0.8]));
+                bytes(b, 5, &msg(|b| bytes(b, 1, &msg(|b| bytes(b, 1, &packed(&[1, 2]))))));
+                bytes(b, 6, &packed(&[2]));
+                bytes(
+                    b,
+                    11,
+                    &msg(|b| {
+                        bytes(b, 1, b"tok");
+                        b.push(0x15);
+                        b.extend_from_slice(&0.8f32.to_le_bytes());
+                    }),
+                );
+            }),
+        );
+        uint(b, 4, 77);
+    })
+}
+
+fn members_reply() -> Vec<u8> {
+    let entity = |n: &str| msg(|b| bytes(b, 1, n.as_bytes()));
+    msg(|b| {
+        bytes(b, 1, &[]);
+        bytes(
+            b,
+            2,
+            &msg(|b| {
+                bytes(b, 1, &entity("r1"));
+                bytes(b, 2, &entity("u1"));
+                bytes(b, 2, &entity("u2"));
+            }),
+        );
+        bytes(b, 2, &msg(|b| bytes(b, 1, &entity("r2"))));
+    })
+}
+
+fn grants_reply() -> Vec<u8> {
+    let entity = |n: &str| msg(|b| bytes(b, 1, n.as_bytes()));
+    msg(|b| {
+        bytes(b, 1, &[]);
+        bytes(
+            b,
+            2,
+            &msg(|b| {
+                bytes(b, 1, &entity("r1"));
+                bytes(b, 2, &entity("Collection"));
+                bytes(b, 3, b"*");
+                bytes(
+                    b,
+                    4,
+                    &msg(|b| {
+                        bytes(b, 1, &entity("root"));
+                        bytes(b, 2, &entity("Search"));
+                    }),
+                );
+                bytes(b, 5, b"default");
+            }),
+        );
+    })
+}
+
+fn alias_reply() -> Vec<u8> {
+    msg(|b| {
+        bytes(b, 1, &[]);
+        bytes(b, 3, b"al");
+        bytes(b, 4, b"a");
     })
 }
 
@@ -303,10 +384,15 @@ fn field(name: &str, value: &str) -> Vec<u8> {
 /// `application/grpc`), the message in DATA frames of `chunk` bytes, and
 /// trailers.
 fn answer(id: u32, m: &[u8], chunk: usize) -> Vec<u8> {
+    answer_flagged(id, m, chunk, 0)
+}
+
+/// An answer whose message has the compressed flag `flag`.
+fn answer_flagged(id: u32, m: &[u8], chunk: usize, flag: u8) -> Vec<u8> {
     let mut head = vec![0x88, 0x5f, 0x8b, 0x1d, 0x75, 0xd0, 0x62, 0x0d, 0x26, 0x3d, 0x4c, 0x74, 0x41, 0xea];
     head.extend_from_slice(&[0x20]);
     let mut r = frame(1, 4, id, &head);
-    let mut body = vec![0];
+    let mut body = vec![flag];
     body.extend_from_slice(&(m.len() as u32).to_be_bytes());
     body.extend_from_slice(m);
     for (i, c) in body.chunks(chunk).enumerate() {
@@ -401,7 +487,7 @@ fn config(port: u16) -> Config {
     cfg
 }
 
-const OPS: usize = 6;
+const OPS: usize = 10;
 
 /// Reads a value all the ways there are.
 fn read_value(v: ValueRef<'_>) {
@@ -481,6 +567,51 @@ fn op(c: &mut Conn, op: usize) {
                 }
             }
         }
+        6 => {
+            let q: &[f32] = &[1.0, 2.0];
+            let mut it = SearchIterator::new(2);
+            let s = Search { vectors: &[q], limit: 1, ..Default::default() };
+            for _ in 0..2 {
+                let Ok(Some(mut hits)) = c.search_next("a", &s, &mut it) else { break };
+                while let Some(h) = hits.next() {
+                    let _ = (h.id.to_string(), h.fields.get::<&str>("s"));
+                }
+            }
+            let reqs = [s, s];
+            let h =
+                HybridSearch { requests: &reqs, ranker: Ranker::Weighted(&[0.5, 0.5]), limit: 2, ..Default::default() };
+            if let Ok(mut hits) = c.hybrid_search("a", &h) {
+                while hits.next().is_some() {}
+            }
+        }
+        7 => {
+            let mut it = QueryIterator::new("id", 2);
+            for _ in 0..2 {
+                let Ok(Some(r)) = c.query_next("a", &Query::default(), &mut it) else { break };
+                read_results(&r);
+            }
+        }
+        8 => {
+            if let Ok(mut m) = c.roles("") {
+                while let Ok(Some(mut r)) = m.next() {
+                    while let Ok(Some(_)) = r.next() {}
+                }
+            }
+            if let Ok(mut n) = c.users() {
+                while let Ok(Some(_)) = n.next() {}
+            }
+        }
+        9 => {
+            if let Ok(mut g) = c.grants("r", "", "") {
+                while let Ok(Some(g)) = g.next() {
+                    let _ = format!("{g:?}");
+                }
+            }
+            let _ = c.describe_alias("al").map(|s| s.len());
+            if let Ok(mut n) = c.aliases("a") {
+                while let Ok(Some(_)) = n.next() {}
+            }
+        }
         _ => {
             let _ = c.has_collection("a");
             let _ = c.version();
@@ -539,6 +670,11 @@ fn replies(chunk: usize) -> Vec<(usize, Vec<u8>)> {
         (3, answer(3, &describe_reply(), chunk)),
         (4, answer(3, &indexes_reply(), chunk)),
         (5, answer(3, &bool_reply(), chunk)),
+        (6, answer(3, &iter_reply(), chunk)),
+        (7, answer(3, &query_reply(), chunk)),
+        (8, answer(3, &members_reply(), chunk)),
+        (9, answer(3, &grants_reply(), chunk)),
+        (9, answer(3, &alias_reply(), chunk)),
     ]
 }
 
@@ -910,4 +1046,150 @@ fn a_server_that_is_not_http2() {
         }
     });
     assert!(Conn::connect_config(&config(port)).is_err());
+}
+
+#[test]
+fn iterators_roles_grants_and_aliases_read() {
+    for chunk in [100_000, 5] {
+        let (port, seen) = serve(vec![
+            answer(1, &names_reply(), chunk),
+            answer(3, &iter_reply(), chunk),
+            answer(5, &iter_reply(), chunk),
+            answer(7, &search_reply(), chunk),
+            answer(9, &members_reply(), chunk),
+            answer(11, &grants_reply(), chunk),
+            answer(13, &alias_reply(), chunk),
+            answer(
+                15,
+                &msg(|b| {
+                    bytes(b, 1, &[]);
+                    bytes(b, 4, b"x");
+                    bytes(b, 4, b"y");
+                }),
+                chunk,
+            ),
+            answer(17, &msg(|_| {}), chunk),
+            answer(19, &msg(|_| {}), chunk),
+            answer(21, &msg(|_| {}), chunk),
+        ]);
+        let mut c = Conn::connect_config(&config(port)).unwrap();
+        let q: &[f32] = &[1.0, 2.0];
+        let s = Search { vectors: &[q], limit: 1, ..Default::default() };
+        let mut it = SearchIterator::new(2).limit(3);
+        let mut hits = c.search_next("a", &s, &mut it).unwrap().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.next().unwrap().id, Id::Int(1));
+        assert_eq!((it.seen(), it.is_done()), (2, false));
+        assert_eq!(c.search_next("a", &s, &mut it).unwrap().unwrap().len(), 2);
+        assert!(it.is_done());
+        assert!(c.search_next("a", &s, &mut it).unwrap().is_none());
+        let reqs = [s, s];
+        let h = HybridSearch { requests: &reqs, limit: 2, ..Default::default() };
+        assert_eq!(c.hybrid_search("a", &h).unwrap().len(), 2);
+        let mut m = c.roles("").unwrap();
+        let mut r = m.next().unwrap().unwrap();
+        assert_eq!(
+            (r.name, r.next().unwrap(), r.next().unwrap(), r.next().unwrap()),
+            ("r1", Some("u1"), Some("u2"), None)
+        );
+        let mut r = m.next().unwrap().unwrap();
+        assert_eq!((r.name, r.next().unwrap()), ("r2", None));
+        assert!(m.next().unwrap().is_none());
+        {
+            let g = c.grants("r1", "", "").unwrap().next().unwrap().unwrap();
+            assert_eq!(
+                g,
+                Grant {
+                    role: "r1",
+                    object: "Collection",
+                    object_name: "*",
+                    privilege: "Search",
+                    db: "default",
+                    grantor: "root"
+                }
+            );
+        }
+        assert_eq!(c.describe_alias("al").unwrap(), "a");
+        let mut n = c.aliases("a").unwrap();
+        assert_eq!((n.next().unwrap(), n.next().unwrap(), n.next().unwrap()), (Some("x"), Some("y"), None));
+        c.create_user("u", "p").unwrap();
+        c.grant_role("u", "r1").unwrap();
+        c.grant_privilege(&Grant { role: "r1", object: "Global", privilege: "*", ..Default::default() }).unwrap();
+        // Refused before anything is sent.
+        assert!(c.create_alias("", "x").is_err());
+        assert!(c.hybrid_search("a", &HybridSearch { limit: 1, ..Default::default() }).is_err());
+        assert!(
+            c.search_next(
+                "a",
+                &Search { vectors: &[q, q], limit: 1, ..Default::default() },
+                &mut SearchIterator::new(1)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/milvus.proto.milvus.MilvusService/ShowCollections",
+                "/milvus.proto.milvus.MilvusService/Search",
+                "/milvus.proto.milvus.MilvusService/Search",
+                "/milvus.proto.milvus.MilvusService/HybridSearch",
+                "/milvus.proto.milvus.MilvusService/SelectRole",
+                "/milvus.proto.milvus.MilvusService/SelectGrant",
+                "/milvus.proto.milvus.MilvusService/DescribeAlias",
+                "/milvus.proto.milvus.MilvusService/ListAliases",
+                "/milvus.proto.milvus.MilvusService/CreateCredential",
+                "/milvus.proto.milvus.MilvusService/OperateUserRole",
+                "/milvus.proto.milvus.MilvusService/OperatePrivilege",
+            ]
+        );
+    }
+}
+
+fn gz(m: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    dbio_core::gzip::Gzip::new().pack(m, &mut out);
+    out
+}
+
+#[test]
+fn gzipped_answers() {
+    let packed = gz(&search_reply());
+    let q: &[f32] = &[1.0, 2.0];
+    let search = Search { vectors: &[q], limit: 1, ..Default::default() };
+    // Read when compression was asked for, whatever the chunking.
+    for chunk in [100_000, 7] {
+        let (port, _) =
+            serve(vec![answer_flagged(1, &gz(&names_reply()), chunk, 1), answer_flagged(3, &packed, chunk, 1)]);
+        let mut cfg = config(port);
+        cfg.compress(true);
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        let mut hits = c.search("a", &search).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.next().unwrap().id, Id::Int(1));
+    }
+    // Refused when it was not.
+    let (port, _) = serve(vec![answer(1, &names_reply(), 100), answer_flagged(3, &packed, 100, 1)]);
+    let mut c = Conn::connect_config(&config(port)).unwrap();
+    assert!(matches!(c.search("a", &search), Err(dbio_milvus::Error::Protocol(_))));
+    // Broken at every byte, or claiming more than the limit: an error,
+    // never a panic.
+    let mut cases: Vec<Vec<u8>> = (0..packed.len()).map(|i| packed[..i].to_vec()).collect();
+    for i in 0..packed.len() {
+        let mut b = packed.clone();
+        b[i] ^= 0x5a;
+        cases.push(b);
+    }
+    let mut big = packed.clone();
+    let n = big.len();
+    big[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    cases.push(big);
+    for case in cases {
+        let (port, _) = serve(vec![answer(1, &names_reply(), 100), answer_flagged(3, &case, 100, 1)]);
+        let mut cfg = config(port);
+        cfg.compress(true);
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        if let Ok(mut hits) = c.search("a", &search) {
+            while hits.next().is_some() {}
+        }
+    }
 }

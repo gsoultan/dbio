@@ -48,9 +48,13 @@ fn allocs(mut f: impl FnMut(i64)) -> u64 {
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("CLICKHOUSE_URL").ok().filter(|u| !u.is_empty()) else { return };
-    for compress in [false, true] {
+    for compress in [0, 1, 2] {
         let mut cfg: Config = url.parse().unwrap();
-        cfg.compress(compress);
+        match compress {
+            0 => cfg.compress(false),
+            1 => cfg.compress(true),
+            _ => cfg.compress_zstd(),
+        };
         steady_state(&cfg);
         #[cfg(feature = "kinetio")]
         kinetio_steady_state(&cfg);
@@ -178,6 +182,62 @@ fn steady_state(cfg: &Config) {
     assert_eq!(n, 0, "ping");
 
     let n = allocs(|_| {
+        let mut k = 0u64;
+        c.for_each(
+            "SELECT if(number % 2 = 0, number::Variant(String, UInt64), concat('s', toString(number))::Variant(String, UInt64)) FROM numbers(10000)",
+            &(),
+            |r| {
+                match r.value(0)?.variant() {
+                    Some((0, v)) => k += v.get::<&str>()?.len() as u64,
+                    Some((_, v)) => k += v.get::<u64>()?,
+                    None => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(k > 0);
+    });
+    assert_eq!(n, 0, "Variant rows");
+
+    // Dynamic: each block names its types, and its nodes are rebuilt from
+    // them into the space the last block left.
+    let n = allocs(|_| {
+        let mut k = 0u64;
+        c.for_each(
+            "SELECT multiIf(number % 3 = 0, number::Dynamic, number % 3 = 1, toString(number)::Dynamic, [number]::Dynamic) FROM numbers(10000)",
+            &(),
+            |r| {
+                match r.value(0)?.dynamic() {
+                    Some(("String", v)) => k += v.get::<&str>()?.len() as u64,
+                    Some(("UInt64", v)) => k += v.get::<u64>()?,
+                    Some((_, v)) => k += v.get::<dbio_clickhouse::Array<'_>>()?.len() as u64,
+                    None => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(k > 0);
+    });
+    assert_eq!(n, 0, "Dynamic rows");
+
+    let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64"), ("name", "String")]).unwrap();
+    let n = allocs(|i| {
+        ids.clear();
+        for k in 0..100u64 {
+            ids.append(&(k * 2, "name")).unwrap();
+        }
+        c.external_table(&ids).unwrap();
+        c.set_query_id("dbio-alloc-query");
+        let v: u64 =
+            c.query_scalar("SELECT count() FROM numbers(?) WHERE number IN (SELECT id FROM ids)", &(200 + i,)).unwrap();
+        assert_eq!(v, 100);
+        assert!(c.progress().read_rows >= 200);
+    });
+    assert_eq!(n, 0, "external table and query id");
+
+    let n = allocs(|_| {
         let e = c.execute("SELECT * FROM no_such_table_dbio", &()).unwrap_err();
         assert!(e.as_db().is_some());
     });
@@ -240,6 +300,17 @@ fn kinetio_steady_state(cfg: &Config) {
             ins.end().await.unwrap();
         });
         count!("kinetio ping", |_i| c.ping().await.unwrap());
+        let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64")]).unwrap();
+        count!("kinetio external table", |i| {
+            ids.clear();
+            for k in 0..100u64 {
+                ids.append(&(k,)).unwrap();
+            }
+            c.external_table(&ids).unwrap();
+            let v: u64 =
+                c.query_scalar("SELECT count() FROM numbers(?) WHERE number IN ids", &(100 + i as u64,)).await.unwrap();
+            assert_eq!(v, 100);
+        });
         c.execute(&format!("DROP TABLE {sink}"), &()).await.unwrap();
     });
 }

@@ -33,12 +33,27 @@ jobs:
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       REDIS_URL: redis://127.0.0.1:6379
+      REDIS_CLUSTER_URL: redis://127.0.0.1:7000
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy
     - uses: Swatinem/rust-cache@v2
+    - name: Start a six-node cluster
+      # Redis 8 wants the cluster bus left unauthenticated said out loud:
+      # it is reachable from this runner only. Every wait is bounded.
+      timeout-minutes: 5
+      run: |
+        for p in 7000 7001 7002 7003 7004 7005; do
+          docker run -d --name rc$p --network host redis:8 redis-server --port $p --cluster-enabled yes \
+            --cluster-bus-port-protected-mode no --cluster-config-file nodes-$p.conf --appendonly no --save ''
+        done
+        for p in 7000 7001 7002 7003 7004 7005; do
+          timeout 60 bash -c "until docker exec rc$p redis-cli -p $p ping | grep -q PONG; do sleep 1; done" || { docker logs rc$p; exit 1; }
+        done
+        timeout 120 docker exec rc7000 redis-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 127.0.0.1:7004 127.0.0.1:7005 --cluster-replicas 1 --cluster-yes
+        timeout 120 bash -c "until docker exec rc7000 redis-cli -p 7000 cluster info | grep -q 'cluster_state:ok'; do sleep 1; done"
     - run: cargo clippy -p dbio-redis --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-redis --all-features
     - run: cargo clippy -p dbio-redis --all-targets -- -D warnings

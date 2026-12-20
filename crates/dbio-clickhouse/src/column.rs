@@ -63,6 +63,13 @@ pub(crate) enum Ty {
     /// index in it (the subtree's last node, `LcIdx`).
     LowCard,
     LcIdx,
+    /// One of several types per row: a discriminator per row (255 for
+    /// NULL), then each type's values for the rows of that type.
+    Variant,
+    /// Any type per row: like a `Variant` whose types each block names in
+    /// its prefix (the flattened serialization), its discriminators as
+    /// wide as their count needs, the last value NULL.
+    Dynamic,
 }
 
 impl Ty {
@@ -111,6 +118,8 @@ impl Ty {
             Tuple => "Tuple",
             LowCard => "LowCardinality",
             LcIdx => "LowCardinality",
+            Variant => "Variant",
+            Dynamic => "Dynamic",
         }
     }
 
@@ -156,6 +165,10 @@ pub(crate) struct Node {
     pub(crate) aux: usize,
     /// Strings read so far.
     pub(crate) done: usize,
+    /// A `Dynamic`'s types in this block.
+    pub(crate) types: usize,
+    /// For a type of a `Dynamic`, its name in [`Column::dyn_names`].
+    pub(crate) name: (u32, u32),
 }
 
 impl Node {
@@ -172,6 +185,8 @@ impl Node {
             off: 0,
             aux: 0,
             done: 0,
+            types: 0,
+            name: (0, 0),
         }
     }
 }
@@ -192,9 +207,23 @@ pub struct Column {
     /// An enum's values and where their names lie in `enum_names`.
     pub(crate) enums: Vec<(i16, u32, u32)>,
     pub(crate) enum_names: String,
+    /// For each row of each `Variant` node, its place among the rows of
+    /// its type; a node's start here is its `aux`.
+    vidx: Vec<u32>,
     /// The next node to read, and whether its prefix has been read.
     cur: usize,
     prefixed: bool,
+    /// For a type with `Dynamic` in it, whose nodes each block extends:
+    /// the nodes as the type alone gives them, and how many enums.
+    base: Vec<Node>,
+    base_enums: (usize, usize),
+    dynamic: bool,
+    /// The names of the types `Dynamic` nodes hold in this block.
+    pub(crate) dyn_names: String,
+    /// Scratch: the nodes after a `Dynamic` being extended, and the rows
+    /// of each of its types.
+    tail: Vec<Node>,
+    counts: Vec<u32>,
 }
 
 impl Column {
@@ -230,12 +259,27 @@ impl Column {
             self.nodes.clear();
             self.type_name.clear();
         }
+        self.dynamic = self.nodes.iter().any(|n| n.ty == Ty::Dynamic);
+        if self.dynamic {
+            self.base.clear();
+            self.base.extend_from_slice(&self.nodes);
+            self.base_enums = (self.enums.len(), self.enum_names.len());
+        }
         r
     }
 
     /// Readies the column for a new block.
     pub(crate) fn begin(&mut self) {
+        if self.dynamic {
+            // Each block names its own types.
+            self.nodes.clear();
+            self.nodes.extend_from_slice(&self.base);
+            self.enums.truncate(self.base_enums.0);
+            self.enum_names.truncate(self.base_enums.1);
+            self.dyn_names.clear();
+        }
         self.strs.clear();
+        self.vidx.clear();
         self.cur = 0;
         self.prefixed = false;
         if let Some(n) = self.nodes.first_mut() {
@@ -252,15 +296,29 @@ impl Column {
             return Ok(0);
         }
         if !self.prefixed {
-            // Every LowCardinality and JSON node's serialization version.
+            // Every LowCardinality and JSON node's serialization version,
+            // and every Variant's discriminators mode.
             while let Some(n) = self.nodes.get(self.cur) {
-                if matches!(n.ty, Ty::LowCard | Ty::Json) {
+                if n.ty == Ty::Dynamic {
+                    match dynamic_prefix(data.get(*pos..).unwrap_or_default(), max)? {
+                        Err(need) => return Ok(*pos + need - data.len()),
+                        Ok((len, n_types, names_at)) => {
+                            let names = data.get(*pos + names_at..*pos + len).unwrap_or_default();
+                            self.expand(self.cur, n_types, names)?;
+                            *pos += len;
+                        }
+                    }
+                    self.cur += 1;
+                    continue;
+                }
+                if matches!(n.ty, Ty::LowCard | Ty::Json | Ty::Variant) {
                     let Some(b) = data.get(*pos..*pos + 8) else {
                         return Ok(*pos + 8 - data.len());
                     };
-                    if u64_le(b) != 1 {
+                    let want = if n.ty == Ty::Variant { 0 } else { 1 };
+                    if u64_le(b) != want {
                         return Err(Error::Protocol(
-                            "a LowCardinality or JSON column in a serialization the driver does not read",
+                            "a LowCardinality, JSON or Variant column in a serialization the driver does not read",
                         ));
                     }
                     *pos += 8;
@@ -295,6 +353,8 @@ impl Column {
                 Ty::Array | Ty::Map => p.aux,
                 Ty::LowCard if n.ty == Ty::LcIdx => p.count,
                 Ty::LowCard => p.aux,
+                // Set as the discriminators were read.
+                Ty::Variant | Ty::Dynamic => n.count,
                 _ => return Err(Error::Protocol("a malformed column type")),
             },
         };
@@ -348,6 +408,12 @@ impl Column {
                             if end > data.len() {
                                 need = end - data.len();
                                 break;
+                            }
+                            if self.strs.len() == self.strs.capacity() {
+                                // Room to spare, so that blocks whose rows vary
+                                // a little, as profile events do, do not grow
+                                // it again and again.
+                                self.strs.reserve((self.strs.len() + n.count).max(256));
                             }
                             self.strs.push((start as u32, len as u32));
                             *pos = end;
@@ -417,6 +483,73 @@ impl Column {
                     idx.width = width;
                 }
             }
+            Ty::Variant => {
+                let off = match fixed(pos, 1)? {
+                    Ok(off) => off,
+                    Err(need) => return Ok(need),
+                };
+                // The rows of each type, and each row's place among them.
+                let mut counts = [0u32; 255];
+                let types = self.children(k);
+                let start = self.vidx.len();
+                self.vidx.reserve(n.count);
+                for &d in data.get(off..off + n.count).unwrap_or_default() {
+                    let at = match counts.get_mut(d as usize) {
+                        Some(c) if (d as usize) < types => {
+                            *c += 1;
+                            *c - 1
+                        }
+                        _ if d == 255 => 0,
+                        _ => return Err(Error::Protocol("a Variant discriminator outside its types")),
+                    };
+                    self.vidx.push(at);
+                }
+                if let Some(m) = self.nodes.get_mut(k) {
+                    m.off = off;
+                    m.aux = start;
+                }
+                let mut c = k + 1;
+                for &count in counts.iter().take(types) {
+                    let Some(child) = self.nodes.get_mut(c) else { break };
+                    child.count = count as usize;
+                    c = child.end;
+                }
+            }
+            Ty::Dynamic => {
+                let off = match fixed(pos, n.width)? {
+                    Ok(off) => off,
+                    Err(need) => return Ok(need),
+                };
+                // As a Variant's: the rows of each type, and each row's
+                // place among them; the last index is NULL.
+                self.counts.clear();
+                self.counts.resize(n.types, 0);
+                let start = self.vidx.len();
+                self.vidx.reserve(n.count);
+                for i in 0..n.count {
+                    let d = index_at(data, off, n.width, i);
+                    let at = match self.counts.get_mut(d) {
+                        Some(c) => {
+                            *c += 1;
+                            *c - 1
+                        }
+                        None if d == n.types => 0,
+                        None => return Err(Error::Protocol("a Dynamic index outside its types")),
+                    };
+                    self.vidx.push(at);
+                }
+                if let Some(m) = self.nodes.get_mut(k) {
+                    m.off = off;
+                    m.aux = start;
+                }
+                let mut c = k + 1;
+                for i in 0..n.types {
+                    let count = self.counts.get(i).copied().unwrap_or(0);
+                    let Some(child) = self.nodes.get_mut(c) else { break };
+                    child.count = count as usize;
+                    c = child.end;
+                }
+            }
             Ty::LcIdx => {
                 if n.count == 0 {
                     self.set_off(k, *pos);
@@ -453,6 +586,72 @@ impl Column {
         Ok(0)
     }
 
+    /// Gives `Dynamic` node `k` the types this block names, `names` being
+    /// their `n` names one after another, each after its length: their
+    /// nodes go after it, and every node past it moves along.
+    fn expand(&mut self, k: usize, n: usize, names: &[u8]) -> Result<()> {
+        const BAD: Error = Error::Protocol("a malformed Dynamic prefix");
+        let depth = {
+            let mut d = 0;
+            let mut p = self.nodes.get(k).map_or(usize::MAX, |n| n.parent);
+            while let Some(x) = self.nodes.get(p) {
+                d += 1;
+                p = x.parent;
+            }
+            d
+        };
+        self.tail.clear();
+        let from = (k + 1).min(self.nodes.len());
+        self.tail.extend(self.nodes.drain(from..));
+        let mut rest = names;
+        for _ in 0..n {
+            let (len, used) = match uvarint(rest) {
+                Some(Ok(v)) => v,
+                _ => return Err(BAD),
+            };
+            let name = rest.get(used..used + len as usize).ok_or(BAD)?;
+            rest = rest.get(used + len as usize..).unwrap_or_default();
+            let name = std::str::from_utf8(name).map_err(|_| BAD)?;
+            let first = self.nodes.len();
+            let at = self.dyn_names.len() as u32;
+            self.dyn_names.push_str(name);
+            Parser { col: self, insert: false }.push(name, k, depth + 1)?;
+            if let Some(c) = self.nodes.get_mut(first) {
+                c.name = (at, name.len() as u32);
+            }
+            if self.nodes.len() + self.tail.len() > MAX_NODES {
+                return Err(Error::Unsupported("a column type with too many parts"));
+            }
+        }
+        let added = self.nodes.len() - from;
+        for t in &mut self.tail {
+            if t.parent != usize::MAX && t.parent > k {
+                t.parent += added;
+            }
+            if t.end > k {
+                t.end += added;
+            }
+        }
+        for (i, x) in self.nodes.iter_mut().enumerate() {
+            if i <= k && x.end > k {
+                x.end += added;
+            }
+        }
+        self.nodes.extend_from_slice(&self.tail);
+        if let Some(d) = self.nodes.get_mut(k) {
+            d.types = n;
+            // The smallest unsigned type that holds n + 1 indexes.
+            d.width = if n < 256 {
+                1
+            } else if n < 65536 {
+                2
+            } else {
+                4
+            };
+        }
+        Ok(())
+    }
+
     fn set_off(&mut self, k: usize, off: usize) {
         if let Some(m) = self.nodes.get_mut(k) {
             m.off = off;
@@ -474,6 +673,8 @@ impl Column {
                 Ty::Nullable => data.get(n.off + row).is_none_or(|&b| b != 0),
                 Ty::LowCard => n.nullable && self.lc_index(data, n, row) == 0,
                 Ty::Nothing => true,
+                Ty::Variant => data.get(n.off + row).is_none_or(|&d| d == 255),
+                Ty::Dynamic => index_at(data, n.off, n.width, row) >= n.types,
                 _ => false,
             },
             None => true,
@@ -502,9 +703,45 @@ impl Column {
                     row = i;
                 }
                 Ty::Nothing => return None,
+                Ty::Variant | Ty::Dynamic => {
+                    let (_, child, at) = self.variant(data, k, row)?;
+                    k = child;
+                    row = at;
+                }
                 _ => return Some((k, row)),
             }
         }
+    }
+
+    /// Value `row` of `Variant` node `k`: which of its types it is, that
+    /// type's node, and its row there; `None` for NULL.
+    pub(crate) fn variant(&self, data: &[u8], k: usize, row: usize) -> Option<(usize, usize, usize)> {
+        let n = self.nodes.get(k)?;
+        let d = match n.ty {
+            Ty::Dynamic => index_at(data, n.off, n.width, row),
+            _ => *data.get(n.off + row)? as usize,
+        };
+        if (n.ty == Ty::Variant && d == 255) || (n.ty == Ty::Dynamic && d >= n.types) {
+            return None;
+        }
+        let mut c = k + 1;
+        for _ in 0..d {
+            c = self.nodes.get(c)?.end;
+        }
+        (c < n.end).then_some(())?;
+        Some((d, c, *self.vidx.get(n.aux + row)? as usize))
+    }
+
+    /// How many types a node's direct children are.
+    fn children(&self, k: usize) -> usize {
+        let Some(n) = self.nodes.get(k) else { return 0 };
+        let mut c = k + 1;
+        let mut i = 0;
+        while c < n.end {
+            i += 1;
+            c = self.nodes.get(c).map_or(usize::MAX, |x| x.end);
+        }
+        i
     }
 
     fn lc_index(&self, data: &[u8], n: &Node, row: usize) -> usize {
@@ -571,6 +808,45 @@ pub(crate) fn u64_le(b: &[u8]) -> u64 {
 }
 
 #[inline(always)]
+/// Reads a `Dynamic` prefix's frame from `b`: its length, how many types
+/// it names and where their names start; `Err(n)` when `b` must hold `n`
+/// bytes at the least first.
+fn dynamic_prefix(b: &[u8], max: usize) -> Result<std::result::Result<(usize, usize, usize), usize>> {
+    const BAD: Error = Error::Protocol("a malformed Dynamic prefix");
+    let Some(v) = b.get(..8) else { return Ok(Err(8)) };
+    if u64_le(v) != 3 {
+        return Err(Error::Protocol(
+            "a Dynamic column not in the flattened serialization (ClickHouse 25.6 or newer sends it)",
+        ));
+    }
+    let rest = b.get(8..).unwrap_or_default();
+    let (n, used) = match uvarint(rest) {
+        None => return Ok(Err(b.len() + 1)),
+        Some(Err(())) => return Err(BAD),
+        Some(Ok(v)) => v,
+    };
+    if n > MAX_NODES as u64 {
+        return Err(Error::Unsupported("a column type with too many parts"));
+    }
+    let names_at = 8 + used;
+    let mut at = names_at;
+    for _ in 0..n {
+        let (len, used) = match uvarint(b.get(at..).unwrap_or_default()) {
+            None => return Ok(Err(at + 1)),
+            Some(Err(())) => return Err(BAD),
+            Some(Ok(v)) => v,
+        };
+        if len > max as u64 || len > 1 << 16 {
+            return Err(BAD);
+        }
+        at += used + len as usize;
+        if at > b.len() {
+            return Ok(Err(at));
+        }
+    }
+    Ok(Ok((at, n as usize, names_at)))
+}
+
 fn index_at(data: &[u8], off: usize, width: usize, i: usize) -> usize {
     let from = off + i * width;
     match data.get(from..from + width) {
@@ -814,8 +1090,24 @@ impl Parser<'_> {
                 }
                 self.close(k);
             }
-            "Variant" => return Err(Error::Unsupported("Variant columns; cast them in the query")),
-            "Dynamic" => return Err(Error::Unsupported("Dynamic columns; cast them in the query")),
+            "Variant" if !self.insert => {
+                let k = self.add(Ty::Variant, parent)?;
+                let mut n = 0;
+                for a in Args::new(args) {
+                    self.push(a, k, depth + 1)?;
+                    n += 1;
+                }
+                if n == 0 || n > 254 {
+                    return Err(MALFORMED);
+                }
+                self.close(k);
+            }
+            "Variant" => return Err(Error::Unsupported("inserts into Variant columns; insert into the type itself")),
+            "Dynamic" if !self.insert => {
+                let k = self.add(Ty::Dynamic, parent)?;
+                self.close(k);
+            }
+            "Dynamic" => return Err(Error::Unsupported("inserts into Dynamic columns; insert into the type itself")),
             "Object" => return Err(Error::Unsupported("Object columns; cast them in the query")),
             "AggregateFunction" => {
                 return Err(Error::Unsupported("AggregateFunction columns; finalize them in the query"));
@@ -970,10 +1262,156 @@ mod tests {
         let mut c = Column::default();
         c.set_type("LowCardinality(Nullable(String))", true).unwrap();
         assert_eq!(c.nodes.iter().map(|n| n.ty).collect::<Vec<_>>(), [Nullable, String]);
-        for bad in ["Array(", "Nullable(String, String)", "Map(String)", "Variant(String)", "Wat", "FixedString(0)"] {
+        for bad in ["Array(", "Nullable(String, String)", "Map(String)", "Variant()", "Wat", "FixedString(0)"] {
             assert!(Column::default().set_type(bad, false).is_err(), "{bad}");
         }
         let deep = "Array(".repeat(40) + "Int8" + &")".repeat(40);
         assert!(Column::default().set_type(&deep, false).is_err());
+    }
+
+    #[test]
+    fn variants() {
+        use Ty::*;
+        assert_eq!(tys("Variant(String, UInt64)"), [Variant, String, UInt64]);
+        assert_eq!(tys("Array(Variant(Array(UInt8), String))"), [Array, Variant, Array, UInt8, String]);
+        assert!(Column::default().set_type("Variant(String)", true).is_err());
+
+        let mut c = Column::default();
+        c.set_type("Variant(String, UInt64)", false).unwrap();
+        let mut data = vec![0u8; 8];
+        data.extend_from_slice(&[0, 1, 255, 0]);
+        data.extend_from_slice(&[1, b'a', 2, b'b', b'c']);
+        data.extend_from_slice(&7u64.to_le_bytes());
+        // Every truncation asks for more; the whole reads.
+        for cut in 0..data.len() {
+            c.begin();
+            let mut pos = 0;
+            assert!(c.read(&data[..cut], &mut pos, 4, 1 << 20).unwrap() > 0, "{cut}");
+        }
+        c.begin();
+        let mut pos = 0;
+        assert_eq!(c.read(&data, &mut pos, 4, 1 << 20).unwrap(), 0);
+        assert_eq!(pos, data.len());
+        assert_eq!(c.variant(&data, 0, 0).map(|v| (v.0, v.2)), Some((0, 0)));
+        assert_eq!(c.variant(&data, 0, 1).map(|v| (v.0, v.2)), Some((1, 0)));
+        assert_eq!(c.variant(&data, 0, 2), None);
+        assert!(c.is_null(&data, 0, 2));
+        assert_eq!(c.variant(&data, 0, 3).map(|v| (v.0, v.2)), Some((0, 1)));
+        let (k, row) = c.leaf(&data, 0, 3).unwrap();
+        assert_eq!(c.string(&data, &c.nodes[k], row), b"bc");
+        // A discriminator past the types, and a mode the driver does not read.
+        let mut bad = data.clone();
+        bad[9] = 2;
+        c.begin();
+        assert!(c.read(&bad, &mut 0, 4, 1 << 20).is_err());
+        let mut bad = data.clone();
+        bad[0] = 1;
+        c.begin();
+        assert!(c.read(&bad, &mut 0, 4, 1 << 20).is_err());
+    }
+
+    /// A Dynamic column's flattened prefix: version 3, the types, then
+    /// one-byte indexes (the last is NULL) and each type's values.
+    fn dynamic_block(types: &[&str]) -> Vec<u8> {
+        let mut d = 3u64.to_le_bytes().to_vec();
+        d.push(types.len() as u8);
+        for t in types {
+            d.push(t.len() as u8);
+            d.extend_from_slice(t.as_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn dynamics() {
+        use Ty::*;
+        assert_eq!(tys("Array(Dynamic)"), [Array, Dynamic]);
+        assert!(Column::default().set_type("Dynamic", true).is_err());
+
+        // Map(String, Dynamic), two rows; then a column after it, to see
+        // that the nodes past the Dynamic move along.
+        let mut c = Column::default();
+        c.set_type("Tuple(Map(String, Dynamic), UInt8)", false).unwrap();
+        let mut data = dynamic_block(&["String", "Array(Nullable(Int64))"]);
+        // Map offsets: 1, 3 elements.
+        data.extend_from_slice(&1u64.to_le_bytes());
+        data.extend_from_slice(&3u64.to_le_bytes());
+        for k in ["a", "b", "c"] {
+            data.push(1);
+            data.extend_from_slice(k.as_bytes());
+        }
+        // Indexes: String, NULL, Array.
+        data.extend_from_slice(&[0, 2, 1]);
+        data.extend_from_slice(&[2, b'h', b'i']);
+        data.extend_from_slice(&2u64.to_le_bytes());
+        data.extend_from_slice(&[0, 1]);
+        data.extend_from_slice(&7i64.to_le_bytes());
+        data.extend_from_slice(&0i64.to_le_bytes());
+        data.extend_from_slice(&[9, 8]);
+        for cut in 0..data.len() {
+            c.begin();
+            let mut pos = 0;
+            assert!(c.read(&data[..cut], &mut pos, 2, 1 << 20).unwrap() > 0, "{cut}");
+        }
+        for _ in 0..3 {
+            c.begin();
+            let mut pos = 0;
+            assert_eq!(c.read(&data, &mut pos, 2, 1 << 20).unwrap(), 0);
+            assert_eq!(pos, data.len());
+            assert_eq!(tys_of(&c), [Tuple, Map, String, Dynamic, String, Array, Nullable, Int64, UInt8]);
+            let dy = 3;
+            assert_eq!(c.variant(&data, dy, 0).map(|v| (v.0, v.2)), Some((0, 0)));
+            assert!(c.is_null(&data, dy, 1));
+            assert_eq!(c.variant(&data, dy, 2).map(|v| (v.0, v.2)), Some((1, 0)));
+            let last = c.nodes.len() - 1;
+            assert_eq!(c.fixed(&data, &c.nodes[last], 1), &[8]);
+            let (a, l) = c.nodes[5].name;
+            assert_eq!(&c.dyn_names[a as usize..(a + l) as usize], "Array(Nullable(Int64))");
+        }
+        // Another block with other types: the nodes follow.
+        let mut other = dynamic_block(&["UInt64"]);
+        other.extend_from_slice(&0u64.to_le_bytes());
+        other.extend_from_slice(&0u64.to_le_bytes());
+        other.extend_from_slice(&[1, 1]);
+        c.begin();
+        assert_eq!(c.read(&other, &mut 0, 2, 1 << 20).unwrap(), 0);
+        assert_eq!(tys_of(&c), [Tuple, Map, String, Dynamic, UInt64, UInt8]);
+        // Broken: another version, an index past the types, a type it does
+        // not know, a count of types no block could hold; and bytes flipped
+        // anywhere, which must never panic.
+        let mut bad = data.clone();
+        bad[0] = 2;
+        c.begin();
+        assert!(c.read(&bad, &mut 0, 2, 1 << 20).is_err());
+        let mut bad = dynamic_block(&["Wat"]);
+        bad.extend_from_slice(&data[8..]);
+        c.begin();
+        assert!(c.read(&bad, &mut 0, 2, 1 << 20).is_err());
+        let mut bad = 3u64.to_le_bytes().to_vec();
+        bad.extend_from_slice(&[0xff, 0xff, 0x7f]);
+        c.begin();
+        assert!(c.read(&bad, &mut 0, 2, 1 << 20).is_err());
+        let mut seed = 7u64;
+        for _ in 0..20000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut b = data.clone();
+            let i = (seed % b.len() as u64) as usize;
+            b[i] = (seed >> 32) as u8;
+            c.begin();
+            let mut pos = 0;
+            if c.read(&b, &mut pos, 2, 1 << 20).is_ok() {
+                for k in 0..c.nodes.len() {
+                    for row in 0..4 {
+                        let _ = (c.is_null(&b, k, row), c.variant(&b, k, row), c.leaf(&b, k, row));
+                    }
+                }
+            }
+        }
+    }
+
+    fn tys_of(c: &Column) -> Vec<Ty> {
+        c.nodes.iter().map(|n| n.ty).collect()
     }
 }

@@ -134,7 +134,9 @@ fn a_cancelled_future_drops_its_connection() {
         mute.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(!c.is_closed());
         c.ping().await.unwrap();
-        assert!(c.count("", "").await.is_ok());
+        // An index pattern no other test touches: a count over every index
+        // can meet one that a test running alongside has just deleted.
+        assert_eq!(c.count("dbio_no_such_index_*", "").await.unwrap(), 0);
     });
 }
 
@@ -185,5 +187,39 @@ fn a_pool_per_core() {
         let mut cfg: Config = u.parse().unwrap();
         cfg.clear_nodes().node("127.0.0.1", 1).connect_timeout(Some(Duration::from_secs(1)));
         assert!(Conn::connect_config(&cfg).await.is_err());
+    });
+}
+
+#[test]
+fn point_in_time_mget_msearch_and_gzip() {
+    run(|u| async move {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.compression(true);
+        let mut c = Conn::connect_config(&cfg).await.unwrap();
+        let ix = index_name("pit");
+        c.create_index(&ix, r#"{"settings":{"number_of_replicas":0,"number_of_shards":2}}"#).await.unwrap();
+        let mut bulk = Bulk::new();
+        for i in 0..64 {
+            bulk.index(&ix, &i.to_string(), &format!(r#"{{"n":{i},"pad":"{}"}}"#, "z".repeat(64)));
+        }
+        assert!(!c.bulk(&mut bulk, Refresh::WaitFor).await.unwrap().errors());
+        let mut p = c.pit_search(&ix, r#"{"size":9}"#, Duration::from_secs(30)).await.unwrap();
+        let mut ids = std::collections::BTreeSet::new();
+        while let Some(page) = p.next().await.unwrap() {
+            ids.extend(page.hits().map(|h| h.id.to_owned()));
+        }
+        assert_eq!(ids.len(), 64);
+        // One dropped after a page is closed before the next request.
+        let mut p = c.pit_search(&ix, r#"{"size":9}"#, Duration::from_secs(30)).await.unwrap();
+        p.next().await.unwrap().unwrap();
+        let r = c.mget(&ix, &["1", "x"]).await.unwrap();
+        assert_eq!(r.docs().map(|d| d.found).collect::<Vec<_>>(), [true, false]);
+        let mut ms = dbio_elastic::MultiSearch::new();
+        ms.add(&ix, r#"{"query":{"term":{"n":5}}}"#).add("dbio_no_such_index", "");
+        let mut r = c.msearch(&mut ms).await.unwrap();
+        assert_eq!(r.get(0).unwrap().hit(0).unwrap().id, "5");
+        assert!(r.get(1).is_err());
+        c.delete_index(&ix).await.unwrap();
+        c.close().await.unwrap();
     });
 }

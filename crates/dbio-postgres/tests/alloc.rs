@@ -5,6 +5,7 @@ use dbio_postgres::Conn;
 use dbio_postgres::types::Timestamp;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
@@ -81,6 +82,35 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "rows");
 
+    // The richer types: read in place, sent from the stack.
+    let pts = [dbio_postgres::types::Point { x: 0.0, y: 0.0 }, dbio_postgres::types::Point { x: 1.0, y: 1.0 }];
+    let n = allocs(|i| {
+        use dbio_postgres::types::{Array, Inet, Interval, Multirange, Path, Points, Range, Time};
+        let r = Range::new(std::ops::Bound::Included(i as i32), std::ops::Bound::Unbounded);
+        let path = Path { points: &pts, closed: false };
+        let mut rows = c
+            .query(
+                "SELECT $1::int4range, '{[1,3),[5,7)}'::int4multirange, '10.0.0.0/8'::inet, '1 day 02:00'::interval, \
+                 '12:00'::time, ARRAY[[1, 2], [3, 4]], $2::path",
+                &(r, path),
+            )
+            .unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let back: Range<i32> = row.get(0).unwrap();
+        assert_eq!(back, r);
+        let m: Multirange<'_, i32> = row.get(1).unwrap();
+        assert_eq!(m.map(|r| r.unwrap().empty as usize).sum::<usize>(), 0);
+        let _: Inet = row.get(2).unwrap();
+        let _: Interval = row.get(3).unwrap();
+        let _: Time = row.get(4).unwrap();
+        let a: Array<'_, i32> = row.get(5).unwrap();
+        assert_eq!(a.map(|v| v.unwrap()).sum::<i32>(), 10);
+        let p: Points<'_> = row.get(6).unwrap();
+        assert_eq!(p.count(), 2);
+        assert!(rows.next().unwrap().is_none());
+    });
+    assert_eq!(n, 0, "types");
+
     let n = allocs(|i| {
         let mut tx = c.transaction().unwrap();
         tx.execute(insert.as_str(), &(i, "note")).unwrap();
@@ -146,6 +176,53 @@ fn steady_state_allocates_nothing() {
     assert_eq!(n, 0, "copy_in_rows");
 
     c.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+
+    // hstore sent from pairs and read in place, where the server has it.
+    if c.batch_execute("CREATE EXTENSION IF NOT EXISTS hstore").is_ok() {
+        let pairs = dbio_postgres::types::Hstore(&[("a", Some("1")), ("b", None)]);
+        let n = allocs(|_| {
+            c.for_each("SELECT $1::hstore", &(pairs,), |r| {
+                let h: dbio_postgres::types::HstoreRef<'_> = r.get(0)?;
+                assert_eq!(h.len(), 2);
+                assert!(h.iter().all(|(k, _)| matches!(k, std::borrow::Cow::Borrowed(_))));
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(n, 0, "hstore");
+    }
+
+    // A large object written and read back in a transaction.
+    let mut tx = c.transaction().unwrap();
+    let oid = tx.lo_create(0).unwrap();
+    let mut buf = [0u8; 4096];
+    let n = {
+        let mut lo = tx.lo_open(oid, dbio_postgres::LoMode::ReadWrite).unwrap();
+        allocs(|i| {
+            buf.fill(i as u8);
+            lo.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(lo.write(&buf).unwrap(), buf.len());
+            lo.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(lo.read(&mut buf).unwrap(), buf.len());
+        })
+    };
+    assert_eq!(n, 0, "large object");
+    tx.rollback().unwrap();
+
+    // A stream that owns the connection, given back at the end.
+    let mut held = Some(c);
+    let n = allocs(|_| {
+        let Some(c) = held.take() else { return };
+        let mut s = c.query_stream("SELECT g, 'x' FROM generate_series(1, 100) g", &()).unwrap();
+        let mut k = 0;
+        while let Some(r) = s.next_timeout(Duration::from_secs(5)).unwrap() {
+            k += r.get::<i32, _>(0).unwrap();
+        }
+        assert_eq!(k, 5050);
+        held = s.into_conn();
+    });
+    assert_eq!(n, 0, "query_stream");
+    assert!(held.is_some());
 
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);

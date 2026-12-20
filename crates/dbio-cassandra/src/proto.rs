@@ -1,11 +1,9 @@
-//! The native protocol, version 4: opcodes, flags, the notations a body is
+//! The native protocol, versions 4 and 5: opcodes, flags, the notations a body is
 //! written in, and the parsing of errors.
 
 use crate::error::{DbError, Error};
 use dbio_core::buf::Reader;
 
-/// Requests carry this version; responses carry it with the top bit set.
-pub(crate) const VERSION: u8 = 0x04;
 pub(crate) const HEADER: usize = 9;
 
 pub(crate) const OP_ERROR: u8 = 0x00;
@@ -18,6 +16,8 @@ pub(crate) const OP_QUERY: u8 = 0x07;
 pub(crate) const OP_RESULT: u8 = 0x08;
 pub(crate) const OP_PREPARE: u8 = 0x09;
 pub(crate) const OP_EXECUTE: u8 = 0x0a;
+pub(crate) const OP_REGISTER: u8 = 0x0b;
+pub(crate) const OP_EVENT: u8 = 0x0c;
 pub(crate) const OP_BATCH: u8 = 0x0d;
 pub(crate) const OP_AUTH_CHALLENGE: u8 = 0x0e;
 pub(crate) const OP_AUTH_RESPONSE: u8 = 0x0f;
@@ -45,6 +45,8 @@ pub(crate) const RESULT_SCHEMA_CHANGE: i32 = 0x0005;
 pub(crate) const META_GLOBAL: i32 = 0x0001;
 pub(crate) const META_MORE_PAGES: i32 = 0x0002;
 pub(crate) const META_NO_METADATA: i32 = 0x0004;
+/// v5: the columns changed since the id the request carried.
+pub(crate) const META_CHANGED: i32 = 0x0008;
 
 pub(crate) const MALFORMED: Error = Error::Protocol("a malformed frame");
 
@@ -191,8 +193,8 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// Parses an ERROR body.
-pub(crate) fn parse_error(body: &[u8]) -> Error {
+/// Parses an ERROR body of protocol `version`.
+pub(crate) fn parse_error(body: &[u8], version: u8) -> Error {
     let mut r = Reader::new(body);
     let (Some(code), Some(message)) = (r.i32(), r.string()) else {
         return MALFORMED;
@@ -223,14 +225,14 @@ pub(crate) fn parse_error(body: &[u8]) -> Error {
             e.consistency = r.short().unwrap_or(0);
             e.received = r.i32().unwrap_or(0);
             e.block_for = r.i32().unwrap_or(0);
-            e.failures = r.i32().unwrap_or(0);
+            e.failures = failures(&mut r, version);
             e.data_present = r.u8().unwrap_or(0) != 0;
         }
         c::WRITE_FAILURE => {
             e.consistency = r.short().unwrap_or(0);
             e.received = r.i32().unwrap_or(0);
             e.block_for = r.i32().unwrap_or(0);
-            e.failures = r.i32().unwrap_or(0);
+            e.failures = failures(&mut r, version);
             e.write_type = r.string().map(text).unwrap_or_default();
         }
         c::FUNCTION_FAILURE | c::ALREADY_EXISTS => {
@@ -243,4 +245,19 @@ pub(crate) fn parse_error(body: &[u8]) -> Error {
         _ => {}
     }
     Error::Db(Box::new(e))
+}
+
+/// How many nodes failed: a count up to v4, from v5 a map of each node's
+/// address to its reason, counted.
+fn failures(r: &mut Reader<'_>, version: u8) -> i32 {
+    let n = r.i32().unwrap_or(0);
+    if version >= 5 {
+        for _ in 0..n.max(0) {
+            let Some(len) = r.u8() else { break };
+            if r.bytes(len as usize).is_none() || r.short().is_none() {
+                break;
+            }
+        }
+    }
+    n
 }

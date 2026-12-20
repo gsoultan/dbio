@@ -24,6 +24,8 @@ const MAX_CHUNK_LINE: usize = 4096;
 pub(crate) struct Head {
     pub(crate) status: u16,
     pub(crate) close: bool,
+    /// The body is gzip (`Content-Encoding: gzip`).
+    pub(crate) gzip: bool,
 }
 
 /// How the body in hand ends.
@@ -151,7 +153,7 @@ impl<S: Connect> Io<S> {
         let text = self.buf.get(self.head..self.head + n).unwrap_or_default();
         let mut lines = text.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
         let status_line = lines.next().unwrap_or_default();
-        let mut h = Head { status: status(status_line)?, close: status_line.starts_with(b"HTTP/1.0") };
+        let mut h = Head { status: status(status_line)?, close: status_line.starts_with(b"HTTP/1.0"), gzip: false };
         let (mut length, mut chunked) = (None, false);
         for line in lines.filter(|l| !l.is_empty()) {
             let Some(colon) = line.iter().position(|&c| c == b':') else {
@@ -164,6 +166,8 @@ impl<S: Connect> Io<S> {
                 length = Some(len.ok_or(Error::Protocol("a malformed Content-Length"))?);
             } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
                 chunked = value.eq_ignore_ascii_case(b"chunked");
+            } else if name.eq_ignore_ascii_case(b"content-encoding") {
+                h.gzip = value.eq_ignore_ascii_case(b"gzip");
             } else if name.eq_ignore_ascii_case(b"connection") {
                 if value.eq_ignore_ascii_case(b"close") {
                     h.close = true;
@@ -193,6 +197,25 @@ impl<S: Connect> Io<S> {
         self.head = self.data;
         self.done();
         Ok(r)
+    }
+
+    /// Puts `with` in place of the body just read, `r` from [`Io::rest`],
+    /// such as the body unpacked; returns its range. Nothing may have come
+    /// after the body.
+    pub(crate) fn replace(&mut self, r: (usize, usize), with: &[u8]) -> Result<(usize, usize)> {
+        if r.1 != self.data || self.raw != self.tail {
+            return Err(Error::Protocol("bytes after a response"));
+        }
+        let end = r.0.checked_add(with.len()).ok_or(Error::Protocol("a response larger than the limit"))?;
+        if self.buf.len() < end {
+            self.buf.resize(end, 0);
+        }
+        self.buf.get_mut(r.0..end).ok_or(Error::Protocol("a malformed response"))?.copy_from_slice(with);
+        self.head = end;
+        self.data = end;
+        self.raw = end;
+        self.tail = end;
+        Ok((r.0, end))
     }
 
     /// Marks the response read to its end: the connection can be used

@@ -28,6 +28,15 @@ pub(crate) struct TlsLayer<S> {
     pub(crate) sock: S,
 }
 
+/// A blocking socket's own `WouldBlock` is its timeout running out: it
+/// becomes `TimedOut`, so it is not taken for a wait and tried again for ever.
+fn timed_out<T>(blocking: bool, r: io::Result<T>) -> io::Result<T> {
+    match r {
+        Err(e) if blocking && e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
+        r => r,
+    }
+}
+
 /// The transport as `std::io` for rustls: a poll that would wait is
 /// `WouldBlock`, and has registered the task's waker.
 struct Sock<'a, 'b, S> {
@@ -38,7 +47,7 @@ struct Sock<'a, 'b, S> {
 impl<S: Transport> Read for Sock<'_, '_, S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.sock.poll_read(self.cx, buf) {
-            Poll::Ready(r) => r,
+            Poll::Ready(r) => timed_out(S::BLOCKING, r),
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }
     }
@@ -47,7 +56,7 @@ impl<S: Transport> Read for Sock<'_, '_, S> {
 impl<S: Transport> Write for Sock<'_, '_, S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self.sock.poll_write(self.cx, buf) {
-            Poll::Ready(r) => r,
+            Poll::Ready(r) => timed_out(S::BLOCKING, r),
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }
     }

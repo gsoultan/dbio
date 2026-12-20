@@ -309,3 +309,155 @@ mod tests {
         assert_eq!(version(br#"{"server":"arango","version":"3.12.4"}"#).unwrap(), "3.12.4");
     }
 }
+
+/// The collections a transaction locks, and how it runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TransactionOptions<'a> {
+    /// Collections it reads.
+    pub read: &'a [&'a str],
+    /// Collections it writes.
+    pub write: &'a [&'a str],
+    /// Collections it writes alone, no other writer at the same time.
+    pub exclusive: &'a [&'a str],
+    /// Its commit waits for the disk.
+    pub wait_for_sync: bool,
+    /// Lets it read collections not named in `read`.
+    pub allow_implicit: bool,
+    /// How long it waits for its locks; `None` leaves it to the server.
+    pub lock_timeout: Option<Duration>,
+    /// The most it may write, in bytes; 0 leaves it to the server.
+    pub max_size: u64,
+}
+
+/// What a request on many documents at once answers: a JSON array with
+/// one entry per document, in order, each its metadata or its error. It
+/// borrows the response until the client's next request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Batched<'a> {
+    /// The response's array.
+    pub json: &'a str,
+    /// How many documents failed: their entries have `"error":true`,
+    /// `errorNum` and `errorMessage`.
+    pub errors: usize,
+}
+
+impl<'a> Batched<'a> {
+    pub(crate) fn parse(b: &'a [u8]) -> Result<Self> {
+        let s = json::ws(b, 0);
+        if b.get(s) != Some(&b'[') {
+            return Err(BAD);
+        }
+        let mut errors = 0;
+        json::array(b, s, |s, _| {
+            if b.get(s) == Some(&b'{') {
+                json::object(b, s, |k, s, _| {
+                    if k == b"error" && b.get(s) == Some(&b't') {
+                        errors += 1;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        let json = std::str::from_utf8(b).map_err(|_| BAD)?.trim();
+        Ok(Batched { json, errors })
+    }
+}
+
+/// What a document that is already there does to an import.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnDuplicate {
+    /// It fails that document (the default).
+    #[default]
+    Error,
+    /// The new one replaces it.
+    Replace,
+    /// The new one's attributes are merged into it.
+    Update,
+    /// The new one is skipped.
+    Ignore,
+}
+
+/// Options for [`Conn::import`](crate::Conn::import).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImportOptions {
+    /// What a document whose key is already there does.
+    pub on_duplicate: OnDuplicate,
+    /// Empties the collection first.
+    pub overwrite: bool,
+    /// Imports nothing if any document fails.
+    pub complete: bool,
+    /// Waits for the disk.
+    pub wait_for_sync: bool,
+}
+
+/// How an import went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportStats {
+    /// Documents made.
+    pub created: u64,
+    /// Documents that failed.
+    pub errors: u64,
+    /// Empty lines.
+    pub empty: u64,
+    /// Documents that replaced or updated one already there.
+    pub updated: u64,
+    /// Documents skipped as already there.
+    pub ignored: u64,
+}
+
+impl ImportStats {
+    pub(crate) fn parse(b: &[u8]) -> Result<Self> {
+        let mut st = ImportStats::default();
+        json::object(b, start(b)?, |k, s, e| {
+            let n = || b.get(s..e).and_then(json::int).and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+            match k {
+                b"created" => st.created = n(),
+                b"errors" => st.errors = n(),
+                b"empty" => st.empty = n(),
+                b"updated" => st.updated = n(),
+                b"ignored" => st.ignored = n(),
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(st)
+    }
+}
+
+/// A view.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewInfo {
+    /// Its name.
+    pub name: String,
+    /// Its id.
+    pub id: String,
+    /// `arangosearch` or `search-alias`.
+    pub kind: String,
+}
+
+impl ViewInfo {
+    pub(crate) fn parse_list(b: &[u8]) -> Result<Vec<ViewInfo>> {
+        let mut out = Vec::new();
+        json::object(b, start(b)?, |k, s, _| {
+            if k == b"result" && b.get(s) == Some(&b'[') {
+                json::array(b, s, |s, _| {
+                    let mut v = ViewInfo::default();
+                    json::object(b, s, |k, s, e| {
+                        match k {
+                            b"name" => json::set_str(b, s, e, &mut v.name)?,
+                            b"id" => json::set_str(b, s, e, &mut v.id)?,
+                            b"type" => json::set_str(b, s, e, &mut v.kind)?,
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    out.push(v);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}

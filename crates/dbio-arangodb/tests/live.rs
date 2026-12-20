@@ -246,3 +246,128 @@ fn connections() {
     }
     c.close().unwrap();
 }
+
+#[test]
+fn many_documents_and_import() {
+    let Some(url) = url() else { return };
+    let (mut c, db) = fresh(&url, "many");
+    c.create_collection("items", &CollectionOptions::default()).unwrap();
+    let w = WriteOptions::default();
+    let made =
+        c.create_documents("items", r#"[{"_key":"a","n":1},{"_key":"b","n":2},{"_key":"a","n":3}]"#, &w).unwrap();
+    assert_eq!(made.errors, 1, "{}", made.json);
+    assert!(made.json.contains("\"_key\":\"b\""));
+    let up = c.update_documents("items", r#"[{"_key":"a","m":true},{"_key":"zz","m":true}]"#, &w).unwrap();
+    assert_eq!(up.errors, 1);
+    let rep = c.replace_documents("items", r#"[{"_key":"b","n":20}]"#, &w).unwrap();
+    assert_eq!(rep.errors, 0);
+    let n: i64 = c.query_scalar("RETURN DOCUMENT('items/b').n", &()).unwrap();
+    assert_eq!(n, 20);
+    let gone = c.remove_documents("items", r#"["a",{"_key":"b"},"nope"]"#, &w).unwrap();
+    assert_eq!(gone.errors, 1);
+    assert!(c.create_documents("items", "{}", &w).is_err());
+
+    let lines = "{\"_key\":\"x\",\"v\":1}\n{\"_key\":\"y\",\"v\":2}\n\n{\"_key\":\"x\",\"v\":3}\n";
+    let st = c.import("items", lines, &dbio_arangodb::ImportOptions::default()).unwrap();
+    assert_eq!((st.created, st.errors, st.empty), (2, 1, 1));
+    let opts = dbio_arangodb::ImportOptions { on_duplicate: dbio_arangodb::OnDuplicate::Update, ..Default::default() };
+    let st = c.import("items", "{\"_key\":\"x\",\"w\":9}\n", &opts).unwrap();
+    assert_eq!(st.updated, 1);
+    let opts = dbio_arangodb::ImportOptions { overwrite: true, ..Default::default() };
+    let st = c.import("items", "{\"_key\":\"only\"}\n", &opts).unwrap();
+    assert_eq!(st.created, 1);
+    let n: i64 = c.query_scalar("RETURN LENGTH(items)", &()).unwrap();
+    assert_eq!(n, 1);
+    drop_db(c, &db);
+}
+
+#[test]
+fn transactions() {
+    let Some(url) = url() else { return };
+    let (mut c, db) = fresh(&url, "trx");
+    c.create_collection("acc", &CollectionOptions::default()).unwrap();
+    let opts = dbio_arangodb::TransactionOptions { write: &["acc"], ..Default::default() };
+    let id = c.begin_transaction(&opts).unwrap().to_owned();
+    assert!(!id.is_empty());
+    assert!(c.begin_transaction(&opts).is_err());
+    c.create_document("acc", r#"{"_key":"k1","v":1}"#, &WriteOptions::default()).unwrap();
+    c.execute("INSERT {_key: 'k2', v: 2} INTO acc", &()).unwrap();
+    // Not seen outside the transaction.
+    let mut other = Conn::connect_config(&{
+        let mut cfg: Config = url.parse().unwrap();
+        cfg.database(&db);
+        cfg
+    })
+    .unwrap();
+    assert_eq!(other.query_scalar::<i64, _>("RETURN LENGTH(acc)", &()).unwrap(), 0);
+    c.commit().unwrap();
+    assert!(c.transaction_id().is_empty());
+    assert_eq!(other.query_scalar::<i64, _>("RETURN LENGTH(acc)", &()).unwrap(), 2);
+    c.begin_transaction(&opts).unwrap();
+    c.execute("INSERT {_key: 'k3'} INTO acc", &()).unwrap();
+    c.abort().unwrap();
+    assert!(c.commit().is_err());
+    assert_eq!(other.query_scalar::<i64, _>("RETURN LENGTH(acc)", &()).unwrap(), 2);
+    // A JavaScript transaction.
+    let r = c
+        .js_transaction(
+            "function (p) { const db = require('@arangodb').db; db.acc.insert({_key: p.k}); return db.acc.count(); }",
+            r#"{"k":"k9"}"#,
+            &opts,
+        )
+        .unwrap();
+    assert_eq!(r, "3");
+    assert!(c.js_transaction("function () { throw 'no'; }", "", &opts).is_err());
+    other.close().unwrap();
+    drop_db(c, &db);
+}
+
+#[test]
+fn views() {
+    let Some(url) = url() else { return };
+    let (mut c, db) = fresh(&url, "views");
+    c.create_collection("docs", &CollectionOptions::default()).unwrap();
+    c.create_view("search", "arangosearch", r#"{"links":{"docs":{"includeAllFields":true}}}"#).unwrap();
+    c.create_view("bare", "arangosearch", "").unwrap();
+    let names: Vec<String> = c.views().unwrap().into_iter().map(|v| v.name).collect();
+    assert!(names.contains(&"search".into()) && names.contains(&"bare".into()));
+    assert!(c.view_properties("search").unwrap().contains("\"docs\""));
+    c.update_view("bare", r#"{"cleanupIntervalStep":3}"#).unwrap();
+    assert!(c.view_properties("bare").unwrap().contains("\"cleanupIntervalStep\":3"));
+    c.replace_view("bare", r#"{"links":{"docs":{}}}"#).unwrap();
+    c.execute("INSERT {text: 'hello world'} INTO docs", &()).unwrap();
+    let mut found = 0;
+    for _ in 0..50 {
+        found = c
+            .query_scalar::<i64, _>("RETURN LENGTH(FOR d IN search SEARCH ANALYZER(d.text == 'hello world', 'identity') OPTIONS {waitForSync: true} RETURN d)", &())
+            .unwrap();
+        if found == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(found, 1);
+    assert!(c.create_view("x", "arangosearch", "[1]").is_err());
+    c.drop_view("bare").unwrap();
+    c.drop_view("search").unwrap();
+    assert!(c.views().unwrap().is_empty());
+    drop_db(c, &db);
+}
+
+#[test]
+fn coordinator_failover() {
+    let Some(url) = url() else { return };
+    // A first coordinator that is not there, then the real one.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let rest = url.split_once("://").unwrap().1;
+    let (auth, hostpath) = rest.rsplit_once('@').map_or(("", rest), |(a, h)| (a, h));
+    let target = hostpath.split('/').next().unwrap();
+    let both = format!("arangodb://{auth}@127.0.0.1:{port},{target}/_system");
+    let mut cfg: Config = both.parse().unwrap();
+    cfg.connect_timeout(Some(Duration::from_secs(2)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    assert_eq!(c.query_scalar::<i64, _>("RETURN 1", &()).unwrap(), 1);
+    c.close().unwrap();
+}

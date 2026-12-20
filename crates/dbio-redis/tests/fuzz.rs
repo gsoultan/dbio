@@ -302,3 +302,94 @@ fn broken_servers_never_panic_or_hang() {
     }
     server.join().unwrap();
 }
+
+/// A one-node cluster that serves every slot itself, redirecting to
+/// itself at times, its replies corrupted as above.
+fn serve_cluster(mut s: TcpStream, seed: u64, port: u16) {
+    let mut rng = Rng(seed);
+    let clean = std::env::var("DBIO_FUZZ_CLEAN").is_ok();
+    let plan = if clean { 5 } else { rng.below(10) };
+    let mut pending = Vec::new();
+    for round in 0..16 {
+        let Some(cmds) = commands(&mut s, &mut pending) else { return };
+        let mut out = Vec::new();
+        for (name, argc) in cmds {
+            match name.as_str() {
+                "CLUSTER" => out.extend_from_slice(
+                    format!("*2\r\n*3\r\n:0\r\n:8191\r\n*3\r\n$0\r\n\r\n:{port}\r\n$2\r\nid\r\n*3\r\n:8192\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n")
+                        .as_bytes(),
+                ),
+                "ASKING" => out.extend_from_slice(b"+OK\r\n"),
+                "GET" | "SET" if rng.below(4) == 0 => {
+                    let r = match rng.below(4) {
+                        0 => format!("-MOVED {} 127.0.0.1:{port}\r\n", rng.below(16384)),
+                        1 => format!("-ASK {} 127.0.0.1:{port}\r\n", rng.below(16384)),
+                        2 => "-TRYAGAIN Multiple keys request during rehashing of slot\r\n".to_string(),
+                        _ => "-CLUSTERDOWN The cluster is down\r\n".to_string(),
+                    };
+                    out.extend_from_slice(r.as_bytes());
+                }
+                _ => reply(&mut rng, &name, argc, &mut out),
+            }
+        }
+        let corrupt = !clean && (plan >= 2 || (plan == 1 && round == 0));
+        let out = if corrupt && rng.below(3) != 0 { mutate(&mut rng, out) } else { out };
+        if s.write_all(&out).is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn broken_cluster_nodes_never_panic_or_hang() {
+    let cases: u64 = std::env::var("DBIO_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The cluster opens connections of its own (to "other" nodes, after a
+    // broken one), so the server takes every connection until the client
+    // is done rather than one per case: a listener gone early would turn
+    // the last cases into refused connects, retried with backoff.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let server = std::thread::spawn(move || {
+        for seed in 1u64.. {
+            let Ok((s, _)) = listener.accept() else { return };
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            serve_cluster(s, seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), port);
+        }
+    });
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1", port)
+        .connect_timeout(Some(Duration::from_millis(300)))
+        .io_timeout(Some(Duration::from_millis(300)));
+    let dbg = std::env::var("DBIO_FUZZ_DEBUG").is_ok();
+    for seed in 1..=cases {
+        let t = Instant::now();
+        match dbio_redis::Cluster::connect_config(&cfg) {
+            Ok(mut c) => {
+                let a = c.get::<String, _>("k").map(|v| v.map(|s| s.len()));
+                let b = c.set("{k}x", 1);
+                let m = c.cmd::<Vec<Option<String>>, _>(&("MGET", "{k}a", "{k}b"));
+                let p = c.cmd::<String, _>(&("PING",));
+                let r = c.refresh();
+                if dbg {
+                    eprintln!("{seed}: {a:?} {b:?} {m:?} {p:?} {r:?} {:?}", c.masters());
+                }
+                c.close();
+            }
+            Err(e) => {
+                if dbg {
+                    eprintln!("{seed}: connect {e}");
+                }
+            }
+        }
+        // A connection the cluster opened to "another" node waits in the
+        // backlog until its case is over: each server case ends it.
+        assert!(t.elapsed() < Duration::from_secs(10), "case {seed} took {:?}", t.elapsed());
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    drop(std::net::TcpStream::connect(("127.0.0.1", port)));
+    let _ = server.join();
+}

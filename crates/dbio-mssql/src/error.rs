@@ -26,6 +26,14 @@ pub enum Error {
     Config(&'static str),
     /// TLS or the login failed on the client's side.
     Auth(&'static str),
+    /// Kerberos failed on the client's side: no ticket, an unknown
+    /// service principal, or no `gssapi` feature. The connection is
+    /// closed.
+    Kerberos(Box<str>),
+    /// Always Encrypted failed on the client's side: no key store provider
+    /// for a column master key, a key that does not unwrap, or a value that
+    /// does not decrypt.
+    Encryption(Box<str>),
     /// A value could not be converted to or from the column's type.
     Conversion(Box<ConversionError>),
     /// A column index or name that the result does not have.
@@ -43,6 +51,15 @@ pub enum Error {
     TxAborted,
     /// An error earlier in a batch ended it before this statement ran.
     BatchAborted,
+    /// The server sent nothing within the I/O timeout while a statement
+    /// ran, so the statement was cancelled (an ATTENTION). The connection
+    /// stays usable; a transaction open at the time is rolled back, and
+    /// its end reports [`Error::TxAborted`].
+    Timeout,
+    /// A [`CancelToken`](crate::CancelToken) cancelled the statement (an
+    /// ATTENTION). As with [`Error::Timeout`], the connection stays usable
+    /// and a transaction open at the time is rolled back.
+    Cancelled,
 }
 
 /// Why a conversion failed.
@@ -101,6 +118,8 @@ impl fmt::Display for Error {
             Error::Protocol(m) => write!(f, "protocol violation: {m}"),
             Error::Config(m) => write!(f, "invalid configuration: {m}"),
             Error::Auth(m) => write!(f, "login: {m}"),
+            Error::Kerberos(m) => write!(f, "login: Kerberos: {m}"),
+            Error::Encryption(m) => write!(f, "Always Encrypted: {m}"),
             Error::Conversion(c) => {
                 write!(f, "cannot convert between {} and TDS type 0x{:02x}: {}", c.rust_type, c.column_type, c.reason)
             }
@@ -108,6 +127,8 @@ impl fmt::Display for Error {
             Error::NoRows => f.write_str("no rows in result"),
             Error::TooManyRows => f.write_str("more than one row in result"),
             Error::Closed => f.write_str("the connection is closed"),
+            Error::Timeout => f.write_str("the statement timed out and was cancelled"),
+            Error::Cancelled => f.write_str("the statement was cancelled"),
             Error::BatchAborted => f.write_str("an earlier error ended the batch before this statement ran"),
             Error::TxAborted => f.write_str("the server rolled the transaction back"),
         }

@@ -17,10 +17,11 @@ while let Some(row) = rows.next()? {
 
 | | |
 | :--- | :--- |
-| **Connect** | `hive://user:pass@host:10000/db` (also `hive2://` and `spark://`), `hives://` for TLS with the `tls` feature; SASL PLAIN (Hive's `NONE`, `LDAP` and `CUSTOM` authentication, `anonymous` with no user) or `auth=NOSASL`; the session's database and any Hive setting, as URL options or on `Config`; the fetch size, connect and I/O timeouts, a bound on a reply's size |
+| **Connect** | `hive://user:pass@host:10000/db` (also `hive2://` and `spark://`), `hives://` for TLS with the `tls` feature; SASL PLAIN (Hive's `NONE`, `LDAP` and `CUSTOM` authentication, `anonymous` with no user) or `auth=NOSASL`; Kerberos (`auth=KERBEROS` or `principal=hive/_HOST@REALM` as in a Hive JDBC URL: SASL GSSAPI with the ticket from `kinit`, the `gssapi` feature); the HTTP transport (`transport=http`, `http_path`, for Knox and cloud gateways: a Basic login, the session cookie sent back, extra headers, the calls of one write pipelined on one kept-alive connection, chunked replies taken); the session's database and any Hive setting, as URL options or on `Config`; the fetch size, connect and I/O timeouts, a bound on a reply's size |
 | **Statements** | `execute` (one round trip: the statement runs to its end before the server replies, in the same write as the closing of the statement before), `query` (two: the statement, then its columns and first two batches asked for in one write; each later batch asked for while the one before is read), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. HiveServer2 takes no parameters, so each `?` outside quotes and comments is written as a SQL literal straight into the request: tuples, or `&[&dyn ToSql]` |
+| **Running statements** | `submit` starts a statement and returns once the server has it; `poll` (Hive holds the call until it finishes or 5 s pass) gives its state, its progress where the engine reports it and the rows it changed; `wait` polls with a progress callback; `cancel`; `results` reads its rows; `logs` reads the server's log of it as it runs. `query_timeout` (or `?query_timeout=`) has the server stop any statement that runs longer |
 | **Types** | `BOOLEAN`, the integer types (checked into narrower ones), `FLOAT` and `DOUBLE`, the text types, `BINARY`, `DECIMAL` (as its text or `f64`), `DATE` and `TIMESTAMP` (as `Date` and `Timestamp`, or their text), the intervals and the complex types as the server's text, `Option` for NULL. Columns come with their names, types (with precision, scale and length) and comments |
-| **More** | `schemas`, `tables` and `table_columns` (JDBC's metadata calls), `ping`, `server_version`, `check_conn`, a pool. Rows let go of part-way are closed with the next call, in its write |
+| **More** | `schemas`, `tables` and `table_columns` (JDBC's metadata calls), `ping`, `server_version`, `check_conn`, a pool. Rows let go of part-way are closed with the next call, in its write. Result columns serialized in the server's tasks (`hive.server2.thrift.resultset.serialize.in.tasks`, compact Thrift) are read as any others |
 
 ### Performance
 
@@ -192,10 +193,10 @@ func BenchmarkZZHive(b *testing.B) {
 }
 ```
 
-## Still to come
+## Not supported
 
-The HTTP transport (`transportMode=http`, for Knox and cloud gateways),
-Kerberos (SASL GSSAPI), compressed result sets
-(`hive.server2.thrift.resultset.serialize.in.tasks`), asynchronous
-statements with progress, cancel and a query timeout, and the server's logs
-for an operation.
+Kerberos (SASL GSSAPI). It needs a Kerberos stack: tickets from a KDC,
+their ASN.1, and AES and RC4 encryption types. dbio takes no third-party
+crate but cryptography and TLS, and writing Kerberos from the RFCs is a
+project of its own; behind a Knox gateway, the HTTP transport's Basic
+login or a header with a token reaches a kerberized cluster.

@@ -4,26 +4,45 @@
 use dbio_mongo::bson::{Doc, Document, ObjectId, Writer};
 use dbio_mongo::{Config, Conn, FindOptions, arr, doc};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
 
 struct Counting;
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static ON: AtomicBool = AtomicBool::new(false);
+// Counted on the thread that asks, so that tests running side by side,
+// and the monitor's thread, do not count in each other's.
+thread_local! {
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static ON: Cell<bool> = const { Cell::new(false) };
+}
+
+fn on(x: bool) {
+    ON.with(|o| o.set(x));
+}
+
+fn counted() -> u64 {
+    ALLOCS.with(|a| a.get())
+}
+
+fn reset() {
+    ALLOCS.with(|a| a.set(0));
+}
+
+fn count() {
+    // `try_with`: a thread's locals may be gone while it ends.
+    if ON.try_with(|o| o.get()).unwrap_or(false) {
+        let _ = ALLOCS.try_with(|a| a.set(a.get() + 1));
+    }
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count();
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count();
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -36,13 +55,13 @@ fn allocs(mut f: impl FnMut(i32)) -> u64 {
     for i in 0..10 {
         f(i);
     }
-    ALLOCS.store(0, Ordering::SeqCst);
-    ON.store(true, Ordering::SeqCst);
+    reset();
+    on(true);
     for i in 0..100 {
         f(i);
     }
-    ON.store(false, Ordering::SeqCst);
-    ALLOCS.load(Ordering::SeqCst)
+    on(false);
+    counted()
 }
 
 /// The benchmark's document.
@@ -148,6 +167,49 @@ fn steady_state(cfg: &Config) {
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
 
+    if !c.server_info().set_name.is_empty() {
+        let n = allocs(|i| {
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &sink).insert_one(&doc! { "_id": ObjectId::new(), "n": i }).unwrap();
+            tx.collection(DB, &name).update_one(&doc! { "_id": i }, &doc! { "$set": { "tx": i } }).unwrap();
+            tx.commit().unwrap();
+            let mut tx = c.transaction().unwrap();
+            tx.collection(DB, &sink).insert_one(&doc! { "_id": ObjectId::new(), "n": i }).unwrap();
+            tx.abort().unwrap();
+        });
+        assert_eq!(n, 0, "transactions");
+    }
+
+    let bucket = format!("alloc_fs_{}", std::process::id());
+    let data: Vec<u8> = (0..50_000u32).map(|i| i as u8).collect();
+    let mut out = Vec::with_capacity(64 * 1024);
+    let n = allocs(|_| {
+        let mut fs = c.gridfs(DB, &bucket).chunk_size(4096);
+        let id = fs.upload("f", &data).unwrap();
+        out.clear();
+        assert_eq!(fs.download(id, &mut out).unwrap(), Some(data.len() as u64));
+        assert!(fs.delete(id).unwrap());
+    });
+    assert_eq!(n, 0, "GridFS upload, download, delete");
+    c.gridfs(DB, &bucket).drop().unwrap();
+
+    for comp in [dbio_mongo::Compressor::Snappy, dbio_mongo::Compressor::Zlib, dbio_mongo::Compressor::Zstd] {
+        let mut zc = cfg.clone();
+        zc.compressors(&[comp]);
+        let mut z = Conn::connect_config(&zc).unwrap();
+        assert_eq!(z.server_info().compressor, Some(comp));
+        let mut t = z.collection(DB, &name);
+        let n = allocs(|i| {
+            let d = t.find_one(&doc! { "_id": i }).unwrap().unwrap();
+            assert_eq!(read(d).0, i);
+            let mut cur = t.find(&doc! {}).unwrap();
+            while cur.next().unwrap().is_some() {}
+            drop(cur);
+            t.update_one(&doc! { "_id": i }, &doc! { "$set": { "z": i } }).unwrap();
+        });
+        assert_eq!(n, 0, "compressed {comp:?}");
+    }
+
     let n = allocs(|_| {
         let d = c.run_command("admin", &doc! { "ping": 1 }).unwrap();
         assert!(d.contains("ok").unwrap());
@@ -178,12 +240,17 @@ fn kinetio_steady_state(cfg: &Config) {
         let docs: Vec<Item> =
             (0..1000).map(|i| Item { id: i, name: "customer", amount: i as f64 * 1.5, tags: ["a", "b"] }).collect();
         t.insert_many(&docs).await.unwrap();
+        let rs = !c.server_info().set_name.is_empty();
+        let bucket = format!("kalloc_fs_{}", std::process::id());
+        let data: Vec<u8> = (0..50_000u32).map(|i| i as u8).collect();
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut t = c.collection(DB, &name);
 
         // Warm, then count, by hand: the closures of `allocs` cannot await.
         for round in 0..2 {
             if round == 1 {
-                ALLOCS.store(0, Ordering::SeqCst);
-                ON.store(true, Ordering::SeqCst);
+                reset();
+                on(true);
             }
             for i in 0..50 {
                 let d = t.find_one(&doc! { "_id": i }).await.unwrap().unwrap();
@@ -205,9 +272,93 @@ fn kinetio_steady_state(cfg: &Config) {
             }
             t.insert_many(docs.iter().map(|d| Item { id: d.id + 1000, ..*d })).await.unwrap();
             t.delete_many(&doc! { "_id": { "$gte": 1000 } }).await.unwrap();
+            if rs {
+                for i in 0..10 {
+                    let mut tx = c.transaction().unwrap();
+                    tx.collection(DB, &name)
+                        .update_one(&doc! { "_id": i }, &doc! { "$set": { "tx": i } })
+                        .await
+                        .unwrap();
+                    tx.commit().await.unwrap();
+                }
+            }
+            let mut fs = c.gridfs(DB, &bucket).chunk_size(4096);
+            for _ in 0..5 {
+                let id = fs.upload("f", &data).await.unwrap();
+                out.clear();
+                fs.download(id, &mut out).await.unwrap();
+                fs.delete(id).await.unwrap();
+            }
+            t = c.collection(DB, &name);
         }
-        ON.store(false, Ordering::SeqCst);
-        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+        on(false);
+        assert_eq!(counted(), 0, "kinetio");
         t.drop().await.unwrap();
+        c.gridfs(DB, &bucket).drop().await.unwrap();
     });
+}
+
+/// Encrypting, storing, reading back and decrypting a field, once the data
+/// key is cached: nothing allocated.
+#[cfg(feature = "csfle")]
+#[test]
+fn csfle_allocates_nothing() {
+    use dbio_mongo::bson::Binary;
+    use dbio_mongo::csfle::{Algorithm, ClientEncryption, Decrypted, Encrypted};
+    let Ok(url) = std::env::var("MONGO_URL") else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let vault = format!("dbio_test.alloc_vault_{}", std::process::id());
+    let coll = format!("alloc_csfle_{}", std::process::id());
+    let mut ce = ClientEncryption::new(&vault, [3; 96]).unwrap();
+    let key = c.create_data_key(&mut ce, &[]).unwrap();
+    let (mut enc, mut dec) = (Encrypted::new(), Decrypted::new());
+    let mut out = [0u8; 256];
+    c.collection("dbio_test", &coll).insert_one(&doc! { "_id": 1 }).unwrap();
+    let n = allocs(|i| {
+        c.encrypt_into(&mut ce, &i, Algorithm::Random, key, &mut enc).unwrap();
+        let mut t = c.collection("dbio_test", &coll);
+        t.replace_one(&doc! { "_id": 1 }, &doc! { "_id": 1, "v": &enc }).unwrap();
+        let d = t.find_one(&doc! { "_id": 1 }).unwrap().unwrap();
+        let b: Binary<'_> = d.get("v").unwrap();
+        let len = b.bytes.len();
+        out[..len].copy_from_slice(b.bytes);
+        c.decrypt_into(&mut ce, Binary { subtype: 6, bytes: &out[..len] }, &mut dec).unwrap();
+        assert_eq!(dec.get::<i32>().unwrap(), i);
+    });
+    assert_eq!(n, 0, "csfle allocated {n} times in 100 runs");
+
+    #[cfg(feature = "kinetio")]
+    kinetio::block_on(async {
+        let mut c = dbio_mongo::kinetio::Conn::connect(&url).await.unwrap();
+        let mut ce = ClientEncryption::new(&vault, [3; 96]).unwrap();
+        let mut n = 0;
+        for round in 0..2 {
+            reset();
+            on(round == 1);
+            for i in 0..50 {
+                c.encrypt_into(&mut ce, &i, Algorithm::Deterministic, key, &mut enc).await.unwrap();
+                c.decrypt_into(&mut ce, enc.binary(), &mut dec).await.unwrap();
+                assert_eq!(dec.get::<i32>().unwrap(), i);
+            }
+            on(false);
+            n = counted();
+        }
+        assert_eq!(n, 0, "kinetio csfle allocated {n} times in 50 runs");
+    });
+    c.run_command("dbio_test", &doc! { "drop": coll.as_str() }).ok();
+}
+
+/// A pool behind a monitor lends and takes back with no allocation: the
+/// monitor's check takes a lock and compares an address.
+#[test]
+fn monitored_pool_allocates_nothing() {
+    let Ok(url) = std::env::var("MONGO_URL") else { return };
+    let m = std::sync::Arc::new(dbio_mongo::Monitor::start_url(&url).unwrap());
+    assert!(m.wait_ready(std::time::Duration::from_secs(10)));
+    let pool = dbio_mongo::pool_monitored(m, dbio_mongo::PoolConfig::default());
+    let n = allocs(|_| {
+        let mut c = pool.get().unwrap();
+        c.ping().unwrap();
+    });
+    assert_eq!(n, 0, "a monitored pool allocated {n} times in 100 runs");
 }

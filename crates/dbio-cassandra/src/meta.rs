@@ -3,7 +3,7 @@
 //! allocations.
 
 use crate::error::{Error, Result};
-use crate::proto::{MALFORMED, META_GLOBAL, META_MORE_PAGES, META_NO_METADATA, Notation};
+use crate::proto::{MALFORMED, META_CHANGED, META_GLOBAL, META_MORE_PAGES, META_NO_METADATA, Notation};
 use dbio_core::buf::Reader;
 
 /// The CQL type ids.
@@ -58,7 +58,7 @@ pub struct Type<'a> {
 
 /// The encodings of the types a vector's element can be, for vectors,
 /// whose element the protocol names by its class.
-static PRIMITIVES: [(&str, [u8; 2]); 20] = [
+pub(crate) static PRIMITIVES: [(&str, [u8; 2]); 20] = [
     ("AsciiType", [0, 0x01]),
     ("LongType", [0, 0x02]),
     ("BytesType", [0, 0x03]),
@@ -86,6 +86,16 @@ impl<'a> Type<'a> {
     #[cfg(test)]
     pub(crate) fn at(b: &'a [u8]) -> Self {
         Type { b }
+    }
+
+    /// The type encoded in `b`, as the protocol writes it.
+    pub(crate) fn of(b: &'a [u8]) -> Self {
+        Type { b }
+    }
+
+    /// The type's encoding.
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        self.b
     }
 
     #[inline(always)]
@@ -375,6 +385,8 @@ pub(crate) struct RowsHeader<'a> {
     pub(crate) columns: usize,
     pub(crate) paging_state: Option<&'a [u8]>,
     pub(crate) no_metadata: bool,
+    /// v5: the result's columns changed; their new id.
+    pub(crate) new_metadata_id: Option<&'a [u8]>,
 }
 
 impl Meta {
@@ -395,6 +407,26 @@ impl Meta {
         Type { b: self.buf.get(at..).unwrap_or_default() }
     }
 
+    /// Becomes a copy of `o`, into the buffers it has.
+    pub(crate) fn copy_from(&mut self, o: &Meta) {
+        self.buf.clear();
+        self.buf.extend_from_slice(&o.buf);
+        self.cols.clear();
+        self.cols.extend_from_slice(&o.cols);
+        self.pk.clear();
+        self.pk.extend_from_slice(&o.pk);
+    }
+
+    /// Whether `o` describes the same columns.
+    pub(crate) fn same(&self, o: &Meta) -> bool {
+        self.cols.len() == o.cols.len() && self.buf == o.buf
+    }
+
+    /// The name of column `i`.
+    pub(crate) fn name(&self, i: usize) -> &str {
+        self.cols.get(i).map_or("", |c| self.str(c.name))
+    }
+
     pub(crate) fn position(&self, name: &str) -> Option<usize> {
         self.cols.iter().position(|c| self.str(c.name) == name)
     }
@@ -412,11 +444,12 @@ impl Meta {
         let n = r.i32().ok_or(MALFORMED)?;
         let columns = usize::try_from(n).map_err(|_| MALFORMED)?;
         let paging_state = if flags & META_MORE_PAGES != 0 { r.value().ok_or(MALFORMED)? } else { None };
+        let new_metadata_id = if flags & META_CHANGED != 0 { Some(r.short_bytes().ok_or(MALFORMED)?) } else { None };
         let no_metadata = flags & META_NO_METADATA != 0;
         if !no_metadata {
             self.read_columns(r, flags, columns)?;
         }
-        Ok(RowsHeader { columns, paging_state, no_metadata })
+        Ok(RowsHeader { columns, paging_state, no_metadata, new_metadata_id })
     }
 
     /// Reads a prepared statement's bind marker metadata.

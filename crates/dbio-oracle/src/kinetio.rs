@@ -36,10 +36,14 @@
 
 use crate::config::Config;
 use crate::conn::{Core, RawRows};
-use crate::error::{Error, Result};
+use crate::error::{BatchError, Error, Result};
+use crate::logminer::{
+    ADD_FIRST_SQL, ADD_MORE_SQL, COLS_SQL, Charsets, ColumnMeta, END_SQL, Event, KEY_SQL, LOGS_SQL, LogMinerOptions,
+    MineState, MinedRow, SESSION_SQL, START_SQL, Start, TableMeta, contents_sql,
+};
 use crate::row::{Column, FromRow, Params, Row};
 use crate::tx::TxOptions;
-use crate::types::FromSql;
+use crate::types::{FromSql, RefCursor};
 use dbio_core::kinetio::KStream;
 use dbio_core::local_pool::{LocalManage, LocalPool, LocalPooled};
 use dbio_core::pool::PoolConfig;
@@ -76,6 +80,16 @@ impl Drop for Rows<'_> {
     fn drop(&mut self) {
         self.raw.abandon();
     }
+}
+
+/// A LOB that [`Conn::lob`] found, read and written in pieces through its
+/// locator: a call a piece, so a LOB larger than memory streams.
+pub struct Lob<'c> {
+    core: &'c mut Core<KStream>,
+}
+
+impl Lob<'_> {
+    lob_api!(async; awaiting);
 }
 
 /// A transaction, or a savepoint inside one, dereferencing to the
@@ -161,4 +175,32 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+/// Committed changes read from the redo log with LogMiner: see
+/// [`logminer`](crate::logminer).
+#[derive(Debug)]
+pub struct LogMinerStream {
+    conn: Conn,
+    state: MineState,
+    opts: LogMinerOptions,
+    contents: String,
+    pdb_mode: bool,
+    logs: String,
+    log_ends: Vec<usize>,
+    /// The statement that writes out the redo before a window; empty
+    /// without a flush table.
+    flush: String,
+}
+
+impl LogMinerStream {
+    logminer_api!(async; awaiting);
+}
+
+impl Conn {
+    /// Turns the connection into a [`LogMinerStream`] that reads committed
+    /// changes from the redo log: see [`logminer`](crate::logminer).
+    pub async fn logminer_stream(self, opts: &LogMinerOptions) -> Result<LogMinerStream> {
+        LogMinerStream::open(self, opts).await
+    }
 }

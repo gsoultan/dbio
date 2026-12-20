@@ -29,8 +29,11 @@
 //! [`Conn::collections`], payload indexes), points ([`Conn::upsert`] and
 //! [`Batch`], [`Conn::get`], [`Conn::delete`], [`Conn::delete_where`],
 //! [`Conn::set_payload`]), nearest-neighbour search with filters
-//! ([`Conn::search`], [`Filter`]), [`Conn::scroll`], [`Conn::count`], and
-//! any other call ([`Conn::invoke`]). Points, payloads and filters are
+//! ([`Conn::search`], [`Filter`]), the universal query with prefetches,
+//! fusion, recommend, discover, order by, batches and groups
+//! ([`Conn::query`], [`Query`], [`Conn::query_batch`],
+//! [`Conn::query_groups`]), aliases ([`Conn::update_aliases`]),
+//! [`Conn::scroll`], [`Conn::count`], and any other call ([`Conn::invoke`]). Points, payloads and filters are
 //! written from borrowed parts; answers are read where they lie, borrowed
 //! until the client's next call.
 //!
@@ -88,6 +91,8 @@ pub mod kinetio;
 mod point;
 mod pool;
 mod proto;
+mod query;
+mod shard;
 mod value;
 
 pub use blocking::Conn;
@@ -100,4 +105,9 @@ pub use filter::{Condition, Filter, Match, Range};
 pub use point::{Batch, Point, PointId, PointRef, Points, Search, Vector, VectorRef, Vectors};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use proto::{Floats, Varints};
+pub use query::{
+    AliasChange, Aliases, Batches, Fusion, Group, GroupKey, Groups, Input, Prefetch, Query, QueryKind,
+    RecommendStrategy,
+};
+pub use shard::{ShardKey, ShardKeyOptions, ShardKeys, Snapshot, Snapshots};
 pub use value::{FromValue, List, Map, Value, ValueRef};

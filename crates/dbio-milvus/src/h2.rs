@@ -11,6 +11,7 @@
 use crate::error::{DbError, Error, Result};
 use crate::hpack;
 use dbio_core::connect::Connect;
+use dbio_core::gzip::{self, Gzip};
 use dbio_core::transport;
 use std::io;
 
@@ -20,6 +21,9 @@ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// The largest frame the client takes: HTTP/2's default, so no setting.
 const FRAME_MAX: usize = 16384;
 const READ_BUF: usize = 64 << 10;
+/// Requests this long or longer are sent gzipped, when compression is on:
+/// below it the packing costs more CPU than the bytes it saves.
+pub(crate) const COMPRESS_MIN: usize = 1024;
 /// The largest flow-control window.
 const WINDOW_MAX: i64 = (1 << 31) - 1;
 /// The longest header block taken.
@@ -91,6 +95,11 @@ pub(crate) struct H2<S> {
     message: Vec<u8>,
     /// The header fields every call sends after `:path`.
     fixed: Vec<u8>,
+    /// gzip for messages of [`COMPRESS_MIN`] bytes or more, when asked
+    /// for; the packed request, and an answer unpacked.
+    gzip: Option<Gzip>,
+    zout: Vec<u8>,
+    zin: Vec<u8>,
     https: bool,
     id: u32,
     next_id: u32,
@@ -142,7 +151,10 @@ fn room(v: &mut Vec<u8>, extra: usize) {
 impl<S: Connect> H2<S> {
     /// A connection over `stream`: `fixed` is the header block's fields
     /// after `:path`.
-    pub(crate) fn new(stream: S, bufs: Bufs, fixed: &[u8], https: bool) -> Self {
+    /// With `gzip`, requests of [`COMPRESS_MIN`] bytes or more are sent
+    /// packed, and packed answers are taken: the caller's `fixed` then
+    /// carries `grpc-encoding` and `grpc-accept-encoding`.
+    pub(crate) fn new(stream: S, bufs: Bufs, fixed: &[u8], https: bool, gzip: bool) -> Self {
         let Bufs { mut buf, mut out, mut body } = bufs;
         if buf.len() < READ_BUF {
             buf.resize(READ_BUF, 0);
@@ -161,6 +173,9 @@ impl<S: Connect> H2<S> {
             body,
             message: Vec::new(),
             fixed: fixed.to_vec(),
+            gzip: gzip.then(Gzip::new),
+            zout: Vec::new(),
+            zin: Vec::new(),
             https,
             id: 0,
             next_id: 1,
@@ -311,6 +326,31 @@ impl<S: Connect> H2<S> {
     /// the response message in [`H2::body`], at most `max` bytes. A status
     /// other than OK is [`Error::Db`].
     pub(crate) async fn call(&mut self, path: &[u8], msg: &[u8], max: usize) -> Result<(usize, usize)> {
+        let packed = match &mut self.gzip {
+            Some(g) if msg.len() >= COMPRESS_MIN => {
+                self.zout.clear();
+                g.pack(msg, &mut self.zout);
+                // Sent packed only when that is smaller.
+                self.zout.len() < msg.len()
+            }
+            _ => false,
+        };
+        if !packed {
+            return self.send(path, msg, 0, max).await;
+        }
+        // Lent to the call and given back, so its room is kept.
+        let z = std::mem::take(&mut self.zout);
+        let r = self.send(path, &z, 1, max).await;
+        self.zout = z;
+        if self.zout.capacity() > BUF_KEEP {
+            self.zout.clear();
+            self.zout.shrink_to(READ_BUF);
+        }
+        r
+    }
+
+    /// Sends `msg`, packed if `flag` is 1, and reads the answer.
+    async fn send(&mut self, path: &[u8], msg: &[u8], flag: u8, max: usize) -> Result<(usize, usize)> {
         if !self.usable() {
             return Err(Error::Closed);
         }
@@ -355,7 +395,7 @@ impl<S: Connect> H2<S> {
         // allow.
         self.stream_window = self.peer_window;
         let [l0, l1, l2, l3] = len.to_be_bytes();
-        let prefix = [0, l0, l1, l2, l3];
+        let prefix = [flag, l0, l1, l2, l3];
         let total = 5 + msg.len();
         let mut sent = 0;
         let mut resp = Resp::default();
@@ -400,7 +440,7 @@ impl<S: Connect> H2<S> {
                 self.flush().await?;
             }
         }
-        self.finish(&resp)
+        self.finish(&resp, max)
     }
 
     /// Handles a frame; returns whether something is owed the server now.
@@ -627,7 +667,7 @@ impl<S: Connect> H2<S> {
     }
 
     /// The outcome of an ended response.
-    fn finish(&mut self, resp: &Resp) -> Result<(usize, usize)> {
+    fn finish(&mut self, resp: &Resp, max: usize) -> Result<(usize, usize)> {
         self.interrupted = false;
         self.served += 1;
         if resp.http_status != 200 {
@@ -651,13 +691,24 @@ impl<S: Connect> H2<S> {
                 let Some((&[flag, a, b2, c, d], rest)) = b.split_first_chunk::<5>() else {
                     return Err(Error::Db(DbError::grpc(INTERNAL, "the server sent no response message".into())));
                 };
-                if flag != 0 {
-                    return Err(Error::Protocol("a compressed gRPC message, which was not asked for"));
-                }
                 if u32::from_be_bytes([a, b2, c, d]) as usize != rest.len() {
                     return Err(Error::Protocol("a gRPC message whose length is not its prefix's"));
                 }
-                Ok((5, b.len()))
+                match flag {
+                    0 => Ok((5, b.len())),
+                    // gzip, the one encoding offered.
+                    1 if self.gzip.is_some() => {
+                        self.zin.clear();
+                        if self.zin.capacity() > BUF_KEEP {
+                            self.zin.shrink_to(READ_BUF);
+                        }
+                        gzip::gunzip(rest, max, &mut self.zin)
+                            .map_err(|_| Error::Protocol("a gzip gRPC message that does not unpack"))?;
+                        std::mem::swap(&mut self.body, &mut self.zin);
+                        Ok((0, self.body.len()))
+                    }
+                    _ => Err(Error::Protocol("a compressed gRPC message, which was not asked for")),
+                }
             }
             Some(code) => {
                 let message = dbio_core::url::percent_decode(&String::from_utf8_lossy(&self.message), false)

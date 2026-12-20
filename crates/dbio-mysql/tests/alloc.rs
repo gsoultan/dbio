@@ -154,6 +154,75 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "windowed batch");
 
+    // The compressed protocol: frames written and inflated into buffers
+    // kept from one statement to the next.
+    let mut zc = Conn::connect_config(cfg.clone().compress(true)).unwrap();
+    let n = allocs(|i| {
+        let v: i64 = zc.query_scalar("SELECT ? + 1", &(i,)).unwrap();
+        assert_eq!(v, i + 1);
+        let mut k = 0;
+        zc.for_each(all_bin.as_str(), &(0i64,), |r| {
+            let _: &str = r.get(1)?;
+            k += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(k, 100);
+    });
+    assert_eq!(n, 0, "compressed");
+    drop(zc);
+
+    // zstd (zlib on MariaDB): read into the same buffers, the reader's
+    // tables kept.
+    let mut zc = Conn::connect_config(cfg.clone().compression(Some(dbio_mysql::Compression::Zstd(3)))).unwrap();
+    let n = allocs(|i| {
+        let v: i64 = zc.query_scalar("SELECT ? + 1", &(i,)).unwrap();
+        assert_eq!(v, i + 1);
+        let mut k = 0;
+        zc.for_each(all_bin.as_str(), &(0i64,), |r| {
+            let _: &str = r.get(1)?;
+            k += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(k, 100);
+    });
+    assert_eq!(n, 0, "compressed zstd");
+    drop(zc);
+
+    // A value streamed ahead with COM_STMT_SEND_LONG_DATA.
+    let long = c.prepare(&format!("UPDATE {table} SET name = ? WHERE id = ?")).unwrap();
+    let piece = [b'x'; 40];
+    let n = allocs(|i| {
+        c.send_long_data(long, 0, &piece).unwrap();
+        c.send_long_data(long, 0, &piece[..8]).unwrap();
+        c.execute(&long, &(dbio_mysql::LongData, i + 1)).unwrap();
+    });
+    assert_eq!(n, 0, "long data");
+    c.close_statement(long).unwrap();
+
+    // A cursor, opened and fetched in batches.
+    let cur = c.prepare(&format!("SELECT id, name FROM {table} WHERE id > ?")).unwrap();
+    let n = allocs(|_| {
+        c.open_cursor(cur, &(50i64,)).unwrap();
+        let mut k = 0;
+        loop {
+            let mut rows = c.fetch(cur, 20).unwrap();
+            let mut got = 0;
+            while let Some(r) = rows.next().unwrap() {
+                let _: &str = r.get(1).unwrap();
+                got += 1;
+            }
+            if got == 0 {
+                break;
+            }
+            k += got;
+        }
+        assert_eq!(k, 50);
+    });
+    assert_eq!(n, 0, "cursor");
+    c.close_statement(cur).unwrap();
+
     c.execute(format!("DROP TABLE {table}").as_str(), &()).unwrap();
 
     #[cfg(feature = "kinetio")]

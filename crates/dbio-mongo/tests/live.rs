@@ -474,3 +474,93 @@ fn documents_built_from_data() {
     assert_eq!(t.count(&filter).unwrap(), 1);
     t.drop().unwrap();
 }
+
+#[test]
+fn gridfs_files() {
+    let Some(mut c) = conn() else { return };
+    let bucket = coll_name();
+    let mut fs = c.gridfs(DB, &bucket).chunk_size(1000);
+    // Empty, smaller than a chunk, an exact number of chunks, and more than
+    // one message of chunks.
+    let sizes = [0usize, 10, 3000, 70_500];
+    let mut ids = Vec::new();
+    for (i, &n) in sizes.iter().enumerate() {
+        let data: Vec<u8> = (0..n).map(|k| (k * 7 + i) as u8).collect();
+        ids.push((fs.upload(&format!("f{i}"), &data).unwrap(), data));
+    }
+    let mut out = Vec::new();
+    for (id, data) in &ids {
+        out.clear();
+        assert_eq!(fs.download(*id, &mut out).unwrap(), Some(data.len() as u64));
+        assert!(out == *data);
+    }
+    // Piece by piece, uneven writes, with metadata.
+    let meta = doc! { "kind": "log" };
+    let mut up = fs.open_upload_with("pieces", Some(&meta)).unwrap();
+    let mut whole = Vec::new();
+    for k in 0..200u32 {
+        let piece: Vec<u8> = (0..(k * 13 % 777)).map(|x| (x ^ k) as u8).collect();
+        up.write(&piece).unwrap();
+        whole.extend_from_slice(&piece);
+    }
+    let id = up.finish().unwrap();
+    let mut d = fs.open_download(id).unwrap().unwrap();
+    assert_eq!(d.remaining(), whole.len() as u64);
+    let mut got = Vec::new();
+    let mut chunks = 0;
+    while let Some(c) = d.next_chunk().unwrap() {
+        assert!(c.len() <= 1000);
+        got.extend_from_slice(c);
+        chunks += 1;
+    }
+    drop(d);
+    assert!(got == whole);
+    assert_eq!(chunks, whole.len().div_ceil(1000));
+    // Its document.
+    {
+        let mut cur = fs.find(&doc! { "filename": "pieces" }).unwrap();
+        let f = cur.next().unwrap().unwrap();
+        assert_eq!(f.get::<i64>("length").unwrap(), whole.len() as i64);
+        assert_eq!(f.get::<i32>("chunkSize").unwrap(), 1000);
+        assert_eq!(f.get::<Doc>("metadata").unwrap().get::<&str>("kind").unwrap(), "log");
+    }
+    // A download dropped part-way leaves the connection good.
+    {
+        let mut d = fs.open_download(ids[3].0).unwrap().unwrap();
+        d.next_chunk().unwrap().unwrap();
+    }
+    // Revisions by name.
+    let r1 = fs.upload("same", b"one").unwrap();
+    let r2 = fs.upload("same", b"two").unwrap();
+    assert_eq!(fs.find_by_name("same", -1).unwrap(), Some(r2));
+    assert_eq!(fs.find_by_name("same", 0).unwrap(), Some(r1));
+    assert_eq!(fs.find_by_name("same", -2).unwrap(), Some(r1));
+    assert_eq!(fs.find_by_name("same", 2).unwrap(), None);
+    assert_eq!(fs.find_by_name("none", -1).unwrap(), None);
+    // Renamed, deleted, missing.
+    assert!(fs.rename(r1, "other").unwrap());
+    assert_eq!(fs.find_by_name("other", -1).unwrap(), Some(r1));
+    assert!(fs.delete(r1).unwrap());
+    assert!(!fs.delete(r1).unwrap());
+    assert!(fs.open_download(r1).unwrap().is_none());
+    assert_eq!(fs.download(r1, &mut out).unwrap(), None);
+    // Given up: its chunks are gone.
+    let mut up = fs.open_upload("gone").unwrap();
+    up.write(&[1u8; 5000]).unwrap();
+    up.write(&[1u8; 20_000]).unwrap();
+    let gone = up.id();
+    up.abort().unwrap();
+    let chunks_coll = format!("{bucket}.chunks");
+    assert_eq!(c.collection(DB, &chunks_coll).count(&doc! { "files_id": gone }).unwrap(), 0);
+    // A chunk missing is an error, not a short file.
+    let (id, _) = &ids[2];
+    c.collection(DB, &chunks_coll).delete_one(&doc! { "files_id": *id, "n": 1 }).unwrap();
+    let mut fs = c.gridfs(DB, &bucket);
+    let e = fs.download(*id, &mut out).unwrap_err();
+    assert!(matches!(e, Error::Bson(_)), "{e}");
+    // A chunk size no document can hold is refused.
+    assert!(fs.upload("x", b"x").is_ok());
+    let mut big = c.gridfs(DB, &bucket).chunk_size(0);
+    assert!(matches!(big.upload("x", b"x"), Err(Error::Usage(_))));
+    c.gridfs(DB, &bucket).drop().unwrap();
+}

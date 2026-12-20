@@ -24,7 +24,7 @@ pub(crate) struct Cell {
     pub(crate) e: u32,
 }
 
-fn cell(buf: &[u8], s: usize, e: usize, scratch: &mut Vec<u8>) -> Result<Cell> {
+pub(crate) fn cell(buf: &[u8], s: usize, e: usize, scratch: &mut Vec<u8>) -> Result<Cell> {
     Ok(match buf.get(s) {
         Some(b'n') => Cell { tag: C_NULL, s: 0, e: 0 },
         Some(b't') => Cell { tag: C_TRUE, s: 0, e: 0 },

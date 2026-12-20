@@ -27,6 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GREMLIN_URL: gremlin://127.0.0.1:8182/gremlin
+      # A graph with transactions, for commit and rollback.
+      GREMLIN_TX_URL: gremlin://127.0.0.1:8183/gremlin
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
@@ -36,12 +38,15 @@ jobs:
     - name: Start Gremlin Server
       run: |
         docker run -d --name gremlin -p 8182:8182 tinkerpop/gremlin-server:3.7.3
-        for i in $(seq 90); do
-          (exec 3<>/dev/tcp/127.0.0.1/8182) 2>/dev/null && exit 0
-          sleep 2
+        docker run -d --name gremlintx -p 8183:8182 tinkerpop/gremlin-server:3.7.3 conf/gremlin-server-transaction.yaml
+        for port in 8182 8183; do
+          up=
+          for i in $(seq 90); do
+            (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && { up=1; break; }
+            sleep 2
+          done
+          [ -n "$up" ] || { docker logs gremlin; docker logs gremlintx; exit 1; }
         done
-        docker logs gremlin
-        exit 1
     - run: cargo clippy -p dbio-gremlin --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-gremlin --all-features
     - run: cargo clippy -p dbio-gremlin --all-targets -- -D warnings

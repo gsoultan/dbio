@@ -2,6 +2,7 @@
 //! return.
 
 use crate::bson::{Document, ToBson};
+use crate::config::{Compressor, W};
 use std::time::Duration;
 
 /// Options of a find. `Default` is a plain find: every matching document,
@@ -79,4 +80,28 @@ pub struct ServerInfo {
     pub is_mongos: bool,
     /// Whether it took writes when the connection opened.
     pub writable: bool,
+    /// Whether it was a secondary of its replica set.
+    pub secondary: bool,
+    /// `host:port`, as connected to.
+    pub address: String,
+    /// How long it keeps an idle session; `None` where it has none, as a
+    /// standalone server.
+    pub logical_session_timeout: Option<Duration>,
+    /// The wire compression agreed with it.
+    pub compressor: Option<Compressor>,
+}
+
+/// Options of a transaction. `Default` takes the connection's read and
+/// write concerns.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TransactionOptions<'a> {
+    /// The read concern level of the transaction's reads, such as
+    /// `snapshot` or `majority`.
+    pub read_concern: Option<&'a str>,
+    /// The write concern the commit waits for.
+    pub write_concern: Option<&'a W>,
+    /// Whether the commit waits for the journal.
+    pub journal: Option<bool>,
+    /// How long the commit waits for its write concern.
+    pub w_timeout: Option<Duration>,
 }

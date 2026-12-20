@@ -253,3 +253,76 @@ fn tls() {
         assert_eq!(n, 2000);
     });
 }
+
+/// Logical replication on kinetio: the same stream, awaited; a future
+/// dropped while it waits closes the stream rather than leaving it half-read.
+#[test]
+fn replication_stream() {
+    use dbio_postgres::Config;
+    use dbio_postgres::replication::{Event, ReplicationOptions};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let level: String = c.query_scalar("SELECT current_setting('wal_level')", &()).await.unwrap();
+        if level != "logical" {
+            return;
+        }
+        let t = table(&mut c, "id int8 PRIMARY KEY, note text").await;
+        c.batch_execute(&format!("CREATE PUBLICATION {t}_pub FOR TABLE {t}")).await.unwrap();
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.replication(true);
+        let mut opts = ReplicationOptions::new(&format!("{t}_slot"));
+        opts.publication(&format!("{t}_pub")).create_slot(true);
+        let mut s = Conn::connect_config(&cfg).await.unwrap().start_replication(&opts).await.unwrap();
+        c.execute(&format!("INSERT INTO {t} VALUES (1, 'a'), (2, 'b')"), &()).await.unwrap();
+        let mut ids = Vec::new();
+        loop {
+            match s.next_timeout(Duration::from_secs(10)).await.unwrap().expect("changes in time") {
+                Event::Change(ch) => ids.push(ch.after().unwrap().get::<i64, _>("id").unwrap()),
+                Event::Commit(cm) => {
+                    s.ack(cm.position());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ids, [1, 2]);
+        s.send_status().await.unwrap();
+        assert!(s.next_timeout(Duration::from_millis(50)).await.unwrap().is_none(), "nothing more");
+
+        // A wait dropped part-way leaves the stream closed, not half-read.
+        {
+            let fut = s.next();
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(s.next_timeout(Duration::from_millis(10)).await.is_err());
+        assert!(s.is_closed());
+        drop(s);
+        c.batch_execute(&format!("DROP PUBLICATION {t}_pub; DROP TABLE {t}")).await.unwrap();
+    });
+}
+
+#[test]
+fn large_objects() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let data: Vec<u8> = (0..(1 << 20) + 5).map(|i| (i % 253) as u8).collect();
+        let mut tx = c.transaction().await.unwrap();
+        let oid = tx.lo_create(0).await.unwrap();
+        let mut lo = tx.lo_open(oid, dbio_postgres::LoMode::ReadWrite).await.unwrap();
+        assert_eq!(lo.write(&data).await.unwrap(), data.len());
+        assert_eq!(lo.seek(std::io::SeekFrom::Current(-5)).await.unwrap(), 1 << 20);
+        let mut back = vec![0; data.len()];
+        assert_eq!(lo.read(&mut back).await.unwrap(), 5);
+        assert_eq!(lo.tell().await.unwrap(), data.len() as u64);
+        lo.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+        assert_eq!(lo.read(&mut back).await.unwrap(), data.len());
+        assert_eq!(back, data);
+        lo.truncate(3).await.unwrap();
+        lo.close().await.unwrap();
+        tx.lo_unlink(oid).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+}

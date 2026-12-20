@@ -72,6 +72,8 @@ enum Ev {
     Other,
     /// The server waits for an acknowledgement before it goes on.
     Flush,
+    /// A PL/SQL block's OUT binds, read.
+    Out,
 }
 
 /// One value of a row as it lies in the message, before it is placed.
@@ -82,6 +84,27 @@ enum Raw {
     Null,
     Clr(Clr),
     Rowid([u64; 4]),
+    /// A cursor the statement opened: which of the reply's children.
+    Cursor(u32),
+    /// A native JSON value: its OSON image.
+    Json(Clr),
+}
+
+/// The largest JSON value fetched, and the flag that fetches it inline.
+const JSON_MAX: u32 = 32 << 20;
+const LOB_PREFETCH: u64 = 0x0200_0000;
+
+/// The most rows one array DML request carries.
+const MAX_ITERS: usize = 65_535;
+/// Bind values held past this are let go of after array DML.
+const BIG_VALS: usize = 1 << 20;
+
+/// A cursor a statement opened and handed back: a REF CURSOR OUT bind or
+/// an implicit result, with its columns.
+#[derive(Default)]
+struct Child {
+    cursor: u32,
+    cols: Vec<Column>,
 }
 
 /// Where a result's columns are kept.
@@ -91,6 +114,8 @@ pub(crate) enum Source {
     Last,
     /// A cached statement's.
     Stmt(u32),
+    /// A PL/SQL block's OUT binds.
+    Out,
 }
 
 /// What the reply being read has said so far.
@@ -102,6 +127,32 @@ struct Reply {
     /// Bind directions of a PL/SQL block: 32 in, 16 out, 48 both.
     dirs: Vec<u8>,
     nbinds: usize,
+    /// Each bind's type and character set form, as sent.
+    kinds: Vec<(u8, u8)>,
+    /// The OUT and IN OUT binds, as columns of the row their values make.
+    out_cols: Vec<Column>,
+    /// Whether that row has come.
+    out_ready: bool,
+    /// The cursors the statement opened; the list is reused. The first
+    /// `nchildren` are this reply's.
+    children: Vec<Child>,
+    nchildren: usize,
+    /// Which of them are implicit results.
+    implicit: (usize, usize),
+    /// The rows of an array DML that failed, as the last reply listed
+    /// them: offset, code, message. The list is reused; `nbatch` are this
+    /// reply's.
+    batch: Vec<(u32, u32, String)>,
+    nbatch: usize,
+    /// The reply is to a LOB operation: its data and return parameters
+    /// are the LOB's.
+    lob_op: bool,
+    /// The LOB the last `lob` query found: its locator, which operations
+    /// send and the server may update.
+    lob_loc: Vec<u8>,
+    /// What a LOB read returned, and the amount an operation reported.
+    lob_data: Vec<u8>,
+    lob_amount: Option<i64>,
     ended: bool,
     described: bool,
     /// A describe of a statement run on its cached cursor keeps the
@@ -119,10 +170,17 @@ struct Reply {
 /// over kinetio's.
 pub(crate) struct Core<S> {
     pub(crate) io: Io<S>,
+    /// The configured I/O timeout, put back after a longer wait.
+    pub(crate) io_timeout: Option<std::time::Duration>,
     pub(crate) caps: Caps,
     pub(crate) acfl: (u8, u8),
     pub(crate) cache: Cache,
     reply: Reply,
+    /// Counts statements run, so that a [`RefCursor`](crate::RefCursor)
+    /// knows whether it is still the current reply's.
+    pub(crate) epoch: u32,
+    /// The session is a DRCP pooled server's.
+    pub(crate) drcp: bool,
     /// Where each value of the current row lies.
     spans: Vec<Span>,
     /// Values sent in chunks, gathered; text converted to UTF-8; values a
@@ -134,6 +192,8 @@ pub(crate) struct Core<S> {
     /// The columns of results that are not a cached statement's. The list
     /// is reused, so that the names' memory is.
     last_cols: Vec<Column>,
+    /// The object and collection types described so far.
+    types: Vec<std::sync::Arc<crate::object::ObjectType>>,
     pub(crate) src: Source,
     /// The cursor of the statement being run or read, and whether it is the
     /// connection's to close when done (not cached).
@@ -148,6 +208,24 @@ pub(crate) struct Core<S> {
     meta: Vec<u8>,
     vals: Vec<u8>,
     longs: Vec<u8>,
+    /// A later row's bind types, compared with the first's.
+    meta2: Vec<u8>,
+    /// How many rows of values the request carries (array DML), each
+    /// framed in `vals` as a message of its own when `framed`.
+    iters: u32,
+    framed: bool,
+    /// The request asks for the errors of each row (array DML).
+    want_batch_errors: bool,
+    /// Array DML outside a transaction commits with its last request only.
+    defer_commit: bool,
+    /// The query is for a LOB's locator: not cached, its LOBs defined as
+    /// locators rather than values.
+    lob_query: bool,
+    /// The LOB's type and character set form.
+    lob_ty: (u8, u8),
+    /// The rows array DML found errors in, across its requests.
+    batch_errors: Vec<crate::error::BatchError>,
+    nbatch_errors: usize,
     /// Cursors to close with the next request.
     close: Vec<u32>,
     pub(crate) tx_depth: u32,
@@ -228,16 +306,20 @@ impl<S: Connect> Core<S> {
         let max_value = config.max_value_size;
         Core {
             io: Io::new(stream, max_value.saturating_add(64 * 1024)),
+            io_timeout: config.io_timeout,
             caps: Caps::default(),
             acfl: (0, 0),
             cache: Cache::new(config.statement_cache_capacity),
             reply: Reply { ended: true, ..Default::default() },
+            epoch: 0,
+            drcp: false,
             spans: Vec::with_capacity(16),
             arena: Vec::new(),
             text: Vec::new(),
             hold: Vec::new(),
             hold2: Vec::new(),
             last_cols: Vec::new(),
+            types: Vec::new(),
             src: Source::Last,
             cursor: 0,
             own_cursor: false,
@@ -247,6 +329,15 @@ impl<S: Connect> Core<S> {
             meta: Vec::with_capacity(256),
             vals: Vec::with_capacity(1024),
             longs: Vec::new(),
+            meta2: Vec::new(),
+            iters: 1,
+            framed: false,
+            want_batch_errors: false,
+            defer_commit: false,
+            lob_query: false,
+            lob_ty: (0, 0),
+            batch_errors: Vec::new(),
+            nbatch_errors: 0,
             close: Vec::new(),
             tx_depth: 0,
             prefetch: config.prefetch_rows,
@@ -266,11 +357,20 @@ impl<S: Connect> Core<S> {
     /// The negotiations and the logon.
     async fn startup(&mut self, config: &Config, descriptor: &str) -> Result<()> {
         if self.wants_ano() {
-            self.ano().await?;
+            self.ano(config.native_encryption, config.native_checksum, config.kerberos).await?;
+        } else if config.kerberos {
+            return Err(Error::Auth("Kerberos needs the advanced negotiation, which the server did not ask for"));
+        } else if config.native_encryption == crate::NativeSecurity::Required
+            || config.native_checksum == crate::NativeSecurity::Required
+        {
+            return Err(Error::Auth("native network security is required, and the server offers no negotiation"));
         }
         self.protocol().await?;
         self.data_types().await?;
-        self.authenticate(&config.user, &config.password, config.role, &config.program, descriptor).await
+        let drcp =
+            (config.pooled && config.role == crate::Role::None).then_some((config.cclass.as_str(), config.purity));
+        self.drcp = drcp.is_some();
+        self.authenticate(config, descriptor, drcp).await
     }
 
     /// Sends the request in the write buffer and reads its reply's
@@ -421,7 +521,66 @@ impl<S: Connect> Core<S> {
         match self.src {
             Source::Last => &self.last_cols,
             Source::Stmt(slot) => self.cache.info(slot).map(|i| i.columns.as_slice()).unwrap_or_default(),
+            Source::Out => &self.reply.out_cols,
         }
+    }
+
+    /// Lets go of the cursors the last statement opened and nobody took:
+    /// they are closed with the next request.
+    fn drop_children(&mut self) {
+        let n = self.reply.nchildren;
+        for c in self.reply.children.iter_mut().take(n) {
+            if c.cursor != 0 {
+                self.close.push(c.cursor);
+                c.cursor = 0;
+            }
+        }
+        self.reply.nchildren = 0;
+        self.reply.implicit = (0, 0);
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// The implicit results of the last statement, in the order it
+    /// returned them.
+    pub(crate) fn implicit_results(&self) -> impl ExactSizeIterator<Item = crate::types::RefCursor> + use<S> {
+        let (from, n) = self.reply.implicit;
+        let epoch = self.epoch;
+        (from..from + n).map(move |i| crate::types::RefCursor { idx: i as u32, epoch })
+    }
+
+    /// Reads the rows of a cursor the last statement opened.
+    pub(crate) async fn cursor_rows(&mut self, cur: crate::types::RefCursor) -> Result<RawRows<'_, S>> {
+        self.check().await?;
+        let idx = cur.idx as usize;
+        if cur.epoch != self.epoch || idx >= self.reply.nchildren {
+            return Err(Error::CursorGone);
+        }
+        let Some(child) = self.reply.children.get_mut(idx) else { return Err(Error::CursorGone) };
+        if child.cursor == 0 {
+            return Err(Error::CursorGone);
+        }
+        let cursor = std::mem::take(&mut child.cursor);
+        std::mem::swap(&mut self.last_cols, &mut child.cols);
+        self.release_cursor();
+        self.src = Source::Last;
+        attach_types(&mut self.last_cols, &self.types);
+        self.cursor = cursor;
+        self.own_cursor = true;
+        self.needs_define = self.last_cols.iter().any(|c| needs_define(c.info.ty));
+        self.spans.clear();
+        self.reply.has_bitvec = false;
+        self.reply.keep_defines = false;
+        self.reply.ended = true;
+        self.reply.err = None;
+        self.reply.code = 0;
+        self.io.keep = usize::MAX;
+        if self.last_cols.iter().any(|c| unsupported(c.info.ty)) {
+            self.release_cursor();
+            return Err(Error::Unsupported(
+                "a column of a type the driver cannot read; convert it in the cursor's query",
+            ));
+        }
+        Ok(RawRows { conn: self, done: false, count: 0, first: false })
     }
 
     fn bind_ctx(&self) -> BindCtx {
@@ -561,7 +720,7 @@ impl<S: Connect> Core<S> {
             }
             al8i4[7] = 1;
         } else {
-            al8i4[1] = 1;
+            al8i4[1] = self.iters as u64;
         }
         if op & OP_EXECUTE != 0 {
             al8i4[9] = 0x8000;
@@ -571,13 +730,26 @@ impl<S: Connect> Core<S> {
         }
         if define {
             let (cols, o) = match self.src {
-                Source::Last => (self.last_cols.as_slice(), &mut self.io.wbuf),
+                Source::Last | Source::Out => (self.last_cols.as_slice(), &mut self.io.wbuf),
                 Source::Stmt(slot) => {
                     (self.cache.info(slot).map(|i| i.columns.as_slice()).unwrap_or_default(), &mut self.io.wbuf)
                 }
             };
             for col in cols {
                 let typ = if col.define != 0 { col.define } else { col.info.ty };
+                if typ == ty::JSON {
+                    // Fetched inline, as LOBs are prefetched, up to 32 MiB.
+                    o.extend_from_slice(&[typ, 3, 0, 0]);
+                    put_ub(o, JSON_MAX as u64);
+                    o.push(0);
+                    put_ub(o, LOB_PREFETCH);
+                    o.extend_from_slice(&[0, 0, 0, 0]);
+                    put_ub(o, JSON_MAX as u64);
+                    if ttc >= 8 {
+                        o.push(0);
+                    }
+                    continue;
+                }
                 let long = matches!(col.info.ty, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW);
                 o.extend_from_slice(&[typ, 3, 0, 0]);
                 put_ub(o, if long { 0x3fff_ffff } else { 0x7fff_ffff });
@@ -600,7 +772,9 @@ impl<S: Connect> Core<S> {
     /// Writes the values of the binds: message 7, the `LONG` ones last.
     #[inline]
     fn write_values(&mut self, nbinds: usize) {
-        if nbinds > 0 {
+        if self.framed {
+            self.io.wbuf.extend_from_slice(&self.vals);
+        } else if nbinds > 0 {
             let o = &mut self.io.wbuf;
             o.push(MSG_ROW_DATA);
             o.extend_from_slice(&self.vals);
@@ -617,15 +791,35 @@ impl<S: Connect> Core<S> {
         self.meta.clear();
         self.vals.clear();
         self.longs.clear();
+        self.reply.kinds.clear();
+        self.reply.out_ready = false;
+        self.drop_children();
         let ctx = self.bind_ctx();
-        params.encode(&mut Binds { meta: &mut self.meta, vals: &mut self.vals, longs: &mut self.longs, ctx })?;
+        params.encode(&mut Binds {
+            meta: &mut self.meta,
+            kinds: &mut self.reply.kinds,
+            vals: &mut self.vals,
+            longs: &mut self.longs,
+            ctx,
+        })?;
+        self.iters = 1;
+        self.framed = false;
+        self.want_batch_errors = false;
+        self.defer_commit = false;
+        self.run_encoded(sql, n).await
+    }
+
+    /// Runs a statement whose binds are encoded.
+    async fn run_encoded(&mut self, sql: &str, n: usize) -> Result<Tok> {
         let kind = statement_kind(sql);
-        let autocommit = self.tx_depth == 0 && matches!(kind, Kind::Dml | Kind::Plsql);
+        let autocommit = self.tx_depth == 0 && matches!(kind, Kind::Dml | Kind::Plsql) && !self.defer_commit;
         let mut retried = false;
+        let mut types_loaded = false;
         loop {
             self.reply.nbinds = n;
             self.reply.dirs.clear();
-            let cached = if self.cache.enabled() && kind != Kind::Other { self.cache.lookup(sql) } else { None };
+            let cacheable = self.cache.enabled() && kind != Kind::Other && !self.lob_query;
+            let cached = if cacheable { self.cache.lookup(sql) } else { None };
             let reuse = match cached {
                 Some(slot) => {
                     let info = self.cache.info(slot)?;
@@ -662,11 +856,26 @@ impl<S: Connect> Core<S> {
                     } else if kind == Kind::Query {
                         let op = OP_EXECUTE | OP_NOT_PLSQL | if n > 0 { OP_BIND } else { 0 };
                         self.write_oall8(op, cursor, "", kind, 0, n, false);
+                    } else if kind == Kind::Plsql && n > 0 {
+                        // A block with binds runs through the full call,
+                        // which carries their directions: a re-execution
+                        // would take its OUT binds' buffers for input.
+                        let mut op = OP_EXECUTE | OP_BIND | OP_PLSQL_BIND | OP_PLSQL;
+                        if autocommit {
+                            op |= OP_COMMIT;
+                        }
+                        self.write_oall8(op, cursor, "", kind, 0, n, false);
+                    } else if self.want_batch_errors {
+                        let mut op = OP_EXECUTE | OP_BIND | OP_NOT_PLSQL | OP_BATCH_ERRORS;
+                        if autocommit {
+                            op |= OP_COMMIT;
+                        }
+                        self.write_oall8(op, cursor, "", kind, 0, n, false);
                     } else {
                         let o = &mut self.io.wbuf;
                         o.extend_from_slice(&[MSG_FUNCTION, FN_REEXECUTE, 0]);
                         put_ub(o, cursor as u64);
-                        put_ub(o, 1);
+                        put_ub(o, self.iters as u64);
                         put_ub(o, 0);
                         put_ub(o, autocommit as u64);
                     }
@@ -695,7 +904,7 @@ impl<S: Connect> Core<S> {
                     t
                 }
                 None => {
-                    let slot = if self.cache.enabled() && kind != Kind::Other {
+                    let slot = if cacheable {
                         if let Some(c) = self.cache.evict() {
                             self.close.push(c);
                         }
@@ -725,6 +934,9 @@ impl<S: Connect> Core<S> {
                     if autocommit {
                         op |= OP_COMMIT;
                     }
+                    if self.want_batch_errors {
+                        op |= OP_BATCH_ERRORS;
+                    }
                     self.start_req();
                     self.write_oall8(op, 0, sql, kind, 0, n, false);
                     self.write_values(n);
@@ -734,6 +946,54 @@ impl<S: Connect> Core<S> {
                     self.advance().await?
                 }
             };
+            if self.columns().iter().any(|c| c.info.ty == ty::OBJECT && c.object.is_none()) {
+                let cols = match self.src {
+                    Source::Last | Source::Out => &mut self.last_cols,
+                    Source::Stmt(slot) => &mut self.cache.info_mut(slot)?.columns,
+                };
+                if !attach_types(cols, &self.types) {
+                    // Types not yet described: the statement is put aside,
+                    // they are looked up, and it runs again, its binds kept.
+                    if types_loaded {
+                        return Err(Error::Protocol("an object type the data dictionary did not describe"));
+                    }
+                    types_loaded = true;
+                    let want: Vec<(String, String)> = cols
+                        .iter()
+                        .filter(|c| c.info.ty == ty::OBJECT && c.object.is_none())
+                        .map(|c| (c.obj_schema.clone(), c.obj_name.clone()))
+                        .collect();
+                    self.drain().await?;
+                    if let Source::Stmt(slot) = self.src {
+                        if let Some(c) = self.cache.remove(slot) {
+                            self.close.push(c);
+                        }
+                        self.src = Source::Last;
+                    }
+                    self.release_cursor();
+                    let saved = Saved {
+                        meta: std::mem::take(&mut self.meta),
+                        vals: std::mem::take(&mut self.vals),
+                        longs: std::mem::take(&mut self.longs),
+                        kinds: std::mem::take(&mut self.reply.kinds),
+                        iters: self.iters,
+                        framed: self.framed,
+                        batch_errors: self.want_batch_errors,
+                        defer_commit: self.defer_commit,
+                    };
+                    let loaded = Box::pin(self.load_types(want)).await;
+                    self.meta = saved.meta;
+                    self.vals = saved.vals;
+                    self.longs = saved.longs;
+                    self.reply.kinds = saved.kinds;
+                    self.iters = saved.iters;
+                    self.framed = saved.framed;
+                    self.want_batch_errors = saved.batch_errors;
+                    self.defer_commit = saved.defer_commit;
+                    loaded?;
+                    continue;
+                }
+            }
             if let Some(col) = self.columns().iter().find(|c| unsupported(c.info.ty)) {
                 let what = col.info.type_name();
                 self.drain().await?;
@@ -754,6 +1014,100 @@ impl<S: Connect> Core<S> {
             }
             return Ok(t);
         }
+    }
+
+    /// Describes object and collection types, and the types nested in
+    /// them, from the data dictionary, and keeps them.
+    async fn load_types(&mut self, mut want: Vec<(String, String)>) -> Result<()> {
+        use crate::object::{AttrKind, Attribute, CollectionKind, ObjectType, builtin};
+        const SQL: &str = "SELECT 0, coll_type, elem_type_owner, elem_type_name, elem_type_mod, 0 \
+            FROM all_coll_types WHERE owner = :1 AND type_name = :2 \
+            UNION ALL SELECT 1, attr_name, attr_type_owner, attr_type_name, attr_type_mod, attr_no \
+            FROM all_type_attrs WHERE owner = :3 AND type_name = :4 ORDER BY 1, 6";
+        type Rec = (i64, Option<String>, Option<String>, Option<String>, Option<String>, i64);
+        struct Desc {
+            schema: String,
+            name: String,
+            collection: Option<CollectionKind>,
+            /// Name, then the type's owner, name and modifier.
+            attrs: Vec<(String, Option<String>, String, Option<String>)>,
+        }
+        let known = |types: &[std::sync::Arc<ObjectType>], s: &str, n: &str| {
+            types.iter().find(|t| t.schema == s && t.name == n).cloned()
+        };
+        let (cs, ncs) = (self.caps.charset, self.caps.ncharset);
+        let mut found: Vec<Desc> = Vec::new();
+        while let Some((schema, name)) = want.pop() {
+            if known(&self.types, &schema, &name).is_some()
+                || found.iter().any(|d| d.schema == schema && d.name == name)
+            {
+                continue;
+            }
+            if found.len() >= 1000 {
+                return Err(Error::Protocol("more than 1000 object types nested in one another"));
+            }
+            let rows: Vec<Rec> = self.query_all(SQL, &(&*schema, &*name, &*schema, &*name)).await?;
+            let Some(first) = rows.first() else {
+                return Err(Error::Unsupported("an object type the data dictionary does not show to this user"));
+            };
+            let collection = (first.0 == 0).then(|| match first.1.as_deref() {
+                Some("VARYING ARRAY") => CollectionKind::Varray,
+                Some(k) if k.contains("INDEX") => CollectionKind::IndexBy,
+                _ => CollectionKind::Table,
+            });
+            let mut attrs = Vec::with_capacity(rows.len());
+            for (k, n, owner, tname, modifier, _) in rows {
+                if (k == 0) != collection.is_some() {
+                    continue;
+                }
+                let tname = tname.unwrap_or_default();
+                if builtin(owner.as_deref(), &tname, modifier.as_deref(), cs, ncs).is_none() {
+                    if let Some(o) = &owner {
+                        want.push((o.clone(), tname.clone()));
+                    }
+                }
+                let n = if collection.is_some() { String::new() } else { n.unwrap_or_default() };
+                attrs.push((n, owner, tname, modifier));
+            }
+            found.push(Desc { schema, name, collection, attrs });
+        }
+        // Built from the innermost out: each once the types in it are.
+        while !found.is_empty() {
+            let before = found.len();
+            let mut i = 0;
+            while let Some(d) = found.get(i) {
+                let ready = d.attrs.iter().all(|(_, o, t, m)| {
+                    builtin(o.as_deref(), t, m.as_deref(), cs, ncs).is_some()
+                        || known(&self.types, o.as_deref().unwrap_or_default(), t).is_some()
+                });
+                if !ready {
+                    i += 1;
+                    continue;
+                }
+                let d = found.swap_remove(i);
+                let mut attrs = Vec::with_capacity(d.attrs.len());
+                for (name, owner, type_name, modifier) in d.attrs {
+                    let kind = match builtin(owner.as_deref(), &type_name, modifier.as_deref(), cs, ncs) {
+                        Some(k) => k,
+                        None => match known(&self.types, owner.as_deref().unwrap_or_default(), &type_name) {
+                            Some(t) => AttrKind::Object(t),
+                            None => AttrKind::Other,
+                        },
+                    };
+                    attrs.push(Attribute { name, type_name, kind });
+                }
+                self.types.push(std::sync::Arc::new(ObjectType {
+                    schema: d.schema,
+                    name: d.name,
+                    collection: d.collection,
+                    attrs,
+                }));
+            }
+            if found.len() == before {
+                return Err(Error::Protocol("object types that contain one another"));
+            }
+        }
+        Ok(())
     }
 
     /// Queues the statement's cursor to be closed if it is the
@@ -780,7 +1134,7 @@ impl<S: Connect> Core<S> {
         if self.needs_define {
             self.needs_define = false;
             let cols = match self.src {
-                Source::Last => &mut self.last_cols,
+                Source::Last | Source::Out => &mut self.last_cols,
                 Source::Stmt(slot) => {
                     // The cursor keeps its defines: later runs fetch with
                     // their execution.
@@ -789,9 +1143,15 @@ impl<S: Connect> Core<S> {
                     &mut info.columns
                 }
             };
+            let locators = self.lob_query;
             for col in cols.iter_mut() {
                 col.define = match col.info.ty {
+                    ty::CLOB | ty::BLOB if locators => col.info.ty,
                     ty::CLOB => ty::LONG_VARCHAR,
+                    // The server writes a vector out as text, a JSON value
+                    // as its OSON image, with the row.
+                    ty::VECTOR => ty::LONG,
+                    ty::JSON => ty::JSON,
                     ty::BLOB => ty::LONG_RAW,
                     t => t,
                 };
@@ -849,7 +1209,7 @@ impl<S: Connect> Core<S> {
             let caps = &self.caps;
             let reply = &mut self.reply;
             let cols: &mut Vec<Column> = match self.src {
-                Source::Last => &mut self.last_cols,
+                Source::Last | Source::Out => &mut self.last_cols,
                 Source::Stmt(slot) => &mut self.cache.info_mut(slot)?.columns,
             };
             let ev = self.io.parse(big, |r| message(r, reply, caps, cols, max)).await?;
@@ -859,6 +1219,7 @@ impl<S: Connect> Core<S> {
                     *s = Span::default();
                 }
                 self.hold.clear();
+                self.reply.out_ready = false;
             }
             match ev {
                 Ev::Row => {
@@ -876,6 +1237,13 @@ impl<S: Connect> Core<S> {
                     if self.reply.err.is_none() {
                         self.affected = self.reply.rows;
                     }
+                }
+                Ev::Out => {
+                    let src = std::mem::replace(&mut self.src, Source::Out);
+                    let r = self.place_row();
+                    self.src = src;
+                    r?;
+                    self.reply.out_ready = true;
                 }
                 Ev::Flush => {
                     self.io.send_packet(PKT_DATA, &[0, 0, MSG_FLUSH_OUT_BINDS]).await?;
@@ -951,14 +1319,42 @@ impl<S: Connect> Core<S> {
         let cols = match self.src {
             Source::Last => self.last_cols.as_slice(),
             Source::Stmt(slot) => self.cache.info(slot).map(|i| i.columns.as_slice()).unwrap_or_default(),
+            Source::Out => self.reply.out_cols.as_slice(),
         };
         for (i, raw) in self.reply.raws.iter().enumerate() {
             let (Some(span), Some(col)) = (self.spans.get_mut(i), cols.get(i)) else { break };
             let info = &col.info;
             let charset = if info.charset == 0 && info.csfrm == 2 { ncharset } else { info.charset };
+            // A LOB locator is bytes, whatever the LOB's character set.
+            let locator = matches!(info.ty, ty::CLOB | ty::BLOB) && col.define == info.ty;
+            let convert = !locator && info.needs_conversion() && converted(charset);
             *span = match *raw {
                 Raw::Repeat => continue,
                 Raw::Null | Raw::Clr(Clr::Null) => Span::default(),
+                Raw::Json(c) => {
+                    let b: &[u8] = match c {
+                        Clr::Null => {
+                            *span = Span::default();
+                            continue;
+                        }
+                        Clr::Bytes { start, len } => self.io.buf.get(start..start + len).unwrap_or_default(),
+                        Clr::Chunked { start, len } => {
+                            let s = self.arena.len();
+                            gather(&self.io.buf, start, len, big, &mut self.arena)
+                                .map_err(|_| Error::Protocol("a chunked value that does not parse twice"))?;
+                            self.arena.get(s..).unwrap_or_default()
+                        }
+                    };
+                    let t = self.text.len();
+                    crate::oson::to_json(b, &mut self.text).map_err(Error::Protocol)?;
+                    Span { start: t, len: (self.text.len() - t) as u32, loc: Loc::Text }
+                }
+                Raw::Cursor(k) => {
+                    let start = self.text.len();
+                    self.text.extend_from_slice(&k.to_le_bytes());
+                    self.text.extend_from_slice(&self.epoch.to_le_bytes());
+                    Span { start, len: 8, loc: Loc::Text }
+                }
                 Raw::Rowid([object, file, block, slot]) => {
                     let start = self.text.len();
                     rowid_text(object, file, block, slot, &mut self.text);
@@ -966,7 +1362,7 @@ impl<S: Connect> Core<S> {
                 }
                 Raw::Clr(Clr::Bytes { start, len }) => {
                     let b = self.io.buf.get(start..start + len).unwrap_or_default();
-                    if info.needs_conversion() && converted(charset) {
+                    if convert {
                         let s = self.text.len();
                         if !decode_text(b, charset, &mut self.text) {
                             return Err(Error::Unsupported("a character set the driver does not read"));
@@ -986,7 +1382,7 @@ impl<S: Connect> Core<S> {
                     let s = self.arena.len();
                     gather(&self.io.buf, start, len, big, &mut self.arena)
                         .map_err(|_| Error::Protocol("a chunked value that does not parse twice"))?;
-                    if info.needs_conversion() && converted(charset) {
+                    if convert {
                         let t = self.text.len();
                         let ok = decode_text(self.arena.get(s..).unwrap_or_default(), charset, &mut self.text);
                         if !ok {
@@ -1039,6 +1435,322 @@ impl<S: Connect> Core<S> {
         let r = self.reply_result();
         self.release_cursor();
         r
+    }
+
+    /// Runs a query and keeps the locator of the LOB in its first row's
+    /// first column, for the LOB calls. `false` when there is no row or the
+    /// LOB is NULL.
+    pub(crate) async fn lob_open<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<bool> {
+        self.check().await?;
+        self.reply.lob_loc.clear();
+        self.lob_query = true;
+        let r = self.lob_find(sql, params).await;
+        self.lob_query = false;
+        r
+    }
+
+    async fn lob_find<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<bool> {
+        let mut rows = self.query(sql, params).await?;
+        let found = match rows.next().await? {
+            Some(row) => {
+                let ty = row.columns.first().map(|c| (c.info.ty, c.info.csfrm));
+                match (ty, row.raw(0)) {
+                    (Some(t @ (ty::CLOB | ty::BLOB, _)), Some(loc)) if !loc.is_empty() => Some((t, loc.len())),
+                    (Some((ty::CLOB | ty::BLOB, _)), _) => None,
+                    _ => {
+                        rows.finish_reply().await?;
+                        return Err(Error::Unsupported("the query's first column is not a CLOB, NCLOB or BLOB"));
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some((t, _)) = found {
+            // The row is still in the buffers: copy its locator out.
+            let conn = &mut *rows.conn;
+            let span = conn.spans.first().copied().unwrap_or_default();
+            let loc = value_of(&conn.io.buf, conn.io.moved, &conn.arena, &conn.text, &conn.hold, &span);
+            conn.reply.lob_loc.clear();
+            conn.reply.lob_loc.extend_from_slice(loc);
+            conn.lob_ty = t;
+        }
+        rows.finish_reply().await?;
+        Ok(found.is_some())
+    }
+
+    /// One LOB operation on the kept locator, with the amount it reports.
+    async fn lob_call(&mut self, op: u32, offset: u64, amount: Option<u64>, data: Option<&[u8]>) -> Result<i64> {
+        self.check().await?;
+        if self.reply.lob_loc.is_empty() {
+            return Err(Error::CursorGone);
+        }
+        self.start_req();
+        let o = &mut self.io.wbuf;
+        o.extend_from_slice(&[MSG_FUNCTION, FN_LOB_OP, 0]);
+        o.push(1);
+        put_ub(o, self.reply.lob_loc.len() as u64);
+        o.push(0); // no destination locator
+        put_ub(o, 0); // destination locator length
+        put_ub(o, 0); // short source offset
+        put_ub(o, 0); // short destination offset
+        o.push(0); // no character set
+        o.push(0); // no short amount
+        o.push(0); // no NULL LOB
+        put_ub(o, op as u64);
+        o.push(0); // no SCN array
+        o.push(0);
+        put_ub(o, offset);
+        put_ub(o, 0);
+        o.push(amount.is_some() as u8);
+        o.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        o.extend_from_slice(&self.reply.lob_loc);
+        if let Some(d) = data {
+            o.push(MSG_LOB_DATA);
+            put_clr(o, d, self.caps.big_chunks);
+        }
+        if let Some(a) = amount {
+            put_ub(o, a);
+        }
+        self.reply.lob_op = true;
+        self.reply.lob_amount = amount.map(|a| a as i64);
+        self.reply.lob_data.clear();
+        let r = match self.send_req().await {
+            Ok(()) => self.drain().await,
+            Err(e) => Err(e),
+        };
+        self.reply.lob_op = false;
+        r?;
+        self.reply_result()?;
+        Ok(self.reply.lob_amount.unwrap_or(0))
+    }
+
+    /// Whether the LOB's text travels as UTF-16: an NCLOB, or a CLOB of a
+    /// database whose character set varies in width.
+    fn lob_utf16(&self) -> bool {
+        self.lob_ty.0 == ty::CLOB && (self.lob_ty.1 == 2 || self.reply.lob_loc.get(6).is_some_and(|&f| f & 0x80 != 0))
+    }
+
+    /// The LOB's length: bytes of a BLOB, characters of a CLOB.
+    pub(crate) async fn lob_len(&mut self) -> Result<u64> {
+        let n = self.lob_call(LOB_GET_LENGTH, 0, Some(0), None).await?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// The LOB's chunk size, which reads and writes are best a multiple of.
+    pub(crate) async fn lob_chunk_size(&mut self) -> Result<u32> {
+        let n = self.lob_call(LOB_GET_CHUNK_SIZE, 0, Some(0), None).await?;
+        Ok(n.clamp(0, u32::MAX as i64) as u32)
+    }
+
+    /// Reads up to `amount` bytes (BLOB) or characters (CLOB) from
+    /// `offset` (from 0), appending them to `out` (CLOB text as UTF-8).
+    /// Returns how many were read: 0 at the end.
+    pub(crate) async fn lob_read(&mut self, offset: u64, amount: u64, out: &mut Vec<u8>) -> Result<u64> {
+        if amount == 0 {
+            return Ok(0);
+        }
+        let n = self.lob_call(LOB_READ, offset.saturating_add(1), Some(amount), None).await?;
+        let data = &self.reply.lob_data;
+        if self.lob_ty.0 == ty::BLOB {
+            out.extend_from_slice(data);
+        } else if self.lob_utf16() {
+            if !decode_text(data, CS_AL16UTF16, out) {
+                return Err(Error::Protocol("LOB text that is not UTF-16"));
+            }
+        } else if converted(self.caps.charset) {
+            if !decode_text(data, self.caps.charset, out) {
+                return Err(Error::Unsupported("a character set the driver does not read"));
+            }
+        } else {
+            out.extend_from_slice(data);
+        }
+        self.lob_let_go();
+        Ok(n.max(0) as u64)
+    }
+
+    /// Writes `data` at `offset` (from 0): bytes to a BLOB, or text (UTF-8,
+    /// converted as the LOB needs) to a CLOB, whose offset counts
+    /// characters.
+    pub(crate) async fn lob_write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.lob_ty.0 == ty::CLOB {
+            let s = std::str::from_utf8(data).map_err(|_| Error::conversion(ty::CLOB, "&str", "not UTF-8"))?;
+            let mut enc = std::mem::take(&mut self.reply.lob_data);
+            enc.clear();
+            if self.lob_utf16() {
+                for u in s.encode_utf16() {
+                    enc.extend_from_slice(&u.to_be_bytes());
+                }
+            } else if converted(self.caps.charset) {
+                crate::types::encode_text(s, self.caps.charset, &mut enc);
+            } else {
+                enc.extend_from_slice(data);
+            }
+            let r = self.lob_call(LOB_WRITE, offset.saturating_add(1), None, Some(&enc)).await;
+            if self.reply.lob_data.capacity() < enc.capacity() {
+                enc.clear();
+                self.reply.lob_data = enc;
+            }
+            self.lob_let_go();
+            return r.map(drop);
+        }
+        self.lob_call(LOB_WRITE, offset.saturating_add(1), None, Some(data)).await.map(drop)
+    }
+
+    /// Lets go of a large read's or write's buffer, so an idle connection
+    /// holds little.
+    fn lob_let_go(&mut self) {
+        if self.reply.lob_data.capacity() > BIG_VALS {
+            self.reply.lob_data = Vec::new();
+        }
+    }
+
+    /// Cuts the LOB to `len` bytes or characters.
+    pub(crate) async fn lob_trim(&mut self, len: u64) -> Result<()> {
+        self.lob_call(LOB_TRIM, 0, Some(len), None).await.map(drop)
+    }
+
+    /// Runs a DML statement or PL/SQL block once for each row of `rows`, as
+    /// few requests as the rows' bind types allow (one when they all match).
+    /// Returns the rows affected. With `batch_errors`, every row runs and
+    /// those that failed are listed in `self.batch_errors`; without, the
+    /// first failure ends the call, the rows before it applied.
+    pub(crate) async fn execute_many<P: Params>(&mut self, sql: &str, rows: &[P], batch_errors: bool) -> Result<u64> {
+        self.check().await?;
+        self.nbatch_errors = 0;
+        if statement_kind(sql) == Kind::Query {
+            return Err(Error::Unsupported("execute_many runs DML or PL/SQL, not a query"));
+        }
+        let ctx = self.bind_ctx();
+        let auto = self.tx_depth == 0;
+        let mut total = 0u64;
+        let mut start = 0;
+        while start < rows.len() {
+            self.release_cursor();
+            self.meta.clear();
+            self.vals.clear();
+            self.reply.kinds.clear();
+            self.reply.out_ready = false;
+            self.drop_children();
+            let n = rows.get(start).map_or(0, |r| r.count());
+            let mut end = start;
+            while let Some(row) = rows.get(end) {
+                if row.count() != n {
+                    return Err(Error::Config("every row of execute_many needs the same number of parameters"));
+                }
+                if end - start >= MAX_ITERS {
+                    break;
+                }
+                let mark = self.vals.len();
+                self.vals.push(MSG_ROW_DATA);
+                self.longs.clear();
+                let first = end == start;
+                self.meta2.clear();
+                row.encode(&mut Binds {
+                    meta: if first { &mut self.meta } else { &mut self.meta2 },
+                    kinds: &mut self.reply.kinds,
+                    vals: &mut self.vals,
+                    longs: &mut self.longs,
+                    ctx,
+                })?;
+                self.reply.kinds.truncate(n);
+                if !first && self.meta2 != self.meta {
+                    // Other bind types: the rest go in a request of their own.
+                    self.vals.truncate(mark);
+                    break;
+                }
+                self.vals.extend_from_slice(&self.longs);
+                end += 1;
+            }
+            self.iters = (end - start) as u32;
+            self.framed = true;
+            self.want_batch_errors = batch_errors;
+            self.defer_commit = auto && end < rows.len();
+            let ran = match self.run_encoded(sql, n).await {
+                Ok(_) => self.drain().await,
+                Err(e) => Err(e),
+            };
+            self.release_cursor();
+            self.iters = 1;
+            self.framed = false;
+            self.want_batch_errors = false;
+            self.defer_commit = false;
+            if let Err(e) = ran {
+                return Err(self.undo_many(auto, e).await);
+            }
+            let listed = self.reply.nbatch;
+            let before = self.nbatch_errors;
+            if batch_errors && listed > 0 {
+                // The rows that failed, at their place among all the rows.
+                for (off, code, msg) in self.reply.batch.iter().take(listed) {
+                    let at = self.nbatch_errors;
+                    if self.batch_errors.len() <= at {
+                        self.batch_errors.push(crate::error::BatchError::default());
+                    }
+                    if let Some(b) = self.batch_errors.get_mut(at) {
+                        b.row = start + *off as usize;
+                        b.error.code = *code;
+                        b.error.message.clone_from(msg);
+                        b.error.position = 0;
+                    }
+                    self.nbatch_errors += 1;
+                }
+                self.reply.err = None;
+                if let Some(list) = self.batch_errors.get_mut(before..self.nbatch_errors) {
+                    list.sort_unstable_by_key(|b| b.row);
+                }
+            }
+            if let Err(e) = self.reply_result() {
+                return Err(self.undo_many(auto, e).await);
+            }
+            total += self.reply.rows;
+            start = end;
+            if auto && listed > 0 && start == rows.len() {
+                // A request whose rows failed in part does not commit.
+                self.simple(FN_COMMIT).await?;
+            }
+        }
+        if self.vals.capacity() > BIG_VALS {
+            self.vals = Vec::with_capacity(1024);
+        }
+        Ok(total)
+    }
+
+    /// Array DML outside a transaction is all or nothing: a failure rolls
+    /// back the rows the rows before it changed.
+    async fn undo_many(&mut self, auto: bool, e: Error) -> Error {
+        if auto && !e.is_fatal() {
+            if let Err(r) = self.simple(FN_ROLLBACK).await {
+                if r.is_fatal() {
+                    return r;
+                }
+            }
+        }
+        e
+    }
+
+    /// The rows the last `execute_many` with batch errors found errors in.
+    pub(crate) fn batch_errors(&self) -> &[crate::error::BatchError] {
+        self.batch_errors.get(..self.nbatch_errors).unwrap_or_default()
+    }
+
+    /// Runs a PL/SQL block and returns its OUT and IN OUT binds' values, in
+    /// the order of the binds; a block with none gives an empty row.
+    pub(crate) async fn call<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Row<'_>> {
+        self.check().await?;
+        self.exec_raw(sql, params).await?;
+        let columns: &[Column] = if self.reply.out_ready { &self.reply.out_cols } else { &[] };
+        Ok(Row {
+            buf: self.io.buf.as_slice(),
+            moved: self.io.moved,
+            arena: &self.arena,
+            text: &self.text,
+            hold: &self.hold,
+            spans: if self.reply.out_ready { &self.spans } else { &[] },
+            columns,
+        })
     }
 
     pub(crate) async fn query<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<RawRows<'_, S>> {
@@ -1106,6 +1818,11 @@ impl<S: Connect> Core<S> {
 
     pub(crate) fn clear_statement_cache(&mut self) {
         self.cache.drain_cursors(&mut self.close);
+        // The last statement's columns went with it.
+        if matches!(self.src, Source::Stmt(_)) {
+            self.src = Source::Last;
+            self.last_cols.clear();
+        }
     }
 
     pub(crate) async fn ping(&mut self) -> Result<()> {
@@ -1135,9 +1852,39 @@ impl<S: Connect> Core<S> {
 
     pub(crate) async fn close(&mut self) -> Result<()> {
         if !self.is_closed() && self.check().await.is_ok() {
-            let _ = self.simple(FN_LOGOFF).await;
+            if self.drcp {
+                // The session goes back to the pool, ended.
+                let _ = self.drcp_release(DRCP_DEAUTHENTICATE).await;
+            } else {
+                let _ = self.simple(FN_LOGOFF).await;
+            }
         }
         self.close_now();
+        Ok(())
+    }
+
+    /// Hands a DRCP session back to the server's pool: the cursors it
+    /// holds are closed first, since the next call may be given another
+    /// session. The release is a one-way call, with no reply.
+    pub(crate) async fn drcp_release(&mut self, mode: u32) -> Result<()> {
+        self.check().await?;
+        if !self.drcp {
+            return Err(Error::Config("the connection is not to a DRCP pooled server"));
+        }
+        if self.tx_depth > 0 {
+            return Err(Error::Config("a transaction is open"));
+        }
+        self.clear_statement_cache();
+        if !self.close.is_empty() {
+            self.simple(FN_PING).await?;
+        }
+        self.io.begin();
+        let o = &mut self.io.wbuf;
+        o.extend_from_slice(&[MSG_ONEWAY_FUNCTION, FN_SESSION_RELEASE, 0, 0, 0]);
+        put_ub(o, u64::from(mode));
+        if let Err(e) = self.io.send().await {
+            return Err(self.fatal(e));
+        }
         Ok(())
     }
 
@@ -1172,11 +1919,34 @@ impl<S: Connect> Core<S> {
 /// Whether a column of the type is fetched as a `LONG` value, which a
 /// define asks for.
 fn needs_define(t: u8) -> bool {
-    matches!(t, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW)
+    matches!(t, ty::CLOB | ty::BLOB | ty::LONG | ty::LONG_RAW | ty::VECTOR | ty::JSON)
+}
+
+/// Bind state put aside while object types are looked up.
+struct Saved {
+    meta: Vec<u8>,
+    vals: Vec<u8>,
+    longs: Vec<u8>,
+    kinds: Vec<(u8, u8)>,
+    iters: u32,
+    framed: bool,
+    batch_errors: bool,
+    defer_commit: bool,
+}
+
+/// Gives object columns their types from those described; whether all
+/// have one.
+fn attach_types(cols: &mut [Column], types: &[std::sync::Arc<crate::object::ObjectType>]) -> bool {
+    let mut all = true;
+    for c in cols.iter_mut().filter(|c| c.info.ty == ty::OBJECT && c.object.is_none()) {
+        c.object = types.iter().find(|t| t.schema == c.obj_schema && t.name == c.obj_name).cloned();
+        all &= c.object.is_some();
+    }
+    all
 }
 
 fn unsupported(t: u8) -> bool {
-    matches!(t, ty::BFILE | ty::OBJECT | ty::JSON | ty::VECTOR | ty::CURSOR)
+    matches!(t, ty::BFILE | ty::CURSOR)
 }
 
 /// Whether text in `charset` is converted to UTF-8.
@@ -1224,6 +1994,32 @@ fn value_of<'a>(buf: &'a [u8], moved: usize, arena: &'a [u8], text: &'a [u8], ho
 /// Parses one message of a statement's reply.
 fn message(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, cols: &mut Vec<Column>, max: usize) -> Parse<Ev> {
     let t = r.u8()?;
+    if st.lob_op {
+        match t {
+            MSG_LOB_DATA => {
+                let c = r.clr(max)?;
+                st.lob_data.clear();
+                match c {
+                    Clr::Null => {}
+                    Clr::Bytes { start, len } => {
+                        st.lob_data.extend_from_slice(r.b.get(start..start + len).unwrap_or_default())
+                    }
+                    Clr::Chunked { start, len } => gather(r.b, start, len, r.big_chunks, &mut st.lob_data)?,
+                }
+                return Ok(Ev::Other);
+            }
+            MSG_PARAMETER => {
+                // The locator, as long as the one sent, then the amount.
+                let n = st.lob_loc.len();
+                let loc = r.take(n)?;
+                let amount = if st.lob_amount.is_some() { Some(r.sb()?) } else { None };
+                st.lob_loc.copy_from_slice(loc);
+                st.lob_amount = amount;
+                return Ok(Ev::Other);
+            }
+            _ => {}
+        }
+    }
     match t {
         MSG_DESCRIBE => {
             describe(r, cols, caps, st.keep_defines)?;
@@ -1245,8 +2041,8 @@ fn message(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, cols: &mut Vec<Column>, 
         }
         MSG_ROW_DATA => {
             if !st.dirs.is_empty() && cols.is_empty() {
-                out_binds(r, st, max)?;
-                Ok(Ev::Other)
+                out_binds(r, st, caps, max)?;
+                Ok(Ev::Out)
             } else {
                 row(r, st, cols, max)?;
                 Ok(Ev::Row)
@@ -1261,7 +2057,10 @@ fn message(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, cols: &mut Vec<Column>, 
             Ok(Ev::Other)
         }
         MSG_FLUSH_OUT_BINDS => Ok(Ev::Flush),
-        MSG_IMPLICIT_RESULTSET => Err(Stop::Bad("implicit result sets are not supported")),
+        MSG_IMPLICIT_RESULTSET => {
+            implicit(r, st, caps)?;
+            Ok(Ev::Other)
+        }
         _ => {
             r.p -= 1;
             common(r, st, caps)
@@ -1316,6 +2115,7 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
     if caps.ttc >= 3 && caps.fsap {
         r.sb()?;
     }
+    st.nbatch = 0;
     let rows = r.sb()?;
     let mut code = r.sb()?;
     r.sb()?; // the array element with an error
@@ -1352,7 +2152,13 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
         }
     } else {
         // Batch errors: codes, row offsets, messages.
-        let chunked_ints = |r: &mut Rd<'_>, n: usize, first: &mut Option<i64>| -> Parse<()> {
+        // Each list's values; `field` 1 is a row's code, 0 its offset.
+        let chunked_ints = |r: &mut Rd<'_>,
+                            n: usize,
+                            first: &mut Option<i64>,
+                            list: &mut Vec<(u32, u32, String)>,
+                            field: u8|
+         -> Parse<()> {
             let mark = r.u8()?;
             for i in 0..n {
                 if mark == 0xfe {
@@ -1366,6 +2172,17 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
                 if i == 0 {
                     *first = Some(v);
                 }
+                if list.len() <= i {
+                    list.push((0, 0, String::new()));
+                }
+                if let Some(e) = list.get_mut(i) {
+                    let v = v.clamp(0, u32::MAX as i64) as u32;
+                    if field == 1 {
+                        *e = (0, v, std::mem::take(&mut e.2));
+                    } else {
+                        e.0 = v;
+                    }
+                }
             }
             if mark == 0xfe {
                 r.u8()?;
@@ -1375,11 +2192,12 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
         let mut first_code = None;
         let n = r.count(1 << 16)?;
         if n > 0 {
-            chunked_ints(r, n, &mut first_code)?;
+            chunked_ints(r, n, &mut first_code, &mut st.batch, 1)?;
         }
+        let nb = n;
         let n = r.count(1 << 16)?;
         if n > 0 {
-            chunked_ints(r, n, &mut None)?;
+            chunked_ints(r, n, &mut None, &mut st.batch, 0)?;
         }
         let n = r.count(1 << 16)?;
         if n > 0 {
@@ -1390,9 +2208,17 @@ fn summary(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
                 if i == 0 {
                     batch = Some((first_code.unwrap_or(0), m));
                 }
+                if let Some(e) = st.batch.get_mut(i) {
+                    let m = std::str::from_utf8(m).unwrap_or("").trim_end();
+                    if e.2 != m {
+                        e.2.clear();
+                        e.2.push_str(m);
+                    }
+                }
                 r.skip(2)?;
             }
         }
+        st.nbatch = nb;
         code = r.sb()?;
         rows = r.sb()?;
     }
@@ -1487,10 +2313,42 @@ fn return_params(r: &mut Rd<'_>, caps: &Caps) -> Parse<()> {
     Ok(())
 }
 
+/// The child cursor at `i` of the reply's list, added if new.
+fn child_at(st: &mut Reply, i: usize) -> Parse<&mut Child> {
+    while st.children.len() <= i {
+        st.children.push(Child::default());
+    }
+    st.children.get_mut(i).ok_or(Stop::Bad("child cursor out of range"))
+}
+
+/// Message 27: the result sets a PL/SQL block returned with
+/// `DBMS_SQL.RETURN_RESULT`.
+fn implicit(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
+    let n = r.count(1 << 16)?;
+    let base = st.nchildren;
+    for i in 0..n {
+        let k = r.u8()? as usize;
+        r.skip(k)?;
+        let child = child_at(st, base + i)?;
+        describe_body(r, &mut child.cols, caps, false)?;
+        child.cursor = r.ub()?.min(u32::MAX as u64) as u32;
+    }
+    // Counted only once all are read: a message cut short is read again.
+    st.nchildren = base + n;
+    st.implicit = (base, n);
+    Ok(())
+}
+
 /// Message 16: the columns of a query.
 fn describe(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, keep_defines: bool) -> Parse<()> {
     let n = r.u8()? as usize;
     r.skip(n)?;
+    describe_body(r, cols, caps, keep_defines)
+}
+
+/// The columns of a query, as they also come for a cursor a statement
+/// opened.
+fn describe_body(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, keep_defines: bool) -> Parse<()> {
     r.sb()?; // the longest row
     let count = r.count(1000)?;
     if count > 0 {
@@ -1533,9 +2391,16 @@ fn column(r: &mut Rd<'_>, col: &mut Column, caps: &Caps) -> Parse<()> {
     r.u8()?; // flags
     let precision = r.u8()?;
     let scale = match typ {
-        ty::NUMBER | ty::TIMESTAMP | ty::TIMESTAMP_TZ | ty::INTERVAL_DS | ty::TIMESTAMP_LTZ | 187 | 188 | 190 | 232 => {
-            r.sb()?
-        }
+        ty::NUMBER
+        | ty::TIMESTAMP
+        | ty::TIMESTAMP_TZ
+        | ty::INTERVAL_DS
+        | ty::TIMESTAMP_LTZ
+        | ty::VECTOR
+        | 187
+        | 188
+        | 190
+        | 232 => r.sb()?,
         _ => r.u8()? as i64,
     };
     let size = r.sb()?;
@@ -1552,8 +2417,22 @@ fn column(r: &mut Rd<'_>, col: &mut Column, caps: &Caps) -> Parse<()> {
     let nullable = r.u8()? > 0;
     r.u8()?; // the name's length in 7-bit
     let name = r.dlc(1 << 16)?;
-    r.skip_dlc()?; // schema
-    r.skip_dlc()?; // type name
+    if typ == ty::OBJECT {
+        // The type's owner and name: the description kept when they match.
+        let schema = r.dlc(1 << 10)?;
+        let tname = r.dlc(1 << 10)?;
+        if col.obj_schema.as_bytes() != schema || col.obj_name.as_bytes() != tname {
+            col.obj_schema.clear();
+            col.obj_schema.push_str(&String::from_utf8_lossy(schema));
+            col.obj_name.clear();
+            col.obj_name.push_str(&String::from_utf8_lossy(tname));
+            col.object = None;
+        }
+    } else {
+        r.skip_dlc()?; // schema
+        r.skip_dlc()?; // type name
+        col.object = None;
+    }
     if caps.ttc >= 3 {
         r.sb()?; // position
     }
@@ -1641,13 +2520,43 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
                     }
                 }
             }
-            ty::CLOB | ty::BLOB | ty::BFILE if col.define == 0 => {
+            ty::CLOB | ty::BLOB if col.define == col.info.ty => {
+                // A locator: its length, size, chunk size, then itself.
+                if r.ub()? == 0 { Raw::Null } else { Raw::Clr(r.clr(max)?) }
+            }
+            ty::JSON if col.define == ty::JSON => {
+                // Its length, then (if any) its size, chunk size, OSON
+                // image and locator.
+                if r.ub()? == 0 {
+                    Raw::Null
+                } else {
+                    r.ub()?;
+                    r.ub()?;
+                    let c = r.clr(max)?;
+                    r.skip_clr()?;
+                    Raw::Json(c)
+                }
+            }
+            ty::CLOB | ty::BLOB | ty::BFILE | ty::JSON | ty::VECTOR if col.define == 0 => {
                 // A locator, which comes only in the reply to a statement
                 // described again on its cached cursor: run afresh.
                 if r.ub()? > 0 {
                     r.skip_clr()?;
                 }
                 Raw::Null
+            }
+            ty::OBJECT => {
+                // The type's and the object's OIDs, a snapshot, the image's
+                // version, its length and flags, then the image.
+                for _ in 0..3 {
+                    if r.ub()? > 0 {
+                        r.skip_clr()?;
+                    }
+                }
+                r.ub()?;
+                let len = r.ub()?;
+                r.ub()?;
+                if len == 0 { Raw::Null } else { Raw::Clr(r.clr(max)?) }
             }
             ty::VARCHAR | ty::CHAR if col.char_len == 0 && col.define == 0 => Raw::Null,
             ty::RAW if col.info.size == 0 && col.define == 0 => Raw::Null,
@@ -1662,15 +2571,59 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
     Ok(())
 }
 
-/// The values of a PL/SQL block's OUT binds, which the driver skips.
-fn out_binds(r: &mut Rd<'_>, st: &Reply, max: usize) -> Parse<()> {
-    for &d in &st.dirs {
+/// The values of a PL/SQL block's OUT and IN OUT binds, read as a row whose
+/// columns are those binds, typed as they were sent.
+fn out_binds(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, max: usize) -> Parse<()> {
+    let mut cols = std::mem::take(&mut st.out_cols);
+    let mut n = 0;
+    for (i, &d) in st.dirs.iter().enumerate() {
         if d == 32 {
             continue;
         }
-        r.clr(max)?;
+        let (typ, text) = st.kinds.get(i).copied().unwrap_or((ty::VARCHAR, 1));
+        if cols.len() <= n {
+            cols.push(Column::default());
+        }
+        if let Some(c) = cols.get_mut(n) {
+            c.info = TypeInfo {
+                ty: typ,
+                csfrm: text,
+                charset: if text != 0 { caps.charset } else { 0 },
+                ..TypeInfo::default()
+            };
+            c.info.size = 32767;
+            c.char_len = 32767;
+            c.define = 0;
+            c.nullable = true;
+        }
+        n += 1;
+    }
+    cols.truncate(n);
+    st.out_cols = cols;
+    st.has_bitvec = false;
+    st.raws.clear();
+    let base = st.nchildren;
+    let mut opened = 0;
+    for i in 0..n {
+        // Each value, then its actual length, which a value that fits
+        // leaves at 0.
+        let cursor = st.out_cols.get(i).is_some_and(|c| c.info.ty == ty::CURSOR);
+        if cursor {
+            r.u8()?;
+            let k = base + opened;
+            let child = child_at(st, k)?;
+            describe_body(r, &mut child.cols, caps, false)?;
+            child.cursor = r.ub()?.min(u32::MAX as u64) as u32;
+            let open = child.cursor != 0;
+            st.raws.push(if open { Raw::Cursor(k as u32) } else { Raw::Null });
+            opened += 1;
+        } else {
+            st.raws.push(Raw::Clr(r.clr(max)?));
+        }
         r.sb()?;
     }
+    // Counted only once all are read: a message cut short is read again.
+    st.nchildren = base + opened;
     Ok(())
 }
 

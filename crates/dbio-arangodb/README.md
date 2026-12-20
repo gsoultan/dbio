@@ -21,6 +21,10 @@ while let Some(book) = books.next()? {
 | **Connect** | `arangodb://user:pass@host:8529/database` (`http://` too; `arangodbs://` or `https://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); HTTP basic; connect and read timeouts, a bound on responses. Its own HTTP/1.1, one kept-alive connection |
 | **AQL** | `query` with bind variables (`@name`, `@@collection`) as tuples or `&[(&str, &dyn ToJson)]`, results read a batch at a time by the cursor and in place, the cursor deleted if the results are dropped; `query_with` (batch size, count, full count, streaming, max runtime, memory limit, TTL), `execute`, `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. A result that is an object is read by attribute name or place; any other is one value |
 | **Documents** | `create_document`, `read_document`, `replace_document`, `update_document`, `remove_document`, with `If-Match` revisions, `waitForSync` and `returnNew`; the key, id and revision borrowed from the response |
+| **Many at once** | `create_documents`, `replace_documents`, `update_documents`, `remove_documents` with a JSON array, one request, each document succeeding or failing on its own (`Batched::errors`); `import` of JSON lines through `/_api/import` (on duplicates: error, replace, update or ignore; overwrite, all or nothing) |
+| **Transactions** | stream transactions (`begin_transaction` with read, write and exclusive collections, lock timeout and size; every request after carries its id until `commit` or `abort`; a pool aborts one left open), and JavaScript transactions (`js_transaction`, with parameters) |
+| **Views** | `create_view` (`arangosearch` or `search-alias`, with links or indexes), `drop_view`, `views`, `view_properties`, `update_view`, `replace_view`; searched with AQL's `SEARCH` |
+| **Cluster** | several coordinators (`host1:8529,host2:8529` or `failover`): when the one in use cannot be reached, the next is opened, in turn |
 | **More** | collections (of documents or edges), databases, named graphs, `use_database`, `request` for any other API, `version`, `ping`, `check_conn`, a pool |
 
 ### Performance
@@ -202,8 +206,8 @@ func BenchmarkZZArango(b *testing.B) {
 }
 ```
 
-## Still to come
+## Not supported
 
-VelocyPack, batched document requests (arrays of documents in one request),
-`_api/import`, transactions (stream and JavaScript), views and ArangoSearch
-helpers, and cluster coordinator failover.
+VelocyPack: ArangoDB 3.12 dropped VelocyStream, and over HTTP its JSON is
+what every API speaks; dbio reads that JSON in place, which leaves
+VelocyPack little to gain.

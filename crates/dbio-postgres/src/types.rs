@@ -15,12 +15,38 @@
 //! | `uuid` | [`Uuid`], `[u8; 16]` |
 //! | `timestamp`, `timestamptz` | [`Timestamp`], `SystemTime` |
 //! | `date` | [`Date`] |
+//! | `time`, `timetz`, `interval` | [`Time`], [`TimeTz`], [`Interval`], `Duration` |
+//! | `inet`, `cidr` | [`Inet`], `IpAddr` (one address) |
+//! | `macaddr`, `macaddr8` | [`MacAddr`], [`MacAddr8`] |
+//! | `point`, `line`, `lseg`, `box`, `circle` | [`Point`], [`Line`], [`LineSegment`], [`PgBox`], [`Circle`] |
+//! | `path`, `polygon` | [`Points`] to read, [`Path`] and [`Polygon`] to send |
+//! | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange` | [`Range<T>`](Range) |
+//! | their multiranges | [`Multirange<T>`](Multirange), `Vec<Range<T>>` to read, `&[Range<T>]` to send |
 //! | arrays of the above, one dimension | `Vec<T>` |
+//! | arrays of any dimensions | [`Array<T>`](Array) to read, [`MultiArray`] to send |
 //! | NULL | `Option<T>` |
+//!
+//! `String` reads a column of any type above as PostgreSQL's own text
+//! output writes it (timestamps in UTC).
 
 use crate::error::{Error, Result};
 use dbio_core::buf::BufMut;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod array;
+mod ext;
+mod geo;
+mod net;
+mod range;
+mod text;
+mod time;
+
+pub use array::{Array, MultiArray};
+pub use ext::{Hstore, HstoreIter, HstoreRef, MAX_VECTOR_DIMENSIONS, SparseVector, SparseVectorRef, Vector, VectorRef};
+pub use geo::{Circle, Line, LineSegment, Path, PgBox, Point, Points, Polygon};
+pub use net::{Inet, MacAddr, MacAddr8};
+pub use range::{Multirange, Range, RangeElem};
+pub use time::{Interval, Time, TimeTz};
 
 /// A type's object identifier.
 pub type Oid = u32;
@@ -63,6 +89,60 @@ pub mod oid {
     pub const UUID: Oid = 2950;
     pub const UUID_ARRAY: Oid = 2951;
     pub const JSONB: Oid = 3802;
+    pub const JSON_ARRAY: Oid = 199;
+    pub const POINT: Oid = 600;
+    pub const LSEG: Oid = 601;
+    pub const PATH: Oid = 602;
+    pub const BOX: Oid = 603;
+    pub const POLYGON: Oid = 604;
+    pub const LINE: Oid = 628;
+    pub const LINE_ARRAY: Oid = 629;
+    pub const CIDR: Oid = 650;
+    pub const CIDR_ARRAY: Oid = 651;
+    pub const CIRCLE: Oid = 718;
+    pub const CIRCLE_ARRAY: Oid = 719;
+    pub const MACADDR8: Oid = 774;
+    pub const MACADDR8_ARRAY: Oid = 775;
+    pub const MACADDR: Oid = 829;
+    pub const INET: Oid = 869;
+    pub const CHAR_ARRAY: Oid = 1002;
+    pub const NAME_ARRAY: Oid = 1003;
+    pub const BPCHAR_ARRAY: Oid = 1014;
+    pub const POINT_ARRAY: Oid = 1017;
+    pub const LSEG_ARRAY: Oid = 1018;
+    pub const PATH_ARRAY: Oid = 1019;
+    pub const BOX_ARRAY: Oid = 1020;
+    pub const POLYGON_ARRAY: Oid = 1027;
+    pub const OID_ARRAY: Oid = 1028;
+    pub const MACADDR_ARRAY: Oid = 1040;
+    pub const INET_ARRAY: Oid = 1041;
+    pub const TIMESTAMP_ARRAY: Oid = 1115;
+    pub const DATE_ARRAY: Oid = 1182;
+    pub const TIME_ARRAY: Oid = 1183;
+    pub const TIMESTAMPTZ_ARRAY: Oid = 1185;
+    pub const INTERVAL_ARRAY: Oid = 1187;
+    pub const NUMERIC_ARRAY: Oid = 1231;
+    pub const TIMETZ: Oid = 1266;
+    pub const TIMETZ_ARRAY: Oid = 1270;
+    pub const JSONB_ARRAY: Oid = 3807;
+    pub const INT4RANGE: Oid = 3904;
+    pub const INT4RANGE_ARRAY: Oid = 3905;
+    pub const NUMRANGE: Oid = 3906;
+    pub const NUMRANGE_ARRAY: Oid = 3907;
+    pub const TSRANGE: Oid = 3908;
+    pub const TSRANGE_ARRAY: Oid = 3909;
+    pub const TSTZRANGE: Oid = 3910;
+    pub const TSTZRANGE_ARRAY: Oid = 3911;
+    pub const DATERANGE: Oid = 3912;
+    pub const DATERANGE_ARRAY: Oid = 3913;
+    pub const INT8RANGE: Oid = 3926;
+    pub const INT8RANGE_ARRAY: Oid = 3927;
+    pub const INT4MULTIRANGE: Oid = 4451;
+    pub const NUMMULTIRANGE: Oid = 4532;
+    pub const TSMULTIRANGE: Oid = 4533;
+    pub const TSTZMULTIRANGE: Oid = 4534;
+    pub const DATEMULTIRANGE: Oid = 4535;
+    pub const INT8MULTIRANGE: Oid = 4536;
 }
 
 /// The format a value travels in.
@@ -90,19 +170,25 @@ pub(crate) fn binary_result(ty: Oid) -> bool {
             | NUMERIC
             | UUID
             | DATE
+            | TIME
+            | TIMETZ
             | TIMESTAMP
             | TIMESTAMPTZ
-            | BOOL_ARRAY
-            | BYTEA_ARRAY
-            | INT2_ARRAY
-            | INT4_ARRAY
-            | INT8_ARRAY
-            | FLOAT4_ARRAY
-            | FLOAT8_ARRAY
-            | TEXT_ARRAY
-            | VARCHAR_ARRAY
-            | UUID_ARRAY
-    )
+            | INTERVAL
+            | INET
+            | CIDR
+            | MACADDR
+            | MACADDR8
+            | POINT
+            | LINE
+            | LSEG
+            | BOX
+            | PATH
+            | POLYGON
+            | CIRCLE
+    ) || array_elem_of(ty).is_some()
+        || range::range_elem_of(ty).is_some()
+        || range::multirange_range_of(ty).is_some()
 }
 
 fn is_text_like(ty: Oid) -> bool {
@@ -593,8 +679,89 @@ impl ToSql for Numeric {
         oid::NUMERIC
     }
     fn to_sql(&self, ty: Oid, out: &mut Vec<u8>) -> Result<IsNull> {
-        self.0.as_str().to_sql(if ty == oid::NUMERIC { 0 } else { ty }, out)
+        if ty == oid::NUMERIC {
+            let at = out.len();
+            if numeric_binary(&self.0, out).is_none() {
+                out.truncate(at);
+                return Err(bad::<Numeric>(ty, "not a decimal number"));
+            }
+            return Ok(IsNull::No(Format::Binary));
+        }
+        self.0.as_str().to_sql(ty, out)
     }
+}
+
+/// Writes decimal text (`-12.50`, `1.5e3`, `NaN`, `Infinity`) as a binary
+/// numeric. `None` if it is not one.
+fn numeric_binary(s: &str, out: &mut Vec<u8>) -> Option<()> {
+    let s = s.trim();
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let special = |sign: u16, out: &mut Vec<u8>| {
+        for v in [0, 0, sign as i16, 0] {
+            out.put_i16(v);
+        }
+        Some(())
+    };
+    if s.eq_ignore_ascii_case("nan") {
+        return special(NUMERIC_NAN, out);
+    }
+    if body.eq_ignore_ascii_case("infinity") || body.eq_ignore_ascii_case("inf") {
+        return special(if neg { NUMERIC_NINF } else { NUMERIC_PINF }, out);
+    }
+    let (mant, exp) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok().filter(|e| e.abs() <= 1000)?),
+        None => (body, 0),
+    };
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (int.is_empty() && frac.is_empty()) || !digits(int) || !digits(frac) {
+        return None;
+    }
+    let (int, frac) = (int.as_bytes(), frac.as_bytes());
+    let len = (int.len() + frac.len()) as i64;
+    let digit = |k: i64| -> u16 {
+        let k = match usize::try_from(k) {
+            Ok(k) => k,
+            Err(_) => return 0,
+        };
+        let d = match k.checked_sub(int.len()) {
+            None => int.get(k),
+            Some(f) => frac.get(f),
+        };
+        d.map_or(0, |d| u16::from(d - b'0'))
+    };
+    // The decimal point's place among the digits, and groups of four
+    // aligned on it.
+    let point = int.len() as i64 + exp;
+    let dscale = u16::try_from((frac.len() as i64 - exp).max(0)).ok().filter(|&d| d <= 0x3FFF)?;
+    let lead = (4 - point.rem_euclid(4)) % 4;
+    let start = -lead;
+    let groups = (len.max(point) - start + 3) / 4;
+    let group = |g: i64| (0..4).fold(0u16, |a, j| a * 10 + digit(start + 4 * g + j));
+    let first = (0..groups).find(|&g| group(g) != 0);
+    let last = (0..groups).rev().find(|&g| group(g) != 0);
+    let (first, last) = match (first, last) {
+        (Some(f), Some(l)) => (f, l),
+        _ => {
+            // Zero, with its scale.
+            for v in [0, 0, 0, dscale as i16] {
+                out.put_i16(v);
+            }
+            return Some(());
+        }
+    };
+    let weight = i16::try_from((point + lead) / 4 - 1 - first).ok()?;
+    out.put_i16(i16::try_from(last - first + 1).ok()?);
+    out.put_i16(weight);
+    out.put_i16(if neg { NUMERIC_NEG as i16 } else { 0 });
+    out.put_i16(dscale as i16);
+    for g in first..=last {
+        out.put_i16(group(g) as i16);
+    }
+    Some(())
 }
 
 // ---- text and bytes -----------------------------------------------------
@@ -659,6 +826,13 @@ impl FromSql<'_> for String {
     fn from_sql(ty: Oid, format: Format, raw: &[u8]) -> Result<Self> {
         if format == Format::Binary && ty == oid::NUMERIC {
             return Numeric::from_sql(ty, format, raw).map(|n| n.0);
+        }
+        if format == Format::Binary && !is_text_like(ty) && ty != oid::JSONB {
+            let mut s = String::new();
+            return match text::write_text(ty, raw, &mut s) {
+                Some(()) => Ok(s),
+                None => Err(wrong::<String>(ty)),
+            };
         }
         <&str>::from_sql(ty, format, raw).map(str::to_owned)
     }
@@ -942,6 +1116,24 @@ elem!(String, oid::TEXT, oid::TEXT_ARRAY);
 elem!(&str, oid::TEXT, oid::TEXT_ARRAY);
 elem!(Vec<u8>, oid::BYTEA, oid::BYTEA_ARRAY);
 elem!([u8; 16], oid::UUID, oid::UUID_ARRAY);
+elem!(Uuid, oid::UUID, oid::UUID_ARRAY);
+elem!(Numeric, oid::NUMERIC, oid::NUMERIC_ARRAY);
+elem!(Date, oid::DATE, oid::DATE_ARRAY);
+elem!(Timestamp, oid::TIMESTAMPTZ, oid::TIMESTAMPTZ_ARRAY);
+elem!(SystemTime, oid::TIMESTAMPTZ, oid::TIMESTAMPTZ_ARRAY);
+elem!(Time, oid::TIME, oid::TIME_ARRAY);
+elem!(TimeTz, oid::TIMETZ, oid::TIMETZ_ARRAY);
+elem!(Interval, oid::INTERVAL, oid::INTERVAL_ARRAY);
+elem!(Duration, oid::INTERVAL, oid::INTERVAL_ARRAY);
+elem!(Inet, oid::INET, oid::INET_ARRAY);
+elem!(std::net::IpAddr, oid::INET, oid::INET_ARRAY);
+elem!(MacAddr, oid::MACADDR, oid::MACADDR_ARRAY);
+elem!(MacAddr8, oid::MACADDR8, oid::MACADDR8_ARRAY);
+elem!(Point, oid::POINT, oid::POINT_ARRAY);
+elem!(Line, oid::LINE, oid::LINE_ARRAY);
+elem!(LineSegment, oid::LSEG, oid::LSEG_ARRAY);
+elem!(PgBox, oid::BOX, oid::BOX_ARRAY);
+elem!(Circle, oid::CIRCLE, oid::CIRCLE_ARRAY);
 impl<T: ArrayElem> ArrayElem for Option<T> {
     const ELEM: Oid = T::ELEM;
     const ARRAY: Oid = T::ARRAY;
@@ -955,11 +1147,41 @@ fn array_elem_of(ty: Oid) -> Option<Oid> {
         INT2_ARRAY => INT2,
         INT4_ARRAY => INT4,
         INT8_ARRAY => INT8,
+        OID_ARRAY => OID,
         FLOAT4_ARRAY => FLOAT4,
         FLOAT8_ARRAY => FLOAT8,
+        NUMERIC_ARRAY => NUMERIC,
         TEXT_ARRAY => TEXT,
         VARCHAR_ARRAY => VARCHAR,
+        BPCHAR_ARRAY => BPCHAR,
+        NAME_ARRAY => NAME,
+        CHAR_ARRAY => CHAR,
+        JSON_ARRAY => JSON,
+        JSONB_ARRAY => JSONB,
         UUID_ARRAY => UUID,
+        DATE_ARRAY => DATE,
+        TIME_ARRAY => TIME,
+        TIMETZ_ARRAY => TIMETZ,
+        TIMESTAMP_ARRAY => TIMESTAMP,
+        TIMESTAMPTZ_ARRAY => TIMESTAMPTZ,
+        INTERVAL_ARRAY => INTERVAL,
+        INET_ARRAY => INET,
+        CIDR_ARRAY => CIDR,
+        MACADDR_ARRAY => MACADDR,
+        MACADDR8_ARRAY => MACADDR8,
+        POINT_ARRAY => POINT,
+        LINE_ARRAY => LINE,
+        LSEG_ARRAY => LSEG,
+        BOX_ARRAY => BOX,
+        PATH_ARRAY => PATH,
+        POLYGON_ARRAY => POLYGON,
+        CIRCLE_ARRAY => CIRCLE,
+        INT4RANGE_ARRAY => INT4RANGE,
+        INT8RANGE_ARRAY => INT8RANGE,
+        NUMRANGE_ARRAY => NUMRANGE,
+        TSRANGE_ARRAY => TSRANGE,
+        TSTZRANGE_ARRAY => TSTZRANGE,
+        DATERANGE_ARRAY => DATERANGE,
         _ => return None,
     })
 }
@@ -969,11 +1191,26 @@ impl<T: ToSql + ArrayElem> ToSql for [T] {
         T::ARRAY
     }
     fn to_sql(&self, ty: Oid, out: &mut Vec<u8>) -> Result<IsNull> {
+        let n = i32::try_from(self.len()).map_err(|_| bad::<&[T]>(ty, "too many elements"))?;
+        if let Some(range) = range::multirange_range_of(ty) {
+            // A multirange: its ranges, each with its length.
+            out.put_i32(n);
+            for v in self {
+                let at = out.reserve_len();
+                match v.to_sql(range, out)? {
+                    IsNull::No(Format::Binary) => {
+                        let len = (out.len() - at - 4) as i32;
+                        out.set_i32_at(at, len);
+                    }
+                    _ => return Err(bad::<&[T]>(ty, "a multirange holds ranges, none NULL")),
+                }
+            }
+            return Ok(IsNull::No(Format::Binary));
+        }
         let elem = match ty {
             0 => T::ELEM,
             t => array_elem_of(t).ok_or_else(|| wrong::<&[T]>(t))?,
         };
-        let n = i32::try_from(self.len()).map_err(|_| bad::<&[T]>(ty, "too many elements"))?;
         out.put_i32(1); // dimensions
         let flags_at = out.len();
         out.put_i32(0); // has nulls
@@ -1018,9 +1255,18 @@ impl<'a, T: FromSql<'a>> FromSql<'a> for Vec<T> {
         if format != Format::Binary {
             return Err(wrong::<Vec<T>>(ty));
         }
-        let elem = array_elem_of(ty).ok_or_else(|| wrong::<Vec<T>>(ty))?;
         let malformed = || bad::<Vec<T>>(ty, "malformed array");
         let mut r = dbio_core::buf::Reader::new(raw);
+        if let Some(range) = range::multirange_range_of(ty) {
+            let n = usize::try_from(r.i32().ok_or_else(malformed)?).map_err(|_| malformed())?;
+            let mut v = Vec::with_capacity(n.min(r.rest().len() / 5));
+            for _ in 0..n {
+                let len = usize::try_from(r.i32().ok_or_else(malformed)?).map_err(|_| malformed())?;
+                v.push(T::from_sql(range, Format::Binary, r.bytes(len).ok_or_else(malformed)?)?);
+            }
+            return Ok(v);
+        }
+        let elem = array_elem_of(ty).ok_or_else(|| wrong::<Vec<T>>(ty))?;
         let dims = r.i32().ok_or_else(malformed)?;
         let _flags = r.i32().ok_or_else(malformed)?;
         let _elem = r.u32().ok_or_else(malformed)?;
@@ -1028,7 +1274,7 @@ impl<'a, T: FromSql<'a>> FromSql<'a> for Vec<T> {
             return Ok(Vec::new());
         }
         if dims != 1 {
-            return Err(bad::<Vec<T>>(ty, "only one-dimensional arrays decode into a Vec"));
+            return Err(bad::<Vec<T>>(ty, "only one-dimensional arrays decode into a Vec: read an Array"));
         }
         let n = r.i32().ok_or_else(malformed)?;
         let _lbound = r.i32().ok_or_else(malformed)?;
@@ -1118,5 +1364,111 @@ mod tests {
         let mut out = Vec::new();
         t.to_sql(oid::TIMESTAMPTZ, &mut out).unwrap();
         assert_eq!(out, 0i64.to_be_bytes());
+    }
+
+    /// Every decoder of the richer types, fed broken bytes: an error or a
+    /// value, never a panic.
+    #[test]
+    fn broken_values_never_panic() {
+        use oid::*;
+        let oids = [
+            BOOL,
+            INT2,
+            INT4,
+            INT8,
+            OID,
+            FLOAT4,
+            FLOAT8,
+            NUMERIC,
+            BYTEA,
+            UUID,
+            JSONB,
+            DATE,
+            TIME,
+            TIMETZ,
+            TIMESTAMP,
+            TIMESTAMPTZ,
+            INTERVAL,
+            INET,
+            CIDR,
+            MACADDR,
+            MACADDR8,
+            POINT,
+            LINE,
+            LSEG,
+            BOX,
+            PATH,
+            POLYGON,
+            CIRCLE,
+            INT4RANGE,
+            INT8RANGE,
+            NUMRANGE,
+            TSRANGE,
+            TSTZRANGE,
+            DATERANGE,
+            INT4MULTIRANGE,
+            NUMMULTIRANGE,
+            DATEMULTIRANGE,
+            INT4_ARRAY,
+            TEXT_ARRAY,
+            BOX_ARRAY,
+            INT4RANGE_ARRAY,
+            INET_ARRAY,
+            NUMERIC_ARRAY,
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut raw = Vec::new();
+        for round in 0..30_000usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            raw.clear();
+            raw.extend((0..(seed % 48) as usize).map(|i| (seed.rotate_left(i as u32 * 7) & 0xff) as u8));
+            // Plausible headers now and then, so decoding goes deeper.
+            if round % 3 == 0 && raw.len() > 12 {
+                raw[..4].copy_from_slice(&1i32.to_be_bytes());
+                raw[8..12].copy_from_slice(&23u32.to_be_bytes());
+            }
+            let ty = oids[round % oids.len()];
+            let f = Format::Binary;
+            let _ = String::from_sql(ty, f, &raw);
+            let _ = Inet::from_sql(ty, f, &raw);
+            let _ = Interval::from_sql(ty, f, &raw);
+            let _ = TimeTz::from_sql(ty, f, &raw);
+            let _ = Duration::from_sql(ty, f, &raw);
+            let _ = Circle::from_sql(ty, f, &raw);
+            let _ = Points::from_sql(ty, f, &raw).map(|p| p.count());
+            let _ = Range::<i32>::from_sql(ty, f, &raw);
+            let _ = Range::<Numeric>::from_sql(ty, f, &raw);
+            let _ = Multirange::<i32>::from_sql(ty, f, &raw).map(|m| m.count());
+            let _ = Vec::<Range<i32>>::from_sql(ty, f, &raw);
+            let _ = Array::<Option<i32>>::from_sql(ty, f, &raw).map(|a| a.count());
+            let _ = Vec::<Option<String>>::from_sql(ty, f, &raw);
+        }
+    }
+
+    #[test]
+    fn numeric_binary_matches_text() {
+        for (s, want) in [
+            ("0", "0"),
+            ("-0.00", "0.00"),
+            ("12.5", "12.5"),
+            ("-12.50", "-12.50"),
+            ("0.0005", "0.0005"),
+            ("1.5e3", "1500"),
+            ("5e-6", "0.000005"),
+            ("10000", "10000"),
+            ("123456789.123456789", "123456789.123456789"),
+            (".5", "0.5"),
+            ("NaN", "NaN"),
+            ("-Infinity", "-Infinity"),
+        ] {
+            let mut b = Vec::new();
+            numeric_binary(s, &mut b).unwrap();
+            assert_eq!(ntext(&b), want, "{s}");
+        }
+        for bad in ["", "x", "1.2.3", "e5", "1e", "--1", "1e5000"] {
+            assert!(numeric_binary(bad, &mut Vec::new()).is_none(), "{bad}");
+        }
     }
 }

@@ -61,6 +61,9 @@ pub struct DbError {
     /// The error is a GraphQL query's, answered with status 200 and errors
     /// in its body.
     pub graphql: bool,
+    /// The gRPC status code of an error from the gRPC API, such as 5 (not
+    /// found) or 16 (unauthenticated); 0 for the REST API's.
+    pub code: u32,
 }
 
 impl Error {
@@ -74,6 +77,11 @@ impl Error {
             Error::Db(e) => Some(e),
             _ => None,
         }
+    }
+
+    /// The gRPC status code of the server's error, from the gRPC API.
+    pub fn code(&self) -> Option<u32> {
+        self.as_db().map(|e| e.code).filter(|&c| c != 0)
     }
 
     /// The HTTP status of the server's error.
@@ -108,6 +116,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Db(e) if e.graphql => write!(f, "weaviate: GraphQL: {}", e.message),
+            Error::Db(e) if e.code != 0 => write!(f, "weaviate: gRPC {}: {}", e.code, e.message),
             Error::Db(e) => write!(f, "weaviate: HTTP {}: {}", e.status, e.message),
             Error::Io(e) => write!(f, "weaviate: I/O: {e}"),
             Error::Protocol(m) => write!(f, "weaviate: protocol: {m}"),

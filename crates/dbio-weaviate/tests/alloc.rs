@@ -1,7 +1,10 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless WEAVIATE_URL is set.
 
-use dbio_weaviate::{Batch, Conn, GetRequest, NearVector, Object, Where};
+use dbio_weaviate::{
+    Aggregate, Batch, Bm25, Conn, GetRequest, GrpcBatch, GrpcConn, GrpcObject, GrpcSearch, Metrics, NearVector, Object,
+    Prop, RefProperty, Reference, Value, Where,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -83,8 +86,65 @@ fn fixture(c: &mut Conn) -> Fixture {
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("WEAVIATE_URL").ok().filter(|u| !u.is_empty()) else { return };
     steady_state(&url);
+    grpc_steady_state(&url);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url);
+}
+
+/// The gRPC client: batches, searches near a vector with a filter, and
+/// keyword searches.
+fn grpc_steady_state(url: &str) {
+    let mut c = Conn::connect(url).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let class = format!("DbioAllocGrpc{nanos}");
+    c.create_class(&format!(
+        r#"{{"class":"{class}","vectorizer":"none","properties":[{{"name":"title","dataType":["text"]}},{{"name":"n","dataType":["int"]}},{{"name":"tags","dataType":["text[]"]}}]}}"#
+    ))
+    .unwrap();
+    let mut g = GrpcConn::connect(url).unwrap();
+    let ids: Vec<String> = (0..50).map(|i| format!("00000000-0000-0000-0000-{i:012}")).collect();
+    let titles: Vec<String> = (0..50).map(|i| format!("title {i} words")).collect();
+    let vectors: Vec<[f32; 4]> = (0..50).map(|i| [1.0, i as f32, 0.5, 0.25]).collect();
+    let mut batch = GrpcBatch::new();
+    let w = Where::lt(&["n"], 40i64);
+    let n = allocs(|i| {
+        for j in 0..50 {
+            let props =
+                [("title", Prop::Text(&titles[j])), ("n", Prop::Int(j as i64)), ("tags", Prop::Texts(&["a", "b"]))];
+            batch
+                .add(&GrpcObject {
+                    collection: &class,
+                    id: &ids[j],
+                    properties: &props,
+                    vector: &vectors[(i + j) % 50],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(g.batch(&mut batch).unwrap().failed(), 0);
+        let s = GrpcSearch {
+            collection: &class,
+            near_vector: Some(NearVector { vector: &vectors[i % 50], ..Default::default() }),
+            filter: Some(&w),
+            limit: 10,
+            ..Default::default()
+        };
+        let mut hits = g.search(&s).unwrap();
+        let mut total = 0;
+        while let Some(h) = hits.next().unwrap() {
+            total += h.get::<i64>("n").unwrap() as usize + h.get::<&str>("title").unwrap().len();
+        }
+        assert!(total > 0);
+        let k = GrpcSearch {
+            collection: &class,
+            bm25: Some(Bm25 { query: "words", ..Default::default() }),
+            limit: 5,
+            ..Default::default()
+        };
+        assert!(g.search(&k).unwrap().next().unwrap().is_some());
+    });
+    assert_eq!(n, 0, "grpc");
+    c.delete_class(&class).unwrap();
 }
 
 fn steady_state(url: &str) {
@@ -153,6 +213,48 @@ fn steady_state(url: &str) {
     assert_eq!(n, 0, "batch");
     let n = allocs(|_| assert_eq!(c.batch_delete(class, &Where::eq(&["n"], 1000), "", true).unwrap(), (0, 0)));
     assert_eq!(n, 0, "batch delete");
+    // Aggregations, references, and a role read.
+    let refs = format!("{class}Ref");
+    c.create_class(&format!(
+        r#"{{"class":"{refs}","vectorizer":"none","properties":[{{"name":"to","dataType":["{class}"]}}]}}"#
+    ))
+    .unwrap();
+    c.create(&Object { class: &refs, id: &f.ids[0], properties: "{}", ..Default::default() }).unwrap();
+    let rbac = c.own_info().is_ok();
+    let fields = [
+        Metrics { property: "n", metrics: &["mean", "maximum"] },
+        Metrics { property: "name", metrics: &["topOccurrences"] },
+    ];
+    let rp = [RefProperty { property: "to", class, properties: &["n"] }];
+    let extra = |c: &mut Conn, i: usize| {
+        let a = Aggregate { class, fields: &fields, filter: Some(&filter), ..Default::default() };
+        let mut gs = c.aggregate(&a).unwrap();
+        let mut g = gs.next().unwrap().unwrap();
+        assert!(g.count().unwrap() >= 50);
+        assert!(g.number("n", "maximum").unwrap().unwrap() <= 49.0);
+        let mut k = 0;
+        g.top_occurrences("name", |v, n| {
+            assert!(matches!(v, Value::Str(_)));
+            k += n;
+        })
+        .unwrap();
+        assert!(k > 0);
+        let r =
+            Reference { class: &refs, id: &f.ids[0], property: "to", to_class: class, to_id: &f.ids[i], tenant: "" };
+        c.add_reference(&r).unwrap();
+        let req = GetRequest { class: &refs, references: &rp, ..Default::default() };
+        let mut n = 0;
+        c.search(&req).unwrap().next().unwrap().unwrap().references("to", |id, _| n += id.len()).unwrap();
+        assert!(n >= 36);
+        c.delete_reference(&r).unwrap();
+        if rbac {
+            assert!(c.role("admin").unwrap().is_some());
+        }
+    };
+    extra(&mut c, 3);
+    let n = allocs(|i| extra(&mut c, i));
+    assert_eq!(n, 0, "aggregate, references, role");
+    c.delete_class(&refs).unwrap();
     c.delete_class(class).unwrap();
 }
 
@@ -190,6 +292,12 @@ fn kinetio_steady_state(url: &str) {
                 assert!(h.get::<i64, _>("n").unwrap() < 50);
             }
             assert!(c.count(class, None, "").await.unwrap() >= 100);
+            let fields = [Metrics { property: "n", metrics: &["sum"] }];
+            let a = Aggregate { class, fields: &fields, group_by: &["n"], limit: 5, ..Default::default() };
+            let mut gs = c.aggregate(&a).await.unwrap();
+            while let Some(mut g) = gs.next().unwrap() {
+                assert!(g.number("n", "sum").unwrap().is_some());
+            }
             for j in 0..10 {
                 batch.add(&Object { class, id: &f.ids[j], properties: &f.props[j], ..Default::default() }).unwrap();
             }

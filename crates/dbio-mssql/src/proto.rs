@@ -4,11 +4,17 @@
 pub(crate) const PKT_SQL_BATCH: u8 = 0x01;
 pub(crate) const PKT_RPC: u8 = 0x03;
 pub(crate) const PKT_REPLY: u8 = 0x04;
+pub(crate) const PKT_ATTENTION: u8 = 0x06;
+pub(crate) const PKT_BULK_LOAD: u8 = 0x07;
 pub(crate) const PKT_LOGIN7: u8 = 0x10;
 pub(crate) const PKT_PRELOGIN: u8 = 0x12;
+#[cfg(feature = "gssapi")]
+pub(crate) const PKT_SSPI: u8 = 0x11;
 
 /// The last packet of a message.
 pub(crate) const STATUS_EOM: u8 = 0x01;
+/// With EOM: the server drops the whole message unread.
+pub(crate) const STATUS_IGNORE: u8 = 0x02;
 /// On a request's first packet: reset the session before running it.
 pub(crate) const STATUS_RESET: u8 = 0x08;
 
@@ -40,6 +46,7 @@ pub(crate) const TOK_DONEPROC: u8 = 0xfe;
 pub(crate) const TOK_DONEINPROC: u8 = 0xff;
 
 // DONE status bits.
+pub(crate) const DONE_ERROR: u16 = 0x0002;
 pub(crate) const DONE_COUNT: u16 = 0x0010;
 pub(crate) const DONE_ATTN: u16 = 0x0020;
 
@@ -50,6 +57,7 @@ pub(crate) const ENV_BEGIN_TRAN: u8 = 8;
 pub(crate) const ENV_COMMIT_TRAN: u8 = 9;
 pub(crate) const ENV_ROLLBACK_TRAN: u8 = 10;
 pub(crate) const ENV_DEFECT_TRAN: u8 = 12;
+pub(crate) const ENV_ROUTING: u8 = 20;
 
 // System procedures, called by id.
 pub(crate) const PROC_EXECUTESQL: u16 = 10;

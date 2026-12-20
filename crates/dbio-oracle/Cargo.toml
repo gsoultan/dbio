@@ -16,6 +16,9 @@ tls = ["dbio-core/tls"]
 # The async API on the kinetio runtime (Linux, macOS, Windows), on by
 # default. `default-features = false` builds the blocking API alone.
 kinetio = ["dbio-core/kinetio"]
+# Kerberos logons through the cross-krb5 crate: the system's Kerberos
+# library on Unix (libkrb5-dev to build), SSPI on Windows.
+gssapi = ["dbio-core/gssapi"]
 
 [dependencies]
 dbio-core.workspace = true

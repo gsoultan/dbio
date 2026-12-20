@@ -52,9 +52,121 @@ fn read(r: &Row<'_>) -> (i64, usize) {
 const MANY: &str = "SELECT a * 1000 + b AS x, 'customer \"' || CAST(b AS VARCHAR) AS s, X'0102' AS v, \
                     CAST(b AS DOUBLE) AS d FROM UNNEST(sequence(0, 2)) AS s(a) CROSS JOIN UNNEST(sequence(1, 1000)) AS t(b)";
 
+/// A coordinator and its storage in one: answers by the request's path,
+/// for ever, on each connection it takes.
+/// Its segments are `[[1,"a"],[2,"b"]]` inline and `[[3,"c"],[4,"d"]]` in
+/// storage, in `encoding`.
+fn spooling_server(encoding: &str) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let ok = |body: &[u8]| {
+        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        r.extend_from_slice(body);
+        r
+    };
+    let encode = |plain: &[u8]| -> (Vec<u8>, String) {
+        let meta = format!(r#","metadata":{{"uncompressedSize":{}}}"#, plain.len());
+        match encoding {
+            "json+lz4" => {
+                let mut out = Vec::new();
+                dbio_core::lz4::encode(&mut out, plain, &mut vec![0; dbio_core::lz4::TABLE]);
+                (out, meta)
+            }
+            // Frames from the zstd library, of the two segments.
+            "json+zstd" if plain[2] == b'1' => {
+                (hex("28b52ffd24118900005b5b312c2261225d2c5b322c2262225d5d42b417f3"), meta)
+            }
+            "json+zstd" => (hex("28b52ffd24118900005b5b332c2263225d2c5b342c2264225d5d06d0a7db"), meta),
+            _ => (plain.to_vec(), String::new()),
+        }
+    };
+    let info = ok(br#"{"nodeVersion":{"version":"1"},"starting":false}"#);
+    let (inline, inline_meta) = encode(br#"[[1,"a"],[2,"b"]]"#);
+    let mut inline_b64 = String::new();
+    dbio_core::base64::encode(&inline, &mut inline_b64);
+    let (stored, stored_meta) = encode(br#"[[3,"c"],[4,"d"]]"#);
+    let page = ok(format!(
+        r#"{{"id":"q","columns":[{{"name":"n","type":"integer"}},{{"name":"s","type":"varchar"}}],"data":{{"encoding":"{encoding}","segments":[{{"type":"inline","data":"{inline_b64}"{inline_meta}}},{{"type":"spooled","uri":"http://127.0.0.1:{port}/v1/spooled/download/1","ackUri":"http://127.0.0.1:{port}/v1/spooled/ack/1","headers":{{"x-k":["v"]}}{stored_meta}}}]}}}}"#
+    ).as_bytes());
+    let segment = ok(&stored);
+    let ack = ok(b"");
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let (info, page, segment, ack) = (info.clone(), page.clone(), segment.clone(), ack.clone());
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                loop {
+                    let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&b[..n]),
+                        }
+                        continue;
+                    };
+                    let head = std::str::from_utf8(&buf[..p]).unwrap_or_default();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() < p + 4 + len {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&b[..n]),
+                        }
+                        continue;
+                    }
+                    let reply = if head.starts_with("GET /v1/info") {
+                        &info
+                    } else if head.starts_with("POST") {
+                        &page
+                    } else if head.starts_with("GET /v1/spooled/download") {
+                        &segment
+                    } else {
+                        &ack
+                    };
+                    buf.drain(..p + 4 + len);
+                    if s.write_all(reply).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn hex(h: &str) -> Vec<u8> {
+    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+}
+
+fn spooled(encoding: &str) {
+    let port = spooling_server(encoding);
+    let mut cfg = dbio_trino::Config::new();
+    cfg.host("127.0.0.1", port).spooling(true);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let n = allocs(|_| {
+        let mut rows = c.query("SELECT n, s", &()).unwrap();
+        let mut sum = 0;
+        while let Some(r) = rows.next().unwrap() {
+            sum += r.get::<i32, _>(0).unwrap();
+            assert_eq!(r.get::<&str, _>(1).unwrap().len(), 1);
+        }
+        assert_eq!(sum, 10);
+    });
+    assert_eq!(n, 0, "spooled segments in {encoding}");
+}
+
 // One test, so the counter sees one thread only.
 #[test]
 fn steady_state_allocates_nothing() {
+    // The scripted server's threads allocate too: it runs alone first.
+    for encoding in ["json", "json+zstd", "json+lz4"] {
+        spooled(encoding);
+    }
     let Some(url) = std::env::var("TRINO_URL").ok().filter(|u| !u.is_empty()) else { return };
     steady_state(&url);
     #[cfg(feature = "kinetio")]
@@ -107,6 +219,26 @@ fn steady_state(url: &str) {
     assert_eq!(n, 0, "a session change");
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
+    let n = allocs(|_| {
+        let mut pages = 0;
+        c.execute_with("SELECT count(*) FROM UNNEST(sequence(1, 9000))", &(), |s| {
+            pages += 1;
+            assert!(s.completed_splits <= s.total_splits);
+        })
+        .unwrap();
+        assert!(pages >= 1);
+        assert_eq!(c.stats().state, dbio_trino::QueryState::Finished);
+    });
+    assert_eq!(n, 0, "execute_with progress");
+    let n = allocs(|_| {
+        let mut rows = c.query("SELECT ARRAY[1, 2], MAP(ARRAY['a'], ARRAY[1])", &()).unwrap();
+        let r = rows.next().unwrap().unwrap();
+        let a: dbio_trino::Json = r.get(0).unwrap();
+        assert_eq!(a.iter().filter_map(|v| v.as_i64()).sum::<i64>(), 3);
+        let m: dbio_trino::Json = r.get(1).unwrap();
+        assert_eq!(m.get("a").and_then(|v| v.as_i64()), Some(1));
+    });
+    assert_eq!(n, 0, "arrays and maps as JSON");
 }
 
 #[cfg(feature = "kinetio")]
@@ -132,6 +264,8 @@ fn kinetio_steady_state(url: &str) {
                 c.execute("SELECT 1", &()).await.unwrap();
                 c.execute("SET SESSION query_max_run_time = '1h'", &()).await.unwrap();
                 c.ping().await.unwrap();
+                c.execute_with("SELECT 1", &(), |_| {}).await.unwrap();
+                assert_eq!(c.stats().state, dbio_trino::QueryState::Finished);
             }
             ON.store(false, Ordering::SeqCst);
         }

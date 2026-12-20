@@ -153,3 +153,32 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn json_plans_meta_and_scans() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        assert!(c.execute_json("YIELD 1 AS one", &()).await.unwrap().contains("\"one\""));
+        let rs = c.execute("EXPLAIN YIELD 1", &()).await.unwrap();
+        assert!(!rs.plan().unwrap().unwrap().nodes.is_empty());
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.client_version(Some("3.0.0"));
+        Conn::connect_config(&cfg).await.unwrap().ping().await.unwrap();
+        let Some(meta) = std::env::var("NEBULA_META_URL").ok().filter(|u| !u.is_empty()) else { return };
+        c.execute("CREATE TAG IF NOT EXISTS person(name string, age int)", &()).await.unwrap();
+        let start = std::time::Instant::now();
+        while c.execute("INSERT VERTEX person(name, age) VALUES 'kscan':('k', 1)", &()).await.is_err() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            kinetio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let mut m = dbio_nebula::kinetio::Meta::connect(&meta).await.unwrap();
+        let space = m.space("dbio_test").await.unwrap();
+        assert!(m.tags(space.id).await.unwrap().iter().any(|t| t.name == "person"));
+        let mut s = m.scan_vertices("dbio_test", "person", dbio_nebula::ScanOptions::new()).await.unwrap();
+        let mut found = false;
+        while let Some(page) = s.next().await.unwrap() {
+            found |= page.rows().any(|r| r.get::<&str, _>(0).unwrap() == "kscan");
+        }
+        assert!(found);
+    });
+}

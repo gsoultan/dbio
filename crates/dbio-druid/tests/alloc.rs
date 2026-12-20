@@ -112,6 +112,32 @@ fn steady_state(url: &str) {
     assert_eq!(n, 0, "execute");
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
+    let n = allocs(|i| {
+        c.set_context_json("sqlTimeZone", if i % 2 == 0 { "\"UTC\"" } else { "\"Asia/Jakarta\"" }).unwrap();
+        let h: i64 = c.query_scalar("SELECT EXTRACT(HOUR FROM MILLIS_TO_TIMESTAMP(0))", &()).unwrap();
+        assert_eq!(h, if i % 2 == 0 { 0 } else { 7 });
+    });
+    assert_eq!(n, 0, "per-client context");
+    c.clear_context();
+    let id = c
+        .submit("SELECT x, 'v' || CAST(x AS VARCHAR) AS s FROM (VALUES (1), (2), (3)) AS t(x)", &())
+        .unwrap()
+        .id
+        .clone();
+    c.wait_statement(&id, std::time::Duration::from_secs(240)).unwrap();
+    let n = allocs(|_| {
+        assert_eq!(c.statement(&id).unwrap().rows, 3);
+        let mut rows = c.results(&id).unwrap();
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            k += r.get::<i64, _>(0).unwrap();
+            assert_eq!(r.get::<&str, _>(1).unwrap().len(), 2);
+        }
+        assert_eq!(k, 6);
+        let mut rows = c.results_page(&id, 0).unwrap();
+        rows.next().unwrap().unwrap();
+    });
+    assert_eq!(n, 0, "a statement's status and results");
 }
 
 #[cfg(feature = "kinetio")]

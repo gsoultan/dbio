@@ -37,6 +37,8 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) read_timeout: Duration,
     pub(crate) max_response: usize,
+    pub(crate) grpc_port: u16,
+    pub(crate) grpc_compress: bool,
 }
 
 impl Default for Config {
@@ -59,6 +61,8 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: Duration::from_secs(60),
             max_response: MAX_RESPONSE,
+            grpc_port: 50051,
+            grpc_compress: false,
         }
     }
 
@@ -115,6 +119,20 @@ impl Config {
         self
     }
 
+    /// The gRPC API's port, for [`GrpcConn`](crate::GrpcConn): 50051 by
+    /// default. It shares the host, API key, TLS and timeouts.
+    pub fn grpc_port(&mut self, port: u16) -> &mut Self {
+        self.grpc_port = port;
+        self
+    }
+
+    /// gRPC compression: requests of a kilobyte or more are sent gzipped,
+    /// and the server may answer gzipped. Off by default.
+    pub fn grpc_compress(&mut self, on: bool) -> &mut Self {
+        self.grpc_compress = on;
+        self
+    }
+
     /// The port: as set, or 8080, or 443 over TLS.
     pub(crate) fn port(&self) -> u16 {
         match (self.port, self.tls) {
@@ -132,8 +150,8 @@ impl std::str::FromStr for Config {
     /// are plain HTTP, on port 8080 by default; `weaviates` and `https` are
     /// HTTPS, on 443. The options are `api_key` (or the user part), `tls`
     /// (`true`, or `insecure` to skip checking the certificate), `tls_ca`,
-    /// `timeout` or `read_timeout`, `connect_timeout`, `max_response_size`
-    /// and the pool's.
+    /// `timeout` or `read_timeout`, `connect_timeout`, `max_response_size`,
+    /// `grpc_port`, `grpc_compress` (`gzip` or `none`) and the pool's.
     fn from_str(url: &str) -> Result<Self> {
         let (scheme, rest) = url.split_once("://").ok_or(Error::Config("a URL needs a scheme, such as weaviate://"))?;
         let mut c = Config::new();
@@ -203,6 +221,16 @@ impl std::str::FromStr for Config {
                     let n: usize = v.parse().map_err(|_| Error::Config("an invalid max_response_size"))?;
                     c.max_response(n);
                 }
+                "grpc_port" => {
+                    c.grpc_port = v.parse().ok().filter(|&p| p != 0).ok_or(Error::Config("an invalid grpc_port"))?;
+                }
+                "grpc_compress" => {
+                    c.grpc_compress = match v.as_str() {
+                        "gzip" | "true" | "1" => true,
+                        "none" | "false" | "0" => false,
+                        _ => return Err(Error::Config("grpc_compress is gzip or none")),
+                    }
+                }
                 "pool_max_conns" | "pool_min_conns" | "pool_max_conn_lifetime" | "pool_max_conn_idle_time" => {}
                 _ => return Err(Error::Config("an unknown option")),
             }
@@ -249,6 +277,8 @@ mod tests {
             "weaviate://h?bogus=1",
             "weaviate://h?tls=maybe",
             "weaviate://h?timeout=0",
+            "weaviate://h?grpc_port=0",
+            "weaviate://h?grpc_compress=lz4",
             "weaviate://%zz@h",
             "weaviate://a b",
             "weaviate://",

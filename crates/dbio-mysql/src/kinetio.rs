@@ -36,6 +36,7 @@
 //! connection closed: where its exchange stood is unknown.
 
 use crate::batch::RawBatch;
+use crate::binlog::{BinlogOptions, BinlogState, BinlogStatus, Event, GtidSet, PositionRef, TableMap};
 use crate::cache::Statement;
 use crate::config::Config;
 use crate::conn::{CancelToken, Core, RawRows, ToStatement};
@@ -156,6 +157,24 @@ impl Drop for BatchResults<'_> {
     fn drop(&mut self) {
         self.raw.abandon();
     }
+}
+
+/// A binary log stream, from [`Conn::binlog_stream`]: a change data
+/// capture source.
+///
+/// Changes come a transaction at a time, in commit order:
+/// [`Event::Begin`], the tables mapped and each event's rows, then
+/// [`Event::Commit`], whose [`position`](crate::binlog::Commit::position)
+/// is what to save; [`gtid_set`](Self::gtid_set) is the alternative where
+/// the server uses GTIDs. Rows are read in place from the event: once each
+/// table is mapped, a change allocates nothing.
+pub struct BinlogStream {
+    conn: Conn,
+    state: BinlogState,
+}
+
+impl BinlogStream {
+    binlog_api!(async; awaiting);
 }
 
 /// Opens and readies connections for a kinetio [`Pool`].

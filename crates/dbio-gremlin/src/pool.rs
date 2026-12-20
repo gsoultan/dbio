@@ -32,11 +32,13 @@ impl Manage for Manager {
     }
 
     fn is_valid(&self, conn: &mut Conn, idle: Duration) -> bool {
-        !conn.is_closed() && (idle < CHECK_AFTER || conn.check_conn())
+        !conn.is_closed() && !conn.in_session() && (idle < CHECK_AFTER || conn.check_conn())
     }
 
     fn is_broken(&self, conn: &mut Conn) -> bool {
-        conn.core.is_closed()
+        // A connection let go of in a session goes: its transaction is
+        // unknown.
+        conn.core.is_closed() || conn.core.in_session()
     }
 }
 

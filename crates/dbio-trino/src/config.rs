@@ -3,7 +3,43 @@
 use crate::error::{Error, Result};
 use dbio_core::url::percent_decode;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Every segment encoding, the smallest first.
+const ALL_ENCODINGS: &str = "json+zstd,json+lz4,json";
+
+/// The encodings to ask for when one is named.
+fn encodings(e: &str) -> Result<&'static str> {
+    match e {
+        "json" => Ok("json"),
+        "json+zstd" => Ok("json+zstd,json"),
+        "json+lz4" => Ok("json+lz4,json"),
+        _ => Err(Error::Config("an invalid spooling: true, false, json, json+zstd or json+lz4")),
+    }
+}
+
+/// What is called with the URL a person opens in a browser to log in, for
+/// OAuth 2's external login.
+pub type OpenUrl = dyn Fn(&str) + Send + Sync;
+
+/// OAuth 2's external login: how the person is sent to log in, and the
+/// token it gave, shared by every client made from the same `Config`.
+pub(crate) struct ExternalAuth {
+    pub(crate) open: Box<OpenUrl>,
+    pub(crate) timeout: Duration,
+    /// The last token the coordinator gave; empty before the first login.
+    pub(crate) token: Mutex<String>,
+}
+
+impl std::fmt::Debug for ExternalAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalAuth").field("timeout", &self.timeout).finish_non_exhaustive()
+    }
+}
+
+/// How long a person has to log in by default.
+pub const EXTERNAL_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The largest response body taken by default. A broken or hostile
 /// coordinator cannot make the client hold more.
@@ -43,6 +79,13 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) poll_timeout: Duration,
     pub(crate) max_response: usize,
+    pub(crate) external_auth: Option<Arc<ExternalAuth>>,
+    pub(crate) spooling: bool,
+    /// The segment encodings asked for, the preferred first.
+    pub(crate) spool_encodings: &'static str,
+    pub(crate) kerberos_service: String,
+    pub(crate) kerberos_principal: String,
+    pub(crate) kerberos_pattern: String,
 }
 
 impl Default for Config {
@@ -73,6 +116,12 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(30)),
             poll_timeout: Duration::from_secs(60),
             max_response: MAX_RESPONSE,
+            external_auth: None,
+            spooling: false,
+            spool_encodings: ALL_ENCODINGS,
+            kerberos_service: String::new(),
+            kerberos_principal: String::new(),
+            kerberos_pattern: String::new(),
         }
     }
 
@@ -91,10 +140,92 @@ impl Config {
         self
     }
 
+    /// Kerberos (SPNEGO, `http-server.authentication.type=KERBEROS`): each
+    /// request carries `Authorization: Negotiate` with a fresh token for
+    /// the coordinator's principal `service/host` (`service` is its
+    /// `http-server.authentication.krb5.service-name`, usually `HTTP`),
+    /// from the ticket in the credential cache (`kinit`). Needs the
+    /// `gssapi` feature. Each request's token is made anew, which
+    /// allocates: Kerberos is not on the zero-allocation path.
+    pub fn kerberos(&mut self, service: &str) -> &mut Self {
+        self.kerberos_service = service.into();
+        self
+    }
+
+    /// The client principal to use, of those whose tickets are in the
+    /// credential cache; empty, the default, is the cache's own.
+    pub fn kerberos_principal(&mut self, principal: &str) -> &mut Self {
+        self.kerberos_principal = principal.into();
+        self
+    }
+
+    /// The service principal, when it is not `service/host`: `${SERVICE}`
+    /// and `${HOST}` are replaced, and the JDBC driver's host-based form
+    /// `${SERVICE}@${HOST}` is taken as `service/host`.
+    pub fn kerberos_service_principal_pattern(&mut self, pattern: &str) -> &mut Self {
+        self.kerberos_pattern = pattern.into();
+        self
+    }
+
+    /// The coordinator's Kerberos principal, if Kerberos is on.
+    #[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+    pub(crate) fn kerberos_target(&self) -> Option<String> {
+        if self.kerberos_service.is_empty() {
+            return None;
+        }
+        let p = if self.kerberos_pattern.is_empty() { "${SERVICE}/${HOST}" } else { &self.kerberos_pattern };
+        let host_based = p == "${SERVICE}@${HOST}";
+        let p = if host_based { "${SERVICE}/${HOST}" } else { p };
+        Some(p.replace("${SERVICE}", &self.kerberos_service).replace("${HOST}", &self.host))
+    }
+
     /// A bearer token, as for OAuth 2 or a JWT, in place of a password.
     pub fn access_token(&mut self, token: &str) -> &mut Self {
         self.access_token = token.into();
         self
+    }
+
+    /// OAuth 2's external login, for a coordinator set up with
+    /// `http-server.authentication.oauth2`: when it refuses a request and
+    /// asks for a login, `open` is called with the URL the person must
+    /// open in a browser, and the client waits up to `timeout` for the
+    /// coordinator's token, then sends the request again with it. The
+    /// token is kept and shared by every client made from this `Config`
+    /// (and its clones, a pool's too), so the person logs in once; a
+    /// token that expires is asked for again the same way.
+    ///
+    /// ```no_run
+    /// # use dbio_trino::Config;
+    /// let mut c = Config::new();
+    /// c.host("trino.example.com", 443)
+    ///     .external_auth(|url| eprintln!("Open {url} to log in"), std::time::Duration::from_secs(120));
+    /// ```
+    pub fn external_auth(&mut self, open: impl Fn(&str) + Send + Sync + 'static, timeout: Duration) -> &mut Self {
+        self.external_auth =
+            Some(Arc::new(ExternalAuth { open: Box::new(open), timeout, token: Mutex::new(String::new()) }));
+        self
+    }
+
+    /// Asks for the spooling protocol (Trino 466 on): a large result comes
+    /// as segments, small ones in the page and large ones in object
+    /// storage, read with one GET each and acknowledged with another, so
+    /// the coordinator does not carry the rows. The encodings asked for are
+    /// `json+zstd`, `json+lz4` and `json`, in that order; the coordinator
+    /// compresses a segment only where that makes it smaller. A coordinator
+    /// without spooling set up answers as it always does.
+    pub fn spooling(&mut self, on: bool) -> &mut Self {
+        self.spooling = on;
+        self.spool_encodings = ALL_ENCODINGS;
+        self
+    }
+
+    /// Asks for the spooling protocol in one encoding: `json`, `json+zstd`
+    /// or `json+lz4` (with `json` after a compressed one, for a
+    /// coordinator without it).
+    pub fn spooling_encoding(&mut self, encoding: &str) -> Result<&mut Self> {
+        self.spool_encodings = encodings(encoding)?;
+        self.spooling = true;
+        Ok(self)
     }
 
     /// Where unqualified names resolve.
@@ -180,7 +311,8 @@ impl std::str::FromStr for Config {
     /// PrestoDB. The options are `ssl` (`true`, `false`, or `insecure` to
     /// skip checking the certificate), `source`, `client_tags` (separated
     /// by commas), `session` (`name:value` pairs separated by commas),
-    /// `time_zone`, `access_token`, `poll_timeout`, `connect_timeout`,
+    /// `time_zone`, `access_token`, `KerberosRemoteServiceName`,
+    /// `KerberosPrincipal`, `KerberosServicePrincipalPattern`, `spooling` (`true` or `false`), `poll_timeout`, `connect_timeout`,
     /// `max_response_size`, `tls_ca` and the pool's.
     fn from_str(url: &str) -> Result<Self> {
         let (scheme, rest) = url.split_once("://").ok_or(Error::Config("a URL needs a scheme, such as trino://"))?;
@@ -254,6 +386,23 @@ impl std::str::FromStr for Config {
                 }
                 "time_zone" => c.time_zone = v,
                 "access_token" => c.access_token = v,
+                // As the Trino JDBC driver names them. The host is used as
+                // given, never canonicalized through DNS.
+                "KerberosRemoteServiceName" | "kerberos_service" => c.kerberos_service = v,
+                "KerberosPrincipal" | "kerberos_principal" => c.kerberos_principal = v,
+                "KerberosServicePrincipalPattern" => c.kerberos_pattern = v,
+                "KerberosUseCanonicalHostname" => {}
+                "spooling" | "encoding" => match v.as_str() {
+                    "true" => {
+                        c.spooling = true;
+                        c.spool_encodings = ALL_ENCODINGS;
+                    }
+                    "false" | "" => c.spooling = false,
+                    e => {
+                        c.spool_encodings = encodings(e)?;
+                        c.spooling = true;
+                    }
+                },
                 "poll_timeout" => {
                     let d = duration(&v)?;
                     if d.is_zero() {

@@ -67,6 +67,10 @@ pub struct CollectionConfig<'a> {
     pub replication_factor: u32,
     /// Keeps payloads on disk.
     pub on_disk_payload: bool,
+    /// Shards by user-defined keys ([`ShardKey`](crate::ShardKey)) rather
+    /// than by point id: each key's shards are made with
+    /// `create_shard_key`, and writes name the key they go to.
+    pub custom_sharding: bool,
 }
 
 impl CollectionConfig<'_> {
@@ -101,6 +105,10 @@ impl CollectionConfig<'_> {
         }
         if self.replication_factor > 0 {
             proto::uint(b, 11, u64::from(self.replication_factor));
+        }
+        if self.custom_sharding {
+            // ShardingMethod::Custom.
+            proto::uint(b, 15, 1);
         }
         if !self.sparse_vectors.is_empty() {
             proto::message(b, 16, |b| {

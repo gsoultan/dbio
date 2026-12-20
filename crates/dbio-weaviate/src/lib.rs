@@ -78,6 +78,8 @@
 )]
 #![warn(missing_docs)]
 
+mod admin;
+mod aggregate;
 #[macro_use]
 mod api;
 mod blocking;
@@ -85,6 +87,7 @@ mod config;
 mod conn;
 mod error;
 mod filter;
+mod grpc;
 mod http;
 mod json;
 #[cfg(feature = "kinetio")]
@@ -95,13 +98,19 @@ mod row;
 mod search;
 mod value;
 
-pub use blocking::Conn;
+pub use admin::{BackupState, BackupStatus, RefProperty, Reference};
+pub use aggregate::{Aggregate, Group, Groups, Metrics};
+pub use blocking::{Conn, GrpcConn};
 pub use config::{Config, MAX_RESPONSE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
 pub use filter::{FilterValue, Op, Where};
+pub use grpc::{
+    DeleteMany, Deleted, Floats, FromGrpc, GrpcBatch, GrpcBatchReply, GrpcHit, GrpcHits, GrpcList, GrpcObject,
+    GrpcObjects, GrpcProps, GrpcPropsIter, GrpcSearch, GrpcStrs, GrpcTenants, GrpcValue, Prop,
+};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use result::{Batch, BatchItem, BatchResult, Meta, Object, Stored, Vector};
 pub use row::{ColumnIndex, FromRow, Row};
-pub use search::{Bm25, GetRequest, Hit, Hits, Hybrid, NearObject, NearVector};
+pub use search::{Bm25, Generate, GetRequest, Hit, Hits, Hybrid, NearObject, NearVector, Rerank};
 pub use value::{FromValue, Value};

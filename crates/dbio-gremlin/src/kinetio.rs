@@ -26,8 +26,9 @@
 //! cancels, leaves the connection closed: where its exchange stood is
 //! unknown.
 
+use crate::bytecode::Bytecode;
 use crate::config::Config;
-use crate::conn::Core;
+use crate::conn::{Core, Req};
 use crate::error::{Error, Result};
 use crate::graphson::{Bindings, FromValue, Value};
 use dbio_core::kinetio::KStream;
@@ -85,11 +86,13 @@ impl LocalManage for Manager {
     }
 
     async fn recycle(&self, conn: &mut Conn, idle: Duration) -> bool {
-        !conn.is_closed() && (idle < CHECK_AFTER || conn.check_conn())
+        !conn.is_closed() && !conn.in_session() && (idle < CHECK_AFTER || conn.check_conn())
     }
 
     fn is_reusable(&self, conn: &mut Conn) -> bool {
-        !conn.core.is_closed()
+        // A connection let go of in a session goes: its transaction is
+        // unknown.
+        !conn.core.is_closed() && !conn.core.in_session()
     }
 }
 

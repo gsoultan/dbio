@@ -57,6 +57,40 @@ impl<'r> Value<'r> {
         &self.col.type_name
     }
 
+    /// For a value of a `Variant` column: which of its types it holds,
+    /// counted from 0 in the order the column's type names them (the
+    /// server sorts them by name), and the value as that type. `None` for
+    /// NULL and for a value of any other type.
+    ///
+    /// [`get`](Self::get) reads a variant's value as it is without this:
+    /// asking for the Rust type of the type the row holds.
+    pub fn variant(&self) -> Option<(usize, Value<'r>)> {
+        let col: &'r Column = self.col;
+        let k = match col.node(self.k)?.ty {
+            Ty::Variant => self.k,
+            _ => return None,
+        };
+        let (i, child, row) = col.variant(self.data, k, self.row)?;
+        Some((i, self.at(child, row)))
+    }
+
+    /// For a value of a `Dynamic` column: the name of the type it holds,
+    /// such as `Int64` or `Array(Nullable(String))`, and the value as that
+    /// type. `None` for NULL and for a value of any other type.
+    ///
+    /// [`get`](Self::get) reads it as it is without this, as the Rust type
+    /// of the type the row holds.
+    pub fn dynamic(&self) -> Option<(&'r str, Value<'r>)> {
+        let col: &'r Column = self.col;
+        if col.node(self.k)?.ty != Ty::Dynamic {
+            return None;
+        }
+        let (_, child, row) = col.variant(self.data, self.k, self.row)?;
+        let (a, l) = col.node(child)?.name;
+        let name = col.dyn_names.get(a as usize..(a + l) as usize).unwrap_or("");
+        Some((name, self.at(child, row)))
+    }
+
     #[inline(always)]
     fn at(&self, k: usize, row: usize) -> Value<'r> {
         Value { col: self.col, data: self.data, k, row }
@@ -1511,6 +1545,8 @@ impl Node {
             off: 0,
             aux: 0,
             done: 0,
+            types: 0,
+            name: (0, 0),
         }
     }
 }

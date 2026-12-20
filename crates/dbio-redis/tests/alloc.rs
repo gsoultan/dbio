@@ -66,6 +66,9 @@ fn data() -> Data {
 // One test, so the counter sees one thread only.
 #[test]
 fn steady_state_allocates_nothing() {
+    if let Some(u) = std::env::var("REDIS_CLUSTER_URL").ok().filter(|u| !u.is_empty()) {
+        cluster_steady_state(&u);
+    }
     let Some(url) = std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty()) else { return };
     let d = data();
     for proto in ["3", "2"] {
@@ -160,6 +163,86 @@ fn steady_state_allocates_nothing() {
         });
     }
 
+    // Client-side caching: a hit is no round trip and no allocation.
+    let mut c = Conn::connect(&url).unwrap();
+    let k = d.keys[5].as_str();
+    c.set(k, &d.small[..]).unwrap();
+    c.enable_cache(100).unwrap();
+    count!("cached hit", |_i| {
+        let v: Option<&[u8]> = c.cached(&("GET", k)).unwrap();
+        assert_eq!(v.map(<[u8]>::len), Some(64));
+    });
+    assert!(c.cache_stats().unwrap().hits >= 109);
+    c.del(&(k,)).unwrap();
+
+    // A Redis Stack vector query, on a server with the search module.
+    for proto in ["3", "2"] {
+        let u = format!("{url}{}protocol={proto}", if url.contains('?') { '&' } else { '?' });
+        let mut c = Conn::connect(&u).unwrap();
+        let idx = format!("dbio:alloc:idx:{}", std::process::id());
+        let prefix = format!("dbio:alloc:doc:{}:", std::process::id());
+        let created = c.cmd::<(), _>(&(
+            "FT.CREATE",
+            idx.as_str(),
+            "ON",
+            "HASH",
+            "PREFIX",
+            1,
+            prefix.as_str(),
+            ("SCHEMA", "title", "TEXT", "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 2),
+            ("DISTANCE_METRIC", "L2"),
+        ));
+        if created.is_err() {
+            break;
+        }
+        let mut blob = Vec::new();
+        for i in 0..10 {
+            dbio_redis::search::vector_bytes(&[i as f32, 0.0], &mut blob);
+            let key = format!("{prefix}{i}");
+            c.cmd::<(), _>(&("HSET", key.as_str(), "title", "doc", "v", &blob[..])).unwrap();
+        }
+        let mut query = Vec::with_capacity(8);
+        let fields = ["title", "dist"];
+        while c.search(&dbio_redis::search::Search::new(&idx, "*").limit(0, 0)).unwrap().total() < 10 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        count!(format!("vector search, resp{proto}"), |i| {
+            dbio_redis::search::vector_bytes(&[(i % 10) as f32, 0.1], &mut query);
+            let params = [("vec", &query[..])];
+            let q = dbio_redis::search::Search::new(&idx, "*=>[KNN 3 @v $vec AS dist]")
+                .params(&params)
+                .return_fields(&fields)
+                .sort_by("dist", false)
+                .dialect(2);
+            let hits = c.search(&q).unwrap();
+            let mut n = 0;
+            for h in hits.iter() {
+                assert!(h.id().starts_with(prefix.as_str()));
+                assert!(h.get("dist").and_then(|d| d.as_f64()).is_some());
+                n += 1;
+            }
+            assert_eq!(n, 3);
+        });
+        c.cmd::<(), _>(&("FT.DROPINDEX", idx.as_str(), "DD")).unwrap();
+    }
+
+    // A cluster's command, routed by its key's slot.
+    if let Some(cu) = std::env::var("REDIS_CLUSTER_URL").ok().filter(|u| !u.is_empty()) {
+        let mut cl = dbio_redis::Cluster::connect(&cu).unwrap();
+        let keys: Vec<String> = (0..16).map(|i| format!("dbio:alloc:cl:{i}")).collect();
+        for key in &keys {
+            cl.set(key.as_str(), &d.small[..]).unwrap();
+        }
+        count!("cluster get", |i| {
+            let v: Option<&[u8]> = cl.get(keys[i as usize % 16].as_str()).unwrap();
+            assert_eq!(v.map(<[u8]>::len), Some(64));
+        });
+        count!("cluster set", |i| cl.set(keys[i as usize % 16].as_str(), &d.small[..]).unwrap());
+        for key in &keys {
+            cl.cmd::<i64, _>(&("DEL", key.as_str())).unwrap();
+        }
+    }
+
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url, &d);
 }
@@ -221,10 +304,53 @@ fn kinetio_steady_state(url: &str, d: &Data) {
         let mut s = c.subscriber().await.unwrap();
         s.subscribe(&(chan,)).await.unwrap();
         assert_eq!(s.recv().await.unwrap().kind, MessageKind::Subscribe);
+        let shared = dbio_redis::kinetio::SharedConn::connect(url).await.unwrap();
+        let n = d.keys[6].as_str();
+        count!("kinetio shared connection", |_i| {
+            let _: i64 = shared.cmd(&("INCR", n)).await.unwrap();
+        });
+        let _: i64 = shared.cmd(&("DEL", n)).await.unwrap();
         count!("kinetio pub/sub message", |_i| {
             assert_eq!(publisher.publish(chan, &d.small[..]).await.unwrap(), 1);
             let m = s.recv().await.unwrap();
             assert_eq!(m.payload.len(), 64);
         });
     });
+}
+
+/// A cluster: commands routed by slot, reads from replicas, and pipelines
+/// across nodes.
+fn cluster_steady_state(url: &str) {
+    let d = data();
+    for replicas in [false, true] {
+        let mut cfg: dbio_redis::Config = url.parse().unwrap();
+        cfg.replica_reads(replicas);
+        let mut c = dbio_redis::Cluster::connect_config(&cfg).unwrap();
+        for k in &d.keys {
+            c.set(k.as_str(), &d.small[..]).unwrap();
+        }
+        for (h, p) in c.masters() {
+            let _: i64 = c.conn_to(&h, p).unwrap().cmd(&("WAIT", 1, 2000)).unwrap();
+        }
+        count!("cluster GET", |i| {
+            let v: Option<&[u8]> = c.get(d.keys[i as usize % 100].as_str()).unwrap();
+            assert_eq!(v.map(|v| v.len()), Some(64));
+        });
+        count!("cluster pipeline", |_i| {
+            let mut p = c.pipeline();
+            for k in &d.keys {
+                p.cmd(&("GET", k.as_str()));
+            }
+            p.cmd(&("SET", d.keys[0].as_str(), &d.small[..]));
+            let mut r = p.send().unwrap();
+            for _ in 0..100 {
+                let v: Option<&[u8]> = r.next().unwrap();
+                assert_eq!(v.map(|v| v.len()), Some(64));
+            }
+            r.next::<()>().unwrap();
+        });
+        for k in &d.keys {
+            c.cmd::<i64, _>(&("DEL", k.as_str())).unwrap();
+        }
+    }
 }

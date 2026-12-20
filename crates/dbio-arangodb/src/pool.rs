@@ -32,6 +32,11 @@ impl Manage for Manager {
     }
 
     fn is_valid(&self, conn: &mut Conn, idle: Duration) -> bool {
+        // A transaction left open is not the next borrower's: it is
+        // aborted, or the client let go if that fails.
+        if !conn.transaction_id().is_empty() && conn.abort().is_err() {
+            return false;
+        }
         !conn.is_closed() && (idle < CHECK_AFTER || conn.check_conn())
     }
 

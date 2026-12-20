@@ -1,8 +1,10 @@
 //! Connection settings and URLs.
 
 use crate::error::{Error, Result};
+use crate::sigv4::{Aws, Keys};
 use dbio_core::url::percent_decode;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Gremlin Server's default port.
@@ -42,12 +44,37 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) io_timeout: Option<Duration>,
     pub(crate) max_message: usize,
+    pub(crate) aws: Option<Aws>,
+    pub(crate) signer: Option<Signer>,
+}
+
+/// A function that adds headers to the WebSocket upgrade, from the Host
+/// header's value and the path: see [`Config::sign_upgrade`].
+#[derive(Clone)]
+pub(crate) struct Signer(pub(crate) Arc<SignFn>);
+
+type SignFn = dyn Fn(&str, &str) -> Vec<(String, String)> + Send + Sync;
+
+impl std::fmt::Debug for Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Signer")
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Checks that headers can be written as they are.
+pub(crate) fn check_headers(headers: &[(String, String)]) -> Result<()> {
+    for (k, v) in headers {
+        if k.is_empty() || !header_safe(k) || k.contains([':', ' ']) || !header_safe(v) {
+            return Err(Error::Config("an invalid header"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `s` can go in a request line or a header as it is.
@@ -68,6 +95,8 @@ impl Config {
             traversal_source: String::new(),
             evaluation_timeout: None,
             headers: Vec::new(),
+            aws: None,
+            signer: None,
             tls: Tls::Off,
             tls_ca: None,
             connect_timeout: Some(Duration::from_secs(10)),
@@ -118,6 +147,49 @@ impl Config {
         self
     }
 
+    /// Signs the WebSocket upgrade with AWS Signature Version 4 for
+    /// Amazon Neptune's IAM authentication (service `neptune-db`), with
+    /// the keys read from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+    /// `AWS_SESSION_TOKEN` at each connect, so keys that rotate are picked
+    /// up. The URL option is `aws_region`.
+    pub fn neptune_iam(&mut self, region: &str) -> &mut Self {
+        self.aws = Some(Aws { region: region.into(), service: "neptune-db".into(), keys: None });
+        self
+    }
+
+    /// Signs the WebSocket upgrade with AWS Signature Version 4 with these
+    /// keys, for `service` (`neptune-db` for Neptune) in `region`.
+    pub fn aws_sigv4(
+        &mut self,
+        region: &str,
+        service: &str,
+        access_key_id: &str,
+        secret_access_key: &str,
+        session_token: Option<&str>,
+    ) -> &mut Self {
+        self.aws = Some(Aws {
+            region: region.into(),
+            service: service.into(),
+            keys: Some(Keys {
+                access_key_id: access_key_id.into(),
+                secret_access_key: secret_access_key.into(),
+                session_token: session_token.map(Into::into),
+            }),
+        });
+        self
+    }
+
+    /// Calls `f` at each connect for headers to add to the WebSocket
+    /// upgrade, with the Host header's value (`host:port`) and the path:
+    /// for a signature of another kind, or a token that is renewed.
+    pub fn sign_upgrade(
+        &mut self,
+        f: impl Fn(&str, &str) -> Vec<(String, String)> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.signer = Some(Signer(Arc::new(f)));
+        self
+    }
+
     /// TLS.
     pub fn tls(&mut self, tls: Tls) -> &mut Self {
         self.tls = tls;
@@ -159,9 +231,10 @@ impl Config {
         if !header_safe(&self.path) || self.path.contains([' ', '#']) {
             return Err(Error::Config("an invalid path"));
         }
-        for (k, v) in &self.headers {
-            if k.is_empty() || !header_safe(k) || k.contains([':', ' ']) || !header_safe(v) {
-                return Err(Error::Config("an invalid header"));
+        check_headers(&self.headers)?;
+        if let Some(a) = &self.aws {
+            if a.region.is_empty() || !header_safe(&a.region) || !header_safe(&a.service) {
+                return Err(Error::Config("an AWS signature needs a region"));
             }
         }
         Ok(())
@@ -176,7 +249,9 @@ impl std::str::FromStr for Config {
     /// `http://` are not. The options are `traversal_source`,
     /// `evaluation_timeout`, `connect_timeout`, `timeout`,
     /// `max_message_size`, `tls` (`true`, or `insecure` to skip checking
-    /// the certificate), `tls_ca` and the pool's.
+    /// the certificate), `tls_ca`, `aws_region` (Neptune's IAM
+    /// authentication, with the keys from the environment), `aws_service`
+    /// and the pool's.
     fn from_str(url: &str) -> Result<Self> {
         let (scheme, rest) = url.split_once("://").ok_or(Error::Config("a URL needs a scheme, such as gremlin://"))?;
         let mut c = Config::new();
@@ -246,6 +321,14 @@ impl std::str::FromStr for Config {
                     _ => return Err(Error::Config("an invalid tls")),
                 },
                 "tls_ca" | "sslrootcert" => c.tls_ca = Some(PathBuf::from(v)),
+                "aws_region" => {
+                    let service = c.aws.take().map_or_else(|| "neptune-db".into(), |a| a.service);
+                    c.aws = Some(Aws { region: v, service, keys: None });
+                }
+                "aws_service" => match &mut c.aws {
+                    Some(a) => a.service = v,
+                    None => c.aws = Some(Aws { region: String::new(), service: v, keys: None }),
+                },
                 // The pool's settings, which the pool takes apart.
                 "pool_max_conns" | "pool_min_conns" | "pool_max_conn_lifetime" | "pool_max_conn_idle_time" => {}
                 _ => return Err(Error::Config("an unknown option")),
@@ -285,6 +368,10 @@ mod tests {
         let c: Config = "gremlin://[::1]?tls=insecure&max_message_size=4096".parse().unwrap();
         assert_eq!((c.host.as_str(), c.port, c.path.as_str()), ("::1", DEFAULT_PORT, "/gremlin"));
         assert_eq!((c.tls, c.max_message), (Tls::Insecure, 4096));
+        let c: Config = "wss://db.example:8182/gremlin?aws_region=eu-west-1".parse().unwrap();
+        let aws = c.aws.as_ref().unwrap();
+        assert_eq!((aws.region.as_str(), aws.service.as_str()), ("eu-west-1", "neptune-db"));
+        assert!("gremlin://h?aws_service=x".parse::<Config>().is_err());
         for bad in [
             "ftp://h",
             "h:8182",

@@ -8,6 +8,14 @@ fn url() -> Option<String> {
     std::env::var("DRUID_URL").ok()
 }
 
+/// The quickstart server has few task slots: one multi-stage job at a
+/// time, or they wait on each other.
+static TASKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tasks() -> std::sync::MutexGuard<'static, ()> {
+    TASKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn conn() -> Option<Conn> {
     Some(Conn::connect(&url()?).unwrap())
 }
@@ -45,7 +53,9 @@ PARTITIONED BY DAY"#
 #[test]
 fn query_and_ingest() {
     let Some(mut c) = conn() else { return };
+    let guard = tasks();
     let ds = ingest(&mut c);
+    drop(guard);
     let sql = format!(
         r#"SELECT __time, name, n, score, tags, n > 1, CAST(NULL AS VARCHAR), TIME_FLOOR(__time, 'P1D')
         FROM "{ds}" WHERE name <> ? AND n >= ? ORDER BY __time"#
@@ -183,4 +193,75 @@ fn pool() {
         let mut c = pool.get().unwrap();
         assert_eq!(c.query_scalar::<i64, _>("SELECT 7", &()).unwrap(), 7);
     }
+}
+
+#[test]
+fn asynchronous_statements() {
+    let Some(mut c) = conn() else { return };
+    let _tasks = tasks();
+    let st = c
+        .submit("SELECT x, ARRAY[x, ?] AS a, 'n' || CAST(x AS VARCHAR) AS s FROM (VALUES (1), (2), (3)) AS t(x)", &(7,))
+        .unwrap();
+    let id = st.id.clone();
+    assert!(id.starts_with("query-"), "{id}");
+    assert!(matches!(
+        st.state,
+        dbio_druid::StatementState::Accepted
+            | dbio_druid::StatementState::Running
+            | dbio_druid::StatementState::Success
+    ));
+    let st = c.wait_statement(&id, Duration::from_secs(240)).unwrap();
+    assert_eq!(st.state, dbio_druid::StatementState::Success);
+    assert_eq!(st.rows, 3);
+    assert!(st.pages >= 1 && st.duration_ms.is_some(), "{st:?}");
+    let mut rows = c.results(&id).unwrap();
+    assert_eq!(rows.columns().iter().map(|c| c.name()).collect::<Vec<_>>(), ["x", "a", "s"]);
+    let mut got = Vec::new();
+    while let Some(r) = rows.next().unwrap() {
+        let a: dbio_druid::Json = r.get(1).unwrap();
+        got.push((r.get::<i64, _>(0).unwrap(), a.at(1).and_then(|v| v.as_i64()), r.get::<String, _>(2).unwrap()));
+    }
+    assert_eq!(got, [(1, Some(7), "n1".into()), (2, Some(7), "n2".into()), (3, Some(7), "n3".into())]);
+    // One page, and dropped part-read: the client goes on.
+    {
+        let mut rows = c.results_page(&id, 0).unwrap();
+        assert!(rows.next().unwrap().is_some());
+    }
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 1", &()).unwrap(), 1);
+    // A statement that fails, and a cancel.
+    let id = c.submit("SELECT * FROM no_such_table_dbio", &()).map(|s| s.id.clone());
+    match id {
+        Err(Error::Db(e)) => assert!(!e.message.is_empty()),
+        Ok(id) => assert!(matches!(c.wait_statement(&id, Duration::from_secs(120)), Err(Error::Db(_)))),
+        Err(e) => panic!("{e}"),
+    }
+    let id = c.submit("SELECT COUNT(*) FROM (VALUES (1)) AS t(x)", &()).unwrap().id.clone();
+    let _ = c.cancel_statement(&id);
+    let _ = c.wait_statement(&id, Duration::from_secs(120));
+    assert!(c.statement("query-no-such").is_err());
+    assert!(c.results("query-no-such").is_err());
+}
+
+#[test]
+fn per_client_context() {
+    let Some(mut c) = conn() else { return };
+    c.set_context("sqlTimeZone", "Asia/Jakarta").unwrap();
+    let h: i64 = c.query_scalar("SELECT EXTRACT(HOUR FROM MILLIS_TO_TIMESTAMP(0))", &()).unwrap();
+    assert_eq!(h, 7);
+    c.remove_context("sqlTimeZone");
+    let h: i64 = c.query_scalar("SELECT EXTRACT(HOUR FROM MILLIS_TO_TIMESTAMP(0))", &()).unwrap();
+    assert_eq!(h, 0);
+    c.set_context_json("sqlTimeZone", "\"Asia/Tokyo\"").unwrap();
+    let h: i64 = c.query_scalar("SELECT EXTRACT(HOUR FROM MILLIS_TO_TIMESTAMP(0))", &()).unwrap();
+    assert_eq!(h, 9);
+    c.clear_context();
+    assert!(c.set_context_json("x", "{broken").is_err());
+    assert!(c.set_context_json("x", "1 2").is_err());
+    assert!(c.set_context("sqlQueryId", "mine").is_err());
+    // A timeout of 1 ms fails the query, then is taken back.
+    c.set_context("timeout", "1").unwrap();
+    let slow = "SELECT COUNT(*) FROM sys.segments CROSS JOIN sys.servers CROSS JOIN sys.tasks";
+    let _ = c.query_scalar::<i64, _>(slow, &());
+    c.clear_context();
+    assert_eq!(c.query_scalar::<i64, _>("SELECT 1", &()).unwrap(), 1);
 }

@@ -41,6 +41,9 @@ pub struct Config {
     pub(crate) dead_timeout: Duration,
     pub(crate) max_response: usize,
     pub(crate) fetch_size: u32,
+    pub(crate) compression: bool,
+    pub(crate) sniff_on_start: bool,
+    pub(crate) sniff_interval: Option<Duration>,
 }
 
 impl Default for Config {
@@ -68,6 +71,9 @@ impl Config {
             dead_timeout: Duration::from_secs(30),
             max_response: MAX_RESPONSE,
             fetch_size: 0,
+            compression: false,
+            sniff_on_start: false,
+            sniff_interval: None,
         }
     }
 
@@ -129,6 +135,30 @@ impl Config {
     /// does.
     pub fn connect_timeout(&mut self, d: Option<Duration>) -> &mut Self {
         self.connect_timeout = d;
+        self
+    }
+
+    /// Gzip: request bodies of 1 KiB or more are sent packed
+    /// (`Content-Encoding: gzip`), and the cluster is asked to pack its
+    /// answers (`Accept-Encoding: gzip`), which are unpacked as they are
+    /// read. Fewer bytes on the wire for some CPU: worth it across a slow
+    /// or metered link, not on a local one.
+    pub fn compression(&mut self, on: bool) -> &mut Self {
+        self.compression = on;
+        self
+    }
+
+    /// Asks the cluster for its nodes (`GET /_nodes/http`) when the client
+    /// connects, and uses those in place of the ones configured.
+    pub fn sniff_on_start(&mut self, on: bool) -> &mut Self {
+        self.sniff_on_start = on;
+        self
+    }
+
+    /// Asks the cluster for its nodes again this long after the last time,
+    /// before a request: nodes added are used, nodes gone are dropped.
+    pub fn sniff_interval(&mut self, every: Option<Duration>) -> &mut Self {
+        self.sniff_interval = every.filter(|d| !d.is_zero());
         self
     }
 
@@ -249,6 +279,9 @@ impl std::str::FromStr for Config {
                     let n: usize = v.parse().map_err(|_| Error::Config("an invalid max_response_size"))?;
                     c.max_response(n);
                 }
+                "compress" | "compression" => c.compression = flag()?,
+                "sniff" | "sniff_on_start" => c.sniff_on_start = flag()?,
+                "sniff_interval" => c.sniff_interval = Some(duration(&v)?).filter(|d| !d.is_zero()),
                 "fetch_size" => c.fetch_size = v.parse().map_err(|_| Error::Config("an invalid fetch_size"))?,
                 "pool_max_conns" | "pool_min_conns" | "pool_max_conn_lifetime" | "pool_max_conn_idle_time" => {}
                 _ => return Err(Error::Config("an unknown option")),
@@ -283,6 +316,9 @@ mod tests {
         assert_eq!(c.nodes, [("es1".into(), 9201), ("es2".into(), 9200), ("::1".into(), 9200)]);
         assert_eq!((c.user.as_str(), c.password.as_str(), c.api_key.as_str()), ("elastic", "p@ss", "k="));
         assert_eq!((c.path.as_str(), c.tls, c.read_timeout), ("/proxy/es", Tls::Verify, Duration::from_secs(5)));
+        let c: Config = "http://h?compress=true&sniff=1&sniff_interval=5m".parse().unwrap();
+        assert!(c.compression && c.sniff_on_start);
+        assert_eq!(c.sniff_interval, Some(Duration::from_secs(300)));
         let c: Config = "opensearch://h?insecure=true".parse().unwrap();
         assert_eq!((c.tls, c.path.as_str()), (Tls::Insecure, ""));
         let c: Config = "elasticsearchs://h".parse().unwrap();

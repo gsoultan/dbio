@@ -26,6 +26,7 @@ let balance: i64 = read_as_of(&mut conn, AsOf::Ago(Duration::from_secs(10)), |tx
 | :--- | :--- |
 | **Retried transactions** | `execute_tx` runs a function inside the `cockroach_restart` savepoint and runs it again on a retryable error (SQLSTATE `40001`), keeping the priority the transaction gained. `RELEASE SAVEPOINT` and `COMMIT` go in one round trip. Retries are bounded (50 by default, `Retrier::new(n)`) with a jittered backoff of at most 100 ms; the error says whether the function failed, the retries ran out, or the commit's outcome is unknown (`TxError::Ambiguous`). The function's error type is the caller's, read through `SqlState` |
 | **Reads in the past** | `AsOf` (`FollowerRead`, `At`, `Ago`, `MaxStaleness`) writes an `AS OF SYSTEM TIME` clause, and `read_as_of` runs a read-only transaction at that time |
+| **Change data capture** | `ChangefeedStream` (blocking and kinetio) runs a sinkless `CREATE CHANGEFEED ... WITH updated, diff, resolved` on a connection of its own, from now, after a saved resolved timestamp, at a past time, or with an initial scan. Changes are held until a resolved timestamp covers them, then handed on in commit order (`Change`: insert, update, delete; table; key columns and values; commit timestamp; the row before and after, read in place as JSON with numbers' digits kept), followed by `Resolved`, the position to save. Tables of several column families come back as one change per row. A feed that breaks or goes silent past the server timeout is started again from the last resolved timestamp, nothing handed on twice. Once warm, a change allocates nothing. Needs `kv.rangefeed.enabled` |
 | **Everything else** | `dbio-postgres`'s: statements, the statement cache, batches, COPY, the pools, TLS. Both on the blocking API and on kinetio's |
 
 ### Performance
@@ -64,9 +65,11 @@ median.
 | ExecuteTx | 2.43 ms | **2.23 ms** | 2.38 ms | 350 µs | **125 µs** (−64%) | 148 µs | 8 / **0** |
 | ReadAsOf | **1.11 ms** | 1.14 ms | 1.12 ms | 197 µs | **85.8 µs** (−56%) | 91.6 µs | 12 / **0** |
 
-Both drivers make the same round trips for a read in the past (`BEGIN` with
-`SET TRANSACTION AS OF SYSTEM TIME`, the read, `COMMIT`), and its wall time
-differs between rounds by more than between them. A retried transaction is
+These figures are from when both drivers made the same round trips for a
+read in the past (`BEGIN` with `SET TRANSACTION AS OF SYSTEM TIME`, the
+read, `COMMIT`). dbio now sends `BEGIN READ ONLY AS OF SYSTEM TIME ...` in
+front of the read, in the same write: one round trip fewer (a bounded
+staleness read, which a transaction cannot take, still goes the old way). A retried transaction is
 one round trip fewer with dbio, which sends `RELEASE SAVEPOINT` and
 `COMMIT` together; most of its wall time is the node's consensus write.
 
@@ -161,9 +164,3 @@ func BenchmarkZZCrdb(b *testing.B) {
 	})
 }
 ```
-
-## Still to come
-
-Changefeeds as a change data source (`EXPERIMENTAL CHANGEFEED FOR`, with
-resolved timestamps), and `BEGIN AS OF SYSTEM TIME`, which would save a read
-in the past its separate `SET TRANSACTION`.

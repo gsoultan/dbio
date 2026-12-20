@@ -560,3 +560,155 @@ fn a_silent_server_times_out() {
     assert!(Conn::connect_config(&cfg).is_err());
     assert!(start.elapsed() < StdDuration::from_secs(3));
 }
+
+/// An EXPLAIN's reply: a plan of two nodes, one with a profile, a branch
+/// and dependencies.
+fn plan_result() -> Vec<u8> {
+    let mut t = T::default();
+    reply(&mut t, "execute", 2);
+    t.f(I32, 1).i32(0).f(STRUCT, 6).f(LIST, 1).list(STRUCT, 2);
+    t.f(STRING, 1).s("Project").f(I64, 2).i64(1).f(STRING, 3).s("__Project_1");
+    t.f(LIST, 4).list(STRUCT, 1).f(STRING, 1).s("columns").f(STRING, 2).s("[\"a\"]").stop();
+    t.f(LIST, 5).list(STRUCT, 1).f(I64, 1).i64(3).f(I64, 2).i64(10).f(I64, 3).i64(12);
+    t.f(MAP, 4).map(STRING, STRING, 1).s("k").s("v").stop();
+    t.f(STRUCT, 6).f(BOOL, 1).byte(1).f(I64, 2).i64(0).stop();
+    t.f(LIST, 7).list(I64, 1).i64(0).stop();
+    t.f(STRING, 1).s("Start").f(I64, 2).i64(0).f(STRING, 3).s("__Start_0").stop();
+    t.f(MAP, 2).map(I64, I64, 0).f(STRING, 3).s("row").f(I32, 4).i32(17).stop();
+    t.f(STRING, 7).s("a comment").stop().stop();
+    t.take()
+}
+
+fn json_result() -> Vec<u8> {
+    let mut t = T::default();
+    t.i32((0x8001_0000u32 | 2) as i32)
+        .s("executeJson")
+        .i32(2)
+        .f(STRING, 0)
+        .s(r#"{"results":[],"errors":[{"code":0}]}"#);
+    t.stop();
+    t.take()
+}
+
+#[test]
+fn plans_and_json_read_and_break_safely() {
+    let mut c = Conn::connect_config(&config(serve(vec![frame(&auth()), frame(&plan_result())]))).unwrap();
+    let rs = c.execute("EXPLAIN YIELD 1", &()).unwrap();
+    assert_eq!(rs.comment(), "a comment");
+    let p = rs.plan().unwrap().unwrap();
+    assert_eq!((p.format.as_str(), p.optimize_time_us, p.nodes.len()), ("row", 17, 2));
+    let n = p.node(1).unwrap();
+    assert_eq!((n.name.as_str(), n.branch, n.dependencies.as_slice()), ("Project", Some((true, 0)), &[0][..]));
+    assert_eq!(n.profiles[0].other, [("k".to_owned(), "v".to_owned())]);
+    assert_eq!(n.description[0].0, "columns");
+    let mut c = Conn::connect_config(&config(serve(vec![frame(&auth()), frame(&json_result())]))).unwrap();
+    assert!(c.execute_json("YIELD 1", &()).unwrap().starts_with("{\"results\""));
+    let mut rng = Rng(0x009a_110f_5eed);
+    for _ in 0..300 {
+        let port = serve(vec![frame(&auth()), frame(&mutate(&mut rng, plan_result()))]);
+        if let Ok(mut c) = Conn::connect_config(&config(port))
+            && let Ok(rs) = c.execute("EXPLAIN YIELD 1", &())
+        {
+            let _ = (rs.plan().map(|p| format!("{p:?}")), rs.comment());
+        }
+        let port = serve(vec![frame(&auth()), frame(&mutate(&mut rng, json_result()))]);
+        if let Ok(mut c) = Conn::connect_config(&config(port)) {
+            let _ = c.execute_json("YIELD 1", &()).map(str::len);
+        }
+    }
+}
+
+/// A meta reply to `method`, the `seq`th call: code 0, a leader, then
+/// field 3 as `body` writes it.
+fn meta_reply(method: &str, seq: i32, body: impl FnOnce(&mut T)) -> Vec<u8> {
+    let mut t = T::default();
+    reply(&mut t, method, seq);
+    t.f(I32, 1).i32(0).f(STRUCT, 2).f(STRING, 1).s("m").f(I32, 2).i32(9559).stop();
+    body(&mut t);
+    t.stop().stop();
+    t.take()
+}
+
+/// The meta service's replies a scan begins with, its partition held by
+/// `storage`.
+fn meta_script(storage: u16) -> Vec<Vec<u8>> {
+    let space = meta_reply("getSpace", 1, |t| {
+        t.f(STRUCT, 3).f(I32, 1).i32(7).f(STRUCT, 2).f(STRING, 1).s("sp").f(I32, 2).i32(1).f(I32, 3).i32(1);
+        t.f(STRUCT, 6).f(I32, 1).i32(7).f(I16, 2).i16(32).stop().stop().stop();
+    });
+    let tags = meta_reply("listTags", 2, |t| {
+        t.f(LIST, 3).list(STRUCT, 1).f(I32, 1).i32(3).f(STRING, 2).s("person").f(I64, 3).i64(0);
+        t.f(STRUCT, 4).f(LIST, 1).list(STRUCT, 1).f(STRING, 1).s("name").f(STRUCT, 2).f(I32, 1).i32(6).stop();
+        t.f(BOOL, 4).byte(1).stop().f(STRUCT, 2).f(I64, 1).i64(0).stop().stop().stop();
+    });
+    let parts = meta_reply("getPartsAlloc", 3, |t| {
+        t.f(MAP, 3).map(I32, LIST, 1).i32(1).list(STRUCT, 1).f(STRING, 1).s("127.0.0.1");
+        t.f(I32, 2).i32(i32::from(storage)).stop();
+    });
+    vec![space, tags, parts]
+}
+
+/// A storage reply to a scan: `rows` rows of a vid and a name, and a cursor
+/// if `more`.
+fn scan_reply(seq: i32, rows: usize, more: bool) -> Vec<u8> {
+    let mut t = T::default();
+    reply(&mut t, "scanVertex", seq);
+    t.f(STRUCT, 1).f(LIST, 1).list(STRUCT, 0).f(I64, 2).i64(5).stop();
+    t.f(STRUCT, 2).f(LIST, 1).list(STRING, 2).s("_vid").s("person.name");
+    t.f(LIST, 2).list(STRUCT, rows as i32);
+    for i in 0..rows {
+        t.f(LIST, 1).list(STRUCT, 2).raw(&v_str(&format!("v{i}"))).raw(&v_str("n")).stop();
+    }
+    t.stop();
+    t.f(MAP, 3).map(I32, STRUCT, 1).i32(1);
+    if more {
+        t.f(STRING, 1).s("cursor");
+    }
+    t.stop().stop().stop();
+    t.take()
+}
+
+fn scan_all(meta: u16) -> Option<u64> {
+    let mut m = dbio_nebula::Meta::connect_config(&config(meta)).ok()?;
+    let mut s = m.scan_vertices("sp", "person", dbio_nebula::ScanOptions::new()).ok()?;
+    for _ in 0..10 {
+        match s.next() {
+            Ok(Some(p)) => {
+                for r in p.rows() {
+                    poke(&r);
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(s.rows())
+}
+
+#[test]
+fn meta_and_scans_read_and_break_safely() {
+    let storage = serve(vec![frame(&scan_reply(1, 3, true)), frame(&scan_reply(2, 2, false))]);
+    let meta = serve(meta_script(storage).iter().map(|f| frame(f)).collect());
+    assert_eq!(scan_all(meta), Some(5));
+    let mut rng = Rng(0x3e7a_5ca9);
+    for round in 0..400 {
+        let mut script = meta_script(0);
+        let mut scans = [scan_reply(1, 3, true), scan_reply(2, 2, false)];
+        // Breaks one reply: a meta one, or a storage one.
+        let k = round % 5;
+        if k < 3 {
+            script[k] = mutate(&mut rng, script[k].clone());
+        } else {
+            scans[k - 3] = mutate(&mut rng, scans[k - 3].clone());
+        }
+        let storage = serve(scans.iter().map(|f| frame(f)).collect());
+        if k == 2 {
+            // The partition's host is the storage server's port, kept.
+            script[2] = meta_script(storage).remove(2);
+            script[2] = mutate(&mut rng, script[2].clone());
+        } else {
+            script[2] = meta_script(storage).remove(2);
+        }
+        let meta = serve(script.iter().map(|f| frame(f)).collect());
+        let _ = scan_all(meta);
+    }
+}
