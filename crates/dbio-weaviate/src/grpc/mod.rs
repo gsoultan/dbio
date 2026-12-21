@@ -8,6 +8,7 @@
 //! call. Searches take the same [`NearVector`], [`NearObject`], [`Bm25`],
 //! [`Hybrid`] and [`Where`] as the GraphQL API.
 
+pub(crate) mod aggregate;
 pub(crate) mod h2;
 pub(crate) mod hpack;
 pub(crate) mod proto;
@@ -217,6 +218,21 @@ impl<S: Connect> GrpcCore<S> {
         Ok(out)
     }
 
+    pub(crate) async fn aggregate(&mut self, a: &aggregate::GrpcAggregate<'_>) -> Result<aggregate::GrpcGroups<'_>> {
+        self.ready()?;
+        a.write(&mut self.req)?;
+        aggregate::GrpcGroups::new(self.call(method!("Aggregate")).await?)
+    }
+
+    pub(crate) async fn batch_references(
+        &mut self,
+        refs: &[aggregate::GrpcReference<'_>],
+    ) -> Result<GrpcBatchReply<'_>> {
+        self.ready()?;
+        aggregate::write_references(&mut self.req, refs)?;
+        GrpcBatchReply::new(self.call(method!("BatchReferences")).await?)
+    }
+
     pub(crate) async fn tenants(&mut self, collection: &str) -> Result<GrpcTenants<'_>> {
         self.ready()?;
         proto::bytes(&mut self.req, 1, collection.as_bytes());
@@ -391,28 +407,7 @@ impl GrpcSearch<'_> {
             write_filter(r, 40, f, 0)?;
         }
         if let Some(h) = self.hybrid {
-            proto::message(r, 41, |b| {
-                proto::bytes(b, 1, h.query.as_bytes());
-                for p in h.properties {
-                    proto::bytes(b, 2, p.as_bytes());
-                }
-                let alpha = h.alpha.unwrap_or(0.75) as f32;
-                // `alpha` before Weaviate 1.36, `alpha_param` from it.
-                proto::float(b, 4, alpha);
-                proto::float(b, 12, alpha);
-                proto::boolean(b, 13, true);
-                match h.fusion_type {
-                    "" => {}
-                    "rankedFusion" => proto::uint(b, 5, 1),
-                    "relativeScoreFusion" => proto::uint(b, 5, 2),
-                    _ => return Err(Error::Usage("fusion_type is rankedFusion or relativeScoreFusion")),
-                }
-                write_targets(b, 10, h.target_vectors)?;
-                if !h.vector.is_empty() {
-                    write_vector(b, 21, vector_name(h.target_vectors), h.vector)?;
-                }
-                Ok(())
-            })?;
+            write_hybrid(r, 41, &h)?;
         }
         if let Some(k) = self.bm25 {
             proto::message(r, 42, |b| {
@@ -424,33 +419,69 @@ impl GrpcSearch<'_> {
             })?;
         }
         if let Some(n) = self.near_vector {
-            if n.vector.is_empty() {
-                return Err(Error::Usage("near_vector needs a vector"));
-            }
-            proto::message(r, 43, |b| {
-                if let Some(c) = n.certainty {
-                    proto::double(b, 2, c);
-                }
-                if let Some(d) = n.distance {
-                    proto::double(b, 3, d);
-                }
-                write_targets(b, 6, n.target_vectors)?;
-                write_vector(b, 9, vector_name(n.target_vectors), n.vector)
-            })?;
+            write_near_vector(r, 43, &n)?;
         }
         if let Some(n) = self.near_object {
-            proto::message(r, 44, |b| {
-                proto::bytes(b, 1, n.id.as_bytes());
-                if let Some(d) = n.distance {
-                    proto::double(b, 3, d);
-                }
-                write_targets(b, 5, n.target_vectors)
-            })?;
+            write_near_object(r, 44, &n)?;
         }
         // The reply as Weaviate 1.27 and newer write it.
         proto::boolean(r, 102, true);
         Ok(())
     }
+}
+
+/// Writes a `Hybrid` search as field `field`.
+fn write_hybrid(r: &mut Vec<u8>, field: u32, h: &Hybrid<'_>) -> Result<()> {
+    proto::message(r, field, |b| {
+        proto::bytes(b, 1, h.query.as_bytes());
+        for p in h.properties {
+            proto::bytes(b, 2, p.as_bytes());
+        }
+        let alpha = h.alpha.unwrap_or(0.75) as f32;
+        // `alpha` before Weaviate 1.36, `alpha_param` from it.
+        proto::float(b, 4, alpha);
+        proto::float(b, 12, alpha);
+        proto::boolean(b, 13, true);
+        match h.fusion_type {
+            "" => {}
+            "rankedFusion" => proto::uint(b, 5, 1),
+            "relativeScoreFusion" => proto::uint(b, 5, 2),
+            _ => return Err(Error::Usage("fusion_type is rankedFusion or relativeScoreFusion")),
+        }
+        write_targets(b, 10, h.target_vectors)?;
+        if !h.vector.is_empty() {
+            write_vector(b, 21, vector_name(h.target_vectors), h.vector)?;
+        }
+        Ok(())
+    })
+}
+
+/// Writes a `NearVector` search as field `field`.
+fn write_near_vector(r: &mut Vec<u8>, field: u32, n: &NearVector<'_>) -> Result<()> {
+    if n.vector.is_empty() {
+        return Err(Error::Usage("near_vector needs a vector"));
+    }
+    proto::message(r, field, |b| {
+        if let Some(c) = n.certainty {
+            proto::double(b, 2, c);
+        }
+        if let Some(d) = n.distance {
+            proto::double(b, 3, d);
+        }
+        write_targets(b, 6, n.target_vectors)?;
+        write_vector(b, 9, vector_name(n.target_vectors), n.vector)
+    })
+}
+
+/// Writes a `NearObject` search as field `field`.
+fn write_near_object(r: &mut Vec<u8>, field: u32, n: &NearObject<'_>) -> Result<()> {
+    proto::message(r, field, |b| {
+        proto::bytes(b, 1, n.id.as_bytes());
+        if let Some(d) = n.distance {
+            proto::double(b, 3, d);
+        }
+        write_targets(b, 5, n.target_vectors)
+    })
 }
 
 /// Writes `w` as a `Filters` message.

@@ -105,6 +105,10 @@ pub use config::{Config, MAX_RESPONSE, Tls};
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
 pub use filter::{FilterValue, Op, Where};
+pub use grpc::aggregate::{
+    GrpcAggregate, GrpcAggregation, GrpcGroup, GrpcGroups, GrpcMetrics, GrpcNames, GrpcOccurrences, GrpcPropKind,
+    GrpcReference,
+};
 pub use grpc::{
     DeleteMany, Deleted, Floats, FromGrpc, GrpcBatch, GrpcBatchReply, GrpcHit, GrpcHits, GrpcList, GrpcObject,
     GrpcObjects, GrpcProps, GrpcPropsIter, GrpcSearch, GrpcStrs, GrpcTenants, GrpcValue, Prop,

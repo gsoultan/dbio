@@ -376,6 +376,20 @@ macro_rules! grpc_api {
             $aw!(self.core.delete_many(delete))
         }
 
+        /// Aggregates a collection: the object count and the metrics of
+        /// properties, of all objects or of each group (Weaviate 1.29 and
+        /// newer). The groups borrow the client until its next call.
+        pub $($kw)? fn aggregate(&mut self, aggregate: &GrpcAggregate<'_>) -> Result<GrpcGroups<'_>> {
+            $aw!(self.core.aggregate(aggregate))
+        }
+
+        /// Adds references between objects, in one call (Weaviate 1.33 and
+        /// newer). The answer names the references that failed, by their
+        /// place in `refs`.
+        pub $($kw)? fn batch_references(&mut self, refs: &[GrpcReference<'_>]) -> Result<GrpcBatchReply<'_>> {
+            $aw!(self.core.batch_references(refs))
+        }
+
         /// A collection's tenants.
         pub $($kw)? fn tenants(&mut self, collection: &str) -> Result<GrpcTenants<'_>> {
             $aw!(self.core.tenants(collection))

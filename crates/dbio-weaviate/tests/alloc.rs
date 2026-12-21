@@ -2,8 +2,8 @@
 //! allocator; skipped unless WEAVIATE_URL is set.
 
 use dbio_weaviate::{
-    Aggregate, Batch, Bm25, Conn, GetRequest, GrpcBatch, GrpcConn, GrpcObject, GrpcSearch, Metrics, NearVector, Object,
-    Prop, RefProperty, Reference, Value, Where,
+    Aggregate, Batch, Bm25, Conn, GetRequest, GrpcAggregate, GrpcAggregation, GrpcBatch, GrpcConn, GrpcObject,
+    GrpcPropKind, GrpcSearch, Metrics, NearVector, Object, Prop, RefProperty, Reference, Value, Where,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -144,6 +144,22 @@ fn grpc_steady_state(url: &str) {
         assert!(g.search(&k).unwrap().next().unwrap().is_some());
     });
     assert_eq!(n, 0, "grpc");
+    let aggs = [
+        GrpcAggregation { property: "n", kind: GrpcPropKind::Int, ..Default::default() },
+        GrpcAggregation { property: "tags", kind: GrpcPropKind::Text, ..Default::default() },
+    ];
+    let n = allocs(|_| {
+        let a = GrpcAggregate { collection: &class, aggregations: &aggs, group_by: "tags", ..Default::default() };
+        let mut groups = g.aggregate(&a).unwrap();
+        let mut sum = 0;
+        while let Some(x) = groups.next().unwrap() {
+            sum += x.metrics("n").unwrap().unwrap().int("sum").unwrap().unwrap();
+            let mut top = x.metrics("tags").unwrap().unwrap().top_occurrences().unwrap();
+            while top.next().unwrap().is_some() {}
+        }
+        assert!(sum > 0);
+    });
+    assert_eq!(n, 0, "grpc aggregate");
     c.delete_class(&class).unwrap();
 }
 

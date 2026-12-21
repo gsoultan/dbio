@@ -33,6 +33,7 @@ use crate::config::Config;
 use crate::conn::Core;
 use crate::error::{Error, Result};
 use crate::filter::Where;
+use crate::grpc::aggregate::{GrpcAggregate, GrpcGroups, GrpcReference};
 use crate::grpc::{DeleteMany, Deleted, GrpcBatch, GrpcBatchReply, GrpcCore, GrpcHits, GrpcSearch, GrpcTenants};
 use crate::result::{Batch, BatchResult, Meta, Object, Stored};
 use crate::search::{GetRequest, Hits};
