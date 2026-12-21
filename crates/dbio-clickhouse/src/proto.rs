@@ -1,11 +1,11 @@
 //! The native protocol's constants and its encoding helpers.
 
 /// The client's protocol revision. The connection speaks the lower of this
-/// and the server's. 54460 has everything the driver uses, query
-/// parameters and the hello addendum among them, and nothing it would have
-/// to decode and throw away, such as the chunked packets and the server
-/// settings of later revisions.
-pub(crate) const REVISION: u64 = 54460;
+/// and the server's. 54465 has everything the driver uses, query
+/// parameters, the hello addendum and sparse columns among them, and
+/// nothing it would have to decode and throw away, such as the chunked
+/// packets and the server settings of later revisions.
+pub(crate) const REVISION: u64 = 54465;
 
 // Revisions at which a field joins a message.
 pub(crate) const REV_SERVER_TIMEZONE: u64 = 54058;
@@ -22,6 +22,9 @@ pub(crate) const REV_CUSTOM_SERIALIZATION: u64 = 54454;
 pub(crate) const REV_ADDENDUM: u64 = 54458;
 pub(crate) const REV_PARAMETERS: u64 = 54459;
 pub(crate) const REV_ELAPSED_IN_PROGRESS: u64 = 54460;
+pub(crate) const REV_PASSWORD_RULES: u64 = 54461;
+pub(crate) const REV_INTERSERVER_SECRET_V2: u64 = 54462;
+pub(crate) const REV_TOTAL_BYTES_IN_PROGRESS: u64 = 54463;
 
 /// The client's name and version, as the server's query log records them.
 pub(crate) const CLIENT_NAME: &str = "dbio";

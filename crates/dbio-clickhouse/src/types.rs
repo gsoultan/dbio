@@ -1533,21 +1533,9 @@ impl Enc<'_> {
 
 impl Node {
     fn dummy() -> Node {
-        Node {
-            ty: Ty::Nothing,
-            width: 1,
-            scale: 0,
-            nullable: false,
-            parent: usize::MAX,
-            end: 0,
-            enums: (0, 0),
-            count: 0,
-            off: 0,
-            aux: 0,
-            done: 0,
-            types: 0,
-            name: (0, 0),
-        }
+        let mut n = Node::new(Ty::Nothing, usize::MAX);
+        n.width = 1;
+        n
     }
 }
 

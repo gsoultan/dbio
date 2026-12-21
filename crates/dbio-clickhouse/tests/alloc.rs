@@ -222,6 +222,39 @@ fn steady_state(cfg: &Config) {
     });
     assert_eq!(n, 0, "Dynamic rows");
 
+    // Sparse columns: each block's map of the rows that hold a value.
+    let sparse = format!("dbio_alloc_sparse_{}", std::process::id());
+    c.execute(&format!("DROP TABLE IF EXISTS {sparse}"), &()).unwrap();
+    c.execute(
+        &format!(
+            "CREATE TABLE {sparse} (id UInt64, v UInt64, s String) ENGINE = MergeTree ORDER BY id \
+             SETTINGS ratio_of_defaults_for_sparse_serialization = 0.5"
+        ),
+        &(),
+    )
+    .unwrap();
+    c.execute(
+        &format!(
+            "INSERT INTO {sparse} SELECT number, if(number % 10 = 0, number, 0), if(number % 10 = 0, 'x', '') \
+             FROM numbers(10000)"
+        ),
+        &(),
+    )
+    .unwrap();
+    c.execute(&format!("OPTIMIZE TABLE {sparse} FINAL"), &()).unwrap();
+    let q = format!("SELECT v, s FROM {sparse}");
+    let n = allocs(|_| {
+        let mut k = 0u64;
+        c.for_each(&q, &(), |r| {
+            k += r.get::<u64, _>(0)? + r.get::<&str, _>(1)?.len() as u64;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(k, (0..10000u64).filter(|i| i % 10 == 0).map(|i| i + 1).sum());
+    });
+    assert_eq!(n, 0, "sparse rows");
+    c.execute(&format!("DROP TABLE {sparse}"), &()).unwrap();
+
     let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64"), ("name", "String")]).unwrap();
     let n = allocs(|i| {
         ids.clear();

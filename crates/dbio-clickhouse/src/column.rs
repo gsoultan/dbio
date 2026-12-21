@@ -169,10 +169,19 @@ pub(crate) struct Node {
     pub(crate) types: usize,
     /// For a type of a `Dynamic`, its name in [`Column::dyn_names`].
     pub(crate) name: (u32, u32),
+    /// Whether this block sends the node sparse: its rows that hold the
+    /// type's default left out. Each row's place among the values sent,
+    /// or `u32::MAX` for the default, starts at `smap` in
+    /// [`Column::vidx`]; `mapped` once that map is read.
+    pub(crate) sparse: bool,
+    mapped: bool,
+    smap: usize,
+    /// The values the sparse map has named so far.
+    vals: usize,
 }
 
 impl Node {
-    fn new(ty: Ty, parent: usize) -> Self {
+    pub(crate) fn new(ty: Ty, parent: usize) -> Self {
         Node {
             ty,
             width: ty.width(),
@@ -187,9 +196,21 @@ impl Node {
             done: 0,
             types: 0,
             name: (0, 0),
+            sparse: false,
+            mapped: false,
+            smap: 0,
+            vals: 0,
         }
     }
 }
+
+/// The row a sparse node's default stands at: its bytes are zeros, its
+/// string empty.
+pub(crate) const DEFAULT_ROW: usize = usize::MAX;
+
+/// A sparse map's group that ends the column: the defaults after its last
+/// value.
+const END_OF_GRANULE: u64 = 1 << 62;
 
 /// How deep a type may nest, and how many nodes it may have: a hostile
 /// server cannot make the parser recurse without end.
@@ -224,6 +245,10 @@ pub struct Column {
     /// of each of its types.
     tail: Vec<Node>,
     counts: Vec<u32>,
+    /// Whether a node of this block is sparse, and the zero bytes a sparse
+    /// node's default reads as.
+    any_sparse: bool,
+    zeros: Vec<u8>,
 }
 
 impl Column {
@@ -278,6 +303,12 @@ impl Column {
             self.enum_names.truncate(self.base_enums.1);
             self.dyn_names.clear();
         }
+        if self.any_sparse {
+            for n in &mut self.nodes {
+                n.sparse = false;
+            }
+            self.any_sparse = false;
+        }
         self.strs.clear();
         self.vidx.clear();
         self.cur = 0;
@@ -285,6 +316,41 @@ impl Column {
         if let Some(n) = self.nodes.first_mut() {
             n.done = 0;
         }
+    }
+
+    /// Takes the serialization kind the block gives node `k` (0 as usual,
+    /// 1 sparse), the kinds coming one per node in pre-order with a
+    /// `Tuple`'s elements each having their own. Returns the node whose
+    /// kind comes next: past the end, the column has them all.
+    pub(crate) fn kind(&mut self, k: usize, kind: u8) -> Result<usize> {
+        let Some(n) = self.nodes.get_mut(k) else { return Ok(usize::MAX) };
+        match (n.ty, kind) {
+            // A tuple's own kind says nothing: its elements' do.
+            (Ty::Tuple, 0 | 1) => return Ok(k + 1),
+            (_, 0) => {}
+            (
+                Ty::Nullable
+                | Ty::Array
+                | Ty::Map
+                | Ty::LowCard
+                | Ty::LcIdx
+                | Ty::Variant
+                | Ty::Dynamic
+                | Ty::Json
+                | Ty::Nothing,
+                1,
+            ) => return Err(Error::Protocol("a sparse column of a type that cannot be")),
+            (_, 1) => {
+                n.sparse = true;
+                let width = n.width;
+                self.any_sparse = true;
+                if self.zeros.len() < width {
+                    self.zeros.resize(width, 0);
+                }
+            }
+            _ => return Err(Error::Unsupported("a column in a serialization the driver does not read")),
+        }
+        Ok(self.nodes.get(k).map_or(usize::MAX, |n| n.end))
     }
 
     /// Reads the column's prefix and data for a block of `rows` rows from
@@ -362,6 +428,7 @@ impl Column {
             n.count = count;
             n.done = 0;
             n.off = 0;
+            n.mapped = false;
         }
         Ok(())
     }
@@ -370,6 +437,9 @@ impl Column {
     fn read_node(&mut self, data: &[u8], pos: &mut usize, max: usize) -> Result<usize> {
         let k = self.cur;
         let Some(&n) = self.nodes.get(k) else { return Ok(0) };
+        if n.sparse && !n.mapped {
+            return self.read_sparse_map(k, data, pos, max);
+        }
         let fixed = |pos: &mut usize, w: usize| -> Result<std::result::Result<usize, usize>> {
             let len =
                 n.count.checked_mul(w).filter(|&l| l <= max).ok_or_else(|| Error::Protocol("a block too large"))?;
@@ -586,6 +656,67 @@ impl Column {
         Ok(0)
     }
 
+    /// Reads sparse node `k`'s map, in groups: each group's count of
+    /// defaults before a value, the last flagged as the defaults that end
+    /// the column. Then reads the values, one per non-default row.
+    fn read_sparse_map(&mut self, k: usize, data: &[u8], pos: &mut usize, max: usize) -> Result<usize> {
+        const BAD: Error = Error::Protocol("a malformed sparse column");
+        let Some(&n) = self.nodes.get(k) else { return Ok(0) };
+        let (rows, mut done, mut vals) = (n.count, n.done, n.vals);
+        if done == 0 {
+            if rows >= u32::MAX as usize || rows > max {
+                return Err(BAD);
+            }
+            let smap = self.vidx.len();
+            self.vidx.reserve(rows);
+            vals = 0;
+            if let Some(m) = self.nodes.get_mut(k) {
+                m.smap = smap;
+            }
+        }
+        let mut ended = false;
+        let mut need = 0;
+        while !ended {
+            let Some(b) = data.get(*pos..) else { break };
+            let (g, w) = match uvarint(b) {
+                None => {
+                    need = 1;
+                    break;
+                }
+                Some(Err(())) => return Err(BAD),
+                Some(Ok(v)) => v,
+            };
+            ended = g & END_OF_GRANULE != 0;
+            let g = g & !END_OF_GRANULE;
+            let left = (rows - done) as u64;
+            // The last group's defaults are all the rows left; any other's
+            // leave room for its value.
+            if (ended && g != left) || (!ended && g >= left) {
+                return Err(BAD);
+            }
+            self.vidx.extend(std::iter::repeat_n(u32::MAX, g as usize));
+            done += g as usize;
+            if !ended {
+                self.vidx.push(vals as u32);
+                vals += 1;
+                done += 1;
+            }
+            *pos += w;
+        }
+        if let Some(m) = self.nodes.get_mut(k) {
+            if !ended {
+                m.done = done;
+                m.vals = vals;
+                return Ok(need);
+            }
+            m.mapped = true;
+            m.count = vals;
+            m.done = 0;
+            m.off = 0;
+        }
+        self.read_node(data, pos, max)
+    }
+
     /// Gives `Dynamic` node `k` the types this block names, `names` being
     /// their `n` names one after another, each after its length: their
     /// nodes go after it, and every node past it moves along.
@@ -708,6 +839,10 @@ impl Column {
                     k = child;
                     row = at;
                 }
+                _ if n.sparse => {
+                    let at = self.vidx.get(n.smap.saturating_add(row)).copied().unwrap_or(u32::MAX);
+                    return Some((k, if at == u32::MAX { DEFAULT_ROW } else { at as usize }));
+                }
                 _ => return Some((k, row)),
             }
         }
@@ -753,7 +888,10 @@ impl Column {
 
     /// A fixed-size value's bytes.
     #[inline(always)]
-    pub(crate) fn fixed<'d>(&self, data: &'d [u8], n: &Node, row: usize) -> &'d [u8] {
+    pub(crate) fn fixed<'d>(&'d self, data: &'d [u8], n: &Node, row: usize) -> &'d [u8] {
+        if row == DEFAULT_ROW {
+            return self.zeros.get(..n.width).unwrap_or_default();
+        }
         let from = n.off + row * n.width;
         data.get(from..from + n.width).unwrap_or_default()
     }
@@ -761,7 +899,7 @@ impl Column {
     /// A string value's bytes.
     #[inline(always)]
     pub(crate) fn string<'d>(&self, data: &'d [u8], n: &Node, row: usize) -> &'d [u8] {
-        match self.strs.get(n.off + row) {
+        match self.strs.get(n.off.saturating_add(row)) {
             Some(&(s, l)) => data.get(s as usize..s as usize + l as usize).unwrap_or_default(),
             None => &[],
         }
@@ -1267,6 +1405,124 @@ mod tests {
         }
         let deep = "Array(".repeat(40) + "Int8" + &")".repeat(40);
         assert!(Column::default().set_type(&deep, false).is_err());
+    }
+
+    /// A sparse map: one default then a value, two defaults then a value,
+    /// and one default to end.
+    fn sparse_map() -> Vec<u8> {
+        vec![1, 2, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40]
+    }
+
+    fn sparse(ty: &str, kinds: &[u8]) -> Column {
+        let mut c = Column::default();
+        c.set_type(ty, false).unwrap();
+        c.begin();
+        let mut k = 0;
+        for &kind in kinds {
+            k = c.kind(k, kind).unwrap();
+        }
+        assert!(k >= c.nodes.len());
+        c
+    }
+
+    #[test]
+    fn sparse_columns() {
+        // UInt64: rows 1 and 4 hold 7 and 9, the rest the default 0.
+        let mut data = sparse_map();
+        data.extend_from_slice(&7u64.to_le_bytes());
+        data.extend_from_slice(&9u64.to_le_bytes());
+        let mut c = sparse("UInt64", &[1]);
+        let mut pos = 0;
+        assert_eq!(c.read(&data, &mut pos, 6, 1 << 20).unwrap(), 0);
+        assert_eq!(pos, data.len());
+        let get = |c: &Column, row| {
+            let (k, row) = c.leaf(&data, 0, row).unwrap();
+            u64_le(c.fixed(&data, &c.nodes[k], row))
+        };
+        assert_eq!((0..6).map(|r| get(&c, r)).collect::<Vec<_>>(), [0, 7, 0, 0, 9, 0]);
+        // Read as the bytes come, one at a time.
+        c.begin();
+        c.kind(0, 1).unwrap();
+        let mut pos = 0;
+        for cut in 0..data.len() {
+            assert!(c.read(&data[..cut], &mut pos, 6, 1 << 20).unwrap() > 0, "{cut}");
+        }
+        assert_eq!(c.read(&data, &mut pos, 6, 1 << 20).unwrap(), 0);
+        assert_eq!((0..6).map(|r| get(&c, r)).collect::<Vec<_>>(), [0, 7, 0, 0, 9, 0]);
+        // The next block, not sparse, reads as usual.
+        c.begin();
+        let dense: Vec<u8> = (1..=6u64).flat_map(u64::to_le_bytes).collect();
+        let mut pos = 0;
+        assert_eq!(c.read(&dense, &mut pos, 6, 1 << 20).unwrap(), 0);
+        let (k, row) = c.leaf(&dense, 0, 5).unwrap();
+        assert_eq!(u64_le(c.fixed(&dense, &c.nodes[k], row)), 6);
+
+        // A tuple's elements, each with its own kind: the string sparse.
+        let mut c = sparse("Tuple(UInt8, String, FixedString(3))", &[0, 0, 1, 1]);
+        let mut data = vec![1, 2, 3, 4, 5, 6];
+        data.extend_from_slice(&sparse_map());
+        data.extend_from_slice(&[1, b'a', 2, b'b', b'c']);
+        data.extend_from_slice(&sparse_map());
+        data.extend_from_slice(b"xyzuvw");
+        let mut pos = 0;
+        assert_eq!(c.read(&data, &mut pos, 6, 1 << 20).unwrap(), 0);
+        assert_eq!(pos, data.len());
+        let s = |row| {
+            let (k, row) = c.leaf(&data, 2, row).unwrap();
+            c.string(&data, &c.nodes[k], row).to_vec()
+        };
+        assert_eq!((0..6).map(s).collect::<Vec<_>>(), [&b""[..], b"a", b"", b"", b"bc", b""]);
+        let f = |row| {
+            let (k, row) = c.leaf(&data, 3, row).unwrap();
+            c.fixed(&data, &c.nodes[k], row).to_vec()
+        };
+        assert_eq!(f(0), [0, 0, 0]);
+        assert_eq!(f(4), b"uvw");
+        let (k, row) = c.leaf(&data, 1, 5).unwrap();
+        assert_eq!(c.fixed(&data, &c.nodes[k], row), [6]);
+
+        // Kinds a type cannot have, or that do not exist.
+        let mut c = Column::default();
+        c.set_type("Nullable(UInt8)", false).unwrap();
+        assert!(c.kind(0, 1).is_err());
+        assert!(c.kind(0, 2).is_err());
+        c.set_type("Array(UInt8)", false).unwrap();
+        assert_eq!(c.kind(0, 0).unwrap(), 2);
+
+        // Maps that name more rows than the block, or fewer, or end early.
+        for bad in [
+            &[7, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40][..],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40],
+            &[6],
+        ] {
+            let mut c = sparse("UInt64", &[1]);
+            let mut b = bad.to_vec();
+            b.extend_from_slice(&[0; 64]);
+            assert!(c.read(&b, &mut 0, 6, 1 << 20).is_err(), "{bad:?}");
+        }
+        // Bytes flipped anywhere never panic.
+        let mut data = sparse_map();
+        data.extend_from_slice(&[1, b'a', 2, b'b', b'c']);
+        let mut c = sparse("String", &[1]);
+        let mut seed = 11u64;
+        for _ in 0..20000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut b = data.clone();
+            let i = (seed % b.len() as u64) as usize;
+            b[i] = (seed >> 32) as u8;
+            c.begin();
+            c.kind(0, 1).unwrap();
+            let rows = (seed >> 40) as usize % 9;
+            if c.read(&b, &mut 0, rows, 1 << 20).is_ok() {
+                for row in 0..10 {
+                    if let Some((k, r)) = c.leaf(&b, 0, row) {
+                        let _ = c.string(&b, &c.nodes[k], r);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

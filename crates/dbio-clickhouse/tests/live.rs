@@ -925,13 +925,14 @@ fn external_tables() {
 }
 
 #[test]
-fn sparse_columns_arrive_dense() {
+fn sparse_columns() {
     for mut c in conns() {
         let t = format!("dbio_sparse_{}", std::process::id());
         c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
         c.execute(
             &format!(
-                "CREATE TABLE {t} (id UInt64, v UInt64, s String) ENGINE = MergeTree ORDER BY id \
+                "CREATE TABLE {t} (id UInt64, v UInt64, s String, f FixedString(3), d Decimal(18, 2), \
+                 tu Tuple(a UInt32, b String), n Nullable(Int32)) ENGINE = MergeTree ORDER BY id \
                  SETTINGS ratio_of_defaults_for_sparse_serialization = 0.5"
             ),
             &(),
@@ -939,7 +940,9 @@ fn sparse_columns_arrive_dense() {
         .unwrap();
         c.execute(
             &format!(
-                "INSERT INTO {t} SELECT number, if(number % 100 = 0, number, 0), if(number % 100 = 0, 'x', '') \
+                "INSERT INTO {t} SELECT number, if(number % 100 = 0, number, 0), if(number % 100 = 0, 'x', ''), \
+                 if(number % 50 = 0, 'abc', ''), if(number % 25 = 0, number / 100, 0), \
+                 (if(number % 10 = 0, number, 0), if(number % 7 = 0, 'y', '')), if(number % 3 = 0, NULL, 0) \
                  FROM numbers(100000)"
             ),
             &(),
@@ -953,14 +956,47 @@ fn sparse_columns_arrive_dense() {
             )
             .unwrap();
         assert!(kinds.contains("Sparse"), "{kinds}");
-        let (mut sum, mut xs) = (0u64, 0);
-        c.for_each(&format!("SELECT v, s FROM {t}"), &(), |r| {
-            sum += r.get::<u64, _>(0)?;
-            xs += (r.get::<&str, _>(1)? == "x") as u32;
+        // The server sends the sparse columns as they are stored: every
+        // row reads as the dense column would.
+        let (mut sum, mut xs, mut fs, mut ds, mut ta, mut tb, mut nulls, mut rows) = (0u64, 0, 0, 0i128, 0u64, 0, 0, 0);
+        c.for_each(&format!("SELECT id, v, s, f, d, tu, n FROM {t}"), &(), |r| {
+            let id: u64 = r.get(0)?;
+            let v: u64 = r.get(1)?;
+            assert_eq!(v, if id % 100 == 0 { id } else { 0 });
+            sum += v;
+            xs += (r.get::<&str, _>(2)? == "x") as u32;
+            let f: &[u8] = r.get(3)?;
+            assert!(f == b"abc" || f == [0, 0, 0], "{f:?}");
+            fs += (f == b"abc") as u32;
+            let d: dbio_clickhouse::Decimal = r.get(4)?;
+            ds += d.mantissa;
+            let (a, b): (u32, &str) = r.get(5)?;
+            ta += a as u64;
+            tb += (b == "y") as u32;
+            nulls += r.get::<Option<i32>, _>(6)?.is_none() as u32;
+            rows += 1;
             Ok(())
         })
         .unwrap();
-        assert_eq!((sum, xs), ((0..100000u64).filter(|i| i % 100 == 0).sum(), 1000));
+        let n = 0..100000u64;
+        assert_eq!(rows, 100000);
+        assert_eq!((sum, xs, fs), (n.clone().filter(|i| i % 100 == 0).sum(), 1000, 2000));
+        assert_eq!(ds, n.clone().filter(|i| i % 25 == 0).map(|i| i as i128).sum::<i128>());
+        assert_eq!((ta, tb), (n.clone().filter(|i| i % 10 == 0).sum(), 100000u32.div_ceil(7)));
+        assert_eq!(nulls, 100000u32.div_ceil(3));
+        // A few rows, read where the defaults and the values meet.
+        let mut got = Vec::new();
+        c.for_each(
+            &format!("SELECT id, v, s FROM {t} WHERE id IN (0, 1, 99, 100, 101, 99999) ORDER BY id"),
+            &(),
+            |r| {
+                got.push((r.get::<u64, _>(0)?, r.get::<u64, _>(1)?, r.get::<String, _>(2)?));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let want = [(0, 0, "x"), (1, 0, ""), (99, 0, ""), (100, 100, "x"), (101, 0, ""), (99999, 0, "")];
+        assert_eq!(got, want.map(|(a, b, c)| (a, b, c.to_string())));
         drop_table(&mut c, &t);
     }
 }

@@ -19,6 +19,8 @@ pub struct Progress {
     pub read_bytes: u64,
     /// The rows the server expects to read in all, as far as it knows.
     pub total_rows_to_read: u64,
+    /// The bytes the server expects to read in all, on servers that say.
+    pub total_bytes_to_read: u64,
     /// Rows written so far.
     pub written_rows: u64,
     /// Bytes written so far.
