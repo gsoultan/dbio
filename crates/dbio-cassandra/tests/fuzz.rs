@@ -747,8 +747,14 @@ fn v5_segments_carry_every_request() {
 }
 
 /// A fake node answering every request, each statement after `delay`.
-#[cfg(feature = "kinetio")]
 fn steady_node(delay: Duration) -> u16 {
+    node(delay, false)
+}
+
+/// A fake node answering every request, each statement after `delay`;
+/// `split`: its answer in two writes, `delay` apart, the first only part
+/// of the frame header.
+fn node(delay: Duration, split: bool) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -763,6 +769,17 @@ fn steady_node(delay: Duration) -> u16 {
                         0x07 if body.windows(7).any(|w| w == b"system.") => {
                             // No rows: the session goes by the hosts given.
                             (0x08, [2i32, 0, 0, 0].iter().flat_map(|v| v.to_be_bytes()).collect())
+                        }
+                        0x07 | 0x0a if split => {
+                            let f = frame(stream, 0x08, &rows_result(false, opcode == 0x0a));
+                            if s.write_all(&f[..4]).is_err() {
+                                return;
+                            }
+                            std::thread::sleep(delay);
+                            if s.write_all(&f[4..]).is_err() {
+                                return;
+                            }
+                            continue;
                         }
                         0x07 | 0x0a => {
                             std::thread::sleep(delay);
@@ -813,4 +830,62 @@ fn speculative_execution_takes_the_faster_node() {
         }
         assert_eq!(s.speculative_executions(), before);
     });
+}
+
+/// Speculative execution on the blocking API: the thread waits on one
+/// socket at a time, a slice at a time, and takes the first answer, even
+/// one that came in pieces.
+#[test]
+fn blocking_speculative_execution_takes_the_faster_node() {
+    for split in [false, true] {
+        let slow = steady_node(Duration::from_millis(1500));
+        let fast = node(Duration::from_millis(if split { 120 } else { 0 }), split);
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1", slow)
+            .add_host("127.0.0.1", fast)
+            .discovery(false)
+            .keyspace("ks")
+            .io_timeout(Some(Duration::from_secs(10)))
+            .speculative_execution(Some(Duration::from_millis(50)));
+        let s = dbio_cassandra::Session::connect_config(&cfg).unwrap();
+        std::thread::scope(|sc| {
+            for _ in 0..3 {
+                sc.spawn(|| {
+                    for i in 0..6 {
+                        let t = Instant::now();
+                        let rows = s.query_all::<(i32,), _>("SELECT * FROM t WHERE id = ?", &(i,)).unwrap();
+                        assert_eq!(rows.len(), 3);
+                        let rows = s.query_all::<(i32,), _>("SELECT * FROM t", &()).unwrap();
+                        assert_eq!(rows.len(), 3);
+                        assert!(t.elapsed() < Duration::from_millis(1400), "{split} {i}: {:?}", t.elapsed());
+                    }
+                });
+            }
+        });
+        assert!(s.speculative_executions() > 0);
+        let before = s.speculative_executions();
+        for _ in 0..2 {
+            let _ = s.execute("UPDATE t SET name = 'x' WHERE id = ?", &(1,));
+        }
+        assert_eq!(s.speculative_executions(), before);
+    }
+}
+
+/// Both nodes silent past the delay: the race is bounded by the I/O
+/// timeout, and the statement fails rather than hangs.
+#[test]
+fn blocking_speculative_race_is_bounded() {
+    let a = steady_node(Duration::from_secs(5));
+    let b = steady_node(Duration::from_secs(5));
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1", a)
+        .add_host("127.0.0.1", b)
+        .discovery(false)
+        .keyspace("ks")
+        .io_timeout(Some(Duration::from_millis(400)))
+        .speculative_execution(Some(Duration::from_millis(20)));
+    let s = dbio_cassandra::Session::connect_config(&cfg).unwrap();
+    let t = Instant::now();
+    assert!(s.query_all::<(i32,), _>("SELECT * FROM t", &()).is_err());
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
 }

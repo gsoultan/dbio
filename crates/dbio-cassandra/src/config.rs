@@ -220,13 +220,15 @@ impl Config {
         self.protocol_version = if v == 5 || v == 0 { v } else { 4 };
         self
     }
-    /// Speculative execution, for a kinetio [`Session`](crate::kinetio::Session):
-    /// a read, or a write with [`idempotent`](Self::idempotent) set, that a
-    /// node has not answered within `delay` goes to the next node of its
-    /// plan as well, and the first answer is taken; the other request is
-    /// dropped and its connection closed. Off (`None`) by default; never
-    /// for a lightweight transaction, nor on the blocking API, whose
-    /// connection waits on one socket at a time.
+    /// Speculative execution: a read, or a write with
+    /// [`idempotent`](Self::idempotent) set, that a node has not answered
+    /// within `delay` goes to the next node of its plan as well, and the
+    /// first answer is taken; the other request is dropped and its
+    /// connection closed. Off (`None`) by default; never for a lightweight
+    /// transaction. On the blocking [`Session`](crate::Session), whose
+    /// thread waits on one socket at a time, the two are read in turn, a
+    /// slice of the delay each (a quarter, 100 µs to 2 ms); a statement
+    /// answered within the delay costs only its reads' timeouts set.
     pub fn speculative_execution(&mut self, delay: Option<Duration>) -> &mut Self {
         self.speculative_delay = delay;
         self
