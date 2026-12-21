@@ -45,8 +45,10 @@ MariaDB's `client_ed25519` and `parsec` logins, connection attributes,
 statement's columns are sent again only when they change), and the
 compressed protocol (zlib, inflated in `dbio-core`).
 
-Still to come for MySQL: MySQL's optional result metadata,
-`COM_STMT_SEND_LONG_DATA` and cursors. zstd compression is done (MySQL and MongoDB, read by a zstd decoder in `dbio-core`).
+Done since for MySQL: zstd compression (MySQL and MongoDB, read by a zstd
+decoder in `dbio-core`), `COM_STMT_SEND_LONG_DATA`, cursors, and MySQL's
+optional result metadata (`optional-metadata=true`: an execution whose
+columns are known leaves them out).
 
 Still to come for SQL Server: Entra ID logins by the driver itself (device code, managed identity): a token got elsewhere is taken.
 

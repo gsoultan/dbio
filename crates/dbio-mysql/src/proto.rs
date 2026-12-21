@@ -18,6 +18,8 @@ pub(crate) const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
 pub(crate) const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
 pub(crate) const CLIENT_PLUGIN_AUTH_LENENC: u32 = 1 << 21;
 pub(crate) const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
+/// MySQL 8.0.3 on: `resultset_metadata = NONE` leaves out result columns.
+pub(crate) const CLIENT_OPTIONAL_RESULTSET_METADATA: u32 = 1 << 25;
 pub(crate) const CLIENT_ZSTD_COMPRESSION_ALGORITHM: u32 = 1 << 26;
 /// MariaDB's extended capability (bit 36, the fifth of the upper word): a
 /// statement's result columns are sent only when they change.

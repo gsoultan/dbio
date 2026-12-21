@@ -22,6 +22,7 @@ impl<S: Connect> Core<S> {
         self.batch_slots.clear();
         self.batch_ends.clear();
         self.batch_sent = 0;
+        self.batch_meta = None;
         // Statements the batch uses must stay prepared until it is sent.
         self.cache.guard = self.cache.clock() + 1;
     }
@@ -31,22 +32,32 @@ impl<S: Connect> Core<S> {
     pub(crate) async fn batch_add<P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<u8> {
         self.check().await?;
         if params.count() == 0 {
-            std::mem::swap(&mut self.io.wbuf, &mut self.batch_buf);
+            self.batch_swap();
+            self.write_meta(true);
             let begins = self.write_begin();
             Self::write_query(&mut self.io, sql.as_bytes());
-            std::mem::swap(&mut self.io.wbuf, &mut self.batch_buf);
-            self.batch_slots.push((Source::Text, self.io.seq));
+            self.batch_swap();
+            let sets = std::mem::take(&mut self.meta_sets);
+            self.batch_slots.push((Source::Text, self.io.seq, sets));
             self.batch_ends.push(self.batch_buf.len());
             return Ok(begins);
         }
         let slot = self.slot_for(sql).await?;
-        std::mem::swap(&mut self.io.wbuf, &mut self.batch_buf);
+        self.batch_swap();
         let r = self.write_execute(slot, params);
-        std::mem::swap(&mut self.io.wbuf, &mut self.batch_buf);
+        self.batch_swap();
         let begins = r?;
-        self.batch_slots.push((Source::Stmt(slot), self.io.seq));
+        let sets = std::mem::take(&mut self.meta_sets);
+        self.batch_slots.push((Source::Stmt(slot), self.io.seq, sets));
         self.batch_ends.push(self.batch_buf.len());
         Ok(begins)
+    }
+
+    /// Swaps the batch's buffer and metadata state in for the connection's,
+    /// or back: what is written in between is queued into the batch.
+    fn batch_swap(&mut self) {
+        std::mem::swap(&mut self.io.wbuf, &mut self.batch_buf);
+        std::mem::swap(&mut self.meta_full, &mut self.batch_meta);
     }
 
     /// Forgets a batch never sent, keeping the BEGIN it took for later.
@@ -61,6 +72,9 @@ impl<S: Connect> Core<S> {
     pub(crate) async fn batch_send(&mut self, begins: u8) -> Result<RawBatch<'_, S>> {
         self.cache.guard = u64::MAX;
         self.check().await?;
+        if let Some(m) = self.batch_meta.take() {
+            self.meta_full = Some(m);
+        }
         let first = self.batch_buf.len().min(2 * WINDOW);
         self.io.wbuf.extend_from_slice(self.batch_buf.get(..first).unwrap_or_default());
         self.batch_sent = first;
@@ -130,7 +144,7 @@ impl<S: Connect> RawBatch<'_, S> {
         if self.next >= self.n {
             return Err(Error::Protocol("no results left in the batch"));
         }
-        let Some(&(src, seq)) = self.conn.batch_slots.get(self.next) else {
+        let Some(&(src, seq, sets)) = self.conn.batch_slots.get(self.next) else {
             return Err(Error::Protocol("no results left in the batch"));
         };
         if self.conn.batch_unsent() && !self.conn.is_closed() {
@@ -142,6 +156,9 @@ impl<S: Connect> RawBatch<'_, S> {
         self.next += 1;
         if self.conn.is_closed() {
             return Err(Error::Closed);
+        }
+        if sets > 0 {
+            self.conn.read_begins(sets).await?;
         }
         self.conn.io.seq = seq;
         self.conn.read_head(src).await.map(|h| (src, h))
@@ -226,9 +243,12 @@ impl<S: Connect> RawBatch<'_, S> {
             return;
         }
         while self.next < self.n {
-            let Some(&(_, seq)) = self.conn.batch_slots.get(self.next) else { break };
+            let Some(&(src, seq, sets)) = self.conn.batch_slots.get(self.next) else { break };
             self.next += 1;
-            self.conn.owed.push_back(Owed::Reply { seq });
+            for _ in 0..sets {
+                self.conn.owed.push_back(Owed::Reply { seq: 1, src: Source::Text });
+            }
+            self.conn.owed.push_back(Owed::Reply { seq, src });
         }
     }
 }

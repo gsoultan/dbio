@@ -85,8 +85,9 @@ pub(crate) enum Owed {
     /// The rest of a result set whose rows were being read, then any
     /// results after it; the next packet carries `seq`.
     Rows { seq: u8 },
-    /// A whole reply to a command, whose first packet carries `seq`.
-    Reply { seq: u8 },
+    /// A whole reply to a command, whose first packet carries `seq`; `src`
+    /// knows its columns where the server leaves them out.
+    Reply { seq: u8, src: Source },
 }
 
 /// The protocol state of a connection over a transport `S`: everything a
@@ -115,6 +116,12 @@ pub(crate) struct Core<S> {
     pub(crate) caps: u32,
     /// MariaDB's extended capabilities agreed: the metadata cache, or none.
     pub(crate) mariadb_caps: u32,
+    /// The session's `resultset_metadata`, with optional metadata agreed:
+    /// `Some(true)` FULL, `Some(false)` NONE, `None` not known.
+    pub(crate) meta_full: Option<bool>,
+    /// The `SET resultset_metadata` statements written in front of the
+    /// command just written, whose OKs come before its reply.
+    pub(crate) meta_sets: u8,
     affected_rows: u64,
     last_insert_id: u64,
     warnings: u16,
@@ -123,7 +130,13 @@ pub(crate) struct Core<S> {
     mariadb: bool,
     pub(crate) config: Arc<Config>,
     pub(crate) batch_buf: Vec<u8>,
-    pub(crate) batch_slots: Vec<(Source, u8)>,
+    /// Each queued statement's result source, its reply's sequence number,
+    /// and the `SET resultset_metadata` OKs in front of it.
+    pub(crate) batch_slots: Vec<(Source, u8, u8)>,
+    /// The `resultset_metadata` the queued batch leaves the session in, as
+    /// [`Core::meta_full`]; not known at its start, since statements
+    /// prepared while it is built go out before it.
+    pub(crate) batch_meta: Option<bool>,
     /// Where each queued statement's packets end in `batch_buf`.
     pub(crate) batch_ends: Vec<usize>,
     /// How much of `batch_buf` a batch that is being read has sent.
@@ -272,6 +285,8 @@ impl<S: Connect> Core<S> {
             begin_sql: "",
             caps: 0,
             mariadb_caps: 0,
+            meta_full: None,
+            meta_sets: 0,
             affected_rows: 0,
             last_insert_id: 0,
             warnings: 0,
@@ -281,6 +296,7 @@ impl<S: Connect> Core<S> {
             config: Arc::new(config.clone()),
             batch_buf: Vec::new(),
             batch_slots: Vec::new(),
+            batch_meta: None,
             batch_ends: Vec::new(),
             batch_sent: 0,
             scratch: String::new(),
@@ -345,6 +361,9 @@ impl<S: Connect> Core<S> {
         }
         if config.found_rows {
             caps |= CLIENT_FOUND_ROWS;
+        }
+        if config.optional_metadata && !h.version.contains("MariaDB") {
+            caps |= CLIENT_OPTIONAL_RESULTSET_METADATA;
         }
         match config.compress {
             // zstd where the server has it (MySQL 8.0.18 and newer), else
@@ -606,9 +625,9 @@ impl<S: Connect> Core<S> {
                     self.io.seq = seq;
                     self.skip_rows().await?;
                 }
-                Owed::Reply { seq } => {
+                Owed::Reply { seq, src } => {
                     self.io.seq = seq;
-                    match self.read_head(Source::Text).await {
+                    match self.read_head(src).await {
                         Ok(Head::Rows) => self.skip_rows().await?,
                         Ok(Head::Done) => {}
                         Err(e) if e.is_fatal() => return Err(e),
@@ -654,6 +673,67 @@ impl<S: Connect> Core<S> {
         io.wbuf.push(COM_QUERY);
         io.wbuf.extend_from_slice(sql);
         io.finish(at, 0);
+    }
+
+    /// Whether a result says whether its columns follow, in a byte after
+    /// their count: MariaDB's metadata cache or MySQL's optional metadata.
+    #[inline]
+    fn meta_byte(&self) -> bool {
+        self.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA != 0 || self.caps & CLIENT_OPTIONAL_RESULTSET_METADATA != 0
+    }
+
+    /// With MySQL's optional metadata, switches the session to send result
+    /// columns (`full`, for text queries and prepares) or to leave them out
+    /// (executions, whose columns are cached), by a statement in front of
+    /// the command about to be written, if it is not that way already.
+    /// Counted in [`Core::meta_sets`].
+    #[inline]
+    pub(crate) fn write_meta(&mut self, full: bool) {
+        if self.caps & CLIENT_OPTIONAL_RESULTSET_METADATA == 0 || self.meta_full == Some(full) {
+            return;
+        }
+        let sql: &[u8] = if full { b"SET resultset_metadata = 'FULL'" } else { b"SET resultset_metadata = 'NONE'" };
+        Self::write_query(&mut self.io, sql);
+        self.meta_full = Some(full);
+        self.meta_sets += 1;
+    }
+
+    /// With optional metadata, for the COM_STMT_EXECUTE written at `at`
+    /// with `n` parameters: the columns are left out if an execution with
+    /// the same parameter types read them, and asked for otherwise. A
+    /// `SET resultset_metadata` goes in front of it where the session must
+    /// switch. A statement with no result columns takes the session as it
+    /// is.
+    #[cold]
+    fn choose_meta(&mut self, slot: u32, at: usize, n: usize) -> Result<()> {
+        // The types follow the header, statement id, flags, iteration
+        // count, NULL bitmap and the new-types byte.
+        let types_at = at + 4 + 1 + 4 + 5 + n.div_ceil(8) + 1;
+        let types = if n > 0 { self.io.wbuf.get(types_at..types_at + 2 * n).unwrap_or_default() } else { &[] };
+        let info = self.cache.info_mut(slot)?;
+        if info.columns.is_empty() {
+            return Ok(());
+        }
+        let full = !(info.meta_ok && info.meta_types == types);
+        if full {
+            info.meta_ok = false;
+            info.meta_types.clear();
+            info.meta_types.extend_from_slice(types);
+        }
+        if self.meta_full != Some(full) {
+            let sql: &[u8] = if full { b"SET resultset_metadata = 'FULL'" } else { b"SET resultset_metadata = 'NONE'" };
+            let end = self.io.wbuf.len();
+            let seq = self.io.seq;
+            Self::write_query(&mut self.io, sql);
+            self.io.seq = seq;
+            let len = self.io.wbuf.len() - end;
+            if let Some(w) = self.io.wbuf.get_mut(at..) {
+                w.rotate_right(len);
+            }
+            self.meta_full = Some(full);
+            self.meta_sets += 1;
+        }
+        Ok(())
     }
 
     /// Writes the deferred `BEGIN` in front of the command about to be
@@ -742,13 +822,18 @@ impl<S: Connect> Core<S> {
                 };
                 // With MariaDB's metadata cache, a byte says whether the
                 // columns follow; a statement's come only when they change.
-                let follows = match (self.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA != 0, p.get(at..)) {
+                let follows = match (self.meta_byte(), p.get(at..)) {
                     (false, Some([])) => true,
                     (true, Some([f])) => *f != 0,
                     _ => return Err(self.fatal(Error::Protocol("malformed result header"))),
                 };
                 if follows {
                     self.read_columns(n, src).await?;
+                    if let Source::Stmt(slot) = src {
+                        if let Ok(info) = self.cache.info_mut(slot) {
+                            info.meta_ok = true;
+                        }
+                    }
                 } else {
                     let known = match src {
                         Source::Stmt(slot) => self.cache.info_mut(slot).map(|i| i.columns.len()).unwrap_or(0),
@@ -819,7 +904,7 @@ impl<S: Connect> Core<S> {
                 _ => {
                     let mut at = 0;
                     let parsed = lenenc_int(p, &mut at);
-                    let cached = self.mariadb_caps & MARIADB_CLIENT_CACHE_METADATA != 0 && p.get(at) == Some(&0);
+                    let cached = self.meta_byte() && p.get(at) == Some(&0);
                     let n = parsed.map_err(|e| self.fatal(e))?;
                     if !cached {
                         for _ in 0..n {
@@ -868,7 +953,8 @@ impl<S: Connect> Core<S> {
     /// Runs a text query, leaving its rows, if any, to be read.
     pub(crate) async fn run_text(&mut self, sql: &str) -> Result<Head> {
         self.check().await?;
-        let begins = self.write_begin();
+        self.write_meta(true);
+        let begins = self.write_begin() + std::mem::take(&mut self.meta_sets);
         Self::write_query(&mut self.io, sql.as_bytes());
         self.send(begins).await?;
         self.read_head(Source::Text).await
@@ -972,7 +1058,8 @@ impl<S: Connect> Core<S> {
                 self.write_close(id);
             }
         }
-        let begins = self.write_begin();
+        self.write_meta(true);
+        let begins = self.write_begin() + std::mem::take(&mut self.meta_sets);
         let at = self.io.begin();
         self.io.wbuf.push(COM_STMT_PREPARE);
         self.io.wbuf.extend_from_slice(sql.as_bytes());
@@ -991,6 +1078,11 @@ impl<S: Connect> Core<S> {
         let id = u32::from_le_bytes([i0, i1, i2, i3]);
         let ncols = u16::from_le_bytes([c0, c1]) as usize;
         let params = u16::from_le_bytes([p0, p1]) as usize;
+        // With optional metadata a byte says whether the definitions follow;
+        // they do, the session being switched to FULL for the prepare.
+        if self.caps & CLIENT_OPTIONAL_RESULTSET_METADATA != 0 && p.get(12) == Some(&0) && (params > 0 || ncols > 0) {
+            return Err(self.fatal(Error::Protocol("a prepare without its column definitions")));
+        }
         if params > 0 {
             for _ in 0..params {
                 self.recv().await?;
@@ -1007,7 +1099,10 @@ impl<S: Connect> Core<S> {
         if ncols > 0 {
             self.skip_eof().await?;
         }
-        Ok(self.cache.insert(StmtInfo { id, sql: sql.into(), params, columns, cursor: false }, pin))
+        Ok(self.cache.insert(
+            StmtInfo { id, sql: sql.into(), params, columns, cursor: false, meta_ok: false, meta_types: Vec::new() },
+            pin,
+        ))
     }
 
     /// Writes a COM_STMT_EXECUTE for the statement in `slot`.
@@ -1039,13 +1134,16 @@ impl<S: Connect> Core<S> {
             }
         }
         self.io.finish(at, 0);
+        if self.caps & CLIENT_OPTIONAL_RESULTSET_METADATA != 0 {
+            self.choose_meta(slot, at, n)?;
+        }
         Ok(begins)
     }
 
     /// Executes the statement in `slot` and reads the head of its result.
     #[inline]
     pub(crate) async fn exec<P: Params + ?Sized>(&mut self, slot: u32, params: &P) -> Result<Head> {
-        let begins = self.write_execute(slot, params)?;
+        let begins = self.write_execute(slot, params)? + std::mem::take(&mut self.meta_sets);
         self.send(begins).await?;
         self.read_head(Source::Stmt(slot)).await
     }
@@ -1347,8 +1445,10 @@ impl<S: Connect> Core<S> {
 
     pub(crate) async fn reset(&mut self) -> Result<()> {
         self.simple(COM_RESET_CONNECTION).await?;
-        // The server closed every prepared statement itself.
+        // The server closed every prepared statement itself, and the
+        // session's variables are back to their defaults.
         self.cache.clear();
+        self.meta_full = None;
         self.pending_begin = false;
         Ok(())
     }

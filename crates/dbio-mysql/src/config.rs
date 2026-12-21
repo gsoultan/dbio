@@ -64,6 +64,7 @@ pub struct Config {
     pub(crate) allow_public_key_retrieval: bool,
     pub(crate) server_public_key: Option<PathBuf>,
     pub(crate) found_rows: bool,
+    pub(crate) optional_metadata: bool,
     pub(crate) attributes: Vec<(String, String)>,
     pub(crate) compress: Option<Compression>,
 }
@@ -115,6 +116,7 @@ impl Config {
             allow_public_key_retrieval: false,
             server_public_key: None,
             found_rows: false,
+            optional_metadata: false,
             attributes: Vec::new(),
             compress: None,
         }
@@ -211,6 +213,24 @@ impl Config {
         self
     }
 
+    /// MySQL's optional result metadata (8.0.3 on; MariaDB has its own
+    /// metadata cache, always used): a prepared statement's result columns
+    /// are read once, when it is prepared, and the server leaves them out
+    /// of every execution after that, saving their bytes on each one. Off
+    /// by default. The session switches `resultset_metadata` itself, with a
+    /// statement riding in front of the next command only when the kind of
+    /// command changes (text queries and prepares take the columns,
+    /// executions do not).
+    ///
+    /// The server no longer says when a cached statement's columns change:
+    /// after DDL that changes a result's columns, call
+    /// [`clear_statement_cache`](crate::Conn::clear_statement_cache) on
+    /// connections that ran it.
+    pub fn optional_metadata(&mut self, yes: bool) -> &mut Self {
+        self.optional_metadata = yes;
+        self
+    }
+
     /// A connection attribute, which the server shows in
     /// `performance_schema.session_connect_attrs`, beside those dbio sends
     /// itself (`_client_name`, `_client_version`, `_os`, `_platform`,
@@ -288,6 +308,9 @@ impl Config {
             "allow-public-key-retrieval" | "allowPublicKeyRetrieval" => self.allow_public_key_retrieval = flag(value)?,
             "server-public-key" | "serverPubKey" => self.server_public_key = Some(value.into()),
             "found-rows" | "clientFoundRows" => self.found_rows = flag(value)?,
+            "optional-metadata" | "optional_metadata" | "optionalResultsetMetadata" => {
+                self.optional_metadata = flag(value)?;
+            }
             "compress" | "compression" => {
                 self.compress = match value {
                     "zlib" => Some(Compression::Zlib),

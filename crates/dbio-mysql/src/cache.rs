@@ -14,6 +14,12 @@ pub(crate) struct StmtInfo {
     pub(crate) columns: Vec<Column>,
     /// A read-only cursor is open on the server, with rows still to fetch.
     pub(crate) cursor: bool,
+    /// With MySQL's optional metadata: `columns` came from an execution
+    /// with the parameter types in `meta_types`, so another with the same
+    /// types may leave them out. A prepare's columns are not enough: the
+    /// server types `SELECT ?` by the value an execution binds.
+    pub(crate) meta_ok: bool,
+    pub(crate) meta_types: Vec<u8>,
 }
 
 struct Slot {
