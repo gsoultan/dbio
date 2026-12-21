@@ -9,9 +9,19 @@ struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// Set on the test's own thread: libtest's notice that a test has run
+    /// over 60 seconds allocates on its main thread, and is not ours.
+    static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn counting() -> bool {
+    ON.load(Ordering::Relaxed) && MINE.try_with(|m| m.get()).unwrap_or(false)
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
+        if counting() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(l) }
@@ -20,7 +30,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
+        if counting() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.realloc(p, l, n) }
@@ -48,6 +58,7 @@ fn allocs(mut f: impl FnMut(i64)) -> u64 {
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("CLICKHOUSE_URL").ok().filter(|u| !u.is_empty()) else { return };
+    MINE.with(|m| m.set(true));
     for compress in [0, 1, 2] {
         let mut cfg: Config = url.parse().unwrap();
         match compress {
