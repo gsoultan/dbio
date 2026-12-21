@@ -50,6 +50,15 @@ decoder in `dbio-core`), `COM_STMT_SEND_LONG_DATA`, cursors, and MySQL's
 optional result metadata (`optional-metadata=true`: an execution whose
 columns are known leaves them out).
 
+Done since for the other drivers: Oracle objects as bind parameters,
+MongoDB cloud KMS (AWS, Azure, Google Cloud) and automatic encryption with
+mongocryptd, Redis auto-pipelining shared across blocking threads,
+Cassandra speculative execution on the blocking API, ClickHouse sparse
+columns, `AggregateFunction` states and `JSON` read natively as a whole,
+Qdrant payloads from JSON text, Milvus bulk import, Weaviate aggregations
+and reference batches over gRPC, and several calls in flight on one
+connection for Qdrant and Milvus.
+
 Still to come for SQL Server: Entra ID logins by the driver itself (device code, managed identity): a token got elsewhere is taken.
 
 Not planned: Pebble. caduceus's Pebble driver wraps CockroachDB's embedded
