@@ -222,6 +222,71 @@ fn payload_from_json_text() {
 }
 
 #[test]
+fn several_calls_in_flight() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("many");
+    create(&mut c, &coll, 2);
+    // 300 batches of 10: three waves, each in one write.
+    let vecs: Vec<[f32; 2]> = (0..3000).map(|i| [1.0, i as f32 + 1.0]).collect();
+    let points: Vec<Point> =
+        (0..3000).map(|i| Point { id: PointId::Num(i as u64), vector: &vecs[i], ..Default::default() }).collect();
+    let batches: Vec<&[Point]> = points.chunks(10).collect();
+    let mut seen = Vec::new();
+    c.upsert_many(&coll, &batches, true, |i, r| {
+        assert!(r.unwrap().completed);
+        seen.push(i);
+    })
+    .unwrap();
+    assert_eq!(seen, (0..300).collect::<Vec<_>>());
+    assert_eq!(c.count(&coll, None, true).unwrap(), 3000);
+    // Calls of different methods, one failing: the others are answered,
+    // and the connection goes on.
+    // Field 1, the collection's name.
+    let field1 = |s: &[u8]| [&[0x0a, s.len() as u8][..], s].concat();
+    let exists = field1(coll.as_bytes());
+    let missing = field1(b"dbio_no_such_collection");
+    let calls: [(&str, &[u8]); 4] = [
+        ("/qdrant.Qdrant/HealthCheck", &[]),
+        ("/qdrant.Collections/Get", &missing),
+        ("/qdrant.Collections/CollectionExists", &exists),
+        ("/qdrant.Points/Count", &exists),
+    ];
+    let mut outcomes = Vec::new();
+    c.invoke_many(&calls, |i, r| outcomes.push((i, r.map(|b| b.len()).map_err(|e| e.is_not_found())))).unwrap();
+    assert_eq!(outcomes.len(), 4);
+    assert!(outcomes[0].1.as_ref().is_ok_and(|&n| n > 0));
+    assert_eq!(outcomes[1].1, Err(true));
+    assert!(outcomes[2].1.is_ok() && outcomes[3].1.is_ok());
+    assert!(matches!(c.invoke_many(&[("nope", &[])], |_, _| ()), Err(Error::Usage(_))));
+    assert!(!c.health().unwrap().is_empty());
+    // An empty list makes no call.
+    c.invoke_many(&[], |_, _| panic!("no call")).unwrap();
+    c.delete_collection(&coll).unwrap();
+    // Large batches, past the server's flow-control windows, gzipped and
+    // not.
+    let big = name("many_big");
+    create(&mut c, &big, 256);
+    let vecs: Vec<Vec<f32>> = (0..8000).map(|i| (0..256).map(|j| ((i * 7 + j) % 97) as f32 + 1.0).collect()).collect();
+    let points: Vec<Point> =
+        (0..8000).map(|i| Point { id: PointId::Num(i as u64), vector: &vecs[i], ..Default::default() }).collect();
+    let batches: Vec<&[Point]> = points.chunks(1000).collect();
+    let sep = if u.contains('?') { '&' } else { '?' };
+    for url in [u.clone(), format!("{u}{sep}compress=gzip")] {
+        let mut z = Conn::connect(&url).unwrap();
+        let mut k = 0;
+        z.upsert_many(&big, &batches, true, |_, r| {
+            assert!(r.unwrap().completed);
+            k += 1;
+        })
+        .unwrap();
+        assert_eq!(k, 8);
+        assert_eq!(z.count(&big, None, true).unwrap(), 8000);
+    }
+    c.delete_collection(&big).unwrap();
+}
+
+#[test]
 fn named_and_sparse_vectors() {
     let Some(u) = url() else { return };
     let mut c = Conn::connect(&u).unwrap();

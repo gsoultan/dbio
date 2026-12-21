@@ -1,15 +1,16 @@
 //! The client core: Qdrant's gRPC API, written once over any transport.
 //!
 //! A client keeps one HTTP/2 connection and makes one call at a time on
-//! it. Each request is encoded into a buffer the client keeps; each
-//! response message is read whole into the connection's buffer and parsed
-//! where it lies, what the client returns borrowing it until the next call.
+//! it, or several at once, each on a stream of its own. Each request is
+//! encoded into a buffer the client keeps; each response message is read
+//! whole into a buffer the connection keeps and parsed where it lies, what
+//! the client returns borrowing it until the next call.
 
 use crate::collection::{CollectionConfig, CollectionInfo, FieldType, Update};
 use crate::config::{Config, Tls};
 use crate::error::{Error, Result};
 use crate::filter::{Filter, write_opt};
-use crate::h2::{Bufs, H2};
+use crate::h2::{Bufs, H2, Same};
 use crate::hpack;
 use crate::point::{Batch, Point, PointId, Points, Search};
 use crate::proto::{self, Fields};
@@ -31,6 +32,8 @@ pub(crate) struct Core<S> {
     req: Vec<u8>,
     /// The response message of the last call.
     page: (usize, usize),
+    /// The ranges in `req` of the requests of several calls sent at once.
+    spans: Vec<(usize, usize)>,
     /// The `ShardKeySelector` the point calls carry, encoded; empty for
     /// none.
     shards: Vec<u8>,
@@ -95,6 +98,7 @@ impl<S: Connect> Core<S> {
             fixed,
             req: Vec::with_capacity(1024),
             page: (0, 0),
+            spans: Vec::new(),
             shards: Vec::new(),
         })
     }
@@ -176,6 +180,50 @@ impl<S: Connect> Core<S> {
         Ok(self.io.as_ref().map(|io| io.slice(self.page)).unwrap_or_default())
     }
 
+    /// Makes several calls with all of them in flight at once: those of
+    /// `calls`, or with `path`, those whose requests lie in `req` at
+    /// `spans`. `each` is given every call's index and response message,
+    /// in order. Sent again on another connection only when the server
+    /// closed a kept-alive connection before it read any of them.
+    async fn call_many(
+        &mut self,
+        path: Option<&[u8]>,
+        calls: &[(&str, &[u8])],
+        each: &mut dyn FnMut(usize, Result<&[u8]>),
+    ) -> Result<()> {
+        let mut retry = true;
+        loop {
+            let fresh = self.io.is_none();
+            if fresh {
+                self.open().await?;
+            }
+            let Core { io, req, spans, config, .. } = self;
+            let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            let served = io.served;
+            let r = match path {
+                Some(path) => io.calls(&Same { path, req, spans }, config.max_response, each).await,
+                None => io.calls(calls, config.max_response, each).await,
+            };
+            match r {
+                Ok(()) => {
+                    if !io.usable() {
+                        self.drop_io();
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let again = !fresh && served > 0 && io.served == served && io.got == 0 && matches!(e, Error::Io(_));
+                    self.drop_io();
+                    if again && retry {
+                        retry = false;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     // ---- calls ------------------------------------------------------------------
 
     pub(crate) async fn health(&mut self) -> Result<&str> {
@@ -196,6 +244,19 @@ impl<S: Connect> Core<S> {
         self.ready()?;
         self.req.extend_from_slice(request);
         self.call(method.as_bytes()).await
+    }
+
+    /// Several calls of any methods in flight at once.
+    pub(crate) async fn invoke_many(
+        &mut self,
+        calls: &[(&str, &[u8])],
+        each: &mut dyn FnMut(usize, Result<&[u8]>),
+    ) -> Result<()> {
+        if !calls.iter().all(|(m, _)| method_ok(m)) {
+            return Err(Error::Usage("a method is /package.Service/Method"));
+        }
+        self.ready()?;
+        self.call_many(None, calls, each).await
     }
 
     pub(crate) async fn create_collection(&mut self, c: &CollectionConfig<'_>) -> Result<()> {
@@ -259,6 +320,29 @@ impl<S: Connect> Core<S> {
         }
         put_shards(&mut self.req, 5, &self.shards);
         Update::read(self.call(b"/qdrant.Points/Upsert").await?)
+    }
+
+    /// Upserts each of `batches` in a call of its own, all in flight at
+    /// once.
+    pub(crate) async fn upsert_many(
+        &mut self,
+        collection: &str,
+        batches: &[&[Point<'_>]],
+        wait: bool,
+        each: &mut dyn FnMut(usize, Result<Update>),
+    ) -> Result<()> {
+        self.ready()?;
+        self.spans.clear();
+        for points in batches {
+            let s = self.req.len();
+            self.head(collection, wait);
+            for p in *points {
+                proto::message(&mut self.req, 3, |b| p.write(b))?;
+            }
+            put_shards(&mut self.req, 5, &self.shards);
+            self.spans.push((s, self.req.len()));
+        }
+        self.call_many(Some(b"/qdrant.Points/Upsert"), &[], &mut |i, r| each(i, r.and_then(Update::read))).await
     }
 
     pub(crate) async fn upsert_batch(&mut self, collection: &str, batch: &mut Batch, wait: bool) -> Result<Update> {

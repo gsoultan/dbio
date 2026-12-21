@@ -375,6 +375,87 @@ fn large_requests_and_responses() {
 }
 
 #[test]
+fn several_calls_in_flight() {
+    let Some(u) = url() else { return };
+    let sep = if u.contains('?') { '&' } else { '?' };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("many");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 64, ..Default::default() },
+    ];
+    c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG).unwrap();
+    c.create_index(&coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).unwrap();
+    c.load_collection(&coll).unwrap();
+    // 200 batches of 10 rows, then 8 of 2000 (about 4 MB in all, past the
+    // flow-control windows), gzipped and not.
+    let ids: Vec<i64> = (0..16000).collect();
+    let flat: Vec<f32> = (0..16000 * 64).map(|i| (i % 13) as f32).collect();
+    let small: Vec<[Column; 2]> = (0..200)
+        .map(|b| {
+            [
+                Column::int64("id", &ids[b * 10..b * 10 + 10]),
+                Column::float_vector("v", 64, &flat[b * 640..b * 640 + 640]),
+            ]
+        })
+        .collect();
+    let batches: Vec<&[Column]> = small.iter().map(|b| &b[..]).collect();
+    let mut seen = Vec::new();
+    c.insert_many(&coll, "", &batches, |i, m| {
+        let m = m.unwrap();
+        assert_eq!(m.count, 10);
+        assert_eq!(m.ids.iter().next(), Some(dbio_milvus::Id::Int(i as i64 * 10)));
+        seen.push(i);
+    })
+    .unwrap();
+    assert_eq!(seen, (0..200).collect::<Vec<_>>());
+    let large: Vec<[Column; 2]> = (0..8)
+        .map(|b| {
+            let (s, e) = (b * 2000, b * 2000 + 2000);
+            [Column::int64("id", &ids[s..e]), Column::float_vector("v", 64, &flat[s * 64..e * 64])]
+        })
+        .collect();
+    let batches: Vec<&[Column]> = large.iter().map(|b| &b[..]).collect();
+    for url in [u.clone(), format!("{u}{sep}compress=gzip")] {
+        let mut z = Conn::connect(&url).unwrap();
+        let mut k = 0;
+        z.upsert_many(&coll, "", &batches, |_, m| {
+            assert_eq!(m.unwrap().count, 2000);
+            k += 1;
+        })
+        .unwrap();
+        assert_eq!(k, 8);
+    }
+    let rs = c
+        .query(&coll, &Query { filter: "id >= 0", output_fields: &["id"], limit: 16384, ..Default::default() })
+        .unwrap();
+    assert_eq!(rs.len(), 16000);
+    // A batch the server refuses: the others are written, and the
+    // connection goes on.
+    let bad = [Column::int64("id", &ids[..2]), Column::float_vector("nope", 64, &flat[..128])];
+    let batches: [&[Column]; 3] = [&small[0], &bad, &small[1]];
+    let mut out = Vec::new();
+    c.upsert_many(&coll, "", &batches, |i, m| out.push((i, m.is_ok()))).unwrap();
+    assert_eq!(out, [(0, true), (1, false), (2, true)]);
+    // Calls of any methods; a bad method name is refused before sending.
+    let calls: [(&str, &[u8]); 2] = [
+        ("/milvus.proto.milvus.MilvusService/GetVersion", &[]),
+        ("/milvus.proto.milvus.MilvusService/CheckHealth", &[]),
+    ];
+    let mut n = 0;
+    c.invoke_many(&calls, |_, r| {
+        assert!(!r.unwrap().is_empty());
+        n += 1;
+    })
+    .unwrap();
+    assert_eq!(n, 2);
+    assert!(matches!(c.invoke_many(&[("nope", &[])], |_, _| ()), Err(Error::Usage(_))));
+    c.invoke_many(&[], |_, _| panic!("no call")).unwrap();
+    assert!(!c.version().unwrap().is_empty());
+    c.drop_collection(&coll).unwrap();
+}
+
+#[test]
 fn databases() {
     let Some(u) = url() else { return };
     let mut c = Conn::connect(&u).unwrap();

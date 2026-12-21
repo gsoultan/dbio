@@ -32,7 +32,7 @@ while let Some(hit) = hits.next() {
 
 | | |
 | :--- | :--- |
-| **Connect** | `milvus://user:password@host:19530/database`, the gRPC port, or a `token` (`milvuss://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect, read and load timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection |
+| **Connect** | `milvus://user:password@host:19530/database`, the gRPC port, or a `token` (`milvuss://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect, read and load timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection, one call at a time or several in flight |
 | **Compression** | gRPC gzip, off by default: `compress=gzip` in the URL or `Config::compress(true)`. Requests of a kilobyte or more go packed when that makes them smaller, and the server may answer packed; the packer keeps its table and both buffers between calls, so a warm connection allocates nothing. Packed answers are size-checked against `max_response_size` before they are unpacked, and their CRC is checked |
 | **Resource groups** | `create_resource_group`, `update_resource_group` (requests, limits, transfer order), `drop_resource_group`, `resource_groups`, `resource_group` (nodes, configuration and the replicas loaded there), `transfer_node`, `transfer_replica`, and `load_collection_in` to load a collection as so many replicas on given groups |
 | **Data** | `insert`, `upsert` and `delete` column by column from borrowed slices: booleans, integers, floats, doubles, `VarChar`, JSON (checked before it is sent), arrays, dense, binary, float16, bfloat16 and int8 vectors (`int8_bytes`; Milvus 2.6), sparse vectors, nullable fields, dynamic fields |
@@ -282,6 +282,15 @@ Aliases: `create_alias`, `alter_alias`, `drop_alias`, `describe_alias`,
 `users`, `create_role`, `drop_role`, `grant_role`, `revoke_role`, `roles`,
 `user_roles`, `grant_privilege`, `revoke_privilege` and `grants`.
 
-## Still to come
+## Several calls in flight
 
-Several calls in flight on one connection.
+`insert_many(collection, partition, &batches, |i, mutation| ...)` and
+`upsert_many` send each batch of columns in a call of its own, and
+`invoke_many(&[(method, request), ...], |i, reply| ...)` makes calls of any
+methods: all are in flight together on the one connection, each on an
+HTTP/2 stream of its own. One write sends them, in waves of at most 128
+(and no more than the server's `SETTINGS_MAX_CONCURRENT_STREAMS`), and the
+answers are read as they come, in whatever order, each stream's into a
+buffer the connection keeps. The callback is given each call's index and
+outcome in order; a batch Milvus refuses does not fail the others. A warm
+connection allocates nothing for it.

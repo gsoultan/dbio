@@ -205,6 +205,35 @@ fn steady_state_allocates_nothing() {
         assert_eq!(c.upsert(coll, "", &cols).unwrap().count, 10);
     });
     assert_eq!(n, 0, "upsert");
+    // Several calls in flight at once.
+    let calls: [(&str, &[u8]); 3] = [("/milvus.proto.milvus.MilvusService/GetVersion", &[]); 3];
+    let n = allocs(|i| {
+        let r = i % 80;
+        let a = [
+            Column::int64("id", &f.ids[r..r + 10]),
+            Column::varchar("name", &refs[r..r + 10]),
+            Column::int64("n", &f.ids[r..r + 10]),
+            Column::float_vector("v", 4, &f.flat[r * 4..(r + 10) * 4]),
+            Column::sparse("sv", &sv),
+        ];
+        let b = [
+            Column::int64("id", &f.ids[r + 10..r + 20]),
+            Column::varchar("name", &refs[r + 10..r + 20]),
+            Column::int64("n", &f.ids[r + 10..r + 20]),
+            Column::float_vector("v", 4, &f.flat[(r + 10) * 4..(r + 20) * 4]),
+            Column::sparse("sv", &sv),
+        ];
+        let batches: [&[Column]; 4] = [&a, &b, &a, &b];
+        let mut k = 0;
+        c.upsert_many(coll, "", &batches, |_, m| {
+            assert_eq!(m.unwrap().count, 10);
+            k += 1;
+        })
+        .unwrap();
+        assert_eq!(k, 4);
+        c.invoke_many(&calls, |_, r| assert!(!r.unwrap().is_empty())).unwrap();
+    });
+    assert_eq!(n, 0, "several calls in flight");
     let n = allocs(|i| {
         let q: &[f32] = &f.flat[i * 4..i * 4 + 4];
         let s = Search {
@@ -356,6 +385,8 @@ fn kinetio_steady_state(url: &str, f: &Fixture) {
                 Column::sparse("sv", &sv),
             ];
             c.upsert(coll, "", &cols).await.unwrap();
+            let batches: [&[Column]; 3] = [&cols, &cols, &cols];
+            c.upsert_many(coll, "", &batches, |_, m| assert_eq!(m.unwrap().count, 10)).await.unwrap();
             let q: &[f32] = &f.flat[i * 4..i * 4 + 4];
             let s = Search { field: "v", vectors: &[q], limit: 10, output_fields: &["name"], ..Default::default() };
             let mut hits = c.search(coll, &s).await.unwrap();

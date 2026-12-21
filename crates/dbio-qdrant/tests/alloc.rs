@@ -208,6 +208,24 @@ fn steady_state(url: &str) {
     assert_eq!(n, 0, "payload from JSON text");
     let n = allocs(|_| assert!(!c.health().unwrap().is_empty()));
     assert_eq!(n, 0, "health");
+    // Several calls in flight at once: 20 batches, then calls of any
+    // methods.
+    let points: Vec<Point> =
+        (0..100).map(|j| Point { id: PointId::Num(j as u64), vector: &f.vectors[j], ..Default::default() }).collect();
+    let batches: Vec<&[Point]> = points.chunks(5).collect();
+    let calls: [(&str, &[u8]); 3] =
+        [("/qdrant.Qdrant/HealthCheck", &[]), ("/qdrant.Qdrant/HealthCheck", &[]), ("/qdrant.Qdrant/HealthCheck", &[])];
+    let n = allocs(|_| {
+        let mut k = 0;
+        c.upsert_many(coll, &batches, true, |_, r| {
+            assert!(r.unwrap().completed);
+            k += 1;
+        })
+        .unwrap();
+        assert_eq!(k, 20);
+        c.invoke_many(&calls, |_, r| assert!(!r.unwrap().is_empty())).unwrap();
+    });
+    assert_eq!(n, 0, "several calls in flight");
     // gRPC compression: a batch sent gzipped, and pages that come back
     // gzipped, allocate nothing either.
     let sep = if url.contains('?') { '&' } else { '?' };
@@ -321,6 +339,9 @@ fn kinetio_steady_state(url: &str) {
                     .unwrap();
             }
             c.upsert_batch(coll, &mut batch, true).await.unwrap();
+            let one = [Point { id: PointId::Num(1), vector: &f.vectors[1], ..Default::default() }];
+            let batches: [&[Point]; 4] = [&one, &one, &one, &one];
+            c.upsert_many(coll, &batches, true, |_, r| assert!(r.unwrap().completed)).await.unwrap();
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");

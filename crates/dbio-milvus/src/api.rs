@@ -49,6 +49,23 @@ macro_rules! conn_api {
             $aw!(self.core.invoke(method, request))
         }
 
+        /// Makes several calls at once, each `(method, request)` as for
+        /// [`invoke`](Self::invoke), all in flight together on the one
+        /// connection, each on an HTTP/2 stream of its own: one write
+        /// sends them (in waves of at most 128, and as many as the server
+        /// allows), and their answers are read as they come. `each` is
+        /// given every call's index and its response message, status
+        /// unchecked, or its error, in order. An error returned is the
+        /// connection's: the calls not yet given to `each` may or may not
+        /// have been made.
+        pub $($kw)? fn invoke_many(
+            &mut self,
+            calls: &[(&str, &[u8])],
+            mut each: impl FnMut(usize, Result<&[u8]>),
+        ) -> Result<()> {
+            $aw!(self.core.invoke_many(calls, &mut each))
+        }
+
         /// Creates a collection.
         pub $($kw)? fn create_collection(&mut self, schema: &Schema<'_>, options: &CollectionOptions<'_>) -> Result<()> {
             $aw!(self.core.create_collection(schema, options))
@@ -224,6 +241,34 @@ macro_rules! conn_api {
         /// one of its partitions if `partition` is not empty.
         pub $($kw)? fn insert(&mut self, collection: &str, partition: &str, columns: &[Column<'_>]) -> Result<Mutation<'_>> {
             $aw!(self.core.insert(collection, partition, columns))
+        }
+
+        /// [`insert`](Self::insert)s each of `batches`, a batch's columns
+        /// as `insert` takes them, in a call of its own, all in flight at
+        /// once on the one connection, as
+        /// [`invoke_many`](Self::invoke_many) makes them. `each` is given
+        /// every batch's index and its outcome, in order.
+        pub $($kw)? fn insert_many(
+            &mut self,
+            collection: &str,
+            partition: &str,
+            batches: &[&[Column<'_>]],
+            mut each: impl FnMut(usize, Result<Mutation<'_>>),
+        ) -> Result<()> {
+            $aw!(self.core.mutate_many(false, collection, partition, batches, &mut each))
+        }
+
+        /// [`upsert`](Self::upsert)s each of `batches` in a call of its
+        /// own, all in flight at once, as [`insert_many`](Self::insert_many)
+        /// does.
+        pub $($kw)? fn upsert_many(
+            &mut self,
+            collection: &str,
+            partition: &str,
+            batches: &[&[Column<'_>]],
+            mut each: impl FnMut(usize, Result<Mutation<'_>>),
+        ) -> Result<()> {
+            $aw!(self.core.mutate_many(true, collection, partition, batches, &mut each))
         }
 
         /// Inserts rows, replacing those with the same primary keys.
