@@ -150,6 +150,69 @@ impl Param<'_> {
         }
     }
 
+    /// An object or collection of type `t`, or NULL of it: its type's OID
+    /// and version in the description, and its pickled image as the value.
+    pub(crate) fn object(
+        &mut self,
+        t: &crate::object::ObjectType,
+        value: Option<&crate::object::Object>,
+    ) -> Result<()> {
+        if t.oid.is_empty() {
+            return Err(Error::Unsupported("an object type described without its OID: get it with Conn::object_type"));
+        }
+        if t.oid.len() > 64 {
+            return Err(Error::Protocol("an object type OID too long"));
+        }
+        // Packed past the LONG values first, so that its length is known,
+        // then framed into the values; nothing allocates once warm.
+        let scratch = self.longs.len();
+        let ctx = crate::object::PackCtx { charset: self.ctx.charset };
+        if let Some(o) = value {
+            if let Err(e) = o.pack(ctx, self.longs) {
+                self.longs.truncate(scratch);
+                return Err(e);
+            }
+        }
+        self.kinds.push((ty::OBJECT, 0));
+        let m = &mut *self.meta;
+        m.extend_from_slice(&[ty::OBJECT, 3, 0, 0]);
+        put_ub(m, 0); // the longest value
+        m.push(0); // array length
+        put_ub(m, 0); // continuation flags
+        put_ub(m, t.oid.len() as u64);
+        put_clr(m, &t.oid, self.ctx.big_chunks);
+        put_ub(m, u64::from(t.version));
+        m.extend_from_slice(&[0, 0, 0]);
+        if self.ctx.ttc >= 8 {
+            m.push(0);
+        }
+        let v = &mut *self.vals;
+        match value {
+            Some(_) => {
+                let image = self.longs.get(scratch..).unwrap_or_default();
+                // The TOID: its length twice, then the bytes.
+                let toid_len = 20 + t.oid.len();
+                put_ub(v, toid_len as u64);
+                v.push(toid_len as u8);
+                crate::object::put_toid(t, v);
+                put_ub(v, 0); // no OID of its own
+                put_ub(v, 0); // snapshot
+                put_ub(v, 0); // version
+                put_ub(v, image.len() as u64);
+                put_ub(v, 1); // top level
+                put_clr(v, image, self.ctx.big_chunks);
+                self.longs.truncate(scratch);
+            }
+            None => {
+                for _ in 0..5 {
+                    v.push(0);
+                }
+                put_ub(v, 1); // top level
+            }
+        }
+        Ok(())
+    }
+
     /// A value of a type other than text and raw bytes.
     #[inline]
     fn fixed(&mut self, typ: u8, max_len: u32, value: &[u8]) {
@@ -885,6 +948,16 @@ pub(crate) fn binary_float(b: &[u8]) -> Option<f32> {
     Some(f32::from_bits(u32::from_be_bytes(a)))
 }
 
+pub(crate) fn encode_binary_float(f: f32) -> [u8; 4] {
+    let mut b = f.to_bits().to_be_bytes();
+    if b[0] & 0x80 == 0 {
+        b[0] |= 0x80;
+    } else {
+        b = b.map(|x| !x);
+    }
+    b
+}
+
 pub(crate) fn encode_binary_double(f: f64) -> [u8; 8] {
     let mut b = f.to_bits().to_be_bytes();
     if b[0] & 0x80 == 0 {
@@ -1170,6 +1243,16 @@ impl Timestamp {
         }
     }
 
+    /// The eleven bytes of a `TIMESTAMP`; `None` if a field is out of range.
+    pub(crate) fn encoded(&self) -> Option<[u8; 11]> {
+        if !self.valid() {
+            return None;
+        }
+        let mut b = [0u8; 11];
+        self.encode(&mut b);
+        Some(b)
+    }
+
     fn encode(&self, out: &mut [u8; 11]) {
         let y = self.year as i32;
         out[0] = (y.div_euclid(100) + 100) as u8;
@@ -1312,21 +1395,29 @@ impl fmt::Display for TimestampTz {
     }
 }
 
-impl ToSql for TimestampTz {
-    fn to_sql(&self, p: &mut Param<'_>) -> Result<()> {
+impl TimestampTz {
+    /// The thirteen bytes of a `TIMESTAMP WITH TIME ZONE`: UTC fields, or,
+    /// for a server on another time zone file (`tz_local`), local ones
+    /// marked as such.
+    pub(crate) fn encode_tz(&self, tz_local: bool) -> Result<[u8; 13]> {
         if !self.local.valid() || !(-14 * 60..=14 * 60).contains(&self.offset_minutes) {
             return Err(Error::conversion(ty::TIMESTAMP_TZ, "TimestampTz", "a field out of range"));
         }
         let mut b = [0u8; 13];
         let mut f = [0u8; 11];
-        // UTC fields, or, for a server on another time zone file, local
-        // ones marked as such.
-        if p.ctx.tz_local { self.local } else { self.to_utc() }.encode(&mut f);
+        if tz_local { self.local } else { self.to_utc() }.encode(&mut f);
         b[..11].copy_from_slice(&f);
         // Hours and minutes carry the offset's sign: -03:30 is -3 and -30.
         let off = self.offset_minutes as i32;
-        b[11] = (off / 60 + 20) as u8 | if p.ctx.tz_local { 0x40 } else { 0 };
+        b[11] = (off / 60 + 20) as u8 | if tz_local { 0x40 } else { 0 };
         b[12] = (off % 60 + 60) as u8;
+        Ok(b)
+    }
+}
+
+impl ToSql for TimestampTz {
+    fn to_sql(&self, p: &mut Param<'_>) -> Result<()> {
+        let b = self.encode_tz(p.ctx.tz_local)?;
         p.fixed(ty::TIMESTAMP_TZ, 13, &b);
         Ok(())
     }

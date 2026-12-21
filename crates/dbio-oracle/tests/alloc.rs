@@ -153,6 +153,20 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "savepoint");
 
+    // An object bound as a parameter: packed into the connection's buffers.
+    {
+        use dbio_oracle::object::{Object, Value};
+        let _ = c.execute("CREATE OR REPLACE TYPE dbio_alloc_t AS OBJECT (n NUMBER, s VARCHAR2(20))", &());
+        let t = c.object_type("dbio_alloc_t").unwrap();
+        let o =
+            Object::new(&t, vec![Value::Number(dbio_oracle::Number::from_i128(7)), Value::Text("x".into())]).unwrap();
+        let n = allocs(|_| {
+            let v: i64 = c.query_scalar("SELECT TREAT(:1 AS dbio_alloc_t).n FROM dual", &(&o,)).unwrap();
+            assert_eq!(v, 7);
+        });
+        assert_eq!(n, 0, "object bind");
+    }
+
     let n = allocs(|_| c.ping().unwrap());
     assert_eq!(n, 0, "ping");
 

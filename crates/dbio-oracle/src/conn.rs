@@ -1016,6 +1016,32 @@ impl<S: Connect> Core<S> {
         }
     }
 
+    /// The object or collection type `name` (`SCHEMA.NAME`, or `NAME` in
+    /// the current schema), described from the data dictionary once and
+    /// kept.
+    pub(crate) async fn object_type(&mut self, name: &str) -> Result<std::sync::Arc<crate::object::ObjectType>> {
+        let (schema, name) = match name.split_once('.') {
+            Some((s, n)) => (s.to_owned(), n.to_owned()),
+            None => {
+                let q = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual";
+                let (s,): (String,) = self.query_opt(q, &()).await?.ok_or(Error::NoRows)?;
+                (format!("\"{s}\""), name.to_owned())
+            }
+        };
+        // Quoted names keep their case; others are upper case, as SQL takes them.
+        let norm = |s: String| match s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            Some(q) => q.to_owned(),
+            None => s.to_ascii_uppercase(),
+        };
+        let (schema, name) = (norm(schema), norm(name));
+        let find = |c: &Self| c.types.iter().find(|t| t.schema == schema && t.name == name).cloned();
+        if let Some(t) = find(self) {
+            return Ok(t);
+        }
+        Box::pin(self.load_types(vec![(schema.clone(), name.clone())])).await?;
+        find(self).ok_or(Error::Unsupported("an object type the data dictionary does not show to this user"))
+    }
+
     /// Describes object and collection types, and the types nested in
     /// them, from the data dictionary, and keeps them.
     async fn load_types(&mut self, mut want: Vec<(String, String)>) -> Result<()> {
@@ -1031,7 +1057,12 @@ impl<S: Connect> Core<S> {
             collection: Option<CollectionKind>,
             /// Name, then the type's owner, name and modifier.
             attrs: Vec<(String, Option<String>, String, Option<String>)>,
+            oid: Vec<u8>,
+            version: u32,
         }
+        const OID_SQL: &str = "SELECT t.type_oid, NVL((SELECT MAX(v.version#) FROM all_type_versions v \
+            WHERE v.owner = t.owner AND v.type_name = t.type_name), 1) FROM all_types t \
+            WHERE t.owner = :1 AND t.type_name = :2";
         let known = |types: &[std::sync::Arc<ObjectType>], s: &str, n: &str| {
             types.iter().find(|t| t.schema == s && t.name == n).cloned()
         };
@@ -1069,7 +1100,13 @@ impl<S: Connect> Core<S> {
                 let n = if collection.is_some() { String::new() } else { n.unwrap_or_default() };
                 attrs.push((n, owner, tname, modifier));
             }
-            found.push(Desc { schema, name, collection, attrs });
+            let (oid, version) = match self.query_opt::<(Option<Vec<u8>>, i64), _>(OID_SQL, &(&*schema, &*name)).await?
+            {
+                Some((oid, v)) => (oid.unwrap_or_default(), u32::try_from(v).unwrap_or(1)),
+                // A PL/SQL package's type: read, not bound.
+                None => (Vec::new(), 0),
+            };
+            found.push(Desc { schema, name, collection, attrs, oid, version });
         }
         // Built from the innermost out: each once the types in it are.
         while !found.is_empty() {
@@ -1101,6 +1138,8 @@ impl<S: Connect> Core<S> {
                     name: d.name,
                     collection: d.collection,
                     attrs,
+                    oid: d.oid,
+                    version: d.version,
                 }));
             }
             if found.len() == before {

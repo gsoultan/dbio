@@ -143,6 +143,15 @@ macro_rules! conn_api {
             $aw!(self.core.for_each(sql, params, f))
         }
 
+        /// The object or collection type `name` (`SCHEMA.NAME`, or `NAME`
+        /// in the current schema; quote a part to keep its case), described
+        /// from the data dictionary once per connection. Build values of
+        /// it with [`Object::new`](crate::object::Object::new) and its
+        /// kin, and bind them as parameters.
+        pub $($kw)? fn object_type(&mut self, name: &str) -> Result<std::sync::Arc<crate::object::ObjectType>> {
+            $aw!(self.core.object_type(name))
+        }
+
         /// Collects every row of the first result.
         pub $($kw)? fn query_all<R: FromRow, P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Vec<R>> {
             $aw!(self.core.query_all(sql, params))
