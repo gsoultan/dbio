@@ -120,6 +120,19 @@ macro_rules! conn_api {
             $aw!(self.core.set_payload(collection, ids, payload, wait))
         }
 
+        /// Merges the members of `json`, the text of a JSON object, into
+        /// the payloads of the points with `ids`: written straight into the
+        /// request, with nothing built between.
+        pub $($kw)? fn set_payload_json(
+            &mut self,
+            collection: &str,
+            ids: &[PointId<'_>],
+            json: &str,
+            wait: bool,
+        ) -> Result<Update> {
+            $aw!(self.core.set_payload_json(collection, ids, json, wait))
+        }
+
         /// Finds the points nearest a vector, nearest first, each with its
         /// score.
         pub $($kw)? fn search(&mut self, collection: &str, search: &Search<'_>) -> Result<Points<'_>> {

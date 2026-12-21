@@ -198,6 +198,14 @@ fn steady_state(url: &str) {
         c.set_payload(coll, &[PointId::Num(i as u64)], &[("x", Value::Int(1))], true).unwrap();
     });
     assert_eq!(n, 0, "set payload");
+    let n = allocs(|i| {
+        let json = r#"{"x": 1, "s": "a\"b", "l": [1.5, null, {"k": true}]}"#;
+        c.set_payload_json(coll, &[PointId::Num(i as u64)], json, true).unwrap();
+        let v = [0.25f32; 4];
+        let p = Point { id: PointId::Num(i as u64), vector: &v, payload_json: json, ..Default::default() };
+        c.upsert(coll, &[p], true).unwrap();
+    });
+    assert_eq!(n, 0, "payload from JSON text");
     let n = allocs(|_| assert!(!c.health().unwrap().is_empty()));
     assert_eq!(n, 0, "health");
     // gRPC compression: a batch sent gzipped, and pages that come back

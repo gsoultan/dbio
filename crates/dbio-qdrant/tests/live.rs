@@ -177,6 +177,51 @@ fn collections_and_points() {
 }
 
 #[test]
+fn payload_from_json_text() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("json");
+    create(&mut c, &coll, 2);
+    let doc = r#"{"title": "The \"Rust\" Book", "year": 2018, "price": 39.5, "tags": ["rust", "db", null],
+        "meta": {"pages": 552, "isbn": "978-1", "deep": {"ok": true}}, "emoji": "\ud83e\udd80"}"#;
+    let extra = [("n", Value::Int(1)), ("raw", Value::Json(r#"[1, 2.5, {"k": "v"}]"#))];
+    let p = Point { id: 1.into(), vector: &[0.5, 0.5], payload: &extra, payload_json: doc, ..Default::default() };
+    c.upsert(&coll, &[p], true).unwrap();
+    {
+        let mut got = c.get(&coll, &[1.into()], false).unwrap();
+        let p = got.next().unwrap().unwrap();
+        assert_eq!(p.get::<&str>("title").unwrap(), "The \"Rust\" Book");
+        assert_eq!(p.get::<i64>("year").unwrap(), 2018);
+        assert_eq!(p.get::<f64>("price").unwrap(), 39.5);
+        assert_eq!(p.get::<i64>("n").unwrap(), 1);
+        assert_eq!(p.get::<&str>("emoji").unwrap(), "🦀");
+        let Some(ValueRef::Map(meta)) = p.value("meta").unwrap() else { panic!("meta") };
+        assert_eq!(meta.get::<i64>("pages").unwrap(), 552);
+        let Some(ValueRef::List(tags)) = p.value("tags").unwrap() else { panic!("tags") };
+        assert_eq!(tags.len(), 3);
+        let Some(ValueRef::List(raw)) = p.value("raw").unwrap() else { panic!("raw") };
+        assert_eq!(raw.len(), 3);
+    }
+    // Merged into the payload, and filtered on.
+    c.set_payload_json(&coll, &[1.into()], r#"{"year": 2019, "new": "yes"}"#, true).unwrap();
+    {
+        let mut got = c.get(&coll, &[1.into()], false).unwrap();
+        let p = got.next().unwrap().unwrap();
+        assert_eq!(p.get::<i64>("year").unwrap(), 2019);
+        assert_eq!(p.get::<&str>("new").unwrap(), "yes");
+        assert_eq!(p.get::<f64>("price").unwrap(), 39.5);
+    }
+    // Text that is not JSON, or not an object: refused before it is sent,
+    // and the client goes on.
+    assert!(matches!(c.set_payload_json(&coll, &[1.into()], r#"{"a": }"#, true), Err(Error::Usage(_))));
+    assert!(matches!(c.set_payload_json(&coll, &[1.into()], "[1]", true), Err(Error::Usage(_))));
+    let bad = Point { id: 2.into(), vector: &[0.5, 0.5], payload_json: "{", ..Default::default() };
+    assert!(matches!(c.upsert(&coll, &[bad], true), Err(Error::Usage(_))));
+    assert_eq!(c.count(&coll, None, true).unwrap(), 1);
+    c.delete_collection(&coll).unwrap();
+}
+
+#[test]
 fn named_and_sparse_vectors() {
     let Some(u) = url() else { return };
     let mut c = Conn::connect(&u).unwrap();

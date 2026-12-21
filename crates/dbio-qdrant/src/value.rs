@@ -33,6 +33,11 @@ pub enum Value<'a> {
     List(&'a [Value<'a>]),
     /// An object: its keys and values.
     Map(&'a [(&'a str, Value<'a>)]),
+    /// A value given as JSON text, written as the value it denotes: an
+    /// object as a map, an integer that fits `i64` as an integer, any other
+    /// number as a float. Written straight into the request, with nothing
+    /// built between; text that is not JSON is an error.
+    Json(&'a str),
 }
 
 impl<'a> From<&'a str> for Value<'a> {
@@ -94,6 +99,7 @@ fn write_value(b: &mut Vec<u8>, v: &Value<'_>, depth: usize) -> Result<()> {
         Value::Str(s) => proto::bytes(b, 4, s.as_bytes()),
         Value::Bool(x) => proto::boolean(b, 5, x),
         Value::Map(m) => proto::message(b, 6, |b| write_map(b, 1, m, depth + 1))?,
+        Value::Json(t) => crate::json::write_value(b, t, depth)?,
         Value::List(l) => proto::message(b, 7, |b| {
             for x in l {
                 proto::message(b, 1, |b| write_value(b, x, depth + 1))?;

@@ -321,6 +321,21 @@ impl<S: Connect> Core<S> {
         Update::read(self.call(b"/qdrant.Points/SetPayload").await?)
     }
 
+    pub(crate) async fn set_payload_json(
+        &mut self,
+        collection: &str,
+        ids: &[PointId<'_>],
+        json: &str,
+        wait: bool,
+    ) -> Result<Update> {
+        self.ready()?;
+        self.head(collection, wait);
+        crate::json::write_fields(&mut self.req, 3, json)?;
+        proto::message(&mut self.req, 5, |b| ids_list(b, 1, ids))?;
+        put_shards(&mut self.req, 7, &self.shards);
+        Update::read(self.call(b"/qdrant.Points/SetPayload").await?)
+    }
+
     pub(crate) async fn query(&mut self, collection: &str, q: &Query<'_>) -> Result<Points<'_>> {
         self.ready()?;
         q.write(&mut self.req, collection, None)?;

@@ -116,11 +116,14 @@ pub struct Point<'a> {
     pub vectors: &'a [(&'a str, Vector<'a>)],
     /// The payload.
     pub payload: &'a [(&'a str, Value<'a>)],
+    /// More payload, as the text of a JSON object, its members written
+    /// after `payload`'s; empty for none.
+    pub payload_json: &'a str,
 }
 
 impl Default for Point<'_> {
     fn default() -> Self {
-        Point { id: PointId::Num(0), vector: &[], vectors: &[], payload: &[] }
+        Point { id: PointId::Num(0), vector: &[], vectors: &[], payload: &[], payload_json: "" }
     }
 }
 
@@ -129,6 +132,9 @@ impl Point<'_> {
     pub(crate) fn write(&self, b: &mut Vec<u8>) -> Result<()> {
         self.id.write(b, 1)?;
         write_map(b, 3, self.payload, 0)?;
+        if !self.payload_json.is_empty() {
+            crate::json::write_fields(b, 3, self.payload_json)?;
+        }
         if !self.vector.is_empty() && !self.vectors.is_empty() {
             return Err(Error::Usage("a point with both an unnamed vector and named ones"));
         }
