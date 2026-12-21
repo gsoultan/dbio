@@ -3,8 +3,8 @@
 
 use dbio_milvus::{
     CollectionOptions, Column, Config, Conn, ConsistencyLevel, Data, DataType, Error, Field, Floats, Grant,
-    HybridSearch, Id, Index, LoadState, PoolConfig, Query, QueryIterator, Ranker, ResourceGroupConfig, Schema, Search,
-    SearchIterator, SparseRef, SparseVector, Values, pool,
+    HybridSearch, Id, Import, ImportStatus, Index, LoadState, PoolConfig, Query, QueryIterator, Ranker,
+    ResourceGroupConfig, Schema, Search, SearchIterator, SparseRef, SparseVector, Values, pool,
 };
 use std::time::Duration;
 
@@ -26,6 +26,63 @@ fn names(mut n: dbio_milvus::Names<'_>) -> Vec<String> {
         out.push(s.to_string());
     }
     out
+}
+
+/// Bulk import, when MILVUS_IMPORT names a directory the test can write
+/// and the path it has in Milvus's object storage: `/host/dir:prefix`.
+#[test]
+fn bulk_import() {
+    let (Some(u), Some(dir)) = (url(), std::env::var("MILVUS_IMPORT").ok().filter(|d| !d.is_empty())) else { return };
+    let (host, prefix) = dir.split_once(':').unwrap();
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("import");
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "title", data_type: DataType::VARCHAR, max_length: 64, ..Default::default() },
+        Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 2, ..Default::default() },
+    ];
+    c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &STRONG).unwrap();
+    let rows: Vec<String> =
+        (0..500).map(|i| format!(r#"{{"id": {i}, "title": "t{i}", "v": [{}.0, 0.5]}}"#, i % 7)).collect();
+    let file = format!("{coll}.json");
+    std::fs::write(format!("{host}/{file}"), format!("[{}]", rows.join(","))).unwrap();
+    let path = format!("{prefix}/{file}");
+    let job = c.import(&Import { collection: &coll, files: &[&path], ..Default::default() }).unwrap();
+    assert_eq!(c.wait_import(job, Duration::from_secs(120)).unwrap(), 500);
+    {
+        let j = c.import_job(job).unwrap();
+        assert_eq!((j.id, j.status, j.rows), (job, ImportStatus::Completed, 500));
+        assert_eq!(j.progress().unwrap(), Some(100));
+    }
+    // Listed with the collection's jobs (Milvus 2.5 lists their states and
+    // details, not their ids).
+    let mut jobs = c.import_jobs(&coll, 0).unwrap();
+    let mut done = 0;
+    while let Some(j) = jobs.next().unwrap() {
+        assert!(j.id == 0 || j.id == job);
+        done += (j.status == ImportStatus::Completed) as u32;
+    }
+    assert_eq!(done, 1);
+    c.create_index(&coll, "v", &Index { metric: "L2", index_type: "FLAT", ..Default::default() }).unwrap();
+    c.load_collection(&coll).unwrap();
+    {
+        let rs =
+            c.query(&coll, &Query { filter: "id == 42", output_fields: &["title"], ..Default::default() }).unwrap();
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs.row(0).get::<&str>("title").unwrap(), "t42");
+    }
+    // A file that is not there: the job fails, with its reason.
+    let job = c.import(&Import { collection: &coll, files: &["dbio_none/none.json"], ..Default::default() });
+    match job {
+        Err(e) => assert!(e.as_db().is_some(), "{e}"),
+        Ok(job) => {
+            let e = c.wait_import(job, Duration::from_secs(60)).unwrap_err();
+            assert!(e.as_db().is_some(), "{e}");
+        }
+    }
+    assert!(matches!(c.import(&Import { collection: &coll, ..Default::default() }), Err(Error::Usage(_))));
+    c.drop_collection(&coll).unwrap();
+    let _ = std::fs::remove_file(format!("{host}/{file}"));
 }
 
 #[test]

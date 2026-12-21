@@ -37,6 +37,7 @@ while let Some(hit) = hits.next() {
 | **Resource groups** | `create_resource_group`, `update_resource_group` (requests, limits, transfer order), `drop_resource_group`, `resource_groups`, `resource_group` (nodes, configuration and the replicas loaded there), `transfer_node`, `transfer_replica`, and `load_collection_in` to load a collection as so many replicas on given groups |
 | **Data** | `insert`, `upsert` and `delete` column by column from borrowed slices: booleans, integers, floats, doubles, `VarChar`, JSON (checked before it is sent), arrays, dense, binary, float16, bfloat16 and int8 vectors (`int8_bytes`; Milvus 2.6), sparse vectors, nullable fields, dynamic fields |
 | **Search and query** | `search` with dense, sparse or byte query vectors (`bytes` and `byte_type`: binary, float16, bfloat16, int8), a filter expression, output fields, partitions, offset, group-by and index parameters; `query` with a filter, limit and offset; `count(*)`. Hits and rows read in place, field by name or column by column |
+| **Bulk import** | `import` of files already in Milvus's object storage (JSON rows, Parquet, NumPy) into a collection or partition, with options; `import_job` for a job's state, rows, progress and failure reason, `import_jobs` per collection, and `wait_import` to wait with a bounded, growing pause for the rows imported, a failed job an error with its reason |
 | **More** | collections, schemas, partitions, databases, indexes, load and release (`load_collection` waits, bounded), flush, `invoke` for any other call, `check_conn`, a pool |
 
 ### Performance
@@ -283,4 +284,4 @@ Aliases: `create_alias`, `alter_alias`, `drop_alias`, `describe_alias`,
 
 ## Still to come
 
-Bulk import and several calls in flight on one connection.
+Several calls in flight on one connection.

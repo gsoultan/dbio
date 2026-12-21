@@ -92,6 +92,7 @@ mod data;
 mod error;
 mod h2;
 mod hpack;
+mod import;
 mod iter;
 mod json;
 #[cfg(feature = "kinetio")]
@@ -111,6 +112,7 @@ pub use data::{
 };
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, code_name};
+pub use import::{Import, ImportJob, ImportJobs, ImportStatus};
 pub use iter::{HybridSearch, QueryIterator, Ranker, SearchIterator};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use proto::Floats;

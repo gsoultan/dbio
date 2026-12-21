@@ -11,6 +11,7 @@ use crate::data::{Column, Hits, Mutation, Results, SparseVector, write_sparse};
 use crate::error::{DbError, Error, Result};
 use crate::h2::{Bufs, H2};
 use crate::hpack;
+use crate::import::{Import, ImportJob, ImportJobs, ImportStatus};
 use crate::iter::{HybridSearch, QueryIterator, Ranker, SearchIterator};
 use crate::json;
 use crate::proto::{self, Fields, decimal};
@@ -690,6 +691,65 @@ impl<S: Connect + Nap> Core<S> {
         }
         self.checked(method!("Flush")).await?;
         Ok(())
+    }
+
+    pub(crate) async fn import(&mut self, i: &Import<'_>) -> Result<i64> {
+        self.ready()?;
+        i.write(&mut self.req, &self.config.database)?;
+        let b = self.checked(method!("Import")).await?;
+        crate::import::job_id(b)
+    }
+
+    pub(crate) async fn import_job(&mut self, job: i64) -> Result<ImportJob<'_>> {
+        self.ready()?;
+        proto::int(&mut self.req, 1, job);
+        let mut j = ImportJob::read(self.checked(method!("GetImportState")).await?)?;
+        // Milvus 2.4 and newer leave the id out.
+        if j.id == 0 {
+            j.id = job;
+        }
+        Ok(j)
+    }
+
+    pub(crate) async fn import_jobs(&mut self, collection: &str, limit: u32) -> Result<ImportJobs<'_>> {
+        self.ready()?;
+        if !collection.is_empty() {
+            proto::bytes(&mut self.req, 1, collection.as_bytes());
+        }
+        if limit > 0 {
+            proto::uint(&mut self.req, 2, u64::from(limit));
+        }
+        if !self.config.database.is_empty() {
+            proto::bytes(&mut self.req, 3, self.config.database.as_bytes());
+        }
+        let b = self.checked(method!("ListImportTasks")).await?;
+        Ok(ImportJobs { fields: Fields::new(b) })
+    }
+
+    /// Waits for import `job` to finish, looking at it with a growing
+    /// pause, for at most `timeout`: its rows once it completes.
+    pub(crate) async fn wait_import(&mut self, job: i64, timeout: Duration) -> Result<i64> {
+        let deadline = Instant::now() + timeout;
+        let mut delay = Duration::from_millis(50);
+        loop {
+            let j = self.import_job(job).await?;
+            if j.status.is_failed() {
+                let reason = j.reason()?.unwrap_or("the import failed");
+                return Err(Error::Db(Box::new(DbError { code: 2100, reason: reason.into(), ..Default::default() })));
+            }
+            if j.status == ImportStatus::Completed {
+                return Ok(j.rows);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the import did not finish within its timeout",
+                )));
+            }
+            S::nap(delay.min(deadline - now)).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
     }
 
     fn partition_req(&mut self, collection: &str, partition: &str) {

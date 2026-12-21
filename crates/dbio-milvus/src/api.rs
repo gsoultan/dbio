@@ -163,6 +163,33 @@ macro_rules! conn_api {
             $aw!(self.core.flush(collections))
         }
 
+        /// Starts a bulk import of files already in Milvus's object storage
+        /// into a collection; returns the job's id, for
+        /// [`import_job`](Self::import_job) and
+        /// [`wait_import`](Self::wait_import).
+        pub $($kw)? fn import(&mut self, import: &Import<'_>) -> Result<i64> {
+            $aw!(self.core.import(import))
+        }
+
+        /// Where an import job is.
+        pub $($kw)? fn import_job(&mut self, job: i64) -> Result<ImportJob<'_>> {
+            $aw!(self.core.import_job(job))
+        }
+
+        /// The import jobs of a collection, or of every collection if
+        /// `collection` is empty; at most `limit`, 0 for all.
+        pub $($kw)? fn import_jobs(&mut self, collection: &str, limit: u32) -> Result<ImportJobs<'_>> {
+            $aw!(self.core.import_jobs(collection, limit))
+        }
+
+        /// Waits for an import job to finish, for at most `timeout`: the
+        /// rows it imported. A failed job is [`Error::Db`](crate::Error::Db) with its reason;
+        /// one still going at the timeout is a `TimedOut` I/O error, and
+        /// goes on in the server.
+        pub $($kw)? fn wait_import(&mut self, job: i64, timeout: std::time::Duration) -> Result<i64> {
+            $aw!(self.core.wait_import(job, timeout))
+        }
+
         /// Creates a partition of a collection.
         pub $($kw)? fn create_partition(&mut self, collection: &str, partition: &str) -> Result<()> {
             $aw!(self.core.create_partition(collection, partition))
