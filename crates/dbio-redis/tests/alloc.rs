@@ -175,6 +175,15 @@ fn steady_state_allocates_nothing() {
     assert!(c.cache_stats().unwrap().hits >= 109);
     c.del(&(k,)).unwrap();
 
+    // A connection shared by threads: queued, written, read and handed
+    // over with nothing allocated.
+    let shared = dbio_redis::SharedConn::connect(&url).unwrap();
+    let k = d.keys[7].as_str();
+    count!("shared connection", |_i| {
+        let _: i64 = shared.cmd(&("INCR", k)).unwrap();
+    });
+    let _: i64 = shared.cmd(&("DEL", k)).unwrap();
+
     // A Redis Stack vector query, on a server with the search module.
     for proto in ["3", "2"] {
         let u = format!("{url}{}protocol={proto}", if url.contains('?') { '&' } else { '?' });

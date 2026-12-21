@@ -397,3 +397,69 @@ fn client_side_caching() {
     assert!(r2.enable_cache(10).is_err());
     c.del(&(&k, &h)).unwrap();
 }
+
+#[test]
+fn shared_connection_across_threads() {
+    use dbio_redis::SharedConn;
+    let Some(u) = url() else { return };
+    let c = SharedConn::connect(&u).unwrap();
+    let hits = "dbio:t:shared:hits";
+    let _: i64 = c.cmd(&("DEL", hits)).unwrap();
+    let _: () = c.cmd(&("SET", "dbio:t:shared:text", "abc")).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..32 {
+            let c = c.clone();
+            s.spawn(move || {
+                let mine = format!("dbio:t:shared:{t}");
+                for i in 0..200 {
+                    let _: i64 = c.cmd(&("INCR", hits)).unwrap();
+                    // Each thread gets its own reply, not a neighbour's.
+                    let _: () = c.cmd(&("SET", &mine, i)).unwrap();
+                    let v: i64 = c.cmd(&("GET", &mine)).unwrap();
+                    assert_eq!(v, i);
+                    if i % 50 == 0 {
+                        // An error goes to its command alone.
+                        let e = c.cmd::<i64, _>(&("INCR", "dbio:t:shared:text")).unwrap_err();
+                        assert!(matches!(e, Error::Server(_)), "{e}");
+                    }
+                }
+                let _: i64 = c.cmd(&("DEL", &mine)).unwrap();
+            });
+        }
+    });
+    let n: i64 = c.cmd(&("GET", hits)).unwrap();
+    assert_eq!(n, 32 * 200);
+    assert!(!c.is_closed());
+    let _: i64 = c.cmd(&("DEL", hits)).unwrap();
+}
+
+#[test]
+fn shared_connection_closed_under_its_threads() {
+    use dbio_redis::SharedConn;
+    let Some(u) = url() else { return };
+    let c = SharedConn::connect(&u).unwrap();
+    let id: i64 = c.cmd(&("CLIENT", "ID")).unwrap();
+    let mut killer = conn().unwrap();
+    std::thread::scope(|s| {
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let c = c.clone();
+            threads.push(s.spawn(move || {
+                let mut errors = 0;
+                for _ in 0..2000 {
+                    if c.cmd::<String, _>(&("PING",)).is_err() {
+                        errors += 1;
+                    }
+                }
+                errors
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let _: i64 = killer.cmd(&("CLIENT", "KILL", "ID", id)).unwrap();
+        // Every thread ends: none waits forever on the closed connection.
+        let errors: i32 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        assert!(errors > 0);
+    });
+    assert!(c.is_closed());
+    assert!(matches!(c.cmd::<String, _>(&("PING",)), Err(Error::Closed)));
+}

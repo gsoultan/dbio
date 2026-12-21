@@ -90,6 +90,7 @@ pub mod resp;
 pub mod search;
 #[cfg(feature = "kinetio")]
 mod shared;
+mod shared_sync;
 
 pub use blocking::{
     Cluster, ClusterPipeline, ClusterReplies, Conn, EntryStream, KeyspaceStream, Pipeline, Replies, Subscriber,
@@ -101,3 +102,4 @@ pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{Error, Result, ServerError};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use resp::{Args, FromReply, Iter, Kind, Pairs, Reply, ToArg};
+pub use shared_sync::SharedConn;
