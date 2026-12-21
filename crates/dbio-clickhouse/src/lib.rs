@@ -97,4 +97,4 @@ pub use error::{ConversionError, DbError, Error, Result, code};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use query::{ExternalTable, Progress, ServerLog};
 pub use row::{Binder, ColumnIndex, FromRow, InsertRow, Params, Row, RowWriter};
-pub use types::{Array, Date, Decimal, Enc, FromSql, Param, Timestamp, ToSql, Uuid, Value};
+pub use types::{Array, Date, Decimal, Enc, FromSql, Json, Param, Timestamp, ToSql, Uuid, Value};

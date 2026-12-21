@@ -91,6 +91,16 @@ impl<'r> Value<'r> {
         Some((name, self.at(child, row)))
     }
 
+    /// For a value of a `JSON` column read natively (with the setting
+    /// `output_format_native_write_json_as_string` at 0): the object, its
+    /// paths and their values. `None` for JSON read as text, the default,
+    /// and for a value of any other type.
+    pub fn json(&self) -> Option<Json<'r>> {
+        let col: &'r Column = self.col;
+        let n = col.node(self.k)?;
+        (n.ty == Ty::Object).then_some(Json { v: *self, end: n.end })
+    }
+
     #[inline(always)]
     fn at(&self, k: usize, row: usize) -> Value<'r> {
         Value { col: self.col, data: self.data, k, row }
@@ -123,6 +133,48 @@ impl<'r> Value<'r> {
     fn fixed(&self, n: &Node, row: usize) -> &'r [u8] {
         let col: &'r Column = self.col;
         col.fixed(self.data, n, row)
+    }
+}
+
+/// A JSON object read natively: its paths, such as `a.b`, each with the
+/// value the row holds there. A typed path of the column's type reads as
+/// that type; any other as a `Dynamic`, its value of the type the row
+/// holds. It borrows the block, as values do.
+#[derive(Clone, Copy, Debug)]
+pub struct Json<'r> {
+    v: Value<'r>,
+    end: usize,
+}
+
+impl<'r> Json<'r> {
+    /// The value at `path`, or `None` where the row has none.
+    pub fn get(&self, path: &str) -> Option<Value<'r>> {
+        self.iter().find(|(p, _)| *p == path).map(|(_, v)| v)
+    }
+
+    /// The paths the row holds a value at, and their values: the typed
+    /// paths first, in order of name, then the rest as the block names
+    /// them. A path whose value is NULL is left out, as JSON has no NULL
+    /// apart from a missing path.
+    pub fn iter(&self) -> impl Iterator<Item = (&'r str, Value<'r>)> + 'r {
+        let v = self.v;
+        let end = self.end;
+        let col: &'r Column = v.col;
+        let mut c = v.k + 1;
+        std::iter::from_fn(move || {
+            while c < end {
+                let n = col.node(c)?;
+                let k = c;
+                c = n.end.max(c + 1);
+                let value = v.at(k, v.row);
+                if value.is_null() {
+                    continue;
+                }
+                let (a, l) = n.name;
+                return Some((col.dyn_names.get(a as usize..(a + l) as usize).unwrap_or(""), value));
+            }
+            None
+        })
     }
 }
 

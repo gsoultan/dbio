@@ -1222,3 +1222,88 @@ fn zstd_compression() {
     let m: String = c.query_scalar("SELECT getSetting('network_compression_method')", &()).unwrap();
     assert_eq!(m, "ZSTD");
 }
+
+#[test]
+fn json_read_natively() {
+    let Some(u) = url() else { return };
+    for compress in [false, true] {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.compress(compress).setting("output_format_native_write_json_as_string", "0");
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        let t = table(&mut c, "id UInt32, j JSON(n UInt32, `s p` String, max_dynamic_paths = 2, SKIP z)");
+        c.execute(
+            &format!(
+                "INSERT INTO {t} VALUES (1, '{{\"n\": 7, \"s p\": \"x\", \"a\": 1, \"b\": {{\"c\": \"y\"}}, \"z\": 9}}'), (2, '{{\"a\": [1, 2], \"d\": true}}'), (3, '{{}}'), (4, '{{\"e\": 2.5, \"f\": \"g\"}}')"
+            ),
+            &(),
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        c.for_each(&format!("SELECT id, j FROM {t} ORDER BY id"), &(), |r| {
+            let id: u32 = r.get(0)?;
+            let j = r.value(1)?.json().expect("an object");
+            assert!(r.value(1)?.get::<&str>().is_err());
+            let mut paths = Vec::new();
+            for (p, v) in j.iter() {
+                let text = match p {
+                    "n" => v.get::<u32>()?.to_string(),
+                    "s p" => v.get::<String>()?,
+                    _ => match v.dynamic().unwrap() {
+                        ("Int64", x) => x.get::<i64>()?.to_string(),
+                        ("Float64", x) => x.get::<f64>()?.to_string(),
+                        ("String", x) => x.get::<String>()?,
+                        ("Bool", x) => x.get::<bool>()?.to_string(),
+                        (ty, x) => format!("{ty} {:?}", x.get::<Vec<Option<i64>>>()?),
+                    },
+                };
+                paths.push(format!("{p}={text}"));
+            }
+            assert_eq!(j.get("n").unwrap().get::<u32>()?, if id == 1 { 7 } else { 0 });
+            assert!(j.get("z").is_none());
+            seen.push(paths.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                "n=7 s p=x a=1 b.c=y",
+                "n=0 s p= a=Array(Nullable(Int64)) [Some(1), Some(2)] d=true",
+                "n=0 s p=",
+                "n=0 s p= e=2.5 f=g",
+            ]
+        );
+        // Many rows over several blocks, each naming its own paths, and
+        // JSON inside an array.
+        let mut total = 0u64;
+        let mut rows = 0;
+        c.for_each(
+            "SELECT if(number % 2 = 0, toJSONString(map('k', number)), toJSONString(map('o', number)))::JSON FROM numbers(100000)",
+            &(),
+            |r| {
+                let j = r.value(0)?.json().unwrap();
+                let (p, v) = j.iter().next().unwrap();
+                assert!(p == "k" || p == "o");
+                total += v.dynamic().unwrap().1.get::<i64>()? as u64;
+                rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((rows, total), (100000, (0..100000u64).sum::<u64>()));
+        let mut n = 0;
+        c.for_each("SELECT ['{\"a\": 1}'::JSON, '{\"b\": \"x\"}'::JSON]", &(), |r| {
+            let arr: dbio_clickhouse::Array<'_> = r.get(0)?;
+            let a = arr.get(0).unwrap().json().unwrap();
+            assert_eq!(a.get("a").unwrap().dynamic().unwrap().1.get::<i64>()?, 1);
+            assert!(a.get("b").is_none());
+            let b = arr.get(1).unwrap().json().unwrap();
+            assert_eq!(b.get("b").unwrap().get::<&str>()?, "x");
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        drop_table(&mut c, &t);
+    }
+}

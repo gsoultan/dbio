@@ -35,8 +35,14 @@ pub(crate) enum Ty {
     BFloat16,
     Bool,
     String,
-    /// JSON, which the driver asks for as its text.
+    /// JSON: its text, as the driver asks for it by default; or, in the
+    /// flattened serialization, an [`Ty::Object`] the block makes of it.
     Json,
+    /// A JSON object read natively: one child a path, the typed paths of
+    /// its type first in order of name, then the block's other paths, each
+    /// a `Dynamic` (NULL where a row lacks it). Each child's name is its
+    /// path.
+    Object,
     FixedString,
     Date,
     Date32,
@@ -115,7 +121,7 @@ impl Ty {
             BFloat16 => "BFloat16",
             Bool => "Bool",
             String => "String",
-            Json => "JSON",
+            Json | Object => "JSON",
             FixedString => "FixedString",
             Date => "Date",
             Date32 => "Date32",
@@ -202,6 +208,8 @@ pub(crate) struct Node {
     vals: usize,
     /// For `AggState`, the function.
     pub(crate) agg: Option<Agg>,
+    /// For `Json`, its typed paths in [`Column::json_defs`].
+    defs: (u32, u32),
 }
 
 impl Node {
@@ -225,6 +233,7 @@ impl Node {
             smap: 0,
             vals: 0,
             agg: None,
+            defs: (0, 0),
         }
     }
 }
@@ -267,8 +276,15 @@ pub struct Column {
     base: Vec<Node>,
     base_enums: (usize, usize),
     dynamic: bool,
-    /// The names of the types `Dynamic` nodes hold in this block.
+    /// The names of the types `Dynamic` nodes hold in this block, and of
+    /// the paths of JSON objects.
     pub(crate) dyn_names: String,
+    /// Each `JSON` node's typed paths, sorted, each path and its type
+    /// ended by a line break; those of the type alone come first.
+    json_defs: String,
+    base_defs: usize,
+    /// Scratch: typed paths being sorted.
+    sort: Vec<(usize, usize, usize, usize)>,
     /// Scratch: the nodes after a `Dynamic` being extended, and the rows
     /// of each of its types.
     tail: Vec<Node>,
@@ -307,6 +323,7 @@ impl Column {
         self.nodes.clear();
         self.enums.clear();
         self.enum_names.clear();
+        self.json_defs.clear();
         self.type_name.clear();
         self.type_name.push_str(text);
         let r = Parser { col: self, insert }.push(text, usize::MAX, 0);
@@ -315,7 +332,8 @@ impl Column {
             self.nodes.clear();
             self.type_name.clear();
         }
-        self.dynamic = self.nodes.iter().any(|n| n.ty == Ty::Dynamic);
+        self.dynamic = self.nodes.iter().any(|n| matches!(n.ty, Ty::Dynamic | Ty::Json));
+        self.base_defs = self.json_defs.len();
         if self.dynamic {
             self.base.clear();
             self.base.extend_from_slice(&self.nodes);
@@ -332,6 +350,7 @@ impl Column {
             self.nodes.extend_from_slice(&self.base);
             self.enums.truncate(self.base_enums.0);
             self.enum_names.truncate(self.base_enums.1);
+            self.json_defs.truncate(self.base_defs);
             self.dyn_names.clear();
         }
         if self.any_sparse {
@@ -369,6 +388,7 @@ impl Column {
                 | Ty::Variant
                 | Ty::Dynamic
                 | Ty::Json
+                | Ty::Object
                 | Ty::Nothing
                 | Ty::AggState,
                 1,
@@ -413,14 +433,34 @@ impl Column {
                     self.cur += 1;
                     continue;
                 }
-                if matches!(n.ty, Ty::LowCard | Ty::Json | Ty::Variant) {
+                if n.ty == Ty::Json {
+                    // Its text, or its paths, flattened.
+                    let Some(b) = data.get(*pos..*pos + 8) else {
+                        return Ok(*pos + 8 - data.len());
+                    };
+                    match u64_le(b) {
+                        1 => *pos += 8,
+                        3 => match named_list(data.get(*pos..).unwrap_or_default(), 8, max)? {
+                            Err(need) => return Ok(*pos + need - data.len()),
+                            Ok((len, n_paths, names_at)) => {
+                                let names = data.get(*pos + names_at..*pos + len).unwrap_or_default();
+                                self.expand_json(self.cur, n_paths, names)?;
+                                *pos += len;
+                            }
+                        },
+                        _ => return Err(Error::Protocol("a JSON column in a serialization the driver does not read")),
+                    }
+                    self.cur += 1;
+                    continue;
+                }
+                if matches!(n.ty, Ty::LowCard | Ty::Variant) {
                     let Some(b) = data.get(*pos..*pos + 8) else {
                         return Ok(*pos + 8 - data.len());
                     };
                     let want = if n.ty == Ty::Variant { 0 } else { 1 };
                     if u64_le(b) != want {
                         return Err(Error::Protocol(
-                            "a LowCardinality, JSON or Variant column in a serialization the driver does not read",
+                            "a LowCardinality or Variant column in a serialization the driver does not read",
                         ));
                     }
                     *pos += 8;
@@ -455,7 +495,7 @@ impl Column {
         let count = match self.nodes.get(n.parent) {
             None => rows,
             Some(p) => match p.ty {
-                Ty::Nullable | Ty::Tuple => p.count,
+                Ty::Nullable | Ty::Tuple | Ty::Object => p.count,
                 Ty::Array | Ty::Map => p.aux,
                 Ty::LowCard if n.ty == Ty::LcIdx => p.count,
                 Ty::LowCard => p.aux,
@@ -491,7 +531,7 @@ impl Column {
             Ok(Ok(off))
         };
         match n.ty {
-            Ty::Tuple => {}
+            Ty::Tuple | Ty::Object => {}
             Ty::String | Ty::Json => {
                 if n.done == 0 {
                     let off = self.strs.len();
@@ -917,15 +957,7 @@ impl Column {
     /// nodes go after it, and every node past it moves along.
     fn expand(&mut self, k: usize, n: usize, names: &[u8]) -> Result<()> {
         const BAD: Error = Error::Protocol("a malformed Dynamic prefix");
-        let depth = {
-            let mut d = 0;
-            let mut p = self.nodes.get(k).map_or(usize::MAX, |n| n.parent);
-            while let Some(x) = self.nodes.get(p) {
-                d += 1;
-                p = x.parent;
-            }
-            d
-        };
+        let depth = self.depth(k);
         self.tail.clear();
         let from = (k + 1).min(self.nodes.len());
         self.tail.extend(self.nodes.drain(from..));
@@ -949,6 +981,35 @@ impl Column {
                 return Err(Error::Unsupported("a column type with too many parts"));
             }
         }
+        self.splice(k, from);
+        if let Some(d) = self.nodes.get_mut(k) {
+            d.types = n;
+            // The smallest unsigned type that holds n + 1 indexes.
+            d.width = if n < 256 {
+                1
+            } else if n < 65536 {
+                2
+            } else {
+                4
+            };
+        }
+        Ok(())
+    }
+
+    /// The depth of node `k`: how many nodes are above it.
+    fn depth(&self, k: usize) -> u32 {
+        let mut d = 0;
+        let mut p = self.nodes.get(k).map_or(usize::MAX, |n| n.parent);
+        while let Some(x) = self.nodes.get(p) {
+            d += 1;
+            p = x.parent;
+        }
+        d
+    }
+
+    /// Puts back the nodes after node `k`, set aside in `tail` when its
+    /// new children began at `from`, moving their links along.
+    fn splice(&mut self, k: usize, from: usize) {
         let added = self.nodes.len() - from;
         for t in &mut self.tail {
             if t.parent != usize::MAX && t.parent > k {
@@ -964,16 +1025,68 @@ impl Column {
             }
         }
         self.nodes.extend_from_slice(&self.tail);
-        if let Some(d) = self.nodes.get_mut(k) {
-            d.types = n;
-            // The smallest unsigned type that holds n + 1 indexes.
-            d.width = if n < 256 {
-                1
-            } else if n < 65536 {
-                2
-            } else {
-                4
+    }
+
+    /// Adds the typed paths of `defs` as children of node `k`.
+    fn typed_paths(&mut self, k: usize, depth: u32, defs: &str) -> Result<()> {
+        let mut lines = defs.split_terminator('\n');
+        while let (Some(path), Some(ty)) = (lines.next(), lines.next()) {
+            let first = self.nodes.len();
+            let name = (self.dyn_names.len() as u32, path.len() as u32);
+            self.dyn_names.push_str(path);
+            Parser { col: self, insert: false }.push(ty, k, depth + 1)?;
+            if let Some(c) = self.nodes.get_mut(first) {
+                c.name = name;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes `JSON` node `k` an object of this block's paths: its type's
+    /// typed paths, then the `n` paths of `names`, each after its length,
+    /// as `Dynamic`s.
+    fn expand_json(&mut self, k: usize, n: usize, names: &[u8]) -> Result<()> {
+        const BAD: Error = Error::Protocol("a malformed JSON prefix");
+        let depth = self.depth(k);
+        let (ds, dl) = self.nodes.get(k).map_or((0, 0), |n| n.defs);
+        self.tail.clear();
+        let from = (k + 1).min(self.nodes.len());
+        self.tail.extend(self.nodes.drain(from..));
+        // The typed paths, each line a path then a line its type: lent to
+        // the parser, which a typed path's type cannot add to.
+        let defs = std::mem::take(&mut self.json_defs);
+        let r = self.typed_paths(k, depth, defs.get(ds as usize..(ds + dl) as usize).unwrap_or_default());
+        let nested = !self.json_defs.is_empty();
+        self.json_defs = defs;
+        r?;
+        if nested {
+            return Err(Error::Unsupported("a JSON typed path of type JSON"));
+        }
+        let mut rest = names;
+        for _ in 0..n {
+            let (len, used) = match uvarint(rest) {
+                Some(Ok(v)) => v,
+                _ => return Err(BAD),
             };
+            let name = rest.get(used..used + len as usize).ok_or(BAD)?;
+            rest = rest.get(used + len as usize..).unwrap_or_default();
+            let name = std::str::from_utf8(name).map_err(|_| BAD)?;
+            if self.nodes.len() + self.tail.len() >= MAX_NODES {
+                return Err(Error::Unsupported("a column type with too many parts"));
+            }
+            let c = self.nodes.len();
+            let mut d = Node::new(Ty::Dynamic, k);
+            d.end = c + 1;
+            d.name = (self.dyn_names.len() as u32, name.len() as u32);
+            self.dyn_names.push_str(name);
+            self.nodes.push(d);
+        }
+        if self.nodes.len() + self.tail.len() > MAX_NODES {
+            return Err(Error::Unsupported("a column type with too many parts"));
+        }
+        self.splice(k, from);
+        if let Some(o) = self.nodes.get_mut(k) {
+            o.ty = Ty::Object;
         }
         Ok(())
     }
@@ -1165,14 +1278,21 @@ pub(crate) fn u64_le(b: &[u8]) -> u64 {
 /// it names and where their names start; `Err(n)` when `b` must hold `n`
 /// bytes at the least first.
 fn dynamic_prefix(b: &[u8], max: usize) -> Result<std::result::Result<(usize, usize, usize), usize>> {
-    const BAD: Error = Error::Protocol("a malformed Dynamic prefix");
     let Some(v) = b.get(..8) else { return Ok(Err(8)) };
     if u64_le(v) != 3 {
         return Err(Error::Protocol(
             "a Dynamic column not in the flattened serialization (ClickHouse 25.6 or newer sends it)",
         ));
     }
-    let rest = b.get(8..).unwrap_or_default();
+    named_list(b, 8, max)
+}
+
+/// Reads a count and that many strings from `b[at..]`: where they end,
+/// the count and where the strings start; `Err(n)` when `b` must hold `n`
+/// bytes at the least first.
+fn named_list(b: &[u8], at: usize, max: usize) -> Result<std::result::Result<(usize, usize, usize), usize>> {
+    const BAD: Error = Error::Protocol("a malformed Dynamic or JSON prefix");
+    let rest = b.get(at..).unwrap_or_default();
     let (n, used) = match uvarint(rest) {
         None => return Ok(Err(b.len() + 1)),
         Some(Err(())) => return Err(BAD),
@@ -1181,7 +1301,7 @@ fn dynamic_prefix(b: &[u8], max: usize) -> Result<std::result::Result<(usize, us
     if n > MAX_NODES as u64 {
         return Err(Error::Unsupported("a column type with too many parts"));
     }
-    let names_at = 8 + used;
+    let names_at = at + used;
     let mut at = names_at;
     for _ in 0..n {
         let (len, used) = match uvarint(b.get(at..).unwrap_or_default()) {
@@ -1275,6 +1395,47 @@ fn simple(base: &str) -> Option<Ty> {
 const MALFORMED: Error = Error::Protocol("a malformed column type");
 
 impl Parser<'_> {
+    /// Keeps a `JSON` node's typed paths, `path Type` among its type's
+    /// arguments, sorted by path as the server sends them.
+    fn json_defs(&mut self, k: usize, args: &str) -> Result<()> {
+        let col = &mut *self.col;
+        col.sort.clear();
+        for a in Args::new(args) {
+            if a.starts_with("max_dynamic_") || a.starts_with("SKIP ") || a.starts_with("SKIP\t") {
+                continue;
+            }
+            let (path, ty) = if let Some(q) = a.strip_prefix('`') {
+                let close = q.find('`').ok_or(MALFORMED)?;
+                (q.get(..close).unwrap_or_default(), q.get(close + 1..).unwrap_or_default())
+            } else {
+                let sp = a.find(char::is_whitespace).ok_or(MALFORMED)?;
+                (a.get(..sp).unwrap_or_default(), a.get(sp..).unwrap_or_default())
+            };
+            let ty = ty.trim();
+            if path.is_empty() || ty.is_empty() || path.contains('\n') || ty.contains('\n') {
+                return Err(MALFORMED);
+            }
+            // Offsets into `args`, a part of `type_name` or a type being
+            // expanded: sorted here, copied below.
+            let ps = (path.as_ptr() as usize).saturating_sub(args.as_ptr() as usize);
+            let ts = (ty.as_ptr() as usize).saturating_sub(args.as_ptr() as usize);
+            col.sort.push((ps, path.len(), ts, ty.len()));
+        }
+        col.sort.sort_unstable_by(|x, y| args.get(x.0..x.0 + x.1).cmp(&args.get(y.0..y.0 + y.1)));
+        let start = col.json_defs.len();
+        for &(ps, pl, ts, tl) in &col.sort {
+            col.json_defs.push_str(args.get(ps..ps + pl).unwrap_or_default());
+            col.json_defs.push('\n');
+            col.json_defs.push_str(args.get(ts..ts + tl).unwrap_or_default());
+            col.json_defs.push('\n');
+        }
+        let len = col.json_defs.len() - start;
+        if let Some(n) = col.nodes.get_mut(k) {
+            n.defs = (start as u32, len as u32);
+        }
+        Ok(())
+    }
+
     fn add(&mut self, ty: Ty, parent: usize) -> Result<usize> {
         if self.col.nodes.len() >= MAX_NODES {
             return Err(Error::Unsupported("a column type with too many parts"));
@@ -1374,6 +1535,9 @@ impl Parser<'_> {
             }
             "JSON" => {
                 let k = self.add(Ty::Json, parent)?;
+                if !self.insert {
+                    self.json_defs(k, args)?;
+                }
                 self.close(k);
             }
             "DateTime" => {
@@ -2106,6 +2270,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn json_objects() {
+        use Ty::*;
+        let mut c = Column::default();
+        c.set_type("Tuple(JSON(max_dynamic_paths=4, `b c` String, SKIP x, a.n UInt8), UInt8)", false).unwrap();
+        assert_eq!(c.json_defs, "a.n\nUInt8\nb c\nString\n");
+        // Flattened: version 3, the other paths, then the typed paths'
+        // prefixes (none) and each other path's Dynamic prefix.
+        let mut data = 3u64.to_le_bytes().to_vec();
+        data.extend_from_slice(&[2, 1, b'z', 3, b'd', b'.', b'e']);
+        data.extend(dynamic_block(&["Int64"]));
+        data.extend(dynamic_block(&["String"]));
+        // a.n, then b c, then z (Int64 on row 0, NULL on 1), then d.e
+        // (NULL, then "q"), then the tuple's UInt8.
+        data.extend_from_slice(&[5, 6]);
+        data.extend_from_slice(&[1, b'x', 0]);
+        data.extend_from_slice(&[0, 1]);
+        data.extend_from_slice(&42i64.to_le_bytes());
+        data.extend_from_slice(&[1, 0]);
+        data.extend_from_slice(&[1, b'q']);
+        data.extend_from_slice(&[7, 8]);
+        for cut in 0..data.len() {
+            c.begin();
+            let mut pos = 0;
+            assert!(c.read(&data[..cut], &mut pos, 2, 1 << 20).unwrap() > 0, "{cut}");
+        }
+        for _ in 0..3 {
+            c.begin();
+            let mut pos = 0;
+            assert_eq!(c.read(&data, &mut pos, 2, 1 << 20).unwrap(), 0);
+            assert_eq!(pos, data.len());
+            assert_eq!(tys_of(&c), [Tuple, Object, UInt8, String, Dynamic, Int64, Dynamic, String, UInt8]);
+            let name = |k: usize| {
+                let (a, l) = c.nodes[k].name;
+                &c.dyn_names[a as usize..(a + l) as usize]
+            };
+            assert_eq!([name(2), name(3), name(4), name(6)], ["a.n", "b c", "z", "d.e"]);
+            assert_eq!(c.fixed(&data, &c.nodes[2], 1), &[6]);
+            assert_eq!(c.string(&data, &c.nodes[3], 0), b"x");
+            assert_eq!(c.variant(&data, 4, 0).map(|v| (v.0, v.2)), Some((0, 0)));
+            assert!(c.is_null(&data, 4, 1));
+            assert!(c.is_null(&data, 6, 0));
+            assert_eq!(c.leaf(&data, 6, 1).map(|(k, r)| c.string(&data, &c.nodes[k], r)), Some(&b"q"[..]));
+            assert_eq!(c.fixed(&data, &c.nodes[8], 1), &[8]);
+        }
+        // As text, the default: no paths.
+        let mut text = 1u64.to_le_bytes().to_vec();
+        text.extend_from_slice(&[2, b'{', b'}', 2, b'{', b'}', 1, 2]);
+        c.begin();
+        let mut pos = 0;
+        assert_eq!(c.read(&text, &mut pos, 2, 1 << 20).unwrap(), 0);
+        assert_eq!(tys_of(&c), [Tuple, Json, UInt8]);
+        assert_eq!(c.string(&text, &c.nodes[1], 1), b"{}");
+        // Broken at every byte: an error or a result, never a panic.
+        for at in 0..data.len() {
+            for b in [0x00, 0xff, 0x80, 0x01, 0x07] {
+                let mut d = data.clone();
+                d[at] = b;
+                c.begin();
+                let mut pos = 0;
+                let _ = c.read(&d, &mut pos, 2, 1 << 20);
+            }
+        }
+        // An unknown version is refused.
+        c.begin();
+        let mut pos = 0;
+        assert!(c.read(&2u64.to_le_bytes(), &mut pos, 2, 1 << 20).is_err());
+        assert!(Column::default().set_type("JSON(a)", false).is_err());
+        assert!(Column::default().set_type("JSON(`a UInt8)", false).is_err());
+        assert!(Column::default().set_type("JSON(a JSON)", false).is_ok());
     }
 
     fn tys_of(c: &Column) -> Vec<Ty> {

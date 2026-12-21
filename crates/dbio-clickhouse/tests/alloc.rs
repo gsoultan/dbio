@@ -222,6 +222,37 @@ fn steady_state(cfg: &Config) {
     });
     assert_eq!(n, 0, "Dynamic rows");
 
+    // JSON read natively: each block names its paths, typed ones first.
+    let mut jc = {
+        let mut cfg = cfg.clone();
+        cfg.setting("output_format_native_write_json_as_string", "0");
+        Conn::connect_config(&cfg).unwrap()
+    };
+    let n = allocs(|_| {
+        let mut k = 0u64;
+        jc.for_each(
+            "SELECT if(number % 2 = 0, toJSONString(map('k', number)), toJSONString(map('o', toString(number))))::JSON(t UInt8) FROM numbers(10000)",
+            &(),
+            |r| {
+                let j = r.value(0)?.json().unwrap();
+                for (p, v) in j.iter() {
+                    match p {
+                        "t" => k += v.get::<u8>()? as u64,
+                        _ => match v.dynamic() {
+                            Some(("String", v)) => k += v.get::<&str>()?.len() as u64,
+                            Some((_, v)) => k += v.get::<i64>()? as u64,
+                            None => {}
+                        },
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(k > 0);
+    });
+    assert_eq!(n, 0, "JSON rows");
+
     // Sparse columns: each block's map of the rows that hold a value.
     let sparse = format!("dbio_alloc_sparse_{}", std::process::id());
     c.execute(&format!("DROP TABLE IF EXISTS {sparse}"), &()).unwrap();
