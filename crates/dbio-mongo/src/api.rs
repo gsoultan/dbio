@@ -143,7 +143,39 @@ macro_rules! conn_api {
         /// `keyAltNames` keeps them unique.
         #[cfg(feature = "csfle")]
         pub $($kw)? fn create_data_key(&mut self, ce: &mut crate::csfle::ClientEncryption, alt_names: &[&str]) -> Result<crate::csfle::KeyId> {
-            $aw!(self.core.create_data_key(ce, alt_names))
+            $aw!(self.core.create_data_key(ce, &crate::csfle::MasterKey::Local, alt_names))
+        }
+
+        /// Runs `cmd` on `db` with automatic encryption: `cryptd`, a
+        /// connection to `mongocryptd`, marks the fields the collection's
+        /// JSON schema encrypts, the client encrypts them, and every
+        /// encrypted value of the reply comes back decrypted. Commands
+        /// other than aggregate, count, delete, distinct, find,
+        /// findAndModify, insert and update are sent as they are, their
+        /// replies decrypted. The reply is kept in `ae` until its next
+        /// command; once warm, a command allocates nothing on the client.
+        #[cfg(feature = "csfle")]
+        pub $($kw)? fn run_encrypted<'a, D: Document + ?Sized>(
+            &mut self,
+            ae: &'a mut crate::auto::AutoEncryption,
+            cryptd: &mut Self,
+            db: &str,
+            cmd: &D,
+        ) -> Result<Doc<'a>> {
+            $aw!(self.core.run_encrypted(ae, &mut cryptd.core, db, cmd))
+        }
+
+        /// [`create_data_key`](Self::create_data_key) with the data key
+        /// wrapped by `master`: a key of AWS KMS, Azure Key Vault or Google
+        /// Cloud KMS, whose provider `ce` was given credentials for.
+        #[cfg(feature = "csfle")]
+        pub $($kw)? fn create_data_key_with(
+            &mut self,
+            ce: &mut crate::csfle::ClientEncryption,
+            master: &crate::csfle::MasterKey,
+            alt_names: &[&str],
+        ) -> Result<crate::csfle::KeyId> {
+            $aw!(self.core.create_data_key(ce, master, alt_names))
         }
 
         /// The UUID of the data key named `name`, if the key vault has one.

@@ -24,9 +24,12 @@
 //! # Ok(()) }
 //! ```
 
+use crate::bson::Document;
 use crate::bson::{Binary, Bson, DateTime, Doc, DocBuf, FromBson, ToBson, Writer};
 use crate::conn::Core;
 use crate::error::{Error, Result};
+use crate::kms::Op;
+pub use crate::kms::{KmsProviders, MasterKey};
 use crate::options::FindOptions;
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as _};
@@ -251,7 +254,9 @@ impl std::fmt::Debug for Decrypted {
 pub struct ClientEncryption {
     pub(crate) vault_db: String,
     pub(crate) vault_coll: String,
-    master: DataKey,
+    kms: KmsProviders,
+    /// The `local` provider's master key, ready.
+    local: Option<DataKey>,
     keys: Vec<(KeyId, Arc<DataKey>)>,
     scratch: Vec<u8>,
 }
@@ -270,21 +275,56 @@ impl ClientEncryption {
     /// Keep the master key out of the database: whoever has it reads every
     /// value.
     pub fn new(key_vault: &str, local_master_key: [u8; 96]) -> Result<Self> {
+        Self::with_kms(key_vault, KmsProviders::new().local(local_master_key))
+    }
+
+    /// Data keys in `key_vault`, wrapped by the master keys of the
+    /// providers in `kms`: [`local`](KmsProviders::local), AWS, Azure or
+    /// GCP. A cloud provider is asked once per data key; the keys it
+    /// unwraps are kept here.
+    pub fn with_kms(key_vault: &str, kms: KmsProviders) -> Result<Self> {
         let Some((db, coll)) = key_vault.split_once('.').filter(|(d, c)| !d.is_empty() && !c.is_empty()) else {
             return Err(Error::Config("a key vault namespace such as encryption.__keyVault"));
         };
+        let local = kms.local.as_ref().map(|k| DataKey::new(k)).transpose()?;
         Ok(ClientEncryption {
             vault_db: db.to_owned(),
             vault_coll: coll.to_owned(),
-            master: DataKey::new(&local_master_key)?,
+            kms,
+            local,
             keys: Vec::new(),
             scratch: Vec::new(),
         })
     }
 
-    /// A new data key: its UUID, the key, and the key vault document to
-    /// insert. The key is kept once the document is in the vault.
-    fn new_key_doc(&self, alt_names: &[&str]) -> Result<(KeyId, DataKey, DocBuf)> {
+    fn local(&self) -> Result<&DataKey> {
+        self.local.as_ref().ok_or(Error::Config("a data key of the local provider, which is not set"))
+    }
+
+    /// Wraps `material` with `master`, appending the result to `out`.
+    async fn wrap<S: Connect>(&mut self, master: &MasterKey, material: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        match master {
+            MasterKey::Local => seal(self.local()?, false, &[], material, out),
+            _ => self.kms.call::<S>(master, Op::Wrap, material, out).await,
+        }
+    }
+
+    /// Unwraps `wrapped` with `master` into `out`.
+    async fn unwrap<S: Connect>(&mut self, master: &MasterKey, wrapped: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        match master {
+            MasterKey::Local => open(self.local()?, &[], wrapped, out),
+            _ => self.kms.call::<S>(master, Op::Unwrap, wrapped, out).await,
+        }
+    }
+
+    /// A new data key wrapped by `master`: its UUID, the key, and the key
+    /// vault document to insert. The key is kept once the document is in
+    /// the vault.
+    async fn new_key_doc<S: Connect>(
+        &mut self,
+        master: &MasterKey,
+        alt_names: &[&str],
+    ) -> Result<(KeyId, DataKey, DocBuf)> {
         let mut material = [0u8; KEY_LEN];
         getrandom::getrandom(&mut material).map_err(|_| Error::Bson("no random numbers for a key"))?;
         let mut id = [0u8; 16];
@@ -297,7 +337,10 @@ impl ClientEncryption {
             *b = (*b & 0x3f) | 0x80;
         }
         let mut wrapped = Vec::with_capacity(KEY_LEN + 2 * BLOCK + TAG);
-        let r = seal(&self.master, false, &[], &material, &mut wrapped).and_then(|()| DataKey::new(&material));
+        let r = match self.wrap::<S>(master, &material, &mut wrapped).await {
+            Ok(()) => DataKey::new(&material),
+            Err(e) => Err(e),
+        };
         material.fill(0);
         let key = r?;
         let now = DateTime::now();
@@ -307,7 +350,7 @@ impl ClientEncryption {
             "creationDate": now,
             "updateDate": now,
             "status": 0i32,
-            "masterKey": { "provider": "local" },
+            "masterKey": MasterKeyDoc(master),
             "keyAltNames": alt_names,
         };
         Ok((id, key, DocBuf::from_doc(&d)?))
@@ -326,19 +369,54 @@ impl ClientEncryption {
         self.keys.iter().find(|(i, _)| i == id).map(|(_, k)| k.clone())
     }
 
+    /// Whether data key `id` is unwrapped and kept.
+    pub(crate) fn has_key(&self, id: &KeyId) -> bool {
+        self.keys.iter().any(|(i, _)| i == id)
+    }
+
+    /// Encrypts with a data key already kept.
+    #[cfg_attr(not(feature = "csfle"), allow(dead_code))]
+    pub(crate) fn encrypt_cached<T: ToBson + ?Sized>(
+        &mut self,
+        id: KeyId,
+        value: &T,
+        algorithm: Algorithm,
+        out: &mut Encrypted,
+    ) -> Result<()> {
+        let k = self
+            .keys
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, k)| k.clone())
+            .ok_or(Error::Config("a data key not loaded"))?;
+        self.seal_value((id, &k), value, algorithm, out)
+    }
+
+    /// Decrypts the payload of a subtype-6 binary with a data key already
+    /// kept.
+    pub(crate) fn decrypt_cached(&self, bytes: &[u8], out: &mut Decrypted) -> Result<()> {
+        let id = key_of(bytes)?;
+        let k = self
+            .keys
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, k)| &**k)
+            .ok_or(Error::Config("a data key not loaded"))?;
+        Self::open_value(k, bytes, out)
+    }
+
     /// Unwraps the data key in a key vault document and keeps it.
-    fn unwrap_key(&mut self, doc: Doc<'_>) -> Result<(KeyId, Arc<DataKey>)> {
+    async fn unwrap_key<S: Connect>(&mut self, doc: Doc<'_>) -> Result<(KeyId, Arc<DataKey>)> {
         let id: Binary<'_> = doc.get("_id")?;
         let id: KeyId = id.bytes.try_into().map_err(|_| Error::Bson("a data key whose _id is not a UUID"))?;
-        let master: Doc<'_> = doc.get("masterKey")?;
-        let provider: &str = master.get("provider")?;
-        if provider != "local" {
-            return Err(Error::Unsupported("a data key wrapped by a KMS other than local"));
-        }
+        let master = MasterKey::read(doc.get("masterKey")?)?;
         let material: Binary<'_> = doc.get("keyMaterial")?;
         let mut plain = std::mem::take(&mut self.scratch);
         plain.clear();
-        let r = open(&self.master, &[], material.bytes, &mut plain).and_then(|()| DataKey::new(&plain));
+        let r = match self.unwrap::<S>(&master, material.bytes, &mut plain).await {
+            Ok(()) => DataKey::new(&plain),
+            Err(e) => Err(e),
+        };
         plain.fill(0);
         self.scratch = plain;
         let key = r?;
@@ -416,8 +494,13 @@ impl ClientEncryption {
 }
 
 impl<S: Connect> Core<S> {
-    pub(crate) async fn create_data_key(&mut self, ce: &mut ClientEncryption, alt_names: &[&str]) -> Result<KeyId> {
-        let (id, key, doc) = ce.new_key_doc(alt_names)?;
+    pub(crate) async fn create_data_key(
+        &mut self,
+        ce: &mut ClientEncryption,
+        master: &MasterKey,
+        alt_names: &[&str],
+    ) -> Result<KeyId> {
+        let (id, key, doc) = ce.new_key_doc::<S>(master, alt_names).await?;
         self.insert_one(&ce.vault_db, &ce.vault_coll, &doc).await?;
         ce.remember(id, key);
         Ok(id)
@@ -431,7 +514,12 @@ impl<S: Connect> Core<S> {
         let filter = crate::doc! { "_id": Binary { subtype: 4, bytes: &id } };
         let found = self.find_one(&ce.vault_db, &ce.vault_coll, &filter, &FindOptions::default()).await?;
         let doc = found.ok_or(Error::Config("no data key with that id in the key vault"))?;
-        ce.unwrap_key(doc).map(|(_, k)| k)
+        ce.unwrap_key::<S>(doc).await.map(|(_, k)| k)
+    }
+
+    /// Loads data key `id` from the key vault into `ce`.
+    pub(crate) async fn load_key(&mut self, ce: &mut ClientEncryption, id: KeyId) -> Result<()> {
+        self.data_key(ce, id).await.map(|_| ())
     }
 
     /// The UUID of the data key with alternate name `name`, if any.
@@ -439,7 +527,14 @@ impl<S: Connect> Core<S> {
         let filter = crate::doc! { "keyAltNames": name };
         let found = self.find_one(&ce.vault_db, &ce.vault_coll, &filter, &FindOptions::default()).await?;
         match found {
-            Some(doc) => ce.unwrap_key(doc).map(|(id, _)| Some(id)),
+            Some(doc) => {
+                // A key kept already is not unwrapped again.
+                let id: Binary<'_> = doc.get("_id")?;
+                match KeyId::try_from(id.bytes) {
+                    Ok(id) if ce.has_key(&id) => Ok(Some(id)),
+                    _ => ce.unwrap_key::<S>(doc).await.map(|(id, _)| Some(id)),
+                }
+            }
             None => Ok(None),
         }
     }
@@ -470,6 +565,21 @@ impl<S: Connect> Core<S> {
     }
 }
 
+/// A master key written as the `masterKey` document.
+struct MasterKeyDoc<'a>(&'a MasterKey);
+
+impl ToBson for MasterKeyDoc<'_> {
+    fn write_bson(&self, key: &str, w: &mut Writer<'_>) {
+        w.document(key, self);
+    }
+}
+
+impl Document for MasterKeyDoc<'_> {
+    fn write_fields(&self, w: &mut Writer<'_>) {
+        self.0.write(w);
+    }
+}
+
 /// Refuses what libmongocrypt refuses: values with nothing to hide, values
 /// already encrypted, and, deterministically, types with more than one
 /// encoding of one value (floats, decimals, booleans, documents, arrays,
@@ -497,15 +607,17 @@ mod tests {
     #[test]
     fn values_round_trip_and_tampering_fails() {
         let mut ce = ClientEncryption::new("encryption.__keyVault", [7; 96]).unwrap();
-        let (id, key, doc) = ce.new_key_doc(&["a"]).unwrap();
+        type S = dbio_core::stream::Stream;
+        use dbio_core::transport::block_on as block;
+        let (id, key, doc) = block(ce.new_key_doc::<S>(&MasterKey::Local, &["a"])).unwrap();
         let key = ce.remember(id, key);
         let doc = doc.as_bytes();
         // The key vault document unwraps to the same key.
         let mut again = ClientEncryption::new("x.y", [7; 96]).unwrap();
-        let (id2, _) = again.unwrap_key(Doc::from_bytes(doc).unwrap()).unwrap();
+        let (id2, _) = block(again.unwrap_key::<S>(Doc::from_bytes(doc).unwrap())).unwrap();
         assert_eq!(id, id2);
         let mut wrong = ClientEncryption::new("x.y", [8; 96]).unwrap();
-        assert!(wrong.unwrap_key(Doc::from_bytes(doc).unwrap()).is_err());
+        assert!(block(wrong.unwrap_key::<S>(Doc::from_bytes(doc).unwrap())).is_err());
 
         for algo in [Algorithm::Deterministic, Algorithm::Random] {
             let e = seal_v(&mut ce, (id, &key), "123-45-6789", algo).unwrap();
@@ -579,7 +691,10 @@ mod tests {
             "2005",
         ]);
         let mut ce = ClientEncryption::new("interop.vault", [0x5a; 96]).unwrap();
-        let (id, key) = ce.unwrap_key(Doc::from_bytes(&key_doc).unwrap()).unwrap();
+        let (id, key) = dbio_core::transport::block_on(
+            ce.unwrap_key::<dbio_core::stream::Stream>(Doc::from_bytes(&key_doc).unwrap()),
+        )
+        .unwrap();
         assert_eq!(key_of(&det_str).unwrap(), id);
         let v = open_v(&key, &det_str).unwrap();
         assert_eq!(v.get::<&str>().unwrap(), "hello");
