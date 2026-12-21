@@ -649,8 +649,21 @@ fn snapshots() {
     c.delete_snapshot(&coll, &made).unwrap();
     assert!(c.snapshots(&coll).unwrap().next().unwrap().is_none());
     assert!(c.delete_snapshot(&coll, "no-such.snapshot").is_err());
-    // The whole storage.
-    let full = c.create_full_snapshot().unwrap().name.to_string();
+    // The whole storage. It fails when a collection that other tests
+    // running at once delete goes while the server copies it: tried again.
+    let full = {
+        let mut tries = 0;
+        loop {
+            match c.create_full_snapshot() {
+                Ok(s) => break s.name.to_string(),
+                Err(e) if e.is_not_found() && tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    };
     let mut found = false;
     let mut list = c.full_snapshots().unwrap();
     while let Some(s) = list.next().unwrap() {
