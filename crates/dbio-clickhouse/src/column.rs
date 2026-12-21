@@ -70,6 +70,27 @@ pub(crate) enum Ty {
     /// its prefix (the flattened serialization), its discriminators as
     /// wide as their count needs, the last value NULL.
     Dynamic,
+    /// An aggregate function's state, one per row, each read into the
+    /// value it finalizes to: the next node, of that value's type.
+    AggState,
+}
+
+/// The aggregate functions whose states the driver reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Agg {
+    /// A row count, a variable-length integer.
+    Count,
+    /// `uniqExact`: the count of a set, then its keys, each this wide.
+    Uniq(u8),
+    /// The sum, as the value's type.
+    Sum,
+    /// `avg`: the sum, of this type and scale, then a variable-length
+    /// count; the value is their quotient, a `Float64`.
+    Avg(Ty, u8),
+    /// `min`, `max`, `any`, `anyLast`: whether a value, then the value. A
+    /// string's is its length and one, as an `Int32` (-1 for none), then
+    /// its bytes and a zero.
+    Single,
 }
 
 impl Ty {
@@ -120,6 +141,7 @@ impl Ty {
             LcIdx => "LowCardinality",
             Variant => "Variant",
             Dynamic => "Dynamic",
+            AggState => "AggregateFunction",
         }
     }
 
@@ -178,6 +200,8 @@ pub(crate) struct Node {
     smap: usize,
     /// The values the sparse map has named so far.
     vals: usize,
+    /// For `AggState`, the function.
+    pub(crate) agg: Option<Agg>,
 }
 
 impl Node {
@@ -200,13 +224,17 @@ impl Node {
             mapped: false,
             smap: 0,
             vals: 0,
+            agg: None,
         }
     }
 }
 
-/// The row a sparse node's default stands at: its bytes are zeros, its
-/// string empty.
-pub(crate) const DEFAULT_ROW: usize = usize::MAX;
+/// Rows from here on lie in the column's own bytes ([`Column::own`]), at
+/// the offset past it: the values of aggregate states. A sparse node's
+/// default stands at the first, which starts zeros, and its string reads
+/// empty.
+pub(crate) const OWN_ROW: usize = 1 << 63;
+pub(crate) const DEFAULT_ROW: usize = OWN_ROW;
 
 /// A sparse map's group that ends the column: the defaults after its last
 /// value.
@@ -245,10 +273,13 @@ pub struct Column {
     /// of each of its types.
     tail: Vec<Node>,
     counts: Vec<u32>,
-    /// Whether a node of this block is sparse, and the zero bytes a sparse
-    /// node's default reads as.
+    /// Whether a node of this block is sparse.
     any_sparse: bool,
-    zeros: Vec<u8>,
+    /// Values the column holds itself rather than in the block: first the
+    /// zero bytes a sparse node's default reads as, `zeros` of them, then
+    /// the values of this block's aggregate states.
+    own: Vec<u8>,
+    zeros: usize,
 }
 
 impl Column {
@@ -311,6 +342,7 @@ impl Column {
         }
         self.strs.clear();
         self.vidx.clear();
+        self.own.truncate(self.zeros);
         self.cur = 0;
         self.prefixed = false;
         if let Some(n) = self.nodes.first_mut() {
@@ -337,15 +369,19 @@ impl Column {
                 | Ty::Variant
                 | Ty::Dynamic
                 | Ty::Json
-                | Ty::Nothing,
+                | Ty::Nothing
+                | Ty::AggState,
                 1,
             ) => return Err(Error::Protocol("a sparse column of a type that cannot be")),
             (_, 1) => {
                 n.sparse = true;
                 let width = n.width;
                 self.any_sparse = true;
-                if self.zeros.len() < width {
-                    self.zeros.resize(width, 0);
+                if self.zeros < width {
+                    // Before any value of the block: begin left only zeros.
+                    self.own.truncate(self.zeros);
+                    self.own.resize(width, 0);
+                    self.zeros = width;
                 }
             }
             _ => return Err(Error::Unsupported("a column in a serialization the driver does not read")),
@@ -400,7 +436,11 @@ impl Column {
             if need > 0 {
                 return Ok(need);
             }
-            self.cur += 1;
+            // An aggregate state's value node is filled by the state.
+            self.cur = match self.nodes.get(self.cur) {
+                Some(n) if n.ty == Ty::AggState => n.end,
+                _ => self.cur + 1,
+            };
             if self.cur < self.nodes.len() {
                 self.start_node(rows)?;
             }
@@ -620,6 +660,7 @@ impl Column {
                     c = child.end;
                 }
             }
+            Ty::AggState => return self.read_states(k, data, pos, max),
             Ty::LcIdx => {
                 if n.count == 0 {
                     self.set_off(k, *pos);
@@ -654,6 +695,160 @@ impl Column {
             },
         }
         Ok(0)
+    }
+
+    /// Reads `AggState` node `k`'s states, one a row, each into its value:
+    /// a number into the column's own bytes, a string as a span of the
+    /// block. Each row's place in [`vidx`](Self::vidx), from the node's
+    /// `aux`, is its value's offset in `own` or its string's index in
+    /// `strs`, or `u32::MAX` for none.
+    fn read_states(&mut self, k: usize, data: &[u8], pos: &mut usize, max: usize) -> Result<usize> {
+        const BAD: Error = Error::Protocol("a malformed aggregate function state");
+        let Some(&n) = self.nodes.get(k) else { return Ok(0) };
+        let (Some(agg), Some(&v)) = (n.agg, self.nodes.get(k + 1)) else { return Err(BAD) };
+        if n.done == 0 {
+            let at = self.vidx.len();
+            self.vidx.reserve(n.count);
+            if let Some(m) = self.nodes.get_mut(k) {
+                m.aux = at;
+            }
+        }
+        let mut done = n.done;
+        let mut need = 0;
+        while done < n.count {
+            let b = data.get(*pos..).unwrap_or_default();
+            let at = self.own.len();
+            if at >= u32::MAX as usize - 64 {
+                return Err(Error::Protocol("a block too large"));
+            }
+            let short = |want: usize| -> Result<usize> {
+                if want > max {
+                    return Err(BAD);
+                }
+                Ok(want - b.len())
+            };
+            let varint = |b: &[u8]| -> Result<std::result::Result<(u64, usize), usize>> {
+                match uvarint(b) {
+                    None => Ok(Err(1)),
+                    Some(Err(())) => Err(BAD),
+                    Some(Ok(x)) => Ok(Ok(x)),
+                }
+            };
+            // The state's length, and its value: in `own`, a string's span
+            // in the block, or none.
+            let (len, slot) = match agg {
+                Agg::Count => match varint(b)? {
+                    Err(m) => {
+                        need = m;
+                        break;
+                    }
+                    Ok((c, w)) => {
+                        self.own.extend_from_slice(&c.to_le_bytes());
+                        (w, at as u32)
+                    }
+                },
+                Agg::Uniq(key) => match varint(b)? {
+                    Err(m) => {
+                        need = m;
+                        break;
+                    }
+                    Ok((c, w)) => {
+                        let len = (c as usize).checked_mul(key as usize).and_then(|l| l.checked_add(w));
+                        let len = len.filter(|&l| l <= max).ok_or(BAD)?;
+                        if b.len() < len {
+                            need = short(len)?;
+                            break;
+                        }
+                        self.own.extend_from_slice(&c.to_le_bytes());
+                        (len, at as u32)
+                    }
+                },
+                Agg::Sum => {
+                    let Some(x) = b.get(..v.width) else {
+                        need = short(v.width)?;
+                        break;
+                    };
+                    self.own.extend_from_slice(x);
+                    (v.width, at as u32)
+                }
+                Agg::Avg(ty, scale) => {
+                    let w = ty.width();
+                    let Some(x) = b.get(..w) else {
+                        need = short(w + 1)?;
+                        break;
+                    };
+                    let (c, cw) = match varint(b.get(w..).unwrap_or_default())? {
+                        Err(m) => {
+                            need = m;
+                            break;
+                        }
+                        Ok(c) => c,
+                    };
+                    let sum = match ty {
+                        Ty::UInt64 => u64_le(x) as f64,
+                        Ty::Int64 => u64_le(x) as i64 as f64,
+                        Ty::Float64 => f64::from_bits(u64_le(x)),
+                        Ty::UInt128 => u128_le(x) as f64,
+                        Ty::Int128 => u128_le(x) as i128 as f64,
+                        _ => u128_le(x) as i128 as f64 / 10f64.powi(scale as i32),
+                    };
+                    // As the server finalizes it: nothing over nothing is NaN.
+                    self.own.extend_from_slice(&(sum / c as f64).to_le_bytes());
+                    (w + cw, at as u32)
+                }
+                Agg::Single if v.ty == Ty::String => {
+                    let Some(&[a, b1, c, d]) = b.get(..4) else {
+                        need = short(4)?;
+                        break;
+                    };
+                    let size = i32::from_le_bytes([a, b1, c, d]);
+                    if size <= 0 {
+                        // -1: no value; 0, written by some old servers: empty.
+                        let slot = if size < 0 { u32::MAX } else { self.push_str(*pos + 4, 0) };
+                        (4, slot)
+                    } else {
+                        let len = 4 + size as usize;
+                        if b.len() < len {
+                            need = short(len)?;
+                            break;
+                        }
+                        (len, self.push_str(*pos + 4, size as usize - 1))
+                    }
+                }
+                Agg::Single => {
+                    let Some(&has) = b.first() else {
+                        need = 1;
+                        break;
+                    };
+                    match has {
+                        0 => (1, u32::MAX),
+                        1 => {
+                            let Some(x) = b.get(1..1 + v.width) else {
+                                need = short(1 + v.width)?;
+                                break;
+                            };
+                            self.own.extend_from_slice(x);
+                            (1 + v.width, at as u32)
+                        }
+                        _ => return Err(BAD),
+                    }
+                }
+            };
+            self.vidx.push(slot);
+            *pos += len;
+            done += 1;
+        }
+        if let Some(m) = self.nodes.get_mut(k) {
+            m.done = done;
+        }
+        Ok(need)
+    }
+
+    /// Notes a string's span, returning its index.
+    fn push_str(&mut self, start: usize, len: usize) -> u32 {
+        let i = self.strs.len() as u32;
+        self.strs.push((start as u32, len as u32));
+        i
     }
 
     /// Reads sparse node `k`'s map, in groups: each group's count of
@@ -806,6 +1001,7 @@ impl Column {
                 Ty::Nothing => true,
                 Ty::Variant => data.get(n.off + row).is_none_or(|&d| d == 255),
                 Ty::Dynamic => index_at(data, n.off, n.width, row) >= n.types,
+                Ty::AggState => self.vidx.get(n.aux.saturating_add(row)).is_none_or(|&v| v == u32::MAX),
                 _ => false,
             },
             None => true,
@@ -838,6 +1034,16 @@ impl Column {
                     let (_, child, at) = self.variant(data, k, row)?;
                     k = child;
                     row = at;
+                }
+                Ty::AggState => {
+                    let at = *self.vidx.get(n.aux.saturating_add(row))?;
+                    if at == u32::MAX {
+                        return None;
+                    }
+                    k += 1;
+                    let v = self.nodes.get(k)?;
+                    row = if v.ty == Ty::String { at as usize } else { OWN_ROW + at as usize };
+                    return Some((k, row));
                 }
                 _ if n.sparse => {
                     let at = self.vidx.get(n.smap.saturating_add(row)).copied().unwrap_or(u32::MAX);
@@ -889,8 +1095,9 @@ impl Column {
     /// A fixed-size value's bytes.
     #[inline(always)]
     pub(crate) fn fixed<'d>(&'d self, data: &'d [u8], n: &Node, row: usize) -> &'d [u8] {
-        if row == DEFAULT_ROW {
-            return self.zeros.get(..n.width).unwrap_or_default();
+        if row >= OWN_ROW {
+            let at = row - OWN_ROW;
+            return self.own.get(at..at + n.width).unwrap_or_default();
         }
         let from = n.off + row * n.width;
         data.get(from..from + n.width).unwrap_or_default()
@@ -937,6 +1144,14 @@ impl Column {
 }
 
 #[inline(always)]
+fn u128_le(b: &[u8]) -> u128 {
+    let mut a = [0u8; 16];
+    if let Some(s) = b.get(..16) {
+        a.copy_from_slice(s);
+    }
+    u128::from_le_bytes(a)
+}
+
 pub(crate) fn u64_le(b: &[u8]) -> u64 {
     let mut a = [0u8; 8];
     if let Some(s) = b.get(..8) {
@@ -1247,11 +1462,131 @@ impl Parser<'_> {
             }
             "Dynamic" => return Err(Error::Unsupported("inserts into Dynamic columns; insert into the type itself")),
             "Object" => return Err(Error::Unsupported("Object columns; cast them in the query")),
+            "AggregateFunction" if !self.insert => self.agg(args, parent, depth)?,
             "AggregateFunction" => {
-                return Err(Error::Unsupported("AggregateFunction columns; finalize them in the query"));
+                return Err(Error::Unsupported(
+                    "inserts into AggregateFunction columns; insert the states with -State in INSERT ... SELECT",
+                ));
             }
             _ => return Err(Error::Unsupported("a column type the driver does not know; cast it in the query")),
         }
+        Ok(())
+    }
+}
+
+impl Parser<'_> {
+    /// An `AggregateFunction(name, types...)`, of the functions whose state
+    /// the driver reads: an `AggState` node and the node of the value it
+    /// finalizes to.
+    fn agg(&mut self, args: &str, parent: usize, depth: u32) -> Result<()> {
+        const NOT_READ: Error =
+            Error::Unsupported("an AggregateFunction whose state the driver does not read; finalize it in the query");
+        const FUNCS: [&str; 9] =
+            ["count", "uniqExact", "sum", "sumWithOverflow", "avg", "min", "max", "any", "anyLast"];
+        let mut a = Args::new(args);
+        let mut name = a.next().ok_or(MALFORMED)?.trim();
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+            // The state's version, before the name.
+            name = a.next().ok_or(MALFORMED)?.trim();
+        }
+        let mut types = [""; 2];
+        let mut n = 0;
+        for t in a {
+            if let Some(slot) = types.get_mut(n) {
+                *slot = t.trim();
+            }
+            n += 1;
+        }
+        // The -If combinator keeps the state as it is and adds a condition.
+        let (func, n) = match name.strip_suffix("If") {
+            Some(f) if FUNCS.contains(&f) => (f, n.checked_sub(1).ok_or(MALFORMED)?),
+            _ => (name, n),
+        };
+        if !FUNCS.contains(&func) {
+            return Err(NOT_READ);
+        }
+        // A Nullable or LowCardinality argument wraps the state in another
+        // function's, except count's.
+        let wrapped = types.iter().take(n).any(|t| t.starts_with("Nullable") || t.starts_with("LowCardinality"));
+        if wrapped && func != "count" {
+            return Err(NOT_READ);
+        }
+        let k = self.add(Ty::AggState, parent)?;
+        let agg = match func {
+            "count" => {
+                let v = self.add(Ty::UInt64, k)?;
+                self.close(v);
+                Agg::Count
+            }
+            _ => {
+                let arg = types.first().copied().filter(|_| n >= 1).ok_or(NOT_READ)?;
+                let enums = (self.col.enums.len(), self.col.enum_names.len());
+                let v = self.col.nodes.len();
+                self.push(arg, k, depth + 1)?;
+                let node = self.col.nodes.get(v).copied().ok_or(MALFORMED)?;
+                // Only a value of one node: a number, a string and so on.
+                if node.end != v + 1 || matches!(node.ty, Ty::Json | Ty::Nothing | Ty::Dynamic) {
+                    return Err(NOT_READ);
+                }
+                use Ty::*;
+                // What a sum adds up in.
+                let sum = match node.ty {
+                    UInt8 | UInt16 | UInt32 | UInt64 | Bool => Some(UInt64),
+                    Int8 | Int16 | Int32 | Int64 => Some(Int64),
+                    Float32 | Float64 => Some(Float64),
+                    UInt128 | Int128 | UInt256 | Int256 | Decimal256 => Some(node.ty),
+                    Decimal32 | Decimal64 | Decimal128 => Some(Decimal128),
+                    _ => None,
+                };
+                let set = |p: &mut Self, ty: Ty| {
+                    if let Some(x) = p.col.nodes.get_mut(v) {
+                        x.ty = ty;
+                        x.width = ty.width();
+                    }
+                };
+                match func {
+                    "uniqExact" => {
+                        // Numbers, dates and addresses are their own keys;
+                        // anything else, and several arguments, a 128-bit hash.
+                        let key = match node.ty {
+                            _ if n > 1 => 16,
+                            UInt8 | UInt16 | UInt32 | UInt64 | UInt128 | UInt256 | Int8 | Int16 | Int32 | Int64
+                            | Int128 | Int256 | Float32 | Float64 | Bool | Date | Date32 | DateTime | Uuid | Ipv4
+                            | Ipv6 => node.width,
+                            BFloat16 => return Err(NOT_READ),
+                            _ => 16,
+                        };
+                        self.col.nodes.truncate(v);
+                        self.col.enums.truncate(enums.0);
+                        self.col.enum_names.truncate(enums.1);
+                        let c = self.add(UInt64, k)?;
+                        self.close(c);
+                        Agg::Uniq(key as u8)
+                    }
+                    "sum" => {
+                        set(self, sum.ok_or(NOT_READ)?);
+                        Agg::Sum
+                    }
+                    "sumWithOverflow" => {
+                        sum.ok_or(NOT_READ)?;
+                        Agg::Sum
+                    }
+                    "avg" => {
+                        let ty = sum.filter(|t| matches!(t, UInt64 | Int64 | Float64 | UInt128 | Int128 | Decimal128));
+                        let ty = ty.ok_or(NOT_READ)?;
+                        set(self, Float64);
+                        Agg::Avg(ty, node.scale)
+                    }
+                    // min, max, any, anyLast: the argument's own type.
+                    _ if node.ty == String || node.width > 0 => Agg::Single,
+                    _ => return Err(NOT_READ),
+                }
+            }
+        };
+        if let Some(x) = self.col.nodes.get_mut(k) {
+            x.agg = Some(agg);
+        }
+        self.close(k);
         Ok(())
     }
 }
@@ -1523,6 +1858,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn aggregate_states() {
+        use Ty::*;
+        assert_eq!(tys("AggregateFunction(count)"), [AggState, UInt64]);
+        assert_eq!(tys("AggregateFunction(sum, UInt8)"), [AggState, UInt64]);
+        assert_eq!(tys("AggregateFunction(1, sumIf, Decimal32(2), UInt8)"), [AggState, Decimal128]);
+        assert_eq!(tys("AggregateFunction(avg, Int32)"), [AggState, Float64]);
+        assert_eq!(tys("AggregateFunction(uniqExact, Enum8('a' = 1))"), [AggState, UInt64]);
+        assert_eq!(tys("Array(AggregateFunction(max, String))"), [Array, AggState, String]);
+        for t in [
+            "AggregateFunction(quantile(0.5), Float64)",
+            "AggregateFunction(sum, Nullable(UInt64))",
+            "AggregateFunction(min, Array(UInt8))",
+            "AggregateFunction(sum, String)",
+            "AggregateFunction(avg, Int256)",
+            "AggregateFunction(sumIf)",
+        ] {
+            assert!(Column::default().set_type(t, false).is_err(), "{t}");
+        }
+        assert!(Column::default().set_type("AggregateFunction(count)", true).is_err());
+
+        // A string's max over four groups: "ab", none, "" (as old servers
+        // wrote it), "xyz".
+        let mut c = Column::default();
+        c.set_type("AggregateFunction(maxIf, String, UInt8)", false).unwrap();
+        let mut data = 3i32.to_le_bytes().to_vec();
+        data.extend_from_slice(b"ab\0");
+        data.extend_from_slice(&(-1i32).to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&4i32.to_le_bytes());
+        data.extend_from_slice(b"xyz\0");
+        for cut in 0..data.len() {
+            c.begin();
+            assert!(c.read(&data[..cut], &mut 0, 4, 1 << 20).unwrap() > 0, "{cut}");
+        }
+        // And read as the bytes come.
+        c.begin();
+        let mut pos = 0;
+        for cut in 0..data.len() {
+            assert!(c.read(&data[..cut], &mut pos, 4, 1 << 20).unwrap() > 0, "{cut}");
+        }
+        assert_eq!(c.read(&data, &mut pos, 4, 1 << 20).unwrap(), 0);
+        assert_eq!(pos, data.len());
+        let s = |row| c.leaf(&data, 0, row).map(|(k, r)| c.string(&data, &c.nodes[k], r).to_vec());
+        assert_eq!([s(0), s(1), s(2), s(3)], [Some(b"ab".to_vec()), None, Some(vec![]), Some(b"xyz".to_vec())]);
+        assert!(c.is_null(&data, 0, 1) && !c.is_null(&data, 0, 0));
+
+        // uniqExact of UInt32: the set's count, then its keys; and avg.
+        let mut c = Column::default();
+        c.set_type("Tuple(AggregateFunction(uniqExact, UInt32), AggregateFunction(avg, UInt64))", false).unwrap();
+        let mut data = vec![2];
+        data.extend_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
+        data.push(0);
+        data.extend_from_slice(&10u64.to_le_bytes());
+        data.push(4);
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.push(0);
+        let mut pos = 0;
+        assert_eq!(c.read(&data, &mut pos, 2, 1 << 20).unwrap(), 0);
+        assert_eq!(pos, data.len());
+        let num = |k, row| {
+            let (k, r) = c.leaf(&data, k, row).unwrap();
+            u64_le(c.fixed(&data, &c.nodes[k], r))
+        };
+        assert_eq!((num(1, 0), num(1, 1)), (2, 0));
+        assert_eq!(f64::from_bits(num(3, 0)), 2.5);
+        assert!(f64::from_bits(num(3, 1)).is_nan());
+
+        // A set larger than any block, a flag that is neither, and bytes
+        // flipped anywhere: errors, never a panic.
+        let mut c = Column::default();
+        c.set_type("AggregateFunction(uniqExact, UInt64)", false).unwrap();
+        assert!(c.read(&[0xff, 0xff, 0xff, 0xff, 0x0f], &mut 0, 1, 1 << 20).is_err());
+        let mut c = Column::default();
+        c.set_type("AggregateFunction(min, UInt8)", false).unwrap();
+        assert!(c.read(&[2, 0], &mut 0, 1, 1 << 20).is_err());
+        let mut c = Column::default();
+        c.set_type("Tuple(AggregateFunction(max, String), AggregateFunction(uniqExact, UInt32), AggregateFunction(avg, Decimal32(2)))", false).unwrap();
+        let mut data = 3i32.to_le_bytes().to_vec();
+        data.extend_from_slice(b"ab\0");
+        data.extend_from_slice(&[1, 7, 0, 0, 0]);
+        data.extend_from_slice(&250u128.to_le_bytes());
+        data.push(2);
+        let mut seed = 5u64;
+        for _ in 0..20000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut b = data.clone();
+            let i = (seed % b.len() as u64) as usize;
+            b[i] = (seed >> 32) as u8;
+            c.begin();
+            if c.read(&b, &mut 0, 1, 1 << 20).is_ok() {
+                for k in 0..c.nodes.len() {
+                    if let Some((k, r)) = c.leaf(&b, k, 0) {
+                        let _ = (c.string(&b, &c.nodes[k], r), c.fixed(&b, &c.nodes[k], r));
+                    }
+                }
+            }
+        }
+        c.begin();
+        assert_eq!(c.read(&data, &mut 0, 1, 1 << 20).unwrap(), 0);
+        let (k, r) = c.leaf(&data, 5, 0).unwrap();
+        assert_eq!(f64::from_le_bytes(c.fixed(&data, &c.nodes[k], r).try_into().unwrap()), 1.25);
     }
 
     #[test]

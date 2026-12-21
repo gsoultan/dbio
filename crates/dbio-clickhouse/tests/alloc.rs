@@ -253,6 +253,26 @@ fn steady_state(cfg: &Config) {
         assert_eq!(k, (0..10000u64).filter(|i| i % 10 == 0).map(|i| i + 1).sum());
     });
     assert_eq!(n, 0, "sparse rows");
+
+    // Aggregate function states, each read into its value.
+    let n = allocs(|_| {
+        let mut k = 0u64;
+        c.for_each(
+            "SELECT countState(), sumState(number), maxState(toString(number)), uniqExactState(number % 10) \
+             FROM numbers(10000) GROUP BY number % 100",
+            &(),
+            |r| {
+                k += r.get::<u64, _>(0)?
+                    + r.get::<u64, _>(1)?
+                    + r.get::<&str, _>(2)?.len() as u64
+                    + r.get::<u64, _>(3)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(k > 0);
+    });
+    assert_eq!(n, 0, "aggregate function states");
     c.execute(&format!("DROP TABLE {sparse}"), &()).unwrap();
 
     let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64"), ("name", "String")]).unwrap();
