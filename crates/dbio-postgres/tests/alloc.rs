@@ -50,6 +50,7 @@ fn allocs(mut f: impl FnMut(i64)) -> u64 {
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else { return };
+    base_backup_streams_without_allocating(&url);
     // Over TLS, rustls allocates for its records (two per round trip); the
     // driver's own path is what is counted here.
     let mut cfg: dbio_postgres::Config = url.parse().unwrap();
@@ -291,4 +292,32 @@ fn kinetio_steady_state(cfg: &dbio_postgres::Config) {
             r.finish().await.unwrap();
         });
     });
+}
+
+/// A base backup's data, archives and manifest stream in place: once it
+/// has started, reading it to the end allocates nothing.
+fn base_backup_streams_without_allocating(url: &str) {
+    let mut cfg: dbio_postgres::Config = url.parse().unwrap();
+    cfg.ssl_mode(dbio_postgres::SslMode::Disable).physical_replication(true);
+    let Ok(mut c) = Conn::connect_config(&cfg) else { return };
+    let mut o = dbio_postgres::BaseBackupOptions::new("dbio alloc");
+    o.fast_checkpoint(true).progress(true);
+    // A first backup warms the read buffer to the size the server's
+    // messages need.
+    for round in 0..2 {
+        let mut b = c.base_backup(&o).unwrap();
+        ALLOCS.store(0, Ordering::SeqCst);
+        ON.store(round == 1, Ordering::SeqCst);
+        let mut bytes = 0usize;
+        while let Some(ev) = b.next().unwrap() {
+            if let dbio_postgres::BackupEvent::Data(d) = ev {
+                bytes += d.len();
+            }
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert!(bytes > 1 << 20);
+        if round == 1 {
+            assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "base backup");
+        }
+    }
 }

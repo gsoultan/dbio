@@ -354,6 +354,8 @@ impl<S: Connect> Core<S> {
         }
         if config.replication {
             params.push(("replication", "database"));
+        } else if config.physical_replication {
+            params.push(("replication", "true"));
         }
         let ask = config.max_protocol.max(config.min_protocol);
         self.protocol = ask;

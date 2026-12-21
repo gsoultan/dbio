@@ -89,6 +89,7 @@ pub struct Config {
     pub(crate) application_name: Option<String>,
     pub(crate) options: Option<String>,
     pub(crate) replication: bool,
+    pub(crate) physical_replication: bool,
     pub(crate) ssl_mode: SslMode,
     pub(crate) channel_binding: ChannelBinding,
     pub(crate) ssl_root_cert: Option<std::path::PathBuf>,
@@ -155,6 +156,7 @@ impl Config {
             application_name: env("PGAPPNAME"),
             options: env("PGOPTIONS"),
             replication: false,
+            physical_replication: false,
             ssl_mode: match env("PGSSLMODE").as_deref() {
                 Some("disable" | "allow") => SslMode::Disable,
                 Some("require") => SslMode::Require,
@@ -246,6 +248,22 @@ impl Config {
     /// only simple statements (`batch_execute`), not prepared ones.
     pub fn replication(&mut self, on: bool) -> &mut Self {
         self.replication = on;
+        if on {
+            self.physical_replication = false;
+        }
+        self
+    }
+
+    /// Opens a physical replication connection (`replication=true`): one
+    /// that takes a base backup with
+    /// [`Conn::base_backup`](crate::Conn::base_backup), as `pg_basebackup`
+    /// does. It is connected to no database and runs replication commands
+    /// only.
+    pub fn physical_replication(&mut self, on: bool) -> &mut Self {
+        self.physical_replication = on;
+        if on {
+            self.replication = false;
+        }
         self
     }
 
@@ -381,10 +399,11 @@ impl Config {
                 }
             }
             "replication" => {
-                self.replication = match value {
-                    "database" => true,
-                    "false" | "off" | "no" | "0" => false,
-                    _ => return Err(Error::Config("only replication=database (logical replication) is supported")),
+                (self.replication, self.physical_replication) = match value {
+                    "database" => (true, false),
+                    "true" | "on" | "yes" | "1" => (false, true),
+                    "false" | "off" | "no" | "0" => (false, false),
+                    _ => return Err(Error::Config("replication is database, true or false")),
                 }
             }
             "sslmode" => {
