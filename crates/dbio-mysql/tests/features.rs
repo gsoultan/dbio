@@ -350,3 +350,75 @@ fn cursor_fetches_in_batches_between_other_statements() {
     c.close_statement(upd).unwrap();
     c.execute(format!("DROP TABLE {t}").as_str(), &()).unwrap();
 }
+
+/// MySQL's optional result metadata: an execution whose columns are known
+/// leaves them out, and every mix of text queries, prepares, executions,
+/// batches, cursors and parameter types still reads right.
+#[test]
+fn optional_metadata() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.optional_metadata(true);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let t = table(&mut c, "id INT PRIMARY KEY, name VARCHAR(20), score DOUBLE");
+    for i in 0..10i32 {
+        c.execute(format!("INSERT INTO {t} VALUES (?, ?, ?)").as_str(), &(i, format!("n{i}"), i as f64 / 2.0)).unwrap();
+    }
+    let mysql = !c.server_version().contains("MariaDB");
+    // The session variable the driver switches, read as an execution sees it.
+    let var = "SELECT @@session.resultset_metadata, ?";
+    let q = format!("SELECT name, score FROM {t} WHERE id = ?");
+    for round in 0..3 {
+        let (name, score): (String, f64) = c.query_one(q.as_str(), &(3i32,)).unwrap();
+        assert_eq!((name.as_str(), score), ("n3", 1.5));
+        // A text query in between takes the columns again.
+        let n: i64 = c.query_scalar(format!("SELECT COUNT(*) FROM {t}").as_str(), &()).unwrap();
+        assert_eq!(n, 10);
+        if mysql {
+            let (v, _): (String, i32) = c.query_one(var, &(1i32,)).unwrap();
+            assert_eq!(v, if round == 0 { "FULL" } else { "NONE" }, "round {round}");
+        }
+    }
+    // `SELECT ?` is typed by what its first execution binds, not by the
+    // prepare: the columns are read from that execution.
+    assert_eq!(c.query_scalar::<i64, _, _>("SELECT ?", &(7i64,)).unwrap(), 7);
+    assert_eq!(c.query_scalar::<i64, _, _>("SELECT ?", &(8i64,)).unwrap(), 8);
+    assert_eq!(c.query_scalar::<String, _, _>("SELECT CONCAT(?, '')", &("x",)).unwrap(), "x");
+    assert_eq!(c.query_scalar::<String, _, _>("SELECT CONCAT(?, '')", &("z",)).unwrap(), "z");
+    assert_eq!(c.query_scalar::<f64, _, _>("SELECT ? + 0.0e0", &(0.5f64,)).unwrap(), 0.5);
+    // A batch mixing all three kinds, twice.
+    for _ in 0..2 {
+        let mut b = c.batch();
+        b.add(q.as_str(), &(4i32,));
+        b.add(format!("SELECT COUNT(*) FROM {t}").as_str(), &());
+        b.add("SELECT CONCAT(?, '')", &("y",));
+        b.add(q.as_str(), &(5i32,));
+        let mut r = b.send().unwrap();
+        assert_eq!(r.query_one::<(String, f64)>().unwrap(), ("n4".into(), 2.0));
+        assert_eq!(r.query_scalar::<i64>().unwrap(), 10);
+        assert_eq!(r.query_scalar::<String>().unwrap(), "y");
+        assert_eq!(r.query_one::<(String, f64)>().unwrap(), ("n5".into(), 2.5));
+    }
+    // A batch dropped unread leaves the connection in step.
+    {
+        let mut b = c.batch();
+        b.add(q.as_str(), &(6i32,));
+        b.add(format!("SELECT COUNT(*) FROM {t}").as_str(), &());
+        b.add(q.as_str(), &(7i32,));
+        let _r = b.send().unwrap();
+    }
+    assert_eq!(c.query_one::<(String, f64), _, _>(q.as_str(), &(8i32,)).unwrap(), ("n8".into(), 4.0));
+    // A transaction's BEGIN rides with the switch.
+    let mut tx = c.transaction().unwrap();
+    assert_eq!(tx.query_one::<(String, f64), _, _>(q.as_str(), &(1i32,)).unwrap(), ("n1".into(), 0.5));
+    tx.commit().unwrap();
+    // After a reset, the session's variable is the server's default again.
+    c.reset().unwrap();
+    assert_eq!(c.query_one::<(String, f64), _, _>(q.as_str(), &(2i32,)).unwrap(), ("n2".into(), 1.0));
+    assert_eq!(c.query_one::<(String, f64), _, _>(q.as_str(), &(2i32,)).unwrap(), ("n2".into(), 1.0));
+    // After DDL that changes the columns, a cleared cache reads them again.
+    c.execute(format!("ALTER TABLE {t} MODIFY score VARCHAR(10)").as_str(), &()).unwrap();
+    c.clear_statement_cache().unwrap();
+    assert_eq!(c.query_one::<(String, String), _, _>(q.as_str(), &(2i32,)).unwrap(), ("n2".into(), "1".into()));
+    c.execute(format!("DROP TABLE {t}").as_str(), &()).unwrap();
+}

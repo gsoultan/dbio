@@ -47,6 +47,22 @@ fn points_and_search() {
                 .unwrap();
         }
         c.upsert_batch(&coll, &mut batch, true).await.unwrap();
+        // Several upserts in flight at once.
+        let more: Vec<Point> = (30..60)
+            .map(|i| Point { id: PointId::Num(i as u64), vector: &vectors[i - 30], ..Default::default() })
+            .collect();
+        let batches: Vec<&[Point]> = more.chunks(3).collect();
+        let mut k = 0;
+        c.upsert_many(&coll, &batches, true, |i, r| {
+            assert_eq!(i, k);
+            assert!(r.unwrap().completed);
+            k += 1;
+        })
+        .await
+        .unwrap();
+        assert_eq!(k, 10);
+        assert_eq!(c.count(&coll, None, true).await.unwrap(), 60);
+        c.delete(&coll, &(30..60).map(PointId::Num).collect::<Vec<_>>(), true).await.unwrap();
         let cond = [Condition::int("n", 7)];
         let filter = Filter { must_not: &cond, ..Default::default() };
         let mut hits = c

@@ -143,6 +143,15 @@ macro_rules! conn_api {
             $aw!(self.core.for_each(sql, params, f))
         }
 
+        /// The object or collection type `name` (`SCHEMA.NAME`, or `NAME`
+        /// in the current schema; quote a part to keep its case), described
+        /// from the data dictionary once per connection. Build values of
+        /// it with [`Object::new`](crate::object::Object::new) and its
+        /// kin, and bind them as parameters.
+        pub $($kw)? fn object_type(&mut self, name: &str) -> Result<std::sync::Arc<crate::object::ObjectType>> {
+            $aw!(self.core.object_type(name))
+        }
+
         /// Collects every row of the first result.
         pub $($kw)? fn query_all<R: FromRow, P: Params + ?Sized>(&mut self, sql: &str, params: &P) -> Result<Vec<R>> {
             $aw!(self.core.query_all(sql, params))
@@ -402,7 +411,11 @@ macro_rules! logminer_api {
             // A log switch between listing the logs and starting can leave
             // the range without its file (ORA-01291), and so can a log
             // still being archived, which a PDB's own LogMiner looks for:
-            // wait a little and try again, listing the logs anew.
+            // wait a little and try again, listing the logs anew. A PDB's
+            // LogMiner also cannot read an online log that is no longer
+            // current but still ACTIVE, as one stays, without archiving,
+            // until a checkpoint: so it asks for one (needing ALTER
+            // SYSTEM; without it, the retries wait for the server's own).
             let mut tries = 0u32;
             loop {
                 if !self.pdb_mode {
@@ -412,6 +425,9 @@ macro_rules! logminer_api {
                     Ok(_) => break,
                     Err(Error::Db(e)) if e.code == 1291 && tries < 6 => {
                         tries += 1;
+                        if self.pdb_mode && tries == 1 {
+                            let _ = $aw!(self.conn.execute("ALTER SYSTEM CHECKPOINT", &()));
+                        }
                         $aw!(self.wait(std::time::Duration::from_millis(100 * u64::from(tries))))?;
                     }
                     Err(e) => return Err(e),

@@ -248,6 +248,19 @@ impl<S: Connect> Core<S> {
         if self.revision >= REV_VERSION_PATCH {
             s.patch = self.io.uvarint().await?;
         }
+        if self.revision >= REV_PASSWORD_RULES {
+            // The rules a new password must meet, of no use to a client
+            // that sets none: a pattern and its message each.
+            let rules = self.io.count(1 << 16).await?;
+            for _ in 0..rules {
+                self.io.skip_string().await?;
+                self.io.skip_string().await?;
+            }
+        }
+        if self.revision >= REV_INTERSERVER_SECRET_V2 {
+            // A nonce for the secret shared between a cluster's servers.
+            self.io.take(8).await?;
+        }
         if self.revision >= REV_ADDENDUM {
             // The quota key, empty.
             self.io.wbuf.clear();
@@ -574,22 +587,27 @@ impl<S: Connect> Core<S> {
     }
 
     async fn progress(&mut self) -> Result<()> {
-        let n = if self.revision >= REV_ELAPSED_IN_PROGRESS {
-            6
-        } else if self.revision >= REV_CLIENT_WRITE_INFO {
-            5
-        } else {
-            3
-        };
+        let rev = self.revision;
+        // The fields each revision sends, in their order.
+        let all = [
+            Some(0),
+            Some(1),
+            Some(2),
+            (rev >= REV_TOTAL_BYTES_IN_PROGRESS).then_some(3),
+            (rev >= REV_CLIENT_WRITE_INFO).then_some(4),
+            (rev >= REV_CLIENT_WRITE_INFO).then_some(5),
+            (rev >= REV_ELAPSED_IN_PROGRESS).then_some(6),
+        ];
         let p = &mut self.progress;
-        for i in 0..n {
+        for i in all.into_iter().flatten() {
             let v = self.io.uvarint().await?;
             let f = match i {
                 0 => &mut p.read_rows,
                 1 => &mut p.read_bytes,
                 2 => &mut p.total_rows_to_read,
-                3 => &mut p.written_rows,
-                4 => &mut p.written_bytes,
+                3 => &mut p.total_bytes_to_read,
+                4 => &mut p.written_rows,
+                5 => &mut p.written_bytes,
                 _ => &mut p.elapsed_ns,
             };
             *f = f.saturating_add(v);
@@ -1129,10 +1147,15 @@ async fn read_block<S: Transport>(io: &mut Io<S>, blk: &mut Block, rev: u64, max
             // error closes the connection.
             col.set_type(ty, false)?;
         }
-        if rev >= REV_CUSTOM_SERIALIZATION && io.u8().await? != 0 {
-            return Err(Error::Unsupported("a column in a custom (sparse) serialization"));
-        }
         col.begin();
+        if rev >= REV_CUSTOM_SERIALIZATION && io.u8().await? != 0 {
+            // Each node's serialization kind: sparse, or not.
+            let mut k = 0;
+            while k < col.nodes.len() {
+                let kind = io.u8().await?;
+                k = col.kind(k, kind)?;
+            }
+        }
         let mut pos = io.r - io.pin;
         loop {
             let data = io.buf.get(io.pin..io.w).unwrap_or_default();

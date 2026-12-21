@@ -295,6 +295,16 @@ macro_rules! conn_api {
             $aw!(self.core.drop_replication_slot(name, wait))
         }
 
+        /// Takes a base backup, as `pg_basebackup` does, on a connection
+        /// opened with [`Config::physical_replication`]
+        /// (`replication=true`). Read its archives and manifest with
+        /// [`BaseBackup::next`] to the end; dropping it before then closes
+        /// the connection.
+        pub $($kw)? fn base_backup(&mut self, opts: &BaseBackupOptions) -> Result<BaseBackup<'_>> {
+            let state = $aw!(self.core.base_backup(opts))?;
+            Ok(BaseBackup { core: &mut self.core, state })
+        }
+
         /// Starts streaming a logical replication slot through `pgoutput`,
         /// on a connection opened with [`Config::replication`]
         /// (`replication=database`). The connection becomes the stream.
@@ -589,6 +599,47 @@ macro_rules! copy_api {
         /// Ends the COPY and returns the rows copied.
         pub $($kw)? fn finish(mut self) -> Result<u64> {
             $aw!(self.raw.finish())
+        }
+    };
+}
+
+macro_rules! backup_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The next archive start, piece of data, progress report or the
+        /// manifest; `None` once the backup has ended, when
+        /// [`end`](Self::end) is known. Data is borrowed from the read
+        /// buffer until the next call.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Option<BackupEvent<'_>>> {
+            $aw!(self.state.next(self.core))
+        }
+
+        /// The WAL position the backup starts at.
+        pub fn start(&self) -> Lsn {
+            self.state.start
+        }
+
+        /// The timeline the backup starts on.
+        pub fn timeline(&self) -> u32 {
+            self.state.timeline
+        }
+
+        /// The tablespaces the backup holds, the main data directory among
+        /// them (with no OID).
+        pub fn tablespaces(&self) -> &[Tablespace] {
+            &self.state.tablespaces
+        }
+
+        /// The WAL position and timeline the backup ends at: what a restore
+        /// must replay to. Known once [`next`](Self::next) has returned
+        /// `None`.
+        pub fn end(&self) -> Option<(Lsn, u32)> {
+            self.state.end
+        }
+
+        /// Whether the backup has been read to its end.
+        pub fn is_done(&self) -> bool {
+            self.state.done
         }
     };
 }

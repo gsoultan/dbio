@@ -33,7 +33,7 @@ while let Some(hit) = hits.next()? {
 | **Connect** | `weaviate://api-key@host:8080` (`http://` too; `weaviates://` or `https://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); API key as a bearer token, extra headers; connect and read timeouts, a bound on responses. Its own HTTP/1.1, one kept-alive connection |
 | **Objects** | `create`, `get` (a missing object is `None`), `exists`, `replace`, `merge`, `delete`, with tenants, vectors and named vectors; `Batch` with `batch_create` (each object's id and errors) and `batch_delete` by filter |
 | **Search** | `search` from a `GetRequest`: near a vector or an object, BM25, hybrid, filters (`Where`: comparisons, `And`, `Or`, arrays), limit, offset, `after`, autocut, tenant; written as GraphQL with names checked and values quoted. Each hit's id, distance, certainty, score and vector, and its properties read in place. `count`, `graphql` for a query of your own |
-| **gRPC** | `GrpcConn` (blocking, and `kinetio::GrpcConn`) on the gRPC port (`grpc_port`, 50051 by default), sharing the URL's host, API key, TLS and timeouts: `search` from a `GrpcSearch` (near a vector or an object, BM25, hybrid, the same `Where` filters, properties, vectors, sort, `after`, autocut, tenants), hits read in place (`GrpcHit::get`, `GrpcValue` with lists and nested objects); `batch` from a `GrpcBatch` (scalars and typed arrays, vectors and named vectors, tenants), failures by position; `delete_many` by filter, with a dry run; `tenants`. Optional gzip (`grpc_compress=gzip`). Once warm, batches and searches allocate nothing |
+| **gRPC** | `GrpcConn` (blocking, and `kinetio::GrpcConn`) on the gRPC port (`grpc_port`, 50051 by default), sharing the URL's host, API key, TLS and timeouts: `search` from a `GrpcSearch` (near a vector or an object, BM25, hybrid, the same `Where` filters, properties, vectors, sort, `after`, autocut, tenants), hits read in place (`GrpcHit::get`, `GrpcValue` with lists and nested objects); `batch` from a `GrpcBatch` (scalars and typed arrays, vectors and named vectors, tenants), failures by position; `delete_many` by filter, with a dry run; `tenants`. Optional gzip (`grpc_compress=gzip`). Once warm, batches and searches allocate nothing. `aggregate` from a `GrpcAggregate` (Weaviate 1.29 and newer): the object count and each property's metrics by its kind (`int`, `number`, `text` with top occurrences, `boolean`, `date`, references), of all objects or grouped by a property, filtered, near a vector or an object or by a hybrid search with an object limit, per tenant, each group read in place; `batch_references` for references between objects in one call (1.33 and newer), each failure by its place |
 | **More** | classes, properties, tenants, `meta`, `ping`, `request` for any other API, `check_conn`, a pool |
 
 ### Performance
@@ -239,10 +239,6 @@ while let Some(mut g) = groups.next()? {
 }
 ```
 
-Tested against Weaviate 1.32 with the `backup-filesystem`,
+Tested against Weaviate 1.33 with the `backup-filesystem`,
 `generative-dummy` and `reranker-dummy` modules and RBAC on.
 
-## Still to come
-
-Aggregations and reference batches over gRPC (the REST and GraphQL API here
-cover them).

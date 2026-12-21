@@ -177,6 +177,116 @@ fn collections_and_points() {
 }
 
 #[test]
+fn payload_from_json_text() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("json");
+    create(&mut c, &coll, 2);
+    let doc = r#"{"title": "The \"Rust\" Book", "year": 2018, "price": 39.5, "tags": ["rust", "db", null],
+        "meta": {"pages": 552, "isbn": "978-1", "deep": {"ok": true}}, "emoji": "\ud83e\udd80"}"#;
+    let extra = [("n", Value::Int(1)), ("raw", Value::Json(r#"[1, 2.5, {"k": "v"}]"#))];
+    let p = Point { id: 1.into(), vector: &[0.5, 0.5], payload: &extra, payload_json: doc, ..Default::default() };
+    c.upsert(&coll, &[p], true).unwrap();
+    {
+        let mut got = c.get(&coll, &[1.into()], false).unwrap();
+        let p = got.next().unwrap().unwrap();
+        assert_eq!(p.get::<&str>("title").unwrap(), "The \"Rust\" Book");
+        assert_eq!(p.get::<i64>("year").unwrap(), 2018);
+        assert_eq!(p.get::<f64>("price").unwrap(), 39.5);
+        assert_eq!(p.get::<i64>("n").unwrap(), 1);
+        assert_eq!(p.get::<&str>("emoji").unwrap(), "🦀");
+        let Some(ValueRef::Map(meta)) = p.value("meta").unwrap() else { panic!("meta") };
+        assert_eq!(meta.get::<i64>("pages").unwrap(), 552);
+        let Some(ValueRef::List(tags)) = p.value("tags").unwrap() else { panic!("tags") };
+        assert_eq!(tags.len(), 3);
+        let Some(ValueRef::List(raw)) = p.value("raw").unwrap() else { panic!("raw") };
+        assert_eq!(raw.len(), 3);
+    }
+    // Merged into the payload, and filtered on.
+    c.set_payload_json(&coll, &[1.into()], r#"{"year": 2019, "new": "yes"}"#, true).unwrap();
+    {
+        let mut got = c.get(&coll, &[1.into()], false).unwrap();
+        let p = got.next().unwrap().unwrap();
+        assert_eq!(p.get::<i64>("year").unwrap(), 2019);
+        assert_eq!(p.get::<&str>("new").unwrap(), "yes");
+        assert_eq!(p.get::<f64>("price").unwrap(), 39.5);
+    }
+    // Text that is not JSON, or not an object: refused before it is sent,
+    // and the client goes on.
+    assert!(matches!(c.set_payload_json(&coll, &[1.into()], r#"{"a": }"#, true), Err(Error::Usage(_))));
+    assert!(matches!(c.set_payload_json(&coll, &[1.into()], "[1]", true), Err(Error::Usage(_))));
+    let bad = Point { id: 2.into(), vector: &[0.5, 0.5], payload_json: "{", ..Default::default() };
+    assert!(matches!(c.upsert(&coll, &[bad], true), Err(Error::Usage(_))));
+    assert_eq!(c.count(&coll, None, true).unwrap(), 1);
+    c.delete_collection(&coll).unwrap();
+}
+
+#[test]
+fn several_calls_in_flight() {
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("many");
+    create(&mut c, &coll, 2);
+    // 300 batches of 10: three waves, each in one write.
+    let vecs: Vec<[f32; 2]> = (0..3000).map(|i| [1.0, i as f32 + 1.0]).collect();
+    let points: Vec<Point> =
+        (0..3000).map(|i| Point { id: PointId::Num(i as u64), vector: &vecs[i], ..Default::default() }).collect();
+    let batches: Vec<&[Point]> = points.chunks(10).collect();
+    let mut seen = Vec::new();
+    c.upsert_many(&coll, &batches, true, |i, r| {
+        assert!(r.unwrap().completed);
+        seen.push(i);
+    })
+    .unwrap();
+    assert_eq!(seen, (0..300).collect::<Vec<_>>());
+    assert_eq!(c.count(&coll, None, true).unwrap(), 3000);
+    // Calls of different methods, one failing: the others are answered,
+    // and the connection goes on.
+    // Field 1, the collection's name.
+    let field1 = |s: &[u8]| [&[0x0a, s.len() as u8][..], s].concat();
+    let exists = field1(coll.as_bytes());
+    let missing = field1(b"dbio_no_such_collection");
+    let calls: [(&str, &[u8]); 4] = [
+        ("/qdrant.Qdrant/HealthCheck", &[]),
+        ("/qdrant.Collections/Get", &missing),
+        ("/qdrant.Collections/CollectionExists", &exists),
+        ("/qdrant.Points/Count", &exists),
+    ];
+    let mut outcomes = Vec::new();
+    c.invoke_many(&calls, |i, r| outcomes.push((i, r.map(|b| b.len()).map_err(|e| e.is_not_found())))).unwrap();
+    assert_eq!(outcomes.len(), 4);
+    assert!(outcomes[0].1.as_ref().is_ok_and(|&n| n > 0));
+    assert_eq!(outcomes[1].1, Err(true));
+    assert!(outcomes[2].1.is_ok() && outcomes[3].1.is_ok());
+    assert!(matches!(c.invoke_many(&[("nope", &[])], |_, _| ()), Err(Error::Usage(_))));
+    assert!(!c.health().unwrap().is_empty());
+    // An empty list makes no call.
+    c.invoke_many(&[], |_, _| panic!("no call")).unwrap();
+    c.delete_collection(&coll).unwrap();
+    // Large batches, past the server's flow-control windows, gzipped and
+    // not.
+    let big = name("many_big");
+    create(&mut c, &big, 256);
+    let vecs: Vec<Vec<f32>> = (0..8000).map(|i| (0..256).map(|j| ((i * 7 + j) % 97) as f32 + 1.0).collect()).collect();
+    let points: Vec<Point> =
+        (0..8000).map(|i| Point { id: PointId::Num(i as u64), vector: &vecs[i], ..Default::default() }).collect();
+    let batches: Vec<&[Point]> = points.chunks(1000).collect();
+    let sep = if u.contains('?') { '&' } else { '?' };
+    for url in [u.clone(), format!("{u}{sep}compress=gzip")] {
+        let mut z = Conn::connect(&url).unwrap();
+        let mut k = 0;
+        z.upsert_many(&big, &batches, true, |_, r| {
+            assert!(r.unwrap().completed);
+            k += 1;
+        })
+        .unwrap();
+        assert_eq!(k, 8);
+        assert_eq!(z.count(&big, None, true).unwrap(), 8000);
+    }
+    c.delete_collection(&big).unwrap();
+}
+
+#[test]
 fn named_and_sparse_vectors() {
     let Some(u) = url() else { return };
     let mut c = Conn::connect(&u).unwrap();
@@ -539,8 +649,21 @@ fn snapshots() {
     c.delete_snapshot(&coll, &made).unwrap();
     assert!(c.snapshots(&coll).unwrap().next().unwrap().is_none());
     assert!(c.delete_snapshot(&coll, "no-such.snapshot").is_err());
-    // The whole storage.
-    let full = c.create_full_snapshot().unwrap().name.to_string();
+    // The whole storage. It fails when a collection that other tests
+    // running at once delete goes while the server copies it: tried again.
+    let full = {
+        let mut tries = 0;
+        loop {
+            match c.create_full_snapshot() {
+                Ok(s) => break s.name.to_string(),
+                Err(e) if e.is_not_found() && tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    };
     let mut found = false;
     let mut list = c.full_snapshots().unwrap();
     while let Some(s) = list.next().unwrap() {

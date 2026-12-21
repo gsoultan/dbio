@@ -33,6 +33,7 @@ use crate::conn::Nap;
 use crate::conn::{Core, Query, Search};
 use crate::data::{Column, Hits, Mutation, Results};
 use crate::error::{Error, Result};
+use crate::import::{Import, ImportJob, ImportJobs};
 use crate::iter::{HybridSearch, QueryIterator, SearchIterator};
 use crate::rg::{ResourceGroup, ResourceGroupConfig};
 use crate::schema::{CollectionInfo, CollectionOptions, Index, Indexes, LoadState, Names, Schema};

@@ -43,7 +43,7 @@ jobs:
           -e ENABLE_MODULES=backup-filesystem,generative-dummy,reranker-dummy \
           -e BACKUP_FILESYSTEM_PATH=/var/lib/weaviate/backups \
           -e DEFAULT_VECTORIZER_MODULE=none -e PERSISTENCE_DATA_PATH=/var/lib/weaviate \
-          cr.weaviate.io/semitechnologies/weaviate:1.32.2
+          cr.weaviate.io/semitechnologies/weaviate:1.33.0
         for i in $(seq 60); do
           curl -sf http://127.0.0.1:8080/v1/.well-known/ready >/dev/null && exit 0
           sleep 2

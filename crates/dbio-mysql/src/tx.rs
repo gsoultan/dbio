@@ -1,6 +1,6 @@
 //! Transactions and savepoints.
 
-use crate::conn::{Core, Owed};
+use crate::conn::{Core, Owed, Source};
 use crate::error::{Error, Result};
 use dbio_core::connect::Connect;
 
@@ -123,11 +123,11 @@ impl<S: Connect> Core<S> {
                 let sql = self.savepoint_sql(verb, depth);
                 Self::write_query(&mut self.io, sql.as_bytes());
                 self.scratch = sql;
-                self.owed.push_back(Owed::Reply { seq: 1 });
+                self.owed.push_back(Owed::Reply { seq: 1, src: Source::Text });
             }
         } else if !std::mem::take(&mut self.pending_begin) {
             Self::write_query(&mut self.io, b"ROLLBACK");
-            self.owed.push_back(Owed::Reply { seq: 1 });
+            self.owed.push_back(Owed::Reply { seq: 1, src: Source::Text });
         }
         self.io.seq = seq;
     }

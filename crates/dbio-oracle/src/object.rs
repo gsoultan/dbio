@@ -39,6 +39,9 @@ pub struct ObjectType {
     pub(crate) collection: Option<CollectionKind>,
     /// An object's attributes in order, or a collection's one element.
     pub(crate) attrs: Vec<Attribute>,
+    /// The type's OID and version, which a bind of it names.
+    pub(crate) oid: Vec<u8>,
+    pub(crate) version: u32,
 }
 
 /// An attribute of an object type, or the element of a collection type.
@@ -176,6 +179,46 @@ impl Object {
     pub fn is_collection(&self) -> bool {
         self.ty.collection.is_some()
     }
+    /// A new object of type `ty` with these attribute values, in the
+    /// order of [`ObjectType::attributes`], to bind as a parameter. Each
+    /// value must suit its attribute's type, which the bind checks.
+    pub fn new(ty: &Arc<ObjectType>, values: Vec<Value>) -> Result<Object> {
+        if ty.collection.is_some() {
+            return Err(Error::Config("a collection type takes Object::collection"));
+        }
+        if values.len() != ty.attrs.len() {
+            return Err(Error::Config("an object takes one value per attribute"));
+        }
+        Ok(Object { ty: ty.clone(), values, indexes: Vec::new() })
+    }
+
+    /// A new `VARRAY` or nested table of type `ty` holding `elements`, to
+    /// bind as a parameter.
+    pub fn collection(ty: &Arc<ObjectType>, elements: Vec<Value>) -> Result<Object> {
+        match ty.collection {
+            Some(CollectionKind::Varray | CollectionKind::Table) => {
+                Ok(Object { ty: ty.clone(), values: elements, indexes: Vec::new() })
+            }
+            Some(CollectionKind::IndexBy) => Err(Error::Config("an associative array takes Object::index_by")),
+            None => Err(Error::Config("an object type takes Object::new")),
+        }
+    }
+
+    /// A new PL/SQL associative array (`INDEX BY PLS_INTEGER`) of type
+    /// `ty`, from its index and value pairs, to bind as a parameter.
+    pub fn index_by(ty: &Arc<ObjectType>, mut entries: Vec<(i32, Value)>) -> Result<Object> {
+        if ty.collection != Some(CollectionKind::IndexBy) {
+            return Err(Error::Config("Object::index_by takes an associative array type"));
+        }
+        // The server keeps the keys in order.
+        entries.sort_by_key(|(k, _)| *k);
+        if entries.windows(2).any(|w| matches!(w, [a, b] if a.0 == b.0)) {
+            return Err(Error::Config("an associative array with a key twice"));
+        }
+        let (indexes, values) = entries.into_iter().unzip();
+        Ok(Object { ty: ty.clone(), values, indexes })
+    }
+
     /// An object's attribute values in order, or a collection's elements.
     pub fn values(&self) -> &[Value] {
         &self.values
@@ -196,6 +239,237 @@ impl Object {
     /// An object's attribute by name, case ignored.
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.attributes().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+    }
+}
+
+// ---- packing, for binds ------------------------------------------------------------
+
+const IS_VERSION_81: u8 = 0x80;
+const IS_COLLECTION: u8 = 0x08;
+const IMAGE_VERSION: u8 = 1;
+const MAX_SHORT_LENGTH: usize = 245;
+const HAS_INDEXES: u8 = 0x10;
+/// A new object's extent OID, after its type's OID in the TOID it is sent
+/// with.
+const EXTENT_OID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+
+/// What a value is packed with: the connection's character set.
+#[derive(Clone, Copy)]
+pub(crate) struct PackCtx {
+    pub(crate) charset: u16,
+}
+
+fn too_large() -> Error {
+    Error::Config("an object too large to bind")
+}
+
+fn put_length(out: &mut Vec<u8>, n: usize) -> Result<()> {
+    if n <= MAX_SHORT_LENGTH {
+        out.push(n as u8);
+    } else {
+        out.push(LONG_LENGTH);
+        out.extend_from_slice(&u32::try_from(n).map_err(|_| too_large())?.to_be_bytes());
+    }
+    Ok(())
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<()> {
+    put_length(out, b.len())?;
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn mismatch(a: &Attribute) -> Error {
+    Error::Config(match a.kind {
+        AttrKind::Number | AttrKind::Integer => "a NUMBER attribute takes Value::Number",
+        AttrKind::Float | AttrKind::Double => "a BINARY_FLOAT or BINARY_DOUBLE attribute takes a number",
+        AttrKind::Bool => "a BOOLEAN attribute takes Value::Bool",
+        AttrKind::Text(_) => "a text attribute takes Value::Text",
+        AttrKind::Raw | AttrKind::Other => "a RAW attribute takes Value::Raw",
+        AttrKind::Date | AttrKind::Timestamp => "a DATE or TIMESTAMP attribute takes a valid Value::Timestamp",
+        AttrKind::TimestampTz => "a TIMESTAMP WITH TIME ZONE attribute takes Value::TimestampTz",
+        AttrKind::IntervalDs | AttrKind::IntervalYm => "an INTERVAL attribute cannot be bound inside an object",
+        AttrKind::Lob => "a LOB attribute takes Value::Lob, a locator",
+        AttrKind::Ref => "a REF attribute takes Value::Ref",
+        AttrKind::Xml => "an XMLTYPE attribute cannot be bound inside an object",
+        AttrKind::Object(_) => "an object attribute takes an Object of its type",
+    })
+}
+
+/// Writes a length-prefixed field whose length is known only once it is
+/// written: `f` writes it after a long length, patched in afterwards.
+fn put_sized(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<()> {
+    let at = out.len();
+    out.extend_from_slice(&[LONG_LENGTH, 0, 0, 0, 0]);
+    f(out)?;
+    let n = u32::try_from(out.len() - at - 5).map_err(|_| too_large())?;
+    if let Some(h) = out.get_mut(at + 1..at + 5) {
+        h.copy_from_slice(&n.to_be_bytes());
+    }
+    Ok(())
+}
+
+impl Object {
+    /// Packs the object's image, header and all, onto `out`.
+    pub(crate) fn pack(&self, ctx: PackCtx, out: &mut Vec<u8>) -> Result<()> {
+        self.pack_image(ctx, out, 0)
+    }
+
+    fn pack_image(&self, ctx: PackCtx, out: &mut Vec<u8>, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Config("objects nested too deep"));
+        }
+        let start = out.len();
+        let collection = self.ty.collection.is_some();
+        out.push(IS_VERSION_81 | if collection { IS_COLLECTION } else { NO_PREFIX_SEG });
+        out.push(IMAGE_VERSION);
+        out.extend_from_slice(&[LONG_LENGTH, 0, 0, 0, 0]);
+        if collection {
+            out.extend_from_slice(&[1, 1]); // the prefix segment
+        }
+        self.pack_body(ctx, out, depth)?;
+        let len = u32::try_from(out.len() - start).map_err(|_| too_large())?;
+        if let Some(l) = out.get_mut(start + 3..start + 7) {
+            l.copy_from_slice(&len.to_be_bytes());
+        }
+        Ok(())
+    }
+
+    fn pack_body(&self, ctx: PackCtx, out: &mut Vec<u8>, depth: usize) -> Result<()> {
+        match self.ty.collection {
+            Some(kind) => {
+                let elem = self.ty.attrs.first().ok_or(Error::Protocol("a collection type with no element"))?;
+                let indexed = kind == CollectionKind::IndexBy;
+                if indexed && self.indexes.len() != self.values.len() {
+                    return Err(Error::Config("an associative array takes an index per element"));
+                }
+                out.push(if indexed { HAS_INDEXES } else { 0 });
+                put_length(out, self.values.len())?;
+                for (i, v) in self.values.iter().enumerate() {
+                    if indexed {
+                        let k = self.indexes.get(i).copied().unwrap_or_default();
+                        out.extend_from_slice(&(k as u32).to_be_bytes());
+                    }
+                    pack_value(elem, v, true, ctx, out, depth)?;
+                }
+            }
+            None => {
+                if self.values.len() != self.ty.attrs.len() {
+                    return Err(Error::Config("an object takes one value per attribute"));
+                }
+                for (a, v) in self.ty.attrs.iter().zip(&self.values) {
+                    pack_value(a, v, false, ctx, out, depth)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn pack_value(
+    a: &Attribute,
+    v: &Value,
+    in_collection: bool,
+    ctx: PackCtx,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<()> {
+    use crate::types::{encode_binary_double, encode_binary_float};
+    if let Value::Null = v {
+        let atomic = matches!(&a.kind, AttrKind::Object(t) if t.collection.is_none()) && !in_collection;
+        out.push(if atomic { ATOMIC_NULL } else { NULL_LENGTH });
+        return Ok(());
+    }
+    match (&a.kind, v) {
+        (AttrKind::Number, Value::Number(n)) => put_bytes(out, n.as_bytes()),
+        (AttrKind::Number, Value::Double(d)) => {
+            put_bytes(out, Number::from_f64(*d).ok_or_else(|| mismatch(a))?.as_bytes())
+        }
+        (AttrKind::Integer, Value::Number(n)) => {
+            let i = n.to_i64().and_then(|i| i32::try_from(i).ok()).ok_or_else(|| mismatch(a))?;
+            put_bytes(out, &(i as u32).to_be_bytes())
+        }
+        (AttrKind::Double, Value::Double(d)) => put_bytes(out, &encode_binary_double(*d)),
+        (AttrKind::Double, Value::Number(n)) => put_bytes(out, &encode_binary_double(n.to_f64())),
+        (AttrKind::Float, Value::Float(f)) => put_bytes(out, &encode_binary_float(*f)),
+        (AttrKind::Float, Value::Double(d)) => put_bytes(out, &encode_binary_float(*d as f32)),
+        (AttrKind::Float, Value::Number(n)) => put_bytes(out, &encode_binary_float(n.to_f64() as f32)),
+        (AttrKind::Bool, Value::Bool(b)) => put_bytes(out, &u32::from(*b).to_be_bytes()),
+        (AttrKind::Text(cs), Value::Text(s)) => {
+            let cs = if *cs == 0 { ctx.charset } else { *cs };
+            if matches!(cs, crate::proto::CS_AL32UTF8 | crate::proto::CS_UTF8) {
+                put_bytes(out, s.as_bytes())
+            } else {
+                put_sized(out, |o| {
+                    crate::types::encode_text(s, cs, o);
+                    Ok(())
+                })
+            }
+        }
+        (AttrKind::Raw | AttrKind::Other, Value::Raw(b)) => put_bytes(out, b),
+        (AttrKind::Date | AttrKind::Timestamp, Value::Timestamp(t)) => {
+            let b = t.encoded().ok_or_else(|| mismatch(a))?;
+            // A DATE, or a timestamp with no fraction, is seven bytes.
+            let date = matches!(a.kind, AttrKind::Date) || b.get(7..).is_some_and(|f| f.iter().all(|&x| x == 0));
+            put_bytes(out, b.get(..if date { 7 } else { 11 }).unwrap_or_default())
+        }
+        // In an image the fields are UTC whatever the server's time zone
+        // file: the flag a bind uses for local fields is not read here.
+        (AttrKind::TimestampTz, Value::TimestampTz(t)) => put_bytes(out, &t.encode_tz(false)?),
+        (AttrKind::Lob, Value::Lob(l)) => put_bytes(out, l),
+        (AttrKind::Ref, Value::Ref(r)) => put_bytes(out, r),
+        (AttrKind::Object(t), Value::Object(o)) => {
+            if !Arc::ptr_eq(t, &o.ty) && (t.schema != o.ty.schema || t.name != o.ty.name) {
+                return Err(mismatch(a));
+            }
+            if depth >= MAX_DEPTH {
+                return Err(Error::Config("objects nested too deep"));
+            }
+            if in_collection || o.ty.collection.is_some() {
+                // A whole image of its own, after its length.
+                put_sized(out, |out| o.pack_image(ctx, out, depth + 1))
+            } else {
+                o.pack_body(ctx, out, depth + 1)
+            }
+        }
+        _ => Err(mismatch(a)),
+    }
+}
+
+/// The TOID a new object of `ty` is sent with.
+pub(crate) fn put_toid(ty: &ObjectType, out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0, 0x22, 0x02, 0x08]);
+    out.extend_from_slice(&ty.oid);
+    out.extend_from_slice(&EXTENT_OID);
+}
+
+impl crate::types::ToSql for Object {
+    /// As the object type's instance: its type must come from
+    /// [`Conn::object_type`](crate::Conn::object_type) or a fetched
+    /// column, which name its OID.
+    fn to_sql(&self, p: &mut crate::types::Param<'_>) -> Result<()> {
+        p.object(&self.ty, Some(self))
+    }
+    fn to_null(_: &mut crate::types::Param<'_>) -> Result<()> {
+        Err(Error::Config("NULL of an object type needs its type: bind ObjectType::null"))
+    }
+}
+
+/// NULL of an object or collection type, as a parameter: from
+/// [`ObjectType::null`].
+#[derive(Clone, Copy, Debug)]
+pub struct NullObject<'a>(&'a ObjectType);
+
+impl ObjectType {
+    /// NULL of this type, to bind as a parameter.
+    pub fn null(&self) -> NullObject<'_> {
+        NullObject(self)
+    }
+}
+
+impl crate::types::ToSql for NullObject<'_> {
+    fn to_sql(&self, p: &mut crate::types::Param<'_>) -> Result<()> {
+        p.object(self.0, None)
     }
 }
 
@@ -503,6 +777,8 @@ mod tests {
                 Attribute { name: "X".into(), type_name: "NUMBER".into(), kind: AttrKind::Number },
                 Attribute { name: "LABEL".into(), type_name: "VARCHAR2".into(), kind: AttrKind::Text(873) },
             ],
+            oid: vec![1; 16],
+            version: 1,
         })
     }
 
@@ -526,6 +802,8 @@ mod tests {
                 type_name: "POINT".into(),
                 kind: AttrKind::Object(p.clone()),
             }],
+            oid: Vec::new(),
+            version: 0,
         });
         // A collection of two: one point, one NULL.
         let mut img = vec![0x88, 1, 0, 1, 1, 0, 2, 9];
@@ -550,5 +828,72 @@ mod tests {
         }
         // A count far past the image.
         assert!(unpack(&list, &[0x88, 1, 0, 1, 1, 0, 0xfe, 0xff, 0xff, 0xff, 0xff]).is_err());
+    }
+
+    /// What is packed for a bind unpacks to the same values: objects inside
+    /// objects and collections, NULLs, long counts and long text.
+    #[test]
+    fn packs_what_unpacks() {
+        let p = point();
+        let list = Arc::new(ObjectType {
+            schema: "S".into(),
+            name: "POINTS".into(),
+            collection: Some(CollectionKind::Table),
+            attrs: vec![Attribute {
+                name: String::new(),
+                type_name: "POINT".into(),
+                kind: AttrKind::Object(p.clone()),
+            }],
+            oid: vec![2; 16],
+            version: 1,
+        });
+        let shape = Arc::new(ObjectType {
+            schema: "S".into(),
+            name: "SHAPE".into(),
+            collection: None,
+            attrs: vec![
+                Attribute { name: "CENTRE".into(), type_name: "POINT".into(), kind: AttrKind::Object(p.clone()) },
+                Attribute { name: "PTS".into(), type_name: "POINTS".into(), kind: AttrKind::Object(list.clone()) },
+                Attribute { name: "OK".into(), type_name: "BOOLEAN".into(), kind: AttrKind::Bool },
+                Attribute { name: "D".into(), type_name: "BINARY_DOUBLE".into(), kind: AttrKind::Double },
+                Attribute { name: "F".into(), type_name: "BINARY_FLOAT".into(), kind: AttrKind::Float },
+                Attribute { name: "I".into(), type_name: "PLS_INTEGER".into(), kind: AttrKind::Integer },
+            ],
+            oid: vec![3; 16],
+            version: 1,
+        });
+        let pt = |x: i128, l: &str| {
+            Value::Object(Object::new(&p, vec![Value::Number(Number::from_i128(x)), Value::Text(l.into())]).unwrap())
+        };
+        let long = "y".repeat(400);
+        let pts =
+            Object::collection(&list, (0..300).map(|i| if i == 7 { Value::Null } else { pt(i, &long) }).collect())
+                .unwrap();
+        for centre in [pt(1, "c"), Value::Null] {
+            let s = Object::new(
+                &shape,
+                vec![
+                    centre,
+                    Value::Object(pts.clone()),
+                    Value::Bool(true),
+                    Value::Double(-0.5),
+                    Value::Float(2.5),
+                    Value::Number(Number::from_i128(-7)),
+                ],
+            )
+            .unwrap();
+            let mut img = Vec::new();
+            s.pack(PackCtx { charset: crate::proto::CS_AL32UTF8 }, &mut img).unwrap();
+            assert_eq!(unpack(&shape, &img).unwrap(), s);
+        }
+        // A value that does not suit its attribute is refused.
+        let bad = Object::new(&p, vec![Value::Text("x".into()), Value::Null]).unwrap();
+        assert!(bad.pack(PackCtx { charset: crate::proto::CS_AL32UTF8 }, &mut Vec::new()).is_err());
+        let wrong_type = Object::new(
+            &shape,
+            vec![Value::Object(pts.clone()), Value::Null, Value::Null, Value::Null, Value::Null, Value::Null],
+        )
+        .unwrap();
+        assert!(wrong_type.pack(PackCtx { charset: crate::proto::CS_AL32UTF8 }, &mut Vec::new()).is_err());
     }
 }

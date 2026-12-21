@@ -1,16 +1,18 @@
 //! The client core: Milvus's gRPC API, written once over any transport.
 //!
 //! A client keeps one HTTP/2 connection and makes one call at a time on
-//! it. Each request is encoded into a buffer the client keeps; each
-//! response message is read whole into the connection's buffer and parsed
-//! where it lies, what the client returns borrowing it until the next call.
+//! it, or several at once, each on a stream of its own. Each request is
+//! encoded into a buffer the client keeps; each response message is read
+//! whole into a buffer the connection keeps and parsed where it lies, what
+//! the client returns borrowing it until the next call.
 
 use crate::admin::{Grant, Grants, Members};
 use crate::config::{Config, Tls};
 use crate::data::{Column, Hits, Mutation, Results, SparseVector, write_sparse};
 use crate::error::{DbError, Error, Result};
-use crate::h2::{Bufs, H2};
+use crate::h2::{Bufs, H2, Same};
 use crate::hpack;
+use crate::import::{Import, ImportJob, ImportJobs, ImportStatus};
 use crate::iter::{HybridSearch, QueryIterator, Ranker, SearchIterator};
 use crate::json;
 use crate::proto::{self, Fields, decimal};
@@ -106,6 +108,8 @@ pub(crate) struct Core<S> {
     text: String,
     /// The response message of the last call.
     page: (usize, usize),
+    /// The ranges in `req` of the requests of several calls sent at once.
+    spans: Vec<(usize, usize)>,
 }
 
 impl<S> std::fmt::Debug for Core<S> {
@@ -357,6 +361,7 @@ impl<S: Connect + Nap> Core<S> {
             scratch: Vec::new(),
             text: String::new(),
             page: (0, 0),
+            spans: Vec::new(),
         })
     }
 
@@ -444,6 +449,50 @@ impl<S: Connect + Nap> Core<S> {
         Ok(self.io.as_ref().map(|io| io.slice(self.page)).unwrap_or_default())
     }
 
+    /// Makes several calls with all of them in flight at once: those of
+    /// `calls`, or with `path`, those whose requests lie in `req` at
+    /// `spans`. `each` is given every call's index and response message,
+    /// in order. Sent again on another connection only when the server
+    /// closed a kept-alive connection before it read any of them.
+    async fn call_many(
+        &mut self,
+        path: Option<&[u8]>,
+        calls: &[(&str, &[u8])],
+        each: &mut dyn FnMut(usize, Result<&[u8]>),
+    ) -> Result<()> {
+        let mut retry = true;
+        loop {
+            let fresh = self.io.is_none();
+            if fresh {
+                self.open().await?;
+            }
+            let Core { io, req, spans, config, .. } = self;
+            let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            let served = io.served;
+            let r = match path {
+                Some(path) => io.calls(&Same { path, req, spans }, config.max_response, each).await,
+                None => io.calls(calls, config.max_response, each).await,
+            };
+            match r {
+                Ok(()) => {
+                    if !io.usable() {
+                        self.drop_io();
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let again = !fresh && served > 0 && io.served == served && io.got == 0 && matches!(e, Error::Io(_));
+                    self.drop_io();
+                    if again && retry {
+                        retry = false;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     /// A call whose response holds a status at field 1.
     async fn checked(&mut self, path: &[u8]) -> Result<&[u8]> {
         let b = self.call(path).await?;
@@ -477,6 +526,19 @@ impl<S: Connect + Nap> Core<S> {
         self.ready()?;
         self.req.extend_from_slice(request);
         self.call(method.as_bytes()).await
+    }
+
+    /// Several calls of any methods in flight at once.
+    pub(crate) async fn invoke_many(
+        &mut self,
+        calls: &[(&str, &[u8])],
+        each: &mut dyn FnMut(usize, Result<&[u8]>),
+    ) -> Result<()> {
+        if !calls.iter().all(|(m, _)| method_ok(m)) {
+            return Err(Error::Usage("a method is /package.Service/Method"));
+        }
+        self.ready()?;
+        self.call_many(None, calls, each).await
     }
 
     fn collection_req(&mut self, name: &str) {
@@ -692,6 +754,65 @@ impl<S: Connect + Nap> Core<S> {
         Ok(())
     }
 
+    pub(crate) async fn import(&mut self, i: &Import<'_>) -> Result<i64> {
+        self.ready()?;
+        i.write(&mut self.req, &self.config.database)?;
+        let b = self.checked(method!("Import")).await?;
+        crate::import::job_id(b)
+    }
+
+    pub(crate) async fn import_job(&mut self, job: i64) -> Result<ImportJob<'_>> {
+        self.ready()?;
+        proto::int(&mut self.req, 1, job);
+        let mut j = ImportJob::read(self.checked(method!("GetImportState")).await?)?;
+        // Milvus 2.4 and newer leave the id out.
+        if j.id == 0 {
+            j.id = job;
+        }
+        Ok(j)
+    }
+
+    pub(crate) async fn import_jobs(&mut self, collection: &str, limit: u32) -> Result<ImportJobs<'_>> {
+        self.ready()?;
+        if !collection.is_empty() {
+            proto::bytes(&mut self.req, 1, collection.as_bytes());
+        }
+        if limit > 0 {
+            proto::uint(&mut self.req, 2, u64::from(limit));
+        }
+        if !self.config.database.is_empty() {
+            proto::bytes(&mut self.req, 3, self.config.database.as_bytes());
+        }
+        let b = self.checked(method!("ListImportTasks")).await?;
+        Ok(ImportJobs { fields: Fields::new(b) })
+    }
+
+    /// Waits for import `job` to finish, looking at it with a growing
+    /// pause, for at most `timeout`: its rows once it completes.
+    pub(crate) async fn wait_import(&mut self, job: i64, timeout: Duration) -> Result<i64> {
+        let deadline = Instant::now() + timeout;
+        let mut delay = Duration::from_millis(50);
+        loop {
+            let j = self.import_job(job).await?;
+            if j.status.is_failed() {
+                let reason = j.reason()?.unwrap_or("the import failed");
+                return Err(Error::Db(Box::new(DbError { code: 2100, reason: reason.into(), ..Default::default() })));
+            }
+            if j.status == ImportStatus::Completed {
+                return Ok(j.rows);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the import did not finish within its timeout",
+                )));
+            }
+            S::nap(delay.min(deadline - now)).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    }
+
     fn partition_req(&mut self, collection: &str, partition: &str) {
         self.collection_req(collection);
         proto::bytes(&mut self.req, 4, partition.as_bytes());
@@ -733,13 +854,8 @@ impl<S: Connect + Nap> Core<S> {
         Ok(Names { fields: Fields::new(b), field: 2 })
     }
 
-    async fn mutate(
-        &mut self,
-        path: &[u8],
-        collection: &str,
-        partition: &str,
-        columns: &[Column<'_>],
-    ) -> Result<Mutation<'_>> {
+    /// Appends a write's request to `req`.
+    fn write_mutation(&mut self, collection: &str, partition: &str, columns: &[Column<'_>]) -> Result<()> {
         if columns.is_empty() {
             return Err(Error::Usage("a write needs columns"));
         }
@@ -755,7 +871,6 @@ impl<S: Connect + Nap> Core<S> {
             Some(r) => r,
             None => columns.first().map_or(Ok(0), Column::rows)?,
         };
-        self.ready()?;
         self.collection_req(collection);
         let Core { req, scratch, .. } = self;
         if !partition.is_empty() {
@@ -765,7 +880,43 @@ impl<S: Connect + Nap> Core<S> {
             c.write(req, 5, scratch)?;
         }
         proto::uint(req, 7, rows as u64);
+        Ok(())
+    }
+
+    async fn mutate(
+        &mut self,
+        path: &[u8],
+        collection: &str,
+        partition: &str,
+        columns: &[Column<'_>],
+    ) -> Result<Mutation<'_>> {
+        self.ready()?;
+        self.write_mutation(collection, partition, columns)?;
         Mutation::read(self.checked(path).await?)
+    }
+
+    /// Writes each of `batches` in a call of its own, all in flight at
+    /// once.
+    pub(crate) async fn mutate_many(
+        &mut self,
+        upsert: bool,
+        collection: &str,
+        partition: &str,
+        batches: &[&[Column<'_>]],
+        each: &mut dyn FnMut(usize, Result<Mutation<'_>>),
+    ) -> Result<()> {
+        self.ready()?;
+        self.spans.clear();
+        for columns in batches {
+            let s = self.req.len();
+            self.write_mutation(collection, partition, columns)?;
+            self.spans.push((s, self.req.len()));
+        }
+        let path = if upsert { method!("Upsert") } else { method!("Insert") };
+        self.call_many(Some(path), &[], &mut |i, r| {
+            each(i, r.and_then(|b| status_in(b).and_then(|()| Mutation::read(b))))
+        })
+        .await
     }
 
     pub(crate) async fn insert(

@@ -1,5 +1,6 @@
 //! The blocking API: [`Conn`] and what it lends, over std sockets.
 
+use crate::backup::{BackupEvent, BackupState, BaseBackupOptions, Tablespace};
 use crate::batch::RawBatch;
 use crate::cache::Statement;
 use crate::config::Config;
@@ -210,6 +211,33 @@ impl Drop for CopyIn<'_> {
         if !self.raw.done {
             blocking!(self.raw.abort());
         }
+    }
+}
+
+/// A base backup being taken, from [`Conn::base_backup`].
+///
+/// [`next`](Self::next) yields each archive's start, its data and the
+/// manifest, as the server sends them; write the data where the archive's
+/// name says. Dropping it before the end closes the connection: the rest of
+/// the backup is not read.
+pub struct BaseBackup<'c> {
+    core: &'c mut Core<Stream>,
+    state: BackupState,
+}
+
+impl BaseBackup<'_> {
+    backup_api!(; blocking);
+}
+
+impl std::fmt::Debug for BaseBackup<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BaseBackup").field("state", &self.state).finish_non_exhaustive()
+    }
+}
+
+impl Drop for BaseBackup<'_> {
+    fn drop(&mut self) {
+        self.state.abandon(self.core);
     }
 }
 

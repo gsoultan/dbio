@@ -85,6 +85,26 @@ fn steady_state_allocates_nothing() {
     });
     assert_eq!(n, 0, "query_scalar");
 
+    // MySQL's optional metadata: executions that leave the columns out, and
+    // the switch the session makes around a text query, allocate nothing.
+    {
+        let mut ocfg = cfg.clone();
+        ocfg.optional_metadata(true);
+        let mut o = Conn::connect_config(&ocfg).unwrap();
+        let n = allocs(|i| {
+            let v: i64 = o.query_scalar("SELECT ? + 1", &(i,)).unwrap();
+            assert_eq!(v, i + 1);
+        });
+        assert_eq!(n, 0, "query_scalar, optional metadata");
+        let n = allocs(|i| {
+            let v: i64 = o.query_scalar("SELECT ? + 1", &(i,)).unwrap();
+            assert_eq!(v, i + 1);
+            let v: i64 = o.query_scalar("SELECT 2", &()).unwrap();
+            assert_eq!(v, 2);
+        });
+        assert_eq!(n, 0, "switching metadata, optional metadata");
+    }
+
     let n = allocs(|i| {
         let (id, _, _, _): (i64, String, DateTime, f64) = c.query_one(one.as_str(), &(i % 100 + 1,)).unwrap();
         assert_eq!(id, i % 100 + 1);

@@ -3,8 +3,8 @@
 //! the URL's `grpc_port`). Skipped when it is not set.
 
 use dbio_weaviate::{
-    Bm25, Conn, DeleteMany, GrpcBatch, GrpcConn, GrpcObject, GrpcSearch, GrpcValue, Hybrid, NearObject, NearVector,
-    Prop, Where,
+    Bm25, Conn, DeleteMany, GrpcAggregate, GrpcAggregation, GrpcBatch, GrpcConn, GrpcObject, GrpcPropKind,
+    GrpcReference, GrpcSearch, GrpcValue, Hybrid, NearObject, NearVector, Prop, Where,
 };
 
 fn url() -> Option<String> {
@@ -172,6 +172,141 @@ fn searches_batches_and_deletes() {
     assert!(e.code().is_some(), "{e}");
     assert_eq!(g.search(&GrpcSearch { collection: &class, limit: 1, ..Default::default() }).unwrap().len(), 1);
     c.delete_class(&class).unwrap();
+}
+
+#[test]
+fn aggregations() {
+    let Some(url) = url() else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let class = fresh(&mut c, "A", "");
+    let mut g = GrpcConn::connect(&url).unwrap();
+    load(&mut g, &class, "", 20);
+    let aggs = [
+        GrpcAggregation { property: "year", kind: GrpcPropKind::Int, ..Default::default() },
+        GrpcAggregation {
+            property: "score",
+            kind: GrpcPropKind::Number,
+            metrics: &["mean", "maximum"],
+            ..Default::default()
+        },
+        GrpcAggregation { property: "ok", kind: GrpcPropKind::Boolean, ..Default::default() },
+        GrpcAggregation { property: "tags", kind: GrpcPropKind::Text, top_occurrences_limit: 2, ..Default::default() },
+    ];
+    {
+        let a = GrpcAggregate { collection: &class, aggregations: &aggs, ..Default::default() };
+        let mut groups = g.aggregate(&a).unwrap();
+        let one = groups.next().unwrap().unwrap();
+        assert!(groups.next().unwrap().is_none());
+        assert_eq!(one.count().unwrap(), Some(20));
+        assert_eq!(one.grouped_by().unwrap(), None);
+        let year = one.metrics("year").unwrap().unwrap();
+        assert_eq!(year.int("sum").unwrap(), Some((2000..2020).sum()));
+        assert_eq!(year.number("mean").unwrap(), Some(2009.5));
+        assert_eq!((year.int("minimum").unwrap(), year.int("maximum").unwrap()), (Some(2000), Some(2019)));
+        assert_eq!(year.text("type").unwrap(), Some("int"));
+        let score = one.metrics("score").unwrap().unwrap();
+        assert_eq!((score.number("mean").unwrap(), score.number("maximum").unwrap()), (Some(4.75), Some(9.5)));
+        assert_eq!(score.number("sum").unwrap(), None);
+        let ok = one.metrics("ok").unwrap().unwrap();
+        assert_eq!((ok.int("totalTrue").unwrap(), ok.int("totalFalse").unwrap()), (Some(7), Some(13)));
+        let tags = one.metrics("tags").unwrap().unwrap();
+        let mut top = tags.top_occurrences().unwrap();
+        let mut seen = Vec::new();
+        while let Some((v, n)) = top.next().unwrap() {
+            seen.push((v.to_string(), n));
+        }
+        seen.sort();
+        assert_eq!(seen, [("even".to_string(), 10), ("odd".to_string(), 10)]);
+    }
+    {
+        // Grouped by a property, filtered.
+        let f = Where::gt(&["year"], 2005i64);
+        let a = GrpcAggregate {
+            collection: &class,
+            aggregations: &aggs[..1],
+            group_by: "ok",
+            filter: Some(&f),
+            ..Default::default()
+        };
+        let mut groups = g.aggregate(&a).unwrap();
+        let mut got = Vec::new();
+        while let Some(x) = groups.next().unwrap() {
+            let Some(GrpcValue::Bool(k)) = x.grouped_by().unwrap() else { panic!("{:?}", x.grouped_by()) };
+            got.push((k, x.count().unwrap().unwrap(), x.metrics("year").unwrap().unwrap().int("sum").unwrap()));
+        }
+        got.sort();
+        let want = |k: bool| {
+            let ys: Vec<i64> = (6..20).filter(|i| (i % 3 == 0) == k).map(|i| 2000 + i).collect();
+            (k, ys.len() as i64, Some(ys.iter().sum()))
+        };
+        assert_eq!(got, [want(false), want(true)]);
+    }
+    {
+        // The objects nearest a vector only.
+        let near = NearVector { vector: &[1.0, 3.0, 0.5], ..Default::default() };
+        let a = GrpcAggregate { collection: &class, near_vector: Some(near), object_limit: 5, ..Default::default() };
+        assert_eq!(g.aggregate(&a).unwrap().next().unwrap().unwrap().count().unwrap(), Some(5));
+    }
+    // A refused aggregation is an error; the client goes on.
+    let bad = [GrpcAggregation { property: "nope", kind: GrpcPropKind::Int, ..Default::default() }];
+    assert!(g.aggregate(&GrpcAggregate { collection: &class, aggregations: &bad, ..Default::default() }).is_err());
+    let a = GrpcAggregate { collection: &class, ..Default::default() };
+    assert_eq!(g.aggregate(&a).unwrap().next().unwrap().unwrap().count().unwrap(), Some(20));
+    c.delete_class(&class).unwrap();
+}
+
+#[test]
+fn reference_batches() {
+    let Some(url) = url() else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let (authors, books) = (format!("DbioGrpcAuthor{nanos}"), format!("DbioGrpcBook{nanos}"));
+    c.create_class(&format!(
+        r#"{{"class":"{authors}","vectorizer":"none","properties":[{{"name":"name","dataType":["text"]}}]}}"#
+    ))
+    .unwrap();
+    c.create_class(&format!(
+        r#"{{"class":"{books}","vectorizer":"none","properties":[{{"name":"title","dataType":["text"]}},{{"name":"writtenBy","dataType":["{authors}"]}}]}}"#
+    ))
+    .unwrap();
+    let mut g = GrpcConn::connect(&url).unwrap();
+    let mut batch = GrpcBatch::new();
+    for (class, i, prop) in
+        [(&authors, 100, "name"), (&authors, 101, "name"), (&books, 1, "title"), (&books, 2, "title")]
+    {
+        let props = [(prop, Prop::Text("x"))];
+        let id = id(i);
+        batch.add(&GrpcObject { collection: class, id: &id, properties: &props, ..Default::default() }).unwrap();
+    }
+    assert_eq!(g.batch(&mut batch).unwrap().failed(), 0);
+    let (b1, b2, ann, bob) = (id(1), id(2), id(100), id(101));
+    let r = GrpcReference {
+        from_collection: &books,
+        from_uuid: &b1,
+        property: "writtenBy",
+        to_uuid: &ann,
+        ..Default::default()
+    };
+    let refs = [
+        r,
+        GrpcReference { to_uuid: &bob, ..r },
+        GrpcReference { from_uuid: &b2, to_collection: &authors, to_uuid: &bob, ..r },
+    ];
+    let mut reply = g.batch_references(&refs).unwrap();
+    assert_eq!(reply.failed(), 0, "{:?}", reply.next());
+    let o = c.get(&books, &b1, "", false).unwrap().unwrap();
+    assert!(o.properties.contains(&ann) && o.properties.contains(&bob), "{}", o.properties);
+    let o = c.get(&books, &b2, "", false).unwrap().unwrap();
+    assert!(o.properties.contains(&bob) && !o.properties.contains(&ann), "{}", o.properties);
+    // A reference from a property that is none: that one fails, by its
+    // place, and the call does not.
+    let bad = [r, GrpcReference { property: "nope", ..r }];
+    let mut reply = g.batch_references(&bad).unwrap();
+    assert_eq!(reply.failed(), 1);
+    assert_eq!(reply.next().unwrap().map(|x| x.0), Some(1));
+    assert!(g.batch_references(&[]).is_err());
+    c.delete_class(&books).unwrap();
+    c.delete_class(&authors).unwrap();
 }
 
 #[test]

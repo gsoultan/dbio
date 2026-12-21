@@ -48,6 +48,22 @@ macro_rules! conn_api {
             $aw!(self.core.invoke(method, request))
         }
 
+        /// Makes several calls at once, each `(method, request)` as for
+        /// [`invoke`](Self::invoke), all in flight together on the one
+        /// connection, each on an HTTP/2 stream of its own: one write
+        /// sends them (in waves of at most 128, and as many as the server
+        /// allows), and their answers are read as they come. `each` is
+        /// given every call's index and its response message, or its
+        /// error, in order. An error returned is the connection's: the
+        /// calls not yet given to `each` may or may not have been made.
+        pub $($kw)? fn invoke_many(
+            &mut self,
+            calls: &[(&str, &[u8])],
+            mut each: impl FnMut(usize, Result<&[u8]>),
+        ) -> Result<()> {
+            $aw!(self.core.invoke_many(calls, &mut each))
+        }
+
         /// Creates a collection.
         pub $($kw)? fn create_collection(&mut self, config: &CollectionConfig<'_>) -> Result<()> {
             $aw!(self.core.create_collection(config))
@@ -87,6 +103,21 @@ macro_rules! conn_api {
             $aw!(self.core.upsert(collection, points, wait))
         }
 
+        /// [`upsert`](Self::upsert)s each of `batches` in a call of its own,
+        /// all in flight at once on the one connection, as
+        /// [`invoke_many`](Self::invoke_many) makes them: the server writes
+        /// them in parallel. `each` is given every batch's index and its
+        /// outcome, in order.
+        pub $($kw)? fn upsert_many(
+            &mut self,
+            collection: &str,
+            batches: &[&[Point<'_>]],
+            wait: bool,
+            mut each: impl FnMut(usize, Result<Update>),
+        ) -> Result<()> {
+            $aw!(self.core.upsert_many(collection, batches, wait, &mut each))
+        }
+
         /// [`upsert`](Self::upsert)s the points of a [`Batch`], and empties
         /// it.
         pub $($kw)? fn upsert_batch(&mut self, collection: &str, batch: &mut Batch, wait: bool) -> Result<Update> {
@@ -118,6 +149,19 @@ macro_rules! conn_api {
             wait: bool,
         ) -> Result<Update> {
             $aw!(self.core.set_payload(collection, ids, payload, wait))
+        }
+
+        /// Merges the members of `json`, the text of a JSON object, into
+        /// the payloads of the points with `ids`: written straight into the
+        /// request, with nothing built between.
+        pub $($kw)? fn set_payload_json(
+            &mut self,
+            collection: &str,
+            ids: &[PointId<'_>],
+            json: &str,
+            wait: bool,
+        ) -> Result<Update> {
+            $aw!(self.core.set_payload_json(collection, ids, json, wait))
         }
 
         /// Finds the points nearest a vector, nearest first, each with its

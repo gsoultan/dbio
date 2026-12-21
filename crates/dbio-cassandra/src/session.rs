@@ -702,14 +702,15 @@ impl<L: Lender> Shared<L> {
         let targets = plan.as_slice();
         let mut last = None;
         let mut from = 0;
-        if let (Some(delay), false, true, [t0, t1, ..]) = (
-            self.config.speculative_delay,
-            <L::S as dbio_core::transport::Transport>::BLOCKING,
-            resend && !is_lwt(cql),
-            targets,
-        ) && let Some(mut op2) = op.twin()
+        if let (Some(delay), true, [t0, t1, ..]) = (self.config.speculative_delay, resend && !is_lwt(cql), targets)
+            && let Some(mut op2) = op.twin()
         {
-            match self.speculate(&topo, (t0, t1), delay, cql, params, (&mut op, &mut op2)).await {
+            let raced = if <L::S as dbio_core::transport::Transport>::BLOCKING {
+                self.speculate_sliced(&topo, (t0, t1), delay, cql, params, (&mut op, &mut op2))
+            } else {
+                self.speculate(&topo, (t0, t1), delay, cql, params, (&mut op, &mut op2)).await
+            };
+            match raced {
                 Ok(Step::Done(r)) => return r,
                 Ok(Step::Next(e)) => {
                     last = Some(e);
@@ -724,7 +725,7 @@ impl<L: Lender> Shared<L> {
             }
         }
         for t in targets.get(from..).unwrap_or_default() {
-            match self.on_target(&topo, t, cql, params, &mut op, resend).await {
+            match self.on_target(&topo, t, cql, params, &mut op, (resend, None)).await {
                 Step::Done(r) => return r,
                 Step::Next(e) => last = Some(e),
             }
@@ -745,7 +746,7 @@ impl<L: Lender> Shared<L> {
         params: &P,
         (op, op2): (&mut O, &mut O),
     ) -> Result<Step<O::Out>> {
-        let mut a = pin!(self.on_target(topo, t0, cql, params, op, true));
+        let mut a = pin!(self.on_target(topo, t0, cql, params, op, (true, None)));
         let mut timer = pin!(<L::S as Connect>::sleep(delay));
         let early = poll_fn(|cx| match a.as_mut().poll(cx) {
             Poll::Ready(s) => Poll::Ready(Some(s)),
@@ -758,7 +759,7 @@ impl<L: Lender> Shared<L> {
             None => {}
         }
         self.speculative.fetch_add(1, Ordering::Relaxed);
-        let mut b = pin!(self.on_target(topo, t1, cql, params, op2, true));
+        let mut b = pin!(self.on_target(topo, t1, cql, params, op2, (true, None)));
         let (mut ra, mut rb) = (None, None);
         let first = poll_fn(|cx| {
             if ra.is_none()
@@ -787,6 +788,66 @@ impl<L: Lender> Shared<L> {
         })
     }
 
+    /// [`speculate`](Self::speculate) on a blocking API, whose thread
+    /// waits on one socket at a time: `t0`'s reads wait up to `delay`;
+    /// past it, `op2` goes to `t1`, and the two are polled in turn, each
+    /// read waiting a slice of the delay (a quarter, 100 µs to 2 ms), until
+    /// one answers. The loser is dropped and its connection closed. The
+    /// race as a whole is bounded by the connection's I/O timeout.
+    fn speculate_sliced<P: Params + ?Sized, O: Op<L::S>>(
+        &self,
+        topo: &Topo<L>,
+        (t0, t1): (&Target, &Target),
+        delay: Duration,
+        cql: &str,
+        params: &P,
+        (op, op2): (&mut O, &mut O),
+    ) -> Result<Step<O::Out>> {
+        let slice = std::cell::Cell::new(delay);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut a = pin!(self.on_target(topo, t0, cql, params, op, (true, Some(&slice))));
+        match a.as_mut().poll(&mut cx) {
+            Poll::Ready(Step::Next(e)) => return Err(e),
+            Poll::Ready(done) => return Ok(done),
+            Poll::Pending => {}
+        }
+        self.speculative.fetch_add(1, Ordering::Relaxed);
+        let turn = (delay / 4).clamp(Duration::from_micros(100), Duration::from_millis(2));
+        slice.set(turn);
+        let limit = self.config.io_timeout.map(|t| Instant::now() + t);
+        let mut b = pin!(self.on_target(topo, t1, cql, params, op2, (true, Some(&slice))));
+        let (mut ra, mut rb) = (None, None);
+        loop {
+            if rb.is_none() {
+                match b.as_mut().poll(&mut cx) {
+                    Poll::Ready(s @ Step::Done(_)) => return Ok(s),
+                    Poll::Ready(s) => {
+                        rb = Some(s);
+                        // Only `t0` is left: its reads wait whole.
+                        slice.set(Duration::from_secs(3600));
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if ra.is_none() {
+                match a.as_mut().poll(&mut cx) {
+                    Poll::Ready(s @ Step::Done(_)) => return Ok(s),
+                    Poll::Ready(s) => {
+                        ra = Some(s);
+                        slice.set(Duration::from_secs(3600));
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if ra.is_some() && rb.is_some() {
+                return Ok(rb.or(ra).unwrap_or(Step::Next(Error::Closed)));
+            }
+            if limit.is_some_and(|l| Instant::now() >= l) {
+                return Ok(Step::Next(Error::Io(std::io::ErrorKind::TimedOut.into())));
+            }
+        }
+    }
+
     /// Runs `op` on one target: `Done` with its answer, or an error that
     /// ends the statement; `Next` when the next node is to be tried.
     async fn on_target<P: Params + ?Sized, O: Op<L::S>>(
@@ -796,7 +857,7 @@ impl<L: Lender> Shared<L> {
         cql: &str,
         params: &P,
         op: &mut O,
-        resend: bool,
+        (resend, slice): (bool, Option<&std::cell::Cell<Duration>>),
     ) -> Step<O::Out> {
         let Some(host) = topo.hosts.get(t.host as usize) else { return Step::Next(Error::Closed) };
         let mut lent = match self.lend(host, t.shard).await {
@@ -809,7 +870,12 @@ impl<L: Lender> Shared<L> {
             }
         };
         let core = L::core(&mut lent);
-        let r = op.call(core, cql, params).await;
+        let r = match slice {
+            // Racing on a blocking API: the statement's reads wait a slice
+            // at a time; the lend above waited as usual.
+            Some(slice) => Sliced { f: pin!(op.call(core, cql, params)), slice }.await,
+            None => op.call(core, cql, params).await,
+        };
         match r {
             Ok(v) => {
                 self.mark_up(host);
@@ -958,6 +1024,21 @@ pub(crate) enum Step<T> {
     Done(Result<T>),
     /// The node failed it in a way the next may not.
     Next(Error),
+}
+
+/// A future whose blocking reads wait a slice at a time; see
+/// [`dbio_core::stream::with_read_slice`].
+struct Sliced<'s, F> {
+    f: F,
+    slice: &'s std::cell::Cell<Duration>,
+}
+
+impl<F: Future + Unpin> Future for Sliced<'_, F> {
+    type Output = F::Output;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
+        let slice = self.slice.get();
+        dbio_core::stream::with_read_slice(slice, || std::pin::Pin::new(&mut self.f).poll(cx))
+    }
 }
 
 pub(crate) trait Op<S> {

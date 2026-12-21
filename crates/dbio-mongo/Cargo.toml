@@ -23,7 +23,12 @@ gssapi = ["dbio-core/gssapi"]
 # Client-side field level encryption (explicit, the local KMS): values
 # encrypted and decrypted by the client with AES-256-CBC and HMAC-SHA-512,
 # as every MongoDB driver reads them.
+# The aws, azure and gcp KMS providers come with it (one HTTPS request
+# per data key; https needs the tls feature).
 csfle = ["dep:aes", "dep:getrandom"]
+# GCP service account keys: access tokens got with a JWT signed by RSA.
+# Without it, give the gcp provider an access token.
+csfle-gcp = ["csfle", "dep:rsa"]
 
 [dependencies]
 dbio-core.workspace = true
@@ -34,6 +39,7 @@ hmac = "0.13"
 md-5 = "0.11"
 aes = { version = "0.8", optional = true }
 getrandom = { version = "0.2", optional = true }
+rsa = { version = "0.9", optional = true, features = ["sha2"] }
 
 [dev-dependencies]
 # The shared timing loop and counting allocator, for examples/bench.rs.
@@ -47,4 +53,8 @@ required-features = ["kinetio"]
 
 [[test]]
 name = "csfle"
+required-features = ["csfle"]
+
+[[test]]
+name = "kms"
 required-features = ["csfle"]

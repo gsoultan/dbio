@@ -1,12 +1,14 @@
-//! Unary gRPC calls over HTTP/2 (RFC 9113), on one connection, one call at
-//! a time: in plain text with prior knowledge (h2c) or over TLS.
+//! gRPC calls over HTTP/2 (RFC 9113) on one connection: in plain text with
+//! prior knowledge (h2c) or over TLS. One call at a time, or several in
+//! flight at once on their own streams.
 //!
 //! A call's HEADERS and DATA frames, and any control frame owed, go out in
 //! one write when the flow-control windows allow, which the client's
-//! settings make large; its response is read frame by frame into a buffer
-//! the connection keeps, the message's DATA gathered into another. The
-//! client sets the server's HPACK table to size 0, so no header state
-//! outlives a header block.
+//! settings make large; several calls sent together go out in that same
+//! write. Responses are read frame by frame into a buffer the connection
+//! keeps, each stream's DATA gathered into a buffer of its own, kept for
+//! the next call. The client sets the server's HPACK table to size 0, so
+//! no header state outlives a header block.
 
 use crate::error::{DbError, Error, Result};
 use crate::hpack;
@@ -55,6 +57,10 @@ pub(crate) const UNAVAILABLE: u32 = 14;
 
 const BAD: Error = Error::Protocol("a malformed HTTP/2 frame");
 
+/// The most calls sent together before their answers are read: more wait
+/// for the next wave, so the buffers held stay bounded.
+pub(crate) const WAVE_MAX: usize = 128;
+
 /// The buffers of a connection, kept for the next when it closes.
 #[derive(Default)]
 pub(crate) struct Bufs {
@@ -63,18 +69,74 @@ pub(crate) struct Bufs {
     body: Vec<u8>,
 }
 
-/// What has come of the call's response so far.
+/// A call in flight: what has come of its response so far.
 #[derive(Default)]
 struct Resp {
+    /// Its stream.
+    id: u32,
     /// The first header block has been read.
     headers: bool,
     http_status: u16,
     grpc_status: Option<u32>,
     /// The stream ended.
     ended: bool,
-    /// A header block is open, waiting on CONTINUATION frames: its stream,
-    /// and whether it ends the stream.
-    block: Option<(u32, bool)>,
+    /// The server did not process the call (GOAWAY or REFUSED_STREAM): it
+    /// can be sent again on another connection.
+    refused: Option<io::ErrorKind>,
+    /// The response's DATA: a length-prefixed message.
+    body: Vec<u8>,
+    /// Its grpc-message.
+    message: Vec<u8>,
+}
+
+impl Resp {
+    fn reset(&mut self, id: u32) {
+        self.id = id;
+        self.headers = false;
+        self.http_status = 0;
+        self.grpc_status = None;
+        self.ended = false;
+        self.refused = None;
+        self.body.clear();
+        if self.body.capacity() > BUF_KEEP {
+            self.body.shrink_to(READ_BUF);
+        }
+        self.message.clear();
+    }
+}
+
+/// The calls of [`H2::calls`]: the path and message of each.
+pub(crate) trait Calls {
+    fn count(&self) -> usize;
+    fn get(&self, i: usize) -> (&[u8], &[u8]);
+}
+
+/// Calls of any methods, as the caller gives them.
+impl Calls for [(&str, &[u8])] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn get(&self, i: usize) -> (&[u8], &[u8]) {
+        self.get(i).map_or((&[][..], &[][..]), |(p, m)| (p.as_bytes(), *m))
+    }
+}
+
+/// Calls of one method, their messages laid end to end in one buffer.
+pub(crate) struct Same<'a> {
+    pub(crate) path: &'a [u8],
+    pub(crate) req: &'a [u8],
+    /// Each message's range in `req`.
+    pub(crate) spans: &'a [(usize, usize)],
+}
+
+impl Calls for Same<'_> {
+    fn count(&self) -> usize {
+        self.spans.len()
+    }
+    fn get(&self, i: usize) -> (&[u8], &[u8]) {
+        let m = self.spans.get(i).and_then(|&(s, e)| self.req.get(s..e)).unwrap_or_default();
+        (self.path, m)
+    }
 }
 
 pub(crate) struct H2<S> {
@@ -89,10 +151,11 @@ pub(crate) struct H2<S> {
     /// A header block being gathered, and the strings it decodes to.
     block: Vec<u8>,
     scratch: Vec<u8>,
-    /// The response's DATA: a length-prefixed message.
-    body: Vec<u8>,
-    /// The last call's grpc-message.
-    message: Vec<u8>,
+    /// The calls in flight are `slots[..live]`, on the streams `first`,
+    /// `first + 2`, and so on; the slots past them are kept for later.
+    slots: Vec<Resp>,
+    live: usize,
+    first: u32,
     /// The header fields every call sends after `:path`.
     fixed: Vec<u8>,
     /// gzip for messages of [`COMPRESS_MIN`] bytes or more, when asked
@@ -101,17 +164,23 @@ pub(crate) struct H2<S> {
     zout: Vec<u8>,
     zin: Vec<u8>,
     https: bool,
-    id: u32,
     next_id: u32,
-    /// The server's SETTINGS_MAX_FRAME_SIZE and SETTINGS_INITIAL_WINDOW_SIZE.
+    /// The server's SETTINGS_MAX_FRAME_SIZE, SETTINGS_INITIAL_WINDOW_SIZE
+    /// and SETTINGS_MAX_CONCURRENT_STREAMS.
     peer_frame: usize,
     peer_window: i64,
-    /// The send windows: the connection's, and the call's stream's.
+    peer_streams: usize,
+    /// The send windows: the connection's, and that of the stream whose
+    /// message is being sent, `sending`.
     conn_window: i64,
     stream_window: i64,
+    sending: u32,
+    /// A header block is open, waiting on CONTINUATION frames: its stream,
+    /// and whether it ends the stream.
+    open_block: Option<(u32, bool)>,
     /// DATA received and not yet given back to the connection's window.
     owed: u64,
-    /// Bytes read for the current call: none means the server closed a
+    /// Bytes read since the call began: none means the server closed a
     /// kept-alive connection before it answered.
     pub(crate) got: usize,
     /// Set from a call's write until its response is read to its end. Still
@@ -122,8 +191,8 @@ pub(crate) struct H2<S> {
     pub(crate) served: u64,
     /// The server is going away: the connection takes no more calls.
     pub(crate) goaway: bool,
-    /// The server did not process the call (GOAWAY or REFUSED_STREAM): it
-    /// can be sent again on another connection.
+    /// The server did not process the last single call: it can be sent
+    /// again on another connection.
     pub(crate) refused: bool,
 }
 
@@ -171,19 +240,22 @@ impl<S: Connect> H2<S> {
             pending: Vec::with_capacity(256),
             block: Vec::with_capacity(1024),
             scratch: Vec::with_capacity(256),
-            body,
-            message: Vec::new(),
+            slots: vec![Resp { body, ..Resp::default() }],
+            live: 0,
+            first: 1,
             fixed: fixed.to_vec(),
             gzip: gzip.then(Gzip::new),
             zout: Vec::new(),
             zin: Vec::new(),
             https,
-            id: 0,
             next_id: 1,
             peer_frame: FRAME_MAX,
             peer_window: 65535,
+            peer_streams: usize::MAX,
             conn_window: 65535,
             stream_window: 0,
+            sending: 0,
+            open_block: None,
             owed: 0,
             got: 0,
             interrupted: false,
@@ -235,6 +307,7 @@ impl<S: Connect> H2<S> {
             ]);
             let v = be32(&self.buf, at + 2);
             match id {
+                3 => self.peer_streams = v as usize,
                 4 => {
                     let v = i64::from(v);
                     if v > WINDOW_MAX {
@@ -323,25 +396,107 @@ impl<S: Connect> H2<S> {
         }
     }
 
+    /// Starts a wave of calls: the connection must take them.
+    fn begin(&mut self) -> Result<()> {
+        if !self.usable() {
+            return Err(Error::Closed);
+        }
+        self.interrupted = true;
+        self.refused = false;
+        self.live = 0;
+        self.first = self.next_id;
+        self.out.clear();
+        self.owe();
+        Ok(())
+    }
+
+    /// Reads frames until every call in flight has its answer.
+    async fn answers(&mut self, max: usize) -> Result<()> {
+        if !self.out.is_empty() {
+            self.flush().await?;
+        }
+        while self.slots.get(..self.live).unwrap_or_default().iter().any(|r| !r.ended) {
+            let (kind, flags, stream, range) = self.read_frame().await?;
+            if self.frame(kind, flags, stream, range, max)? {
+                self.owe();
+                self.flush().await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Calls `path` with the encoded message `msg`; returns the range of
-    /// the response message in [`H2::body`], at most `max` bytes. A status
-    /// other than OK is [`Error::Db`].
+    /// the response message in the connection's body, at most `max` bytes.
+    /// A status other than OK is [`Error::Db`].
     pub(crate) async fn call(&mut self, path: &[u8], msg: &[u8], max: usize) -> Result<(usize, usize)> {
+        self.begin()?;
+        self.got = 0;
+        self.send(path, msg, max).await?;
+        self.answers(max).await?;
+        self.interrupted = false;
+        if let Some(kind) = self.slots.first().and_then(|r| r.refused) {
+            self.refused = true;
+            return Err(Error::Io(kind.into()));
+        }
+        self.served += 1;
+        self.finish(0, max)
+    }
+
+    /// Makes `calls` with several in flight at once, each on a stream of
+    /// its own, in waves of at most [`WAVE_MAX`] and as many as the server
+    /// allows, each wave's requests in one write. `each` is given every
+    /// call's index and its response message, or its error, in order. An
+    /// error returned, of the connection, leaves the calls not yet given to
+    /// `each` with no answer known.
+    pub(crate) async fn calls<C: Calls + ?Sized>(
+        &mut self,
+        calls: &C,
+        max: usize,
+        each: &mut dyn FnMut(usize, Result<&[u8]>),
+    ) -> Result<()> {
+        let n = calls.count();
+        let wave = WAVE_MAX.min(self.peer_streams).max(1);
+        self.got = 0;
+        let mut done = 0;
+        while done < n {
+            self.begin()?;
+            let end = done.saturating_add(wave).min(n);
+            for i in done..end {
+                let (path, msg) = calls.get(i);
+                self.send(path, msg, max).await?;
+            }
+            self.answers(max).await?;
+            for j in 0..end - done {
+                let r = match self.slots.get(j).and_then(|r| r.refused) {
+                    Some(kind) => Err(Error::Io(kind.into())),
+                    None => self.finish(j, max).map(|(s, e)| self.slot_slice(j, (s, e))),
+                };
+                each(done + j, r);
+            }
+            self.served += (end - done) as u64;
+            self.interrupted = false;
+            done = end;
+        }
+        Ok(())
+    }
+
+    /// Writes a call into `out`, and sends it as the flow-control windows
+    /// allow: packed when compression is on and that is smaller.
+    async fn send(&mut self, path: &[u8], msg: &[u8], max: usize) -> Result<()> {
         let packed = match &mut self.gzip {
             Some(g) if msg.len() >= COMPRESS_MIN => {
                 self.zout.clear();
                 g.pack(msg, &mut self.zout);
-                // Sent packed only when that is smaller.
                 self.zout.len() < msg.len()
             }
             _ => false,
         };
         if !packed {
-            return self.send(path, msg, 0, max).await;
+            return self.send_as(path, msg, 0, max).await;
         }
         // Lent to the call and given back, so its room is kept.
         let z = std::mem::take(&mut self.zout);
-        let r = self.send(path, &z, 1, max).await;
+        let r = self.send_as(path, &z, 1, max).await;
         self.zout = z;
         if self.zout.capacity() > BUF_KEEP {
             self.zout.clear();
@@ -350,25 +505,22 @@ impl<S: Connect> H2<S> {
         r
     }
 
-    /// Sends `msg`, packed if `flag` is 1, and reads the answer.
-    async fn send(&mut self, path: &[u8], msg: &[u8], flag: u8, max: usize) -> Result<(usize, usize)> {
-        if !self.usable() {
+    /// Writes `msg`, packed if `flag` is 1, on a new stream.
+    async fn send_as(&mut self, path: &[u8], msg: &[u8], flag: u8, max: usize) -> Result<()> {
+        let len = u32::try_from(msg.len()).map_err(|_| Error::Usage("a request over 4 GiB"))?;
+        if self.next_id >= (1 << 31) - 2 {
             return Err(Error::Closed);
         }
-        self.interrupted = true;
-        self.got = 0;
-        self.refused = false;
-        self.body.clear();
-        self.message.clear();
-        if self.body.capacity() > BUF_KEEP {
-            self.body.shrink_to(READ_BUF);
-        }
-        let len = u32::try_from(msg.len()).map_err(|_| Error::Usage("a request over 4 GiB"))?;
         let id = self.next_id;
         self.next_id += 2;
-        self.id = id;
-        self.out.clear();
-        self.owe();
+        let i = self.live;
+        if self.slots.len() <= i {
+            self.slots.push(Resp::default());
+        }
+        if let Some(r) = self.slots.get_mut(i) {
+            r.reset(id);
+        }
+        self.live += 1;
         // The header block: POST, the scheme and path, then the fixed
         // fields.
         let b = &mut self.block;
@@ -394,12 +546,12 @@ impl<S: Connect> H2<S> {
         }
         // The message, length-prefixed, in DATA frames as the windows
         // allow.
+        self.sending = id;
         self.stream_window = self.peer_window;
         let [l0, l1, l2, l3] = len.to_be_bytes();
         let prefix = [flag, l0, l1, l2, l3];
         let total = 5 + msg.len();
         let mut sent = 0;
-        let mut resp = Resp::default();
         while sent < total {
             let room =
                 (total - sent).min(self.peer_frame).min(self.conn_window.min(self.stream_window).max(0) as usize);
@@ -408,11 +560,11 @@ impl<S: Connect> H2<S> {
                 // until the server opens a window, or answers.
                 self.flush().await?;
                 let (kind, flags, stream, range) = self.read_frame().await?;
-                if self.frame(kind, flags, stream, range, &mut resp, max)? {
+                if self.frame(kind, flags, stream, range, max)? {
                     self.owe();
                     self.flush().await?;
                 }
-                if resp.ended {
+                if self.slots.get(i).is_none_or(|r| r.ended) {
                     // Answered early: the rest is not wanted.
                     frame_head(&mut self.pending, 4, RST_STREAM, 0, id);
                     self.pending.extend_from_slice(&8u32.to_be_bytes());
@@ -431,31 +583,25 @@ impl<S: Connect> H2<S> {
             self.conn_window -= room as i64;
             self.stream_window -= room as i64;
         }
-        if !self.out.is_empty() {
-            self.flush().await?;
+        self.sending = 0;
+        Ok(())
+    }
+
+    /// The slot of a call in flight on `stream` and not yet ended.
+    fn find(&self, stream: u32) -> Option<usize> {
+        let d = stream.checked_sub(self.first)?;
+        if d % 2 != 0 {
+            return None;
         }
-        while !resp.ended {
-            let (kind, flags, stream, range) = self.read_frame().await?;
-            if self.frame(kind, flags, stream, range, &mut resp, max)? {
-                self.owe();
-                self.flush().await?;
-            }
-        }
-        self.finish(&resp, max)
+        let i = (d / 2) as usize;
+        let r = self.slots.get(..self.live)?.get(i)?;
+        (r.id == stream && !r.ended).then_some(i)
     }
 
     /// Handles a frame; returns whether something is owed the server now.
-    fn frame(
-        &mut self,
-        kind: u8,
-        flags: u8,
-        stream: u32,
-        (s, e): (usize, usize),
-        resp: &mut Resp,
-        max: usize,
-    ) -> Result<bool> {
+    fn frame(&mut self, kind: u8, flags: u8, stream: u32, (s, e): (usize, usize), max: usize) -> Result<bool> {
         let len = e - s;
-        if let Some((open, _)) = resp.block {
+        if let Some((open, _)) = self.open_block {
             if kind != CONTINUATION || stream != open {
                 return Err(Error::Protocol("an HTTP/2 header block cut by another frame"));
             }
@@ -466,18 +612,20 @@ impl<S: Connect> H2<S> {
                     return Err(BAD);
                 }
                 self.owed += len as u64;
-                if stream == self.id && !resp.ended {
-                    if !resp.headers {
+                if let Some(i) = self.find(stream) {
+                    let (s, e) = self.unpad(flags, s, e)?;
+                    let H2 { slots, buf, .. } = self;
+                    let Some(r) = slots.get_mut(i) else { return Err(BAD) };
+                    if !r.headers {
                         return Err(Error::Protocol("HTTP/2 data before headers"));
                     }
-                    let (s, e) = self.unpad(flags, s, e)?;
-                    if self.body.len() + (e - s) > max.saturating_add(5) {
+                    if r.body.len() + (e - s) > max.saturating_add(5) {
                         return Err(Error::Protocol("a response larger than the limit"));
                     }
-                    room(&mut self.body, e - s);
-                    self.body.extend_from_slice(self.buf.get(s..e).unwrap_or_default());
+                    room(&mut r.body, e - s);
+                    r.body.extend_from_slice(buf.get(s..e).unwrap_or_default());
                     if flags & END_STREAM != 0 {
-                        resp.ended = true;
+                        r.ended = true;
                     }
                 }
                 Ok(self.owed >= 1 << 30)
@@ -495,19 +643,19 @@ impl<S: Connect> H2<S> {
                 }
                 self.block.clear();
                 self.fragment(s, e)?;
-                resp.block = Some((stream, flags & END_STREAM != 0));
+                self.open_block = Some((stream, flags & END_STREAM != 0));
                 if flags & END_HEADERS != 0 {
-                    self.end_block(resp)?;
+                    self.end_block()?;
                 }
                 Ok(false)
             }
             CONTINUATION => {
-                if resp.block.is_none() {
+                if self.open_block.is_none() {
                     return Err(BAD);
                 }
                 self.fragment(s, e)?;
                 if flags & END_HEADERS != 0 {
-                    self.end_block(resp)?;
+                    self.end_block()?;
                 }
                 Ok(false)
             }
@@ -515,25 +663,25 @@ impl<S: Connect> H2<S> {
                 if stream == 0 || len != 4 {
                     return Err(BAD);
                 }
-                if stream == self.id && !resp.ended {
+                if let Some(i) = self.find(stream) {
                     let code = be32(&self.buf, s);
+                    let Some(r) = self.slots.get_mut(i) else { return Err(BAD) };
+                    r.ended = true;
                     if code == 7 {
                         // REFUSED_STREAM: not processed.
-                        self.refused = true;
-                        return Err(Error::Io(io::ErrorKind::ConnectionReset.into()));
+                        r.refused = Some(io::ErrorKind::ConnectionReset);
+                        return Ok(false);
                     }
-                    let grpc = match code {
+                    r.headers = true;
+                    r.http_status = 200;
+                    r.grpc_status = Some(match code {
                         8 => CANCELLED,
                         11 => UNAVAILABLE,
                         _ => INTERNAL,
-                    };
-                    resp.ended = true;
-                    resp.headers = true;
-                    resp.http_status = 200;
-                    resp.grpc_status = Some(grpc);
-                    self.message.clear();
-                    self.message.extend_from_slice(b"the server reset the stream, HTTP/2 error ");
-                    put_u32(&mut self.message, code);
+                    });
+                    r.message.clear();
+                    r.message.extend_from_slice(b"the server reset the stream, HTTP/2 error ");
+                    put_u32(&mut r.message, code);
                 }
                 Ok(false)
             }
@@ -564,10 +712,13 @@ impl<S: Connect> H2<S> {
                 }
                 self.goaway = true;
                 let last = be32(&self.buf, s) & 0x7fff_ffff;
-                if self.id > last && !resp.ended {
-                    // The call was not processed.
-                    self.refused = true;
-                    return Err(Error::Io(io::ErrorKind::ConnectionAborted.into()));
+                let live = self.live;
+                for r in self.slots.iter_mut().take(live) {
+                    if r.id > last && !r.ended {
+                        // The call was not processed.
+                        r.ended = true;
+                        r.refused = Some(io::ErrorKind::ConnectionAborted);
+                    }
                 }
                 Ok(false)
             }
@@ -584,7 +735,7 @@ impl<S: Connect> H2<S> {
                     if self.conn_window > WINDOW_MAX {
                         return Err(Error::Protocol("an HTTP/2 window over the largest"));
                     }
-                } else if stream == self.id {
+                } else if stream == self.sending {
                     self.stream_window += inc;
                     if self.stream_window > WINDOW_MAX {
                         return Err(Error::Protocol("an HTTP/2 window over the largest"));
@@ -622,19 +773,19 @@ impl<S: Connect> H2<S> {
     }
 
     /// Reads a whole header block.
-    fn end_block(&mut self, resp: &mut Resp) -> Result<()> {
-        let Some((stream, end)) = resp.block.take() else { return Err(BAD) };
-        if stream != self.id || resp.ended {
-            // Another stream's: with no dynamic table, nothing to keep.
-            return Ok(());
-        }
-        let trailers = resp.headers;
+    fn end_block(&mut self) -> Result<()> {
+        let Some((stream, end)) = self.open_block.take() else { return Err(BAD) };
+        // Another stream's: with no dynamic table, nothing to keep.
+        let Some(i) = self.find(stream) else { return Ok(()) };
+        let H2 { block, scratch, slots, .. } = self;
+        let Some(r) = slots.get_mut(i) else { return Err(BAD) };
+        let trailers = r.headers;
         if trailers && !end {
             return Err(Error::Protocol("HTTP/2 trailers that do not end the stream"));
         }
-        let H2 { block, scratch, message, .. } = self;
-        let mut http_status = resp.http_status;
-        let mut grpc_status = resp.grpc_status;
+        let mut http_status = r.http_status;
+        let mut grpc_status = r.grpc_status;
+        let message = &mut r.message;
         hpack::decode(block, scratch, |name, value| {
             match name {
                 b":status" if !trailers => {
@@ -651,22 +802,23 @@ impl<S: Connect> H2<S> {
             }
             Ok(())
         })?;
-        resp.http_status = http_status;
-        resp.grpc_status = grpc_status;
-        resp.headers = true;
+        r.http_status = http_status;
+        r.grpc_status = grpc_status;
+        r.headers = true;
         if end {
-            resp.ended = true;
+            r.ended = true;
         }
         Ok(())
     }
 
-    /// The outcome of an ended response.
-    fn finish(&mut self, resp: &Resp, max: usize) -> Result<(usize, usize)> {
-        self.interrupted = false;
-        self.served += 1;
-        if resp.http_status != 200 {
+    /// The outcome of call `i`'s ended response: the range of its message
+    /// in its body.
+    fn finish(&mut self, i: usize, max: usize) -> Result<(usize, usize)> {
+        let H2 { slots, gzip, zin, .. } = self;
+        let Some(r) = slots.get_mut(i) else { return Err(BAD) };
+        if r.http_status != 200 {
             // A proxy, or a server that is not gRPC.
-            let code = match resp.http_status {
+            let code = match r.http_status {
                 400 => INTERNAL,
                 401 => 16,
                 403 => 7,
@@ -675,15 +827,15 @@ impl<S: Connect> H2<S> {
                 _ => 2,
             };
             let mut m = String::from("HTTP ");
-            m.push_str(&resp.http_status.to_string());
+            m.push_str(&r.http_status.to_string());
             return Err(Error::Db(Box::new(DbError { code, message: m })));
         }
-        match resp.grpc_status {
+        match r.grpc_status {
             None => {
                 Err(Error::Db(Box::new(DbError { code: INTERNAL, message: "the server sent no grpc-status".into() })))
             }
             Some(0) => {
-                let b = &self.body;
+                let b = &r.body;
                 let Some((&[flag, a, b2, c, d], rest)) = b.split_first_chunk::<5>() else {
                     return Err(Error::Db(Box::new(DbError {
                         code: INTERNAL,
@@ -696,31 +848,35 @@ impl<S: Connect> H2<S> {
                 match flag {
                     0 => Ok((5, b.len())),
                     // gzip, the one encoding offered.
-                    1 if self.gzip.is_some() => {
-                        self.zin.clear();
-                        if self.zin.capacity() > BUF_KEEP {
-                            self.zin.shrink_to(READ_BUF);
+                    1 if gzip.is_some() => {
+                        zin.clear();
+                        if zin.capacity() > BUF_KEEP {
+                            zin.shrink_to(READ_BUF);
                         }
-                        gzip::gunzip(rest, max, &mut self.zin)
+                        gzip::gunzip(rest, max, zin)
                             .map_err(|_| Error::Protocol("a gzip gRPC message that does not unpack"))?;
-                        std::mem::swap(&mut self.body, &mut self.zin);
-                        Ok((0, self.body.len()))
+                        std::mem::swap(&mut r.body, zin);
+                        Ok((0, r.body.len()))
                     }
                     _ => Err(Error::Protocol("a compressed gRPC message, which was not asked for")),
                 }
             }
             Some(code) => {
-                let message = dbio_core::url::percent_decode(&String::from_utf8_lossy(&self.message), false)
+                let message = dbio_core::url::percent_decode(&String::from_utf8_lossy(&r.message), false)
                     .map(|m| m.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&self.message).into_owned());
+                    .unwrap_or_else(|_| String::from_utf8_lossy(&r.message).into_owned());
                 Err(Error::Db(Box::new(DbError { code, message })))
             }
         }
     }
 
-    /// The bytes of the response body.
-    pub(crate) fn slice(&self, (s, e): (usize, usize)) -> &[u8] {
-        self.body.get(s..e).unwrap_or_default()
+    fn slot_slice(&self, i: usize, (s, e): (usize, usize)) -> &[u8] {
+        self.slots.get(i).and_then(|r| r.body.get(s..e)).unwrap_or_default()
+    }
+
+    /// The bytes of the last single call's response body.
+    pub(crate) fn slice(&self, range: (usize, usize)) -> &[u8] {
+        self.slot_slice(0, range)
     }
 
     /// Whether the connection has nothing unread and the server has not
@@ -735,7 +891,7 @@ impl<S: Connect> H2<S> {
         let mut bufs = Bufs {
             buf: std::mem::take(&mut self.buf),
             out: std::mem::take(&mut self.out),
-            body: std::mem::take(&mut self.body),
+            body: self.slots.first_mut().map(|r| std::mem::take(&mut r.body)).unwrap_or_default(),
         };
         for b in [&mut bufs.buf, &mut bufs.out, &mut bufs.body] {
             if b.capacity() > BUF_KEEP {

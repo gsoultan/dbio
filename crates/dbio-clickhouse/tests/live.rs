@@ -925,13 +925,14 @@ fn external_tables() {
 }
 
 #[test]
-fn sparse_columns_arrive_dense() {
+fn sparse_columns() {
     for mut c in conns() {
         let t = format!("dbio_sparse_{}", std::process::id());
         c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
         c.execute(
             &format!(
-                "CREATE TABLE {t} (id UInt64, v UInt64, s String) ENGINE = MergeTree ORDER BY id \
+                "CREATE TABLE {t} (id UInt64, v UInt64, s String, f FixedString(3), d Decimal(18, 2), \
+                 tu Tuple(a UInt32, b String), n Nullable(Int32)) ENGINE = MergeTree ORDER BY id \
                  SETTINGS ratio_of_defaults_for_sparse_serialization = 0.5"
             ),
             &(),
@@ -939,7 +940,9 @@ fn sparse_columns_arrive_dense() {
         .unwrap();
         c.execute(
             &format!(
-                "INSERT INTO {t} SELECT number, if(number % 100 = 0, number, 0), if(number % 100 = 0, 'x', '') \
+                "INSERT INTO {t} SELECT number, if(number % 100 = 0, number, 0), if(number % 100 = 0, 'x', ''), \
+                 if(number % 50 = 0, 'abc', ''), if(number % 25 = 0, number / 100, 0), \
+                 (if(number % 10 = 0, number, 0), if(number % 7 = 0, 'y', '')), if(number % 3 = 0, NULL, 0) \
                  FROM numbers(100000)"
             ),
             &(),
@@ -953,15 +956,127 @@ fn sparse_columns_arrive_dense() {
             )
             .unwrap();
         assert!(kinds.contains("Sparse"), "{kinds}");
-        let (mut sum, mut xs) = (0u64, 0);
-        c.for_each(&format!("SELECT v, s FROM {t}"), &(), |r| {
-            sum += r.get::<u64, _>(0)?;
-            xs += (r.get::<&str, _>(1)? == "x") as u32;
+        // The server sends the sparse columns as they are stored: every
+        // row reads as the dense column would.
+        let (mut sum, mut xs, mut fs, mut ds, mut ta, mut tb, mut nulls, mut rows) = (0u64, 0, 0, 0i128, 0u64, 0, 0, 0);
+        c.for_each(&format!("SELECT id, v, s, f, d, tu, n FROM {t}"), &(), |r| {
+            let id: u64 = r.get(0)?;
+            let v: u64 = r.get(1)?;
+            assert_eq!(v, if id % 100 == 0 { id } else { 0 });
+            sum += v;
+            xs += (r.get::<&str, _>(2)? == "x") as u32;
+            let f: &[u8] = r.get(3)?;
+            assert!(f == b"abc" || f == [0, 0, 0], "{f:?}");
+            fs += (f == b"abc") as u32;
+            let d: dbio_clickhouse::Decimal = r.get(4)?;
+            ds += d.mantissa;
+            let (a, b): (u32, &str) = r.get(5)?;
+            ta += a as u64;
+            tb += (b == "y") as u32;
+            nulls += r.get::<Option<i32>, _>(6)?.is_none() as u32;
+            rows += 1;
             Ok(())
         })
         .unwrap();
-        assert_eq!((sum, xs), ((0..100000u64).filter(|i| i % 100 == 0).sum(), 1000));
+        let n = 0..100000u64;
+        assert_eq!(rows, 100000);
+        assert_eq!((sum, xs, fs), (n.clone().filter(|i| i % 100 == 0).sum(), 1000, 2000));
+        assert_eq!(ds, n.clone().filter(|i| i % 25 == 0).map(|i| i as i128).sum::<i128>());
+        assert_eq!((ta, tb), (n.clone().filter(|i| i % 10 == 0).sum(), 100000u32.div_ceil(7)));
+        assert_eq!(nulls, 100000u32.div_ceil(3));
+        // A few rows, read where the defaults and the values meet.
+        let mut got = Vec::new();
+        c.for_each(
+            &format!("SELECT id, v, s FROM {t} WHERE id IN (0, 1, 99, 100, 101, 99999) ORDER BY id"),
+            &(),
+            |r| {
+                got.push((r.get::<u64, _>(0)?, r.get::<u64, _>(1)?, r.get::<String, _>(2)?));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let want = [(0, 0, "x"), (1, 0, ""), (99, 0, ""), (100, 100, "x"), (101, 0, ""), (99999, 0, "")];
+        assert_eq!(got, want.map(|(a, b, c)| (a, b, c.to_string())));
         drop_table(&mut c, &t);
+    }
+}
+
+#[test]
+fn aggregate_function_states() {
+    for mut c in conns() {
+        // Each state read into the value it finalizes to, as
+        // finalizeAggregation gives it beside.
+        let q = "SELECT g, countState(), sumState(n), sumState(toInt8(n) - 50), sumState(toFloat32(n) / 2), \
+                 sumState(toDecimal32(n, 2)), sumWithOverflowState(toUInt8(n)), avgState(n), avgState(toDecimal64(n, 3)), \
+                 minState(n), maxState(toString(n)), anyState(toDate('2024-01-01') + n), anyLastState(toFixedString('ab', 2)), \
+                 uniqExactState(n % 7), uniqExactState(toString(n % 5)), countIfState(n > 10), sumIfState(n, n % 2 = 0), \
+                 minIfState(n, n > 1000), maxIfState(toString(n), n > 1000), \
+                 finalizeAggregation(avgState(n)), finalizeAggregation(uniqExactState(toString(n % 5))) \
+                 FROM (SELECT number AS n FROM numbers(100)) GROUP BY n % 3 AS g ORDER BY g";
+        let mut rows = c.query(q, &()).unwrap();
+        let mut seen = 0;
+        while let Some(r) = rows.next().unwrap() {
+            let g: u8 = r.get(0).unwrap();
+            let ns: Vec<u64> = (0..100).filter(|n| n % 3 == g as u64).collect();
+            assert_eq!(r.get::<u64, _>(1).unwrap(), ns.len() as u64);
+            assert_eq!(r.get::<u64, _>(2).unwrap(), ns.iter().sum::<u64>());
+            assert_eq!(r.get::<i64, _>(3).unwrap(), ns.iter().map(|&n| n as i64 - 50).sum::<i64>());
+            assert_eq!(r.get::<f64, _>(4).unwrap(), ns.iter().map(|&n| n as f64 / 2.0).sum::<f64>());
+            let d: dbio_clickhouse::Decimal = r.get(5).unwrap();
+            assert_eq!((d.mantissa, d.scale), (ns.iter().sum::<u64>() as i128 * 100, 2));
+            assert_eq!(r.get::<u8, _>(6).unwrap(), ns.iter().map(|&n| n as u8).fold(0u8, |a, b| a.wrapping_add(b)));
+            let avg: f64 = r.get(7).unwrap();
+            assert_eq!(avg, r.get::<f64, _>(19).unwrap());
+            assert!((r.get::<f64, _>(8).unwrap() - avg).abs() < 1e-9);
+            assert_eq!(r.get::<u64, _>(9).unwrap(), ns[0]);
+            assert_eq!(r.get::<&str, _>(10).unwrap(), ns.iter().map(|n| n.to_string()).max().unwrap());
+            let day: dbio_clickhouse::Date = r.get(11).unwrap();
+            let _ = day;
+            assert_eq!(r.get::<&str, _>(12).unwrap(), "ab");
+            assert_eq!(r.get::<u64, _>(13).unwrap(), 7);
+            assert_eq!(r.get::<u64, _>(14).unwrap(), 5);
+            assert_eq!(r.get::<u64, _>(14).unwrap(), r.get::<u64, _>(20).unwrap());
+            assert_eq!(r.get::<u64, _>(15).unwrap(), ns.iter().filter(|&&n| n > 10).count() as u64);
+            assert_eq!(r.get::<u64, _>(16).unwrap(), ns.iter().filter(|&&n| n % 2 == 0).sum::<u64>());
+            // No row met the condition: no value.
+            assert_eq!(r.get::<Option<u64>, _>(17).unwrap(), None);
+            assert!(r.is_null(18));
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
+        drop(rows);
+        // Kept in an AggregatingMergeTree, and an empty group's average.
+        let t = table(
+            &mut c,
+            "k UInt8, n AggregateFunction(count), s AggregateFunction(sum, UInt64), a AggregateFunction(avg, Float64)",
+        );
+        c.execute(
+            &format!(
+                "INSERT INTO {t} SELECT 1, countState(), sumState(number), avgState(toFloat64(number)) FROM numbers(10)"
+            ),
+            &(),
+        )
+        .unwrap();
+        c.execute(
+            &format!(
+                "INSERT INTO {t} SELECT 2, countState(), sumState(number), avgState(toFloat64(number)) FROM numbers(0)"
+            ),
+            &(),
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        c.for_each(&format!("SELECT k, n, s, a FROM {t} ORDER BY k"), &(), |r| {
+            got.push((r.get::<u8, _>(0)?, r.get::<u64, _>(1)?, r.get::<u64, _>(2)?, r.get::<f64, _>(3)?));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&got[..1], [(1, 10, 45, 4.5)]);
+        assert!(got.len() == 1 || (got[1].1 == 0 && got[1].3.is_nan()), "{got:?}");
+        drop_table(&mut c, &t);
+        // A function whose state the driver does not read: a clear error
+        // (which closes the connection, as any type it cannot read does).
+        let e = c.query_scalar::<u64, _>("SELECT quantileState(0.5)(number) FROM numbers(10)", &()).unwrap_err();
+        assert!(matches!(e, dbio_clickhouse::Error::Unsupported(_)), "{e:?}");
     }
 }
 
@@ -1106,4 +1221,89 @@ fn zstd_compression() {
     let mut c = Conn::connect_config(&url_cfg).unwrap();
     let m: String = c.query_scalar("SELECT getSetting('network_compression_method')", &()).unwrap();
     assert_eq!(m, "ZSTD");
+}
+
+#[test]
+fn json_read_natively() {
+    let Some(u) = url() else { return };
+    for compress in [false, true] {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.compress(compress).setting("output_format_native_write_json_as_string", "0");
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        let t = table(&mut c, "id UInt32, j JSON(n UInt32, `s p` String, max_dynamic_paths = 2, SKIP z)");
+        c.execute(
+            &format!(
+                "INSERT INTO {t} VALUES (1, '{{\"n\": 7, \"s p\": \"x\", \"a\": 1, \"b\": {{\"c\": \"y\"}}, \"z\": 9}}'), (2, '{{\"a\": [1, 2], \"d\": true}}'), (3, '{{}}'), (4, '{{\"e\": 2.5, \"f\": \"g\"}}')"
+            ),
+            &(),
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        c.for_each(&format!("SELECT id, j FROM {t} ORDER BY id"), &(), |r| {
+            let id: u32 = r.get(0)?;
+            let j = r.value(1)?.json().expect("an object");
+            assert!(r.value(1)?.get::<&str>().is_err());
+            let mut paths = Vec::new();
+            for (p, v) in j.iter() {
+                let text = match p {
+                    "n" => v.get::<u32>()?.to_string(),
+                    "s p" => v.get::<String>()?,
+                    _ => match v.dynamic().unwrap() {
+                        ("Int64", x) => x.get::<i64>()?.to_string(),
+                        ("Float64", x) => x.get::<f64>()?.to_string(),
+                        ("String", x) => x.get::<String>()?,
+                        ("Bool", x) => x.get::<bool>()?.to_string(),
+                        (ty, x) => format!("{ty} {:?}", x.get::<Vec<Option<i64>>>()?),
+                    },
+                };
+                paths.push(format!("{p}={text}"));
+            }
+            assert_eq!(j.get("n").unwrap().get::<u32>()?, if id == 1 { 7 } else { 0 });
+            assert!(j.get("z").is_none());
+            seen.push(paths.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                "n=7 s p=x a=1 b.c=y",
+                "n=0 s p= a=Array(Nullable(Int64)) [Some(1), Some(2)] d=true",
+                "n=0 s p=",
+                "n=0 s p= e=2.5 f=g",
+            ]
+        );
+        // Many rows over several blocks, each naming its own paths, and
+        // JSON inside an array.
+        let mut total = 0u64;
+        let mut rows = 0;
+        c.for_each(
+            "SELECT if(number % 2 = 0, toJSONString(map('k', number)), toJSONString(map('o', number)))::JSON FROM numbers(100000)",
+            &(),
+            |r| {
+                let j = r.value(0)?.json().unwrap();
+                let (p, v) = j.iter().next().unwrap();
+                assert!(p == "k" || p == "o");
+                total += v.dynamic().unwrap().1.get::<i64>()? as u64;
+                rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((rows, total), (100000, (0..100000u64).sum::<u64>()));
+        let mut n = 0;
+        c.for_each("SELECT ['{\"a\": 1}'::JSON, '{\"b\": \"x\"}'::JSON]", &(), |r| {
+            let arr: dbio_clickhouse::Array<'_> = r.get(0)?;
+            let a = arr.get(0).unwrap().json().unwrap();
+            assert_eq!(a.get("a").unwrap().dynamic().unwrap().1.get::<i64>()?, 1);
+            assert!(a.get("b").is_none());
+            let b = arr.get(1).unwrap().json().unwrap();
+            assert_eq!(b.get("b").unwrap().get::<&str>()?, "x");
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        drop_table(&mut c, &t);
+    }
 }

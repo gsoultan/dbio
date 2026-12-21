@@ -36,6 +36,9 @@ pub enum Error {
     /// A Kerberos login failed on the client's side: the library's
     /// message (no ticket, no such service principal).
     Kerberos(Box<str>),
+    /// A KMS provider (AWS, Azure, GCP) refused to wrap or unwrap a data
+    /// key: its HTTP status and message.
+    Kms(Box<str>),
     /// A value could not be converted to or from BSON.
     Conversion(Box<ConversionError>),
     /// What the server or the call asks for is something the driver does
@@ -150,6 +153,7 @@ impl fmt::Display for Error {
             Error::Tls(m) => write!(f, "tls: {m}"),
             Error::Auth(m) => write!(f, "authentication: {m}"),
             Error::Kerberos(m) => write!(f, "Kerberos: {m}"),
+            Error::Kms(m) => write!(f, "KMS: {m}"),
             Error::Conversion(c) => {
                 write!(f, "cannot convert between {} and BSON {}: {}", c.rust_type, c.bson_type, c.reason)
             }

@@ -27,11 +27,11 @@ while let Some(hit) = hits.next()? {
 
 | | |
 | :--- | :--- |
-| **Connect** | `qdrant://api-key@host:6334`, the gRPC port (`qdrants://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect and read timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection |
+| **Connect** | `qdrant://api-key@host:6334`, the gRPC port (`qdrants://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); connect and read timeouts, a bound on responses. Its own HTTP/2 (h2c, or TLS with ALPN), HPACK and protocol buffers, one connection, one call at a time or several in flight |
 | **Compression** | gRPC gzip, off by default: `compress=gzip` in the URL or `Config::compress(true)`. Requests of a kilobyte or more go packed when that makes them smaller, and the server may answer packed; the packer keeps its table and both buffers between calls, so a warm connection allocates nothing. Packed answers are size-checked against `max_response_size` before they are unpacked, and their CRC is checked |
 | **Custom sharding** | `CollectionConfig::custom_sharding`, then `create_shard_key` (a keyword or a number, with shard count, replication and placement), `delete_shard_key` and `shard_keys` (Qdrant 1.14 and newer). `set_shard_keys(&keys, fallback)` routes the point calls that follow (upserts, deletes, payload, get, search, query, groups, scroll, count) to those keys' shards; the selector is encoded once, and a pooled client forgets it when given back |
 | **Snapshots** | `create_snapshot`, `snapshots`, `delete_snapshot` for a collection, and `create_full_snapshot`, `full_snapshots`, `delete_full_snapshot` for the whole storage: name, time, size and checksum, read where they lie |
-| **Points** | `upsert` from borrowed `Point`s (dense, named and sparse vectors, payloads of JSON's kinds) or a reusable `Batch`, `get`, `delete`, `delete_where`, `set_payload`, `scroll` in pages, `count` |
+| **Points** | `upsert` from borrowed `Point`s (dense, named and sparse vectors, payloads of JSON's kinds) or a reusable `Batch`, `get`, `delete`, `delete_where`, `set_payload`, `scroll` in pages, `count`. Payloads from JSON text too: `Point::payload_json` (an object, merged after `payload`), `Value::Json` for any one value, `set_payload_json`; the text is written straight into the request as the protobuf values it denotes, nothing built between, and text that is not JSON is refused before anything is sent |
 | **Search** | `search` near a vector, named or not, with a `Filter` (`must`, `should`, `must_not`: matches, ranges, ids, empty and null fields, nested filters), limit, offset, score threshold, HNSW `ef` or exact. Each hit's id, score, payload and vectors read in place |
 | **More** | collections (unnamed, named and sparse vectors), payload indexes, `health`, `invoke` for any other call, `check_conn`, a pool |
 
@@ -240,6 +240,14 @@ while let Some(h) = hits.next()? {
 Aliases: `create_alias`, `rename_alias`, `delete_alias`, `update_aliases`
 (several changes at once, atomically), `aliases` and `collection_aliases`.
 
-## Still to come
+## Several calls in flight
 
-Payload from JSON text and several calls in flight on one connection.
+`upsert_many(collection, &batches, wait, |i, update| ...)` sends each batch
+in a call of its own, and `invoke_many(&[(method, request), ...], |i, reply|
+...)` makes calls of any methods: all are in flight together on the one
+connection, each on an HTTP/2 stream of its own. One write sends them, in
+waves of at most 128 (and no more than the server's
+`SETTINGS_MAX_CONCURRENT_STREAMS`), and the answers are read as they come,
+in whatever order, each stream's into a buffer the connection keeps. The
+callback is given each call's index and outcome in order; one call refused
+does not fail the others. A warm connection allocates nothing for it.

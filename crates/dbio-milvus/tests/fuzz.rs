@@ -1193,3 +1193,107 @@ fn gzipped_answers() {
         }
     }
 }
+
+// ---- several calls in flight ------------------------------------------------------
+
+/// The frames of `v`, a header block and its CONTINUATION frames kept
+/// together.
+fn units(v: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    let mut open = false;
+    while at < v.len() {
+        let len = (v[at] as usize) << 16 | (v[at + 1] as usize) << 8 | v[at + 2] as usize;
+        let (kind, flags) = (v[at + 3], v[at + 4]);
+        let f = v[at..at + 9 + len].to_vec();
+        if open {
+            out.last_mut().unwrap().extend(f);
+        } else {
+            out.push(f);
+        }
+        open = matches!(kind, 1 | 9) && flags & 4 == 0;
+        at += 9 + len;
+    }
+    out
+}
+
+/// Answers on streams 3, 5 and 7, their frames interleaved, the last
+/// stream's first: a write, a write Milvus refused, and a gRPC error.
+fn interleaved() -> Vec<u8> {
+    let mut lists = [
+        units(&status(7, 14, "unavailable")),
+        units(&answer(5, &refused_in(), 6)),
+        units(&answer(3, &mutation_reply(), 9)),
+    ];
+    let mut out = Vec::new();
+    while lists.iter().any(|l| !l.is_empty()) {
+        for l in &mut lists {
+            if !l.is_empty() {
+                out.extend(l.remove(0));
+            }
+        }
+    }
+    out
+}
+
+/// A server that answers each connection's first call, then reads three
+/// calls sent together and writes the reply set.
+fn fake_many() -> Fake {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let reply = Arc::new(Mutex::new(Vec::new()));
+    let r2 = reply.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let _ = s.write_all(SETTINGS);
+            if read_call(&mut s, true).is_none() || s.write_all(&answer(1, &names_reply(), 1000)).is_err() {
+                continue;
+            }
+            if (0..3).all(|_| read_call(&mut s, false).is_some()) {
+                let r = r2.lock().unwrap().clone();
+                let _ = s.write_all(&r);
+            }
+        }
+    });
+    Fake { port, reply }
+}
+
+#[test]
+fn several_calls_answered_out_of_order() {
+    let f = fake_many();
+    let full = interleaved();
+    let cols = [Column::int64("id", &[1, 2])];
+    let batches: [&[Column]; 3] = [&cols, &cols, &cols];
+    *f.reply.lock().unwrap() = full.clone();
+    let mut c = Conn::connect_config(&config(f.port)).unwrap();
+    let mut got = Vec::new();
+    c.insert_many("c", "", &batches, |i, m| got.push((i, m.map(|m| m.count).map_err(|e| e.to_string())))).unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0], (0, Ok(2)));
+    assert!(got[1].1.as_ref().is_err_and(|e| e.contains("collection not found")));
+    assert!(got[2].1.as_ref().is_err_and(|e| e.contains("unavailable")));
+    // Cut and corrupted at every point: an error or a result, never a
+    // panic, and every call answered at most once, in order.
+    let run = |reply: Vec<u8>| {
+        *f.reply.lock().unwrap() = reply;
+        if let Ok(mut c) = Conn::connect_config(&config(f.port)) {
+            let mut next = 0;
+            let _ = c.insert_many("c", "", &batches, |i, _| {
+                assert_eq!(i, next);
+                next += 1;
+            });
+        }
+    };
+    for cut in 0..full.len() {
+        run(full[..cut].to_vec());
+    }
+    for at in 0..full.len() {
+        for b in [0x00, 0xff, 0x80, 0x01, 0x07] {
+            let mut r = full.clone();
+            r[at] = b;
+            run(r);
+        }
+    }
+}

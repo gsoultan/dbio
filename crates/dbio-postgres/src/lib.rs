@@ -70,6 +70,7 @@
 #[macro_use]
 mod api;
 mod auth;
+mod backup;
 mod batch;
 mod blocking;
 mod cache;
@@ -89,7 +90,10 @@ mod tls;
 mod tx;
 pub mod types;
 
-pub use blocking::{Batch, BatchResults, Conn, CopyIn, LargeObject, ReplicationStream, RowStream, Rows, Transaction};
+pub use backup::{BackupEvent, BaseBackupOptions, Tablespace};
+pub use blocking::{
+    BaseBackup, Batch, BatchResults, Conn, CopyIn, LargeObject, ReplicationStream, RowStream, Rows, Transaction,
+};
 pub use cache::Statement;
 pub use config::{ChannelBinding, Config, Host, SslMode, TargetSessionAttrs};
 pub use conn::{CancelToken, Notification, StatementRef, ToStatement};

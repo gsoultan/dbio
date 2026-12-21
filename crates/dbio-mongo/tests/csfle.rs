@@ -82,3 +82,170 @@ fn kinetio_encrypts_and_decrypts() {
         assert_eq!(d.value().unwrap(), Bson::Int32(42));
     });
 }
+
+fn cryptd_url() -> Option<String> {
+    std::env::var("MONGOCRYPTD_URL").ok().filter(|u| !u.is_empty())
+}
+
+fn ssn_schema(key: &dbio_mongo::csfle::KeyId) -> dbio_mongo::bson::DocBuf {
+    let k = Binary { subtype: 4, bytes: key };
+    dbio_mongo::bson::DocBuf::from_doc(&doc! {
+        "bsonType": "object",
+        "properties": {
+            "ssn": { "encrypt": { "keyId": [k], "bsonType": "string",
+                "algorithm": "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic" } },
+            "pay": { "encrypt": { "keyId": "/payKey",
+                "algorithm": "AEAD_AES_256_CBC_HMAC_SHA_512-Random" } },
+        },
+    })
+    .unwrap()
+}
+
+/// Automatic encryption: MONGO_URL and MONGOCRYPTD_URL (mongocryptd from
+/// MongoDB Enterprise), skipped without them.
+#[test]
+fn automatic_encryption_with_mongocryptd() {
+    use dbio_mongo::auto::AutoEncryption;
+    let (Some(u), Some(cu)) = (url(), cryptd_url()) else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let mut cryptd = Conn::connect(&cu).unwrap();
+    let vault = format!("{DB}.{}", name("vault"));
+    let people = name("people");
+    let mut ce = ClientEncryption::new(&vault, MASTER).unwrap();
+    let ssn_key = c.create_data_key(&mut ce, &["ssn"]).unwrap();
+    c.create_data_key(&mut ce, &["pay"]).unwrap();
+    // A fresh client: keys come from the vault.
+    let mut ae = AutoEncryption::new(ClientEncryption::new(&vault, MASTER).unwrap());
+    ae.schema(&format!("{DB}.{people}"), &ssn_schema(&ssn_key)).unwrap();
+
+    let r = c
+        .run_encrypted(
+            &mut ae,
+            &mut cryptd,
+            DB,
+            &doc! {
+                "insert": &people,
+                "documents": [
+                    { "_id": 1, "name": "Ann", "ssn": "123-45-6789", "payKey": "pay", "pay": { "salary": 100i64 } },
+                    { "_id": 2, "name": "Bob", "ssn": "987-65-4321", "payKey": "pay", "pay": { "salary": 90i64 } },
+                ],
+            },
+        )
+        .unwrap();
+    assert_eq!(r.get::<i32>("n").unwrap(), 2);
+
+    // Stored encrypted.
+    let mut coll = c.collection(DB, &people);
+    let raw = coll.find_one(&doc! { "_id": 1 }).unwrap().unwrap();
+    assert_eq!(raw.get::<Binary<'_>>("ssn").unwrap().subtype, 6);
+    assert_eq!(raw.get::<Binary<'_>>("pay").unwrap().subtype, 6);
+    assert_eq!(raw.get::<&str>("name").unwrap(), "Ann");
+
+    // Found by the deterministic field, read back decrypted.
+    for _ in 0..3 {
+        let r = c
+            .run_encrypted(&mut ae, &mut cryptd, DB, &doc! { "find": &people, "filter": { "ssn": "987-65-4321" } })
+            .unwrap();
+        let cursor: dbio_mongo::bson::Doc<'_> = r.get("cursor").unwrap();
+        let batch: dbio_mongo::bson::Array<'_> = cursor.get("firstBatch").unwrap();
+        assert_eq!(batch.len(), 1);
+        let d = batch.docs().next().unwrap().unwrap();
+        assert_eq!(d.get::<&str>("name").unwrap(), "Bob");
+        assert_eq!(d.get::<&str>("ssn").unwrap(), "987-65-4321");
+        let pay: dbio_mongo::bson::Doc<'_> = d.get("pay").unwrap();
+        assert_eq!(pay.get::<i64>("salary").unwrap(), 90);
+    }
+    // A random field cannot be queried: mongocryptd says so.
+    let e = c.run_encrypted(&mut ae, &mut cryptd, DB, &doc! { "find": &people, "filter": { "pay": 1 } }).unwrap_err();
+    assert!(matches!(e, Error::Db(_)), "{e}");
+    // Updates and aggregates are marked too.
+    let r = c
+        .run_encrypted(
+            &mut ae,
+            &mut cryptd,
+            DB,
+            &doc! {
+                "update": &people,
+                "updates": [ { "q": { "ssn": "123-45-6789" }, "u": { "$set": { "ssn": "111-11-1111" } } } ],
+            },
+        )
+        .unwrap();
+    assert_eq!(r.get::<i32>("nModified").unwrap(), 1);
+    let r = c
+        .run_encrypted(
+            &mut ae,
+            &mut cryptd,
+            DB,
+            &doc! {
+                "aggregate": &people, "pipeline": [ { "$match": { "ssn": "111-11-1111" } } ], "cursor": {},
+            },
+        )
+        .unwrap();
+    let d =
+        r.get::<dbio_mongo::bson::Doc<'_>>("cursor").unwrap().get::<dbio_mongo::bson::Array<'_>>("firstBatch").unwrap();
+    assert_eq!(d.docs().next().unwrap().unwrap().get::<&str>("ssn").unwrap(), "111-11-1111");
+    // A command mongocryptd is not asked about: its reply is still decrypted.
+    let r = c.run_encrypted(&mut ae, &mut cryptd, DB, &doc! { "ping": 1 }).unwrap();
+    assert_eq!(r.get::<f64>("ok").unwrap(), 1.0);
+
+    // A collection whose validator holds the schema: read from the server.
+    let remote = name("remote");
+    c.run_command(DB, &doc! { "create": &remote, "validator": { "$jsonSchema": &ssn_schema(&ssn_key) } }).unwrap();
+    c.run_encrypted(
+        &mut ae,
+        &mut cryptd,
+        DB,
+        &doc! {
+            "insert": &remote, "documents": [ { "_id": 1, "ssn": "555-55-5555", "payKey": "pay", "pay": 1i32 } ],
+        },
+    )
+    .unwrap();
+    let mut coll = c.collection(DB, &remote);
+    let raw = coll.find_one(&doc! { "_id": 1 }).unwrap().unwrap();
+    assert_eq!(raw.get::<Binary<'_>>("ssn").unwrap().subtype, 6);
+    // A collection without a schema is sent as it is.
+    let plain = name("plain");
+    c.run_encrypted(&mut ae, &mut cryptd, DB, &doc! { "insert": &plain, "documents": [ { "ssn": "x" } ] }).unwrap();
+    let mut coll = c.collection(DB, &plain);
+    let raw = coll.find_one(&doc! {}).unwrap().unwrap();
+    assert_eq!(raw.get::<&str>("ssn").unwrap(), "x");
+    // A key name the vault lacks.
+    let e = c
+        .run_encrypted(
+            &mut ae,
+            &mut cryptd,
+            DB,
+            &doc! {
+                "insert": &people, "documents": [ { "_id": 9, "ssn": "1", "payKey": "nobody", "pay": 1i32 } ],
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(e, Error::Config(_)), "{e}");
+    c.ping().unwrap();
+}
+
+#[cfg(feature = "kinetio")]
+#[test]
+fn kinetio_automatic_encryption() {
+    use dbio_mongo::auto::AutoEncryption;
+    let (Some(u), Some(cu)) = (url(), cryptd_url()) else { return };
+    kinetio::block_on(async move {
+        let mut c = dbio_mongo::kinetio::Conn::connect(&u).await.unwrap();
+        let mut cryptd = dbio_mongo::kinetio::Conn::connect(&cu).await.unwrap();
+        let vault = format!("{DB}.{}", name("vault"));
+        let people = name("people");
+        let mut ce = ClientEncryption::new(&vault, MASTER).unwrap();
+        let key = c.create_data_key(&mut ce, &["pay"]).await.unwrap();
+        let mut ae = AutoEncryption::new(ce);
+        ae.schema(&format!("{DB}.{people}"), &ssn_schema(&key)).unwrap();
+        c.run_encrypted(&mut ae, &mut cryptd, DB, &doc! { "insert": &people, "documents": [ { "ssn": "1-2-3" } ] })
+            .await
+            .unwrap();
+        let r = c
+            .run_encrypted(&mut ae, &mut cryptd, DB, &doc! { "find": &people, "filter": { "ssn": "1-2-3" } })
+            .await
+            .unwrap();
+        let s = r.to_string();
+        assert!(s.contains("1-2-3"), "{s}");
+    });
+}

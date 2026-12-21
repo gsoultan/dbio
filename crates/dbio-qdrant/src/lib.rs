@@ -86,6 +86,7 @@ mod error;
 mod filter;
 mod h2;
 mod hpack;
+mod json;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 mod point;

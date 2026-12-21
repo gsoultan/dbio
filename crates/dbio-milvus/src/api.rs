@@ -49,6 +49,23 @@ macro_rules! conn_api {
             $aw!(self.core.invoke(method, request))
         }
 
+        /// Makes several calls at once, each `(method, request)` as for
+        /// [`invoke`](Self::invoke), all in flight together on the one
+        /// connection, each on an HTTP/2 stream of its own: one write
+        /// sends them (in waves of at most 128, and as many as the server
+        /// allows), and their answers are read as they come. `each` is
+        /// given every call's index and its response message, status
+        /// unchecked, or its error, in order. An error returned is the
+        /// connection's: the calls not yet given to `each` may or may not
+        /// have been made.
+        pub $($kw)? fn invoke_many(
+            &mut self,
+            calls: &[(&str, &[u8])],
+            mut each: impl FnMut(usize, Result<&[u8]>),
+        ) -> Result<()> {
+            $aw!(self.core.invoke_many(calls, &mut each))
+        }
+
         /// Creates a collection.
         pub $($kw)? fn create_collection(&mut self, schema: &Schema<'_>, options: &CollectionOptions<'_>) -> Result<()> {
             $aw!(self.core.create_collection(schema, options))
@@ -163,6 +180,33 @@ macro_rules! conn_api {
             $aw!(self.core.flush(collections))
         }
 
+        /// Starts a bulk import of files already in Milvus's object storage
+        /// into a collection; returns the job's id, for
+        /// [`import_job`](Self::import_job) and
+        /// [`wait_import`](Self::wait_import).
+        pub $($kw)? fn import(&mut self, import: &Import<'_>) -> Result<i64> {
+            $aw!(self.core.import(import))
+        }
+
+        /// Where an import job is.
+        pub $($kw)? fn import_job(&mut self, job: i64) -> Result<ImportJob<'_>> {
+            $aw!(self.core.import_job(job))
+        }
+
+        /// The import jobs of a collection, or of every collection if
+        /// `collection` is empty; at most `limit`, 0 for all.
+        pub $($kw)? fn import_jobs(&mut self, collection: &str, limit: u32) -> Result<ImportJobs<'_>> {
+            $aw!(self.core.import_jobs(collection, limit))
+        }
+
+        /// Waits for an import job to finish, for at most `timeout`: the
+        /// rows it imported. A failed job is [`Error::Db`](crate::Error::Db) with its reason;
+        /// one still going at the timeout is a `TimedOut` I/O error, and
+        /// goes on in the server.
+        pub $($kw)? fn wait_import(&mut self, job: i64, timeout: std::time::Duration) -> Result<i64> {
+            $aw!(self.core.wait_import(job, timeout))
+        }
+
         /// Creates a partition of a collection.
         pub $($kw)? fn create_partition(&mut self, collection: &str, partition: &str) -> Result<()> {
             $aw!(self.core.create_partition(collection, partition))
@@ -197,6 +241,34 @@ macro_rules! conn_api {
         /// one of its partitions if `partition` is not empty.
         pub $($kw)? fn insert(&mut self, collection: &str, partition: &str, columns: &[Column<'_>]) -> Result<Mutation<'_>> {
             $aw!(self.core.insert(collection, partition, columns))
+        }
+
+        /// [`insert`](Self::insert)s each of `batches`, a batch's columns
+        /// as `insert` takes them, in a call of its own, all in flight at
+        /// once on the one connection, as
+        /// [`invoke_many`](Self::invoke_many) makes them. `each` is given
+        /// every batch's index and its outcome, in order.
+        pub $($kw)? fn insert_many(
+            &mut self,
+            collection: &str,
+            partition: &str,
+            batches: &[&[Column<'_>]],
+            mut each: impl FnMut(usize, Result<Mutation<'_>>),
+        ) -> Result<()> {
+            $aw!(self.core.mutate_many(false, collection, partition, batches, &mut each))
+        }
+
+        /// [`upsert`](Self::upsert)s each of `batches` in a call of its
+        /// own, all in flight at once, as [`insert_many`](Self::insert_many)
+        /// does.
+        pub $($kw)? fn upsert_many(
+            &mut self,
+            collection: &str,
+            partition: &str,
+            batches: &[&[Column<'_>]],
+            mut each: impl FnMut(usize, Result<Mutation<'_>>),
+        ) -> Result<()> {
+            $aw!(self.core.mutate_many(true, collection, partition, batches, &mut each))
         }
 
         /// Inserts rows, replacing those with the same primary keys.

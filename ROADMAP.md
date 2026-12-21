@@ -10,7 +10,7 @@ is still to come for it, is in its crate's README.
 | 1 | PostgreSQL: core protocol, statement cache, transactions, batch, COPY, LISTEN/NOTIFY, cancel, pool, TLS | done |
 | 2 | MySQL and MariaDB: text and binary protocols, caching_sha2 and native auth, statement cache, transactions, batch, pool, TLS | done |
 | 3 | PostgreSQL and MySQL: async front ends on kinetio over the same protocol code, per-core pools; no third-party crates but cryptography and TLS | done |
-| 4 | PostgreSQL: logical replication (pgoutput) as a CDC source, slots, and the shared CDC shape in `dbio-core` (`BASE_BACKUP` still to come) | done |
+| 4 | PostgreSQL: logical replication (pgoutput) as a CDC source, slots, base backups (`BASE_BACKUP`, both framings, server-side compression, manifests), and the shared CDC shape in `dbio-core` | done |
 | 5 | MySQL and MariaDB: the binary log as a CDC source (positions and GTIDs, row images typed in place, checksums, heartbeats) | done |
 | 6 | SQL Server (TDS 7.4): SQL login, TLS, statement cache on `sp_prepexec`/`sp_execute`, transactions, batch, multiple results, pool, blocking and kinetio | done |
 | 7 | Redis (RESP3, client-side caching) | next |
@@ -45,8 +45,19 @@ MariaDB's `client_ed25519` and `parsec` logins, connection attributes,
 statement's columns are sent again only when they change), and the
 compressed protocol (zlib, inflated in `dbio-core`).
 
-Still to come for MySQL: MySQL's optional result metadata,
-`COM_STMT_SEND_LONG_DATA` and cursors. zstd compression is done (MySQL and MongoDB, read by a zstd decoder in `dbio-core`).
+Done since for MySQL: zstd compression (MySQL and MongoDB, read by a zstd
+decoder in `dbio-core`), `COM_STMT_SEND_LONG_DATA`, cursors, and MySQL's
+optional result metadata (`optional-metadata=true`: an execution whose
+columns are known leaves them out).
+
+Done since for the other drivers: Oracle objects as bind parameters,
+MongoDB cloud KMS (AWS, Azure, Google Cloud) and automatic encryption with
+mongocryptd, Redis auto-pipelining shared across blocking threads,
+Cassandra speculative execution on the blocking API, ClickHouse sparse
+columns, `AggregateFunction` states and `JSON` read natively as a whole,
+Qdrant payloads from JSON text, Milvus bulk import, Weaviate aggregations
+and reference batches over gRPC, and several calls in flight on one
+connection for Qdrant and Milvus.
 
 Still to come for SQL Server: Entra ID logins by the driver itself (device code, managed identity): a token got elsewhere is taken.
 

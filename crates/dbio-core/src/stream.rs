@@ -149,12 +149,81 @@ impl Write for Stream {
     }
 }
 
+thread_local! {
+    /// The read slice of [`with_read_slice`], for this thread.
+    static READ_SLICE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with each read of a blocking [`Stream`] on this thread waiting
+/// at most `slice`: a read that times out is `Pending` instead of an error,
+/// so a future polled by hand (not with
+/// [`block_on`](crate::transport::block_on)) waits on one connection for a
+/// while, then on another, and is polled again later where it stopped. It
+/// races two requests on one thread with no poller: speculative
+/// execution on a blocking API.
+pub fn with_read_slice<R>(slice: Duration, f: impl FnOnce() -> R) -> R {
+    let before = READ_SLICE.with(|c| c.replace(Some(slice.max(Duration::from_micros(1)))));
+    let r = f();
+    READ_SLICE.with(|c| c.set(before));
+    r
+}
+
+impl Stream {
+    fn read_timeout(&self) -> std::io::Result<Option<Duration>> {
+        match self {
+            Stream::Tcp(s) => s.read_timeout(),
+            #[cfg(unix)]
+            Stream::Unix(s) => s.read_timeout(),
+            #[cfg(feature = "tls")]
+            Stream::Tls(s) => s.sock.read_timeout(),
+        }
+    }
+
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.set_read_timeout(d),
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_read_timeout(d),
+            #[cfg(feature = "tls")]
+            Stream::Tls(s) => s.sock.set_read_timeout(d),
+        }
+    }
+
+    /// A read waiting at most `slice` (or the stream's own timeout, if
+    /// shorter): `Pending` if nothing came in time.
+    #[cold]
+    fn read_sliced(&mut self, buf: &mut [u8], slice: Duration) -> std::task::Poll<std::io::Result<usize>> {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        let own = match self.read_timeout() {
+            Ok(t) => t,
+            Err(e) => return std::task::Poll::Ready(Err(e)),
+        };
+        if own.is_some_and(|t| t <= slice) {
+            return std::task::Poll::Ready(self.read(buf));
+        }
+        if let Err(e) = self.set_read_timeout(Some(slice)) {
+            return std::task::Poll::Ready(Err(e));
+        }
+        let r = self.read(buf);
+        if let Err(e) = self.set_read_timeout(own) {
+            return std::task::Poll::Ready(Err(e));
+        }
+        match r {
+            Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => std::task::Poll::Pending,
+            r => std::task::Poll::Ready(r),
+        }
+    }
+}
+
 impl crate::transport::Transport for Stream {
     const BLOCKING: bool = true;
 
     #[inline]
     fn poll_read(&mut self, _: &mut std::task::Context<'_>, buf: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
-        std::task::Poll::Ready(self.read(buf))
+        match READ_SLICE.with(std::cell::Cell::get) {
+            None => std::task::Poll::Ready(self.read(buf)),
+            Some(slice) => self.read_sliced(buf, slice),
+        }
     }
 
     #[inline]

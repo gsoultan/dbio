@@ -9,9 +9,19 @@ struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// Set on the test's own thread: libtest's notice that a test has run
+    /// over 60 seconds allocates on its main thread, and is not ours.
+    static MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn counting() -> bool {
+    ON.load(Ordering::Relaxed) && MINE.try_with(|m| m.get()).unwrap_or(false)
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
+        if counting() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(l) }
@@ -20,7 +30,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
+        if counting() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.realloc(p, l, n) }
@@ -48,6 +58,7 @@ fn allocs(mut f: impl FnMut(i64)) -> u64 {
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("CLICKHOUSE_URL").ok().filter(|u| !u.is_empty()) else { return };
+    MINE.with(|m| m.set(true));
     for compress in [0, 1, 2] {
         let mut cfg: Config = url.parse().unwrap();
         match compress {
@@ -221,6 +232,90 @@ fn steady_state(cfg: &Config) {
         assert!(k > 0);
     });
     assert_eq!(n, 0, "Dynamic rows");
+
+    // JSON read natively: each block names its paths, typed ones first.
+    let mut jc = {
+        let mut cfg = cfg.clone();
+        cfg.setting("output_format_native_write_json_as_string", "0");
+        Conn::connect_config(&cfg).unwrap()
+    };
+    let n = allocs(|_| {
+        let mut k = 0u64;
+        jc.for_each(
+            "SELECT if(number % 2 = 0, toJSONString(map('k', number)), toJSONString(map('o', toString(number))))::JSON(t UInt8) FROM numbers(10000)",
+            &(),
+            |r| {
+                let j = r.value(0)?.json().unwrap();
+                for (p, v) in j.iter() {
+                    match p {
+                        "t" => k += v.get::<u8>()? as u64,
+                        _ => match v.dynamic() {
+                            Some(("String", v)) => k += v.get::<&str>()?.len() as u64,
+                            Some((_, v)) => k += v.get::<i64>()? as u64,
+                            None => {}
+                        },
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(k > 0);
+    });
+    assert_eq!(n, 0, "JSON rows");
+
+    // Sparse columns: each block's map of the rows that hold a value.
+    let sparse = format!("dbio_alloc_sparse_{}", std::process::id());
+    c.execute(&format!("DROP TABLE IF EXISTS {sparse}"), &()).unwrap();
+    c.execute(
+        &format!(
+            "CREATE TABLE {sparse} (id UInt64, v UInt64, s String) ENGINE = MergeTree ORDER BY id \
+             SETTINGS ratio_of_defaults_for_sparse_serialization = 0.5"
+        ),
+        &(),
+    )
+    .unwrap();
+    c.execute(
+        &format!(
+            "INSERT INTO {sparse} SELECT number, if(number % 10 = 0, number, 0), if(number % 10 = 0, 'x', '') \
+             FROM numbers(10000)"
+        ),
+        &(),
+    )
+    .unwrap();
+    c.execute(&format!("OPTIMIZE TABLE {sparse} FINAL"), &()).unwrap();
+    let q = format!("SELECT v, s FROM {sparse}");
+    let n = allocs(|_| {
+        let mut k = 0u64;
+        c.for_each(&q, &(), |r| {
+            k += r.get::<u64, _>(0)? + r.get::<&str, _>(1)?.len() as u64;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(k, (0..10000u64).filter(|i| i % 10 == 0).map(|i| i + 1).sum());
+    });
+    assert_eq!(n, 0, "sparse rows");
+
+    // Aggregate function states, each read into its value.
+    let n = allocs(|_| {
+        let mut k = 0u64;
+        c.for_each(
+            "SELECT countState(), sumState(number), maxState(toString(number)), uniqExactState(number % 10) \
+             FROM numbers(10000) GROUP BY number % 100",
+            &(),
+            |r| {
+                k += r.get::<u64, _>(0)?
+                    + r.get::<u64, _>(1)?
+                    + r.get::<&str, _>(2)?.len() as u64
+                    + r.get::<u64, _>(3)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(k > 0);
+    });
+    assert_eq!(n, 0, "aggregate function states");
+    c.execute(&format!("DROP TABLE {sparse}"), &()).unwrap();
 
     let mut ids = dbio_clickhouse::ExternalTable::new("ids", &[("id", "UInt64"), ("name", "String")]).unwrap();
     let n = allocs(|i| {

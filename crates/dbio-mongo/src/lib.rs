@@ -86,6 +86,8 @@
 #[macro_use]
 mod api;
 mod auth;
+#[cfg(feature = "csfle")]
+pub mod auto;
 mod blocking;
 pub mod bson;
 mod config;
@@ -97,6 +99,8 @@ mod gridfs;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+#[cfg(feature = "csfle")]
+pub mod kms;
 mod monitor;
 mod options;
 mod pool;

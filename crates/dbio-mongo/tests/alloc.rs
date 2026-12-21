@@ -345,6 +345,39 @@ fn csfle_allocates_nothing() {
         }
         assert_eq!(n, 0, "kinetio csfle allocated {n} times in 50 runs");
     });
+
+    // Automatic encryption, once the schema and the key are known: the
+    // command marked by mongocryptd, encrypted, sent, and its reply
+    // decrypted, with nothing allocated.
+    if let Ok(cu) = std::env::var("MONGOCRYPTD_URL") {
+        use dbio_mongo::auto::AutoEncryption;
+        let mut cryptd = Conn::connect(&cu).unwrap();
+        let mut ae = AutoEncryption::new(ClientEncryption::new(&vault, [3; 96]).unwrap());
+        let k = Binary { subtype: 4, bytes: &key };
+        ae.schema(
+            &format!("dbio_test.{coll}"),
+            &doc! { "bsonType": "object", "properties": { "v": { "encrypt": {
+            "keyId": [k], "bsonType": "int", "algorithm": "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic" } } } },
+        )
+        .unwrap();
+        let n = allocs(|i| {
+            c.run_encrypted(
+                &mut ae,
+                &mut cryptd,
+                "dbio_test",
+                &doc! {
+                "update": coll.as_str(), "updates": [ { "q": { "_id": 1 }, "u": { "_id": 1, "v": i } } ] },
+            )
+            .unwrap();
+            let r = c
+                .run_encrypted(&mut ae, &mut cryptd, "dbio_test", &doc! { "find": coll.as_str(), "filter": { "v": i } })
+                .unwrap();
+            let cur: dbio_mongo::bson::Doc<'_> = r.get("cursor").unwrap();
+            let b: dbio_mongo::bson::Array<'_> = cur.get("firstBatch").unwrap();
+            assert_eq!(b.docs().next().unwrap().unwrap().get::<i32>("v").unwrap(), i);
+        });
+        assert_eq!(n, 0, "automatic encryption allocated {n} times in 100 runs");
+    }
     c.run_command("dbio_test", &doc! { "drop": coll.as_str() }).ok();
 }
 

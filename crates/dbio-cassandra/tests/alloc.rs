@@ -115,6 +115,25 @@ fn session_steady_state(cfg: &Config) {
         assert_eq!(k, 1);
     });
     assert_eq!(n, 0, "session for_each");
+
+    // Speculative execution armed, the node listed under two names: a
+    // statement answered before the delay costs nothing more.
+    let mut spec = cfg.clone();
+    let (h, p) = (cfg.hosts()[0].0.clone(), cfg.hosts()[0].1);
+    let other = if h == "127.0.0.1" { "localhost" } else { "127.0.0.1" };
+    spec.host(&h, p)
+        .add_host(other, p)
+        .discovery(false)
+        .idempotent(true)
+        .speculative_execution(Some(Duration::from_secs(5)));
+    let s2 = Session::connect_config(&spec).unwrap();
+    let n = allocs(|i| {
+        assert!(s2.execute(&ins, &(i, i, "name")).unwrap());
+        let k = s2.for_each(&one, &(i, i), |r| r.get::<&str, _>(0).map(|_| ())).unwrap();
+        assert_eq!(k, 1);
+    });
+    assert_eq!(n, 0, "session, speculative execution armed");
+    assert_eq!(s2.speculative_executions(), 0);
     s.execute(&format!("DROP TABLE {t}"), &()).unwrap();
 }
 
