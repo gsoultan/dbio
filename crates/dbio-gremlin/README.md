@@ -1,6 +1,6 @@
 # dbio-gremlin
 
-Gremlin Server, JanusGraph, Amazon Neptune (GraphSON 3 over WebSocket), part of [dbio](../../README.md): written from the wire protocol up, on the blocking API and on [kinetio](https://github.com/gsoultan/kinetio)'s, from one protocol implementation.
+Gremlin Server, JanusGraph, Amazon Neptune (GraphSON 3 or GraphBinary 1 over WebSocket), part of [dbio](../../README.md): written from the wire protocol up, on the blocking API and on [kinetio](https://github.com/gsoultan/kinetio)'s, from one protocol implementation.
 
 ## What it does
 
@@ -17,11 +17,12 @@ while let Some(v) = results.next()? {
 
 | | |
 | :--- | :--- |
-| **Connect** | `gremlin://user:pass@host:8182/gremlin` (also `ws://`), `gremlins://` (also `wss://`) for TLS with the `tls` feature; the traversal source scripts know as `g`, the server's evaluation timeout, headers for the WebSocket upgrade, connect and I/O timeouts, a bound on a message's size. A server that asks for a login gets SASL PLAIN. Amazon Neptune's IAM authentication: the upgrade signed with AWS Signature Version 4 (`neptune_iam(region)` or `?aws_region=` with the keys from the environment, read at each connect, or `aws_sigv4` with keys given), or by a function of your own (`sign_upgrade`) |
+| **Connect** | `gremlin://user:pass@host:8182/gremlin` (also `ws://`), `gremlins://` (also `wss://`) for TLS with the `tls` feature; the traversal source scripts know as `g`, the server's evaluation timeout, headers for the WebSocket upgrade, connect and I/O timeouts, a bound on a message's size, the format (`serializer=graphson`, the default, or `serializer=graphbinary`; `Config::serializer`). A server that asks for a login gets SASL PLAIN. Amazon Neptune's IAM authentication: the upgrade signed with AWS Signature Version 4 (`neptune_iam(region)` or `?aws_region=` with the keys from the environment, read at each connect, or `aws_sigv4` with keys given), or by a function of your own (`sign_upgrade`) |
 | **Scripts** | `submit` (one write; the results come as the server's batches arrive, each read whole and lent until the next call), `query_one`, `query_opt`, `query_all`, `for_each`, `execute`. Bindings as tuples of `(name, value)`, a slice of `(&str, &dyn ToValue)`, `Props` or a map. Results let go of part-way are read off before the next script |
 | **Traversals** | `Bytecode`: a traversal's steps sent as GraphSON bytecode (op `bytecode`), as TinkerPop's language variants send them, with no script to compile and nothing to inject. Steps and source instructions take any value, predicates (`P::gt`, `P::within`, `P::between`, `P::and`, text predicates such as `P::starting_with`), enums (`Enum::t("label")`, `Enum::order("desc")`, ...) and anonymous traversals. `traverse`, `traverse_one`, `traverse_opt`, `traverse_all`, `traverse_for_each`, `traverse_execute`. A `Bytecode` cleared and rebuilt reuses its buffers |
 | **Sessions** | `begin_session(manage_transaction)`: the scripts and traversals after it run in one session, in order, keeping the variables scripts leave; `commit` and `rollback` (`tx().commit()` as bytecode) when the server does not manage the transaction; `end_session` closes it, rolling back what was not committed. A pooled connection let go of in a session is closed, not lent again |
-| **Types** | GraphSON 3: null, booleans, the integer types (checked into narrower ones), floats with NaN and the infinities, `BigInteger` and `BigDecimal` as their digits, strings, UUIDs, dates, byte buffers, lists, sets, maps with keys of any type, bulk sets, vertices with their properties and meta-properties, edges, paths, traversers (a value standing for its bulk), tokens, and any other typed value as it came. All read in place, as they are asked for; an id read back goes out as it came |
+| **Types** | GraphSON 3 and GraphBinary 1, the same `Value`s from either: null, booleans, the integer types (checked into narrower ones), floats with NaN and the infinities, `BigInteger` and `BigDecimal` as their digits, strings, UUIDs, dates, byte buffers, lists, sets, maps with keys of any type, bulk sets, vertices with their properties and meta-properties, edges, paths, traversers (a value standing for its bulk), tokens, and any other typed value as it came. All read in place, as they are asked for; an id read back goes out as it came |
+| **GraphBinary** | A reply is checked whole when it comes (every length against the message, nesting bounded, strings as UTF-8) and then read in place like a GraphSON one; the values with no text of their own in the message (a UUID, a big number, a byte buffer) get it then, in a buffer the connection keeps, so they lend `&str` as before, and an element's id gets its GraphSON, so `id_json` works the same. Requests, bindings and bytecode are written as GraphSON and rewritten as GraphBinary into a second kept buffer: one write, and nothing allocated once warm. Not read: custom types (such as JanusGraph's edge ids, which need GraphSON) and graphs; Java time types (`Duration`, `OffsetDateTime`, ...) come as `Typed` with their type's name. Against Gremlin Server 3.7.3 it takes 28 to 38% less client CPU than GraphSON on the 1000-row and 100-vertex benchmarks, and about the same on single queries and writes |
 | **Change data capture** | `poll_stream`: a label's vertices (`PollOptions::vertices`) or edges (`PollOptions::edges`) followed by polling, one bytecode traversal a poll: those whose cursor property (one that grows with every write) is past the last one handed on, ordered by it and a tie-break (the element id unless set), a batch at a time, waiting an interval after a poll that found nothing. A `filter` traversal, soft deletes (`deleted`) as deletes, `replacing` for updates. Each change carries its position, `after` resumes there; `next_timeout` bounds the wait. Polls and their results allocate nothing once warm |
 | **More** | `ping` (a WebSocket ping), the server's status and the exceptions it names, `check_conn`, a pool |
 
@@ -193,7 +194,7 @@ func BenchmarkZZGremlin(b *testing.B) {
 
 ## Not supported
 
-GraphBinary. Every server that speaks the protocol (Gremlin Server,
-JanusGraph, Neptune, Cosmos DB) also speaks GraphSON 3, which carries the
-same types; the driver reads GraphSON in place, so a second format would
-add code without a feature behind it.
+GraphBinary's custom types (`0x00`: JanusGraph's `RelationIdentifier`, an
+edge id there) and whole graphs (`0x10`), whose bytes cannot be skipped
+without the server's own code: a reply with one is refused with an error.
+Use GraphSON with JanusGraph edges.

@@ -1,7 +1,7 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless GREMLIN_URL is set.
 
-use dbio_gremlin::{Bytecode, Config, Conn, List, Map, P, PollOptions, Vertex};
+use dbio_gremlin::{Bytecode, Config, Conn, List, Map, P, PollOptions, Serializer, Vertex};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -66,21 +66,30 @@ fn vertex(v: Vertex<'_>) -> i64 {
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("GREMLIN_URL").ok().filter(|u| !u.is_empty()) else { return };
     let cfg: Config = url.parse().unwrap();
+    // Both formats, whichever the URL names.
+    let mut json = cfg.clone();
+    json.serializer(Serializer::GraphSON);
+    let mut binary = cfg.clone();
+    binary.serializer(Serializer::GraphBinary);
     let label = format!("alloc{}", std::process::id());
     let mut c = Conn::connect_config(&cfg).unwrap();
     c.execute("g.addV(l).property('name', 'customer').property('age', 41)", &(("l", label.as_str()),)).unwrap();
-    steady_state(&cfg, &label);
-    #[cfg(feature = "kinetio")]
-    kinetio_steady_state(&cfg, &label);
+    for cfg in [&json, &binary] {
+        steady_state(cfg, &label);
+        #[cfg(feature = "kinetio")]
+        kinetio_steady_state(cfg, &label);
+    }
     let pl = format!("allocpoll{}", std::process::id());
     c.execute(
         "(0..<1200).each { g.addV(l).property('seq', it).property('k', 'k' + it).iterate() }",
         &(("l", pl.as_str()),),
     )
     .unwrap();
-    poll(&cfg, &pl);
-    #[cfg(feature = "kinetio")]
-    kinetio_poll(&cfg, &pl);
+    for cfg in [&json, &binary] {
+        poll(cfg, &pl);
+        #[cfg(feature = "kinetio")]
+        kinetio_poll(cfg, &pl);
+    }
     c.execute("g.V().hasLabel(l).drop()", &(("l", pl.as_str()),)).unwrap();
     c.execute("g.V().hasLabel(l).drop()", &(("l", label.as_str()),)).unwrap();
 }

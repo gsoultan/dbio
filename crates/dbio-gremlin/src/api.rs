@@ -163,6 +163,11 @@ macro_rules! conn_api {
             $aw!(self.core.end_session())
         }
 
+        /// The format the connection speaks: [`Config::serializer`].
+        pub fn serializer(&self) -> crate::Serializer {
+            self.core.serializer()
+        }
+
         /// Whether a session is open (see [`Conn::begin_session`]).
         pub fn in_session(&self) -> bool {
             self.core.in_session()

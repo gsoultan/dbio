@@ -67,6 +67,23 @@ impl Parsed {
         self.side.clear();
         self.spans.clear();
     }
+
+    /// The side buffer, to append a value's text to.
+    #[inline]
+    pub(crate) fn side(&mut self) -> &mut Vec<u8> {
+        &mut self.side
+    }
+
+    /// Records `side[start..]` as the text of the value keyed `at`. Keys
+    /// go in rising order, as a message is checked from its start.
+    pub(crate) fn record(&mut self, at: usize, start: usize) -> Result<()> {
+        let big = || Error::Protocol("a message too large");
+        let at = u32::try_from(at).map_err(|_| big())?;
+        let start = u32::try_from(start).map_err(|_| big())?;
+        let end = u32::try_from(self.side.len()).map_err(|_| big())?;
+        self.esc.push(Esc { at, start, end });
+        Ok(())
+    }
 }
 
 /// A checked message and its unescaped strings.
@@ -432,7 +449,7 @@ impl<'a> Str<'a> {
     /// Its UTF-8 bytes, unescaped.
     pub fn as_bytes(&self) -> &'a [u8] {
         if !self.esc {
-            return self.doc.json.get(self.at + 1..self.end.saturating_sub(1)).unwrap_or_default();
+            return self.doc.json.get(self.at.wrapping_add(1)..self.end.saturating_sub(1)).unwrap_or_default();
         }
         let p = self.doc.parsed;
         let at = self.at as u32;
@@ -440,6 +457,20 @@ impl<'a> Str<'a> {
             Ok(k) => p.esc.get(k).and_then(|e| p.side.get(e.start as usize..e.end as usize)).unwrap_or_default(),
             Err(_) => &[],
         }
+    }
+
+    /// The UTF-8 bytes at `start..end` of a checked GraphBinary message.
+    #[inline]
+    pub(crate) fn bin(doc: Doc<'a>, start: usize, end: usize) -> Self {
+        // `as_bytes` reads inside the token's quotes: these stand one byte
+        // either side.
+        Str { doc, at: start.wrapping_sub(1), end: end + 1, esc: false }
+    }
+
+    /// The text recorded in the side buffer for the value keyed `key`.
+    #[inline]
+    pub(crate) fn side(doc: Doc<'a>, key: usize) -> Self {
+        Str { doc, at: key, end: key, esc: true }
     }
 
     #[inline]

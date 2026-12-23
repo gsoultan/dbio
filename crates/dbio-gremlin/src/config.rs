@@ -28,6 +28,19 @@ pub enum Tls {
     Insecure,
 }
 
+/// The format requests and replies are written in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Serializer {
+    /// GraphSON 3.0 (`serializer=graphson`): JSON. Every server speaks
+    /// it.
+    #[default]
+    GraphSON,
+    /// GraphBinary 1.0 (`serializer=graphbinary`): smaller replies, read
+    /// with less work. Gremlin Server, JanusGraph and Neptune speak it.
+    GraphBinary,
+}
+
 /// How a connection is made.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -46,6 +59,7 @@ pub struct Config {
     pub(crate) max_message: usize,
     pub(crate) aws: Option<Aws>,
     pub(crate) signer: Option<Signer>,
+    pub(crate) serializer: Serializer,
 }
 
 /// A function that adds headers to the WebSocket upgrade, from the Host
@@ -102,7 +116,15 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(10)),
             io_timeout: None,
             max_message: MAX_MESSAGE,
+            serializer: Serializer::GraphSON,
         }
+    }
+
+    /// The format requests and replies are written in: GraphSON 3.0 by
+    /// default.
+    pub fn serializer(&mut self, s: Serializer) -> &mut Self {
+        self.serializer = s;
+        self
     }
 
     /// The server.
@@ -250,8 +272,8 @@ impl std::str::FromStr for Config {
     /// `evaluation_timeout`, `connect_timeout`, `timeout`,
     /// `max_message_size`, `tls` (`true`, or `insecure` to skip checking
     /// the certificate), `tls_ca`, `aws_region` (Neptune's IAM
-    /// authentication, with the keys from the environment), `aws_service`
-    /// and the pool's.
+    /// authentication, with the keys from the environment), `aws_service`,
+    /// `serializer` (`graphson` or `graphbinary`) and the pool's.
     fn from_str(url: &str) -> Result<Self> {
         let (scheme, rest) = url.split_once("://").ok_or(Error::Config("a URL needs a scheme, such as gremlin://"))?;
         let mut c = Config::new();
@@ -321,6 +343,13 @@ impl std::str::FromStr for Config {
                     _ => return Err(Error::Config("an invalid tls")),
                 },
                 "tls_ca" | "sslrootcert" => c.tls_ca = Some(PathBuf::from(v)),
+                "serializer" => {
+                    c.serializer = match v.to_ascii_lowercase().as_str() {
+                        "graphson" | "graphsonv3" | "graphson3" => Serializer::GraphSON,
+                        "graphbinary" | "graphbinaryv1" | "graphbinary1" => Serializer::GraphBinary,
+                        _ => return Err(Error::Config("an invalid serializer")),
+                    }
+                }
                 "aws_region" => {
                     let service = c.aws.take().map_or_else(|| "neptune-db".into(), |a| a.service);
                     c.aws = Some(Aws { region: v, service, keys: None });
@@ -372,7 +401,11 @@ mod tests {
         let aws = c.aws.as_ref().unwrap();
         assert_eq!((aws.region.as_str(), aws.service.as_str()), ("eu-west-1", "neptune-db"));
         assert!("gremlin://h?aws_service=x".parse::<Config>().is_err());
+        assert_eq!(Config::new().serializer, Serializer::GraphSON);
+        let c: Config = "gremlin://h?serializer=GraphBinary".parse().unwrap();
+        assert_eq!(c.serializer, Serializer::GraphBinary);
         for bad in [
+            "gremlin://h?serializer=gryo",
             "ftp://h",
             "h:8182",
             "gremlin://h:x",

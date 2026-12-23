@@ -1,6 +1,6 @@
-//! A Gremlin driver written from the wire format up: GraphSON 3.0 over a
-//! WebSocket, for TinkerPop's Gremlin Server and the graphs that speak its
-//! protocol (JanusGraph, Amazon Neptune, ...).
+//! A Gremlin driver written from the wire format up: GraphSON 3.0 or
+//! GraphBinary 1.0 over a WebSocket, for TinkerPop's Gremlin Server and
+//! the graphs that speak its protocol (JanusGraph, Amazon Neptune, ...).
 //!
 //! ```no_run
 //! use dbio_gremlin::{Conn, Vertex};
@@ -45,6 +45,15 @@
 //! Version 4, for Amazon Neptune's IAM authentication;
 //! [`Config::sign_upgrade`] takes a signer of your own.
 //!
+//! # GraphBinary
+//!
+//! [`Config::serializer`] (or `?serializer=graphbinary` in the URL) has
+//! requests and replies written in GraphBinary 1.0 instead of GraphSON
+//! 3.0. The API is the same: a reply is checked whole when it comes and
+//! read in place, and a request is written as GraphSON and rewritten as
+//! GraphBinary before it goes. Custom types (`0x00`) and graphs are not
+//! read.
+//!
 //! # Blocking and async
 //!
 //! [`Conn`] blocks the calling thread. With the `kinetio` feature,
@@ -88,6 +97,7 @@ mod bytecode;
 mod config;
 mod conn;
 mod error;
+mod graphbinary;
 mod graphson;
 mod io;
 mod json;
@@ -99,7 +109,7 @@ mod sigv4;
 
 pub use blocking::{Conn, PollStream, Results};
 pub use bytecode::{Bytecode, Enum, P};
-pub use config::{Config, DEFAULT_PORT, MAX_MESSAGE, Tls};
+pub use config::{Config, DEFAULT_PORT, MAX_MESSAGE, Serializer, Tls};
 pub use dbio_core::cdc::poll::PollPosition;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, Error, Result, ServerError, status};
