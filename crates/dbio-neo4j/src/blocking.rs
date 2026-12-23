@@ -134,3 +134,15 @@ impl Cluster {
         cluster_retry_body!(self, AccessMode::Read, database, f, now, sleep)
     }
 }
+
+/// A stream of a label's nodes, or a type's relationships, found by
+/// polling; see [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(; blocking);
+}

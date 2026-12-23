@@ -193,3 +193,24 @@ fn cluster_notifications_and_reauth() {
         cl.release(c);
     });
 }
+
+#[test]
+fn poll_stream() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let l = format!("KPoll{}", std::process::id());
+        c.execute(&format!("MATCH (n:{l}) DELETE n"), &()).await.unwrap();
+        let mut o = dbio_neo4j::PollOptions::nodes(&l, "seq");
+        o.interval(std::time::Duration::from_millis(10));
+        let mut s = Conn::connect(&u).await.unwrap().poll_stream(&o).await.unwrap();
+        assert!(s.next_timeout(std::time::Duration::from_millis(50)).await.unwrap().is_none());
+        c.execute(&format!("UNWIND range(0, 2) AS i CREATE (:{l} {{seq: i}})"), &()).await.unwrap();
+        for i in 0..3 {
+            let ch = s.next_timeout(std::time::Duration::from_secs(5)).await.unwrap().unwrap();
+            assert!(ch.position().to_string().starts_with(&format!("[{i},")));
+        }
+        drop(s.next());
+        assert!(s.next_timeout(std::time::Duration::from_millis(30)).await.unwrap().is_none());
+        c.execute(&format!("MATCH (n:{l}) DELETE n"), &()).await.unwrap();
+    });
+}

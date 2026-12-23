@@ -153,6 +153,23 @@ fn steady_state(cfg: &Config) {
     });
     assert_eq!(n, 0, "a cluster's execute_write and execute_read");
 
+    // A poll stream over the 1000 nodes (110 runs of 5): a poll each other
+    // run.
+    let mut o = dbio_neo4j::PollOptions::nodes(&l, "id");
+    o.from_beginning().batch(10);
+    let mut s = Conn::connect_config(cfg).unwrap().poll_stream(&o).unwrap();
+    let mut pos = String::with_capacity(64);
+    let n = allocs(|_| {
+        for _ in 0..5 {
+            let ch = s.next().unwrap();
+            pos.clear();
+            ch.write_position(&mut pos).unwrap();
+            assert!(matches!(ch.entity().unwrap(), dbio_neo4j::Value::Struct(_)));
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+    drop(s);
+
     c.execute(&format!("DROP INDEX alloc_{l} IF EXISTS"), &()).unwrap();
     c.execute(&format!("MATCH (n:{l}) DELETE n"), &()).unwrap();
 }
@@ -211,6 +228,20 @@ fn kinetio_steady_state(cfg: &Config) {
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+
+        let mut o = dbio_neo4j::PollOptions::nodes(&l, "id");
+        o.from_beginning().batch(10);
+        let mut s = Conn::connect_config(cfg).await.unwrap().poll_stream(&o).await.unwrap();
+        for i in 0..250 {
+            if i == 50 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            assert!(matches!(s.next().await.unwrap().entity().unwrap(), dbio_neo4j::Value::Struct(_)));
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
+        drop(s);
         c.execute(&format!("MATCH (n:{l}) DELETE n"), &()).await.unwrap();
     });
 }
