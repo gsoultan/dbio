@@ -371,3 +371,63 @@ fn http_transport() {
     assert!(Conn::connect_config(&bad).is_err());
     c.close().unwrap();
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_hive::{Op, PollOptions};
+    let Some(mut c) = conn() else { return };
+    let t = table("poll");
+    c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
+    c.execute(&format!("CREATE TABLE {t} (seq INT, k STRING, gone BOOLEAN)"), &()).unwrap();
+    c.execute(
+        &format!(
+            "INSERT INTO {t} VALUES (0, 'k0', false), (0, 'k1', false), (1, 'k2', false), (1, 'k3', false), \
+             (2, 'k4', false), (2, 'k5', true), (3, 'k6', false), (3, 'k7', false)"
+        ),
+        &(),
+    )
+    .unwrap();
+    let mut o = PollOptions::new(&t, "seq");
+    o.tiebreak("k").deleted("gone").from_beginning().batch(3).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let mut last = None;
+    for i in 0..8i64 {
+        let ch = s.next().unwrap();
+        assert_eq!(ch.table().table, t);
+        assert_eq!(ch.op(), if i == 5 { Op::Delete } else { Op::Insert });
+        assert_eq!(ch.get::<i64, _>("seq").unwrap(), i / 2);
+        assert_eq!(ch.get::<&str, _>("k").unwrap(), format!("k{i}"));
+        let mut text = String::new();
+        ch.write_position(&mut text).unwrap();
+        assert_eq!(text, format!("[{},\"k{i}\"]", i / 2));
+        assert_eq!(ch.position().to_string(), text);
+        last = Some(ch.position());
+    }
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    s.conn().execute(&format!("INSERT INTO {t} VALUES (9, 'k9', false)"), &()).unwrap();
+    let ch = s.next_timeout(Duration::from_secs(60)).unwrap().unwrap();
+    assert_eq!(ch.position().to_string(), "[9,\"k9\"]");
+    let c = s.into_conn();
+
+    // Resumes after a saved position, with the columns asked for.
+    let mut o = PollOptions::new(&t, "seq");
+    o.tiebreak("k").columns(&["k"]).after(last.unwrap()).replacing().interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let ch = s.next().unwrap();
+    assert_eq!(ch.op(), Op::Replace);
+    assert_eq!(ch.columns().len(), 2);
+    assert_eq!(ch.position().to_string(), "[9,\"k9\"]");
+    let c = s.into_conn();
+
+    // From now, with a unique cursor and a filter.
+    let mut o = PollOptions::new(&t, "seq");
+    o.filter("k <> 'k11'").interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    s.conn().execute(&format!("INSERT INTO {t} VALUES (10, 'k10', false), (11, 'k11', false)"), &()).unwrap();
+    assert_eq!(s.next().unwrap().get::<&str, _>("k").unwrap(), "k10");
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut c = s.into_conn();
+    c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+    assert!(matches!(c.poll_stream(&PollOptions::new("", "seq")), Err(Error::Usage(_))));
+}

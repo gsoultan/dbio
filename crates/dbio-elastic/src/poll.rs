@@ -235,6 +235,13 @@ pub(crate) struct PollState {
 }
 
 impl PollState {
+    /// Lets go of the rest of the poll in hand, which a statement run
+    /// between polls replaces: the next poll reads on from the cursor.
+    pub(crate) fn let_go(&mut self) {
+        self.at = 0;
+        self.n = 0;
+    }
+
     pub(crate) fn new(opts: &PollOptions) -> Result<Self> {
         opts.check()?;
         let mut sort = String::from("\"sort\":[");

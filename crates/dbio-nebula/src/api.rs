@@ -263,6 +263,7 @@ macro_rules! poll_api {
 
         /// The connection, to run statements between polls.
         pub fn conn(&mut self) -> &mut Conn {
+            self.state.let_go();
             &mut self.conn
         }
 

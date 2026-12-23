@@ -384,6 +384,7 @@ macro_rules! poll_api {
 
         /// The client, to search or write between polls.
         pub fn conn(&mut self) -> &mut Conn {
+            self.state.let_go();
             &mut self.conn
         }
 

@@ -216,6 +216,12 @@ pub(crate) struct PollState {
 }
 
 impl PollState {
+    /// Lets go of the rest of the poll in hand, which a statement run
+    /// between polls replaces: the next poll reads on from the cursor.
+    pub(crate) fn let_go(&mut self) {
+        self.open = false;
+    }
+
     pub(crate) fn new(opts: &PollOptions) -> Result<Self> {
         if opts.label.is_empty() || opts.cursor.is_empty() || opts.tiebreak.as_ref().is_some_and(|t| t.is_empty()) {
             return Err(Error::Usage("a poll stream needs a label and a cursor property"));
