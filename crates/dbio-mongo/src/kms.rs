@@ -1,7 +1,8 @@
 //! The KMS providers that wrap data keys: `local` (a 96-byte master key
 //! held by the client), `aws` (AWS KMS, requests signed with Signature
 //! Version 4), `azure` (Azure Key Vault, `wrapkey` and `unwrapkey`) and
-//! `gcp` (Google Cloud KMS, `encrypt` and `decrypt`).
+//! `gcp` (Google Cloud KMS, `encrypt` and `decrypt`) and `kmip` (a key
+//! manager spoken to in KMIP, see [`crate::kmip`]).
 //!
 //! A cloud provider is asked once per data key: to wrap a new key, and to
 //! unwrap one the first time it is used. Unwrapped keys stay in
@@ -36,7 +37,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 ///     .local([0x5a; 96])
 ///     .aws("AKIA...", "secret")
 ///     .azure("tenant-id", "client-id", "client-secret")
-///     .gcp_token("ya29....");
+///     .gcp_token("ya29....")
+///     .kmip("kmip.example.com:5696")
+///     .kmip_client_cert("client.pem", "client.pem");
 /// ```
 #[derive(Clone, Default)]
 pub struct KmsProviders {
@@ -44,6 +47,7 @@ pub struct KmsProviders {
     aws: Option<Aws>,
     azure: Option<Azure>,
     gcp: Option<Gcp>,
+    kmip: Option<Kmip>,
     timeout: Option<Duration>,
     #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     tls_ca: Option<std::path::PathBuf>,
@@ -56,6 +60,7 @@ impl std::fmt::Debug for KmsProviders {
             .field("aws", &self.aws.is_some())
             .field("azure", &self.azure.is_some())
             .field("gcp", &self.gcp.is_some())
+            .field("kmip", &self.kmip.as_ref().map(|k| &k.endpoint))
             .finish()
     }
 }
@@ -84,6 +89,13 @@ struct Gcp {
     key: Option<rsa::RsaPrivateKey>,
     endpoint: String,
     token: Option<Token>,
+}
+
+#[derive(Clone, Default)]
+struct Kmip {
+    endpoint: Option<String>,
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
+    cert: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 /// An access token and when it stops being used.
@@ -213,6 +225,23 @@ impl KmsProviders {
         self
     }
 
+    /// The `kmip` provider: the KMIP server at `endpoint`, `host[:port]`
+    /// (port 5696 unless given), for master keys that name none. KMIP is
+    /// spoken over TLS only, with the client certificate of
+    /// [`kmip_client_cert`](Self::kmip_client_cert) as most servers ask.
+    pub fn kmip(mut self, endpoint: &str) -> Self {
+        self.kmip.get_or_insert_with(Kmip::default).endpoint = Some(endpoint.to_owned());
+        self
+    }
+
+    /// The client certificate (its chain, PEM) and private key (PEM,
+    /// PKCS#8, PKCS#1 or SEC1) shown to KMIP servers; one file holding
+    /// both may be given twice, as MongoDB's `tlsCertificateKeyFile`.
+    pub fn kmip_client_cert(mut self, cert: impl Into<std::path::PathBuf>, key: impl Into<std::path::PathBuf>) -> Self {
+        self.kmip.get_or_insert_with(Kmip::default).cert = Some((cert.into(), key.into()));
+        self
+    }
+
     /// How long one KMS request may take, connecting included; 10 seconds
     /// unless set.
     pub fn timeout(mut self, d: Duration) -> Self {
@@ -270,6 +299,17 @@ pub enum MasterKey {
         /// In place of `cloudkms.googleapis.com`.
         endpoint: Option<String>,
     },
+    /// A key held by a KMIP server.
+    Kmip {
+        /// The KMIP unique identifier of the server's object: unset, a
+        /// new data key registers (or, delegated, creates) one.
+        key_id: Option<String>,
+        /// In place of the provider's endpoint.
+        endpoint: Option<String>,
+        /// The server wraps and unwraps data keys with an AES key it keeps,
+        /// in place of handing the client a secret to wrap them with.
+        delegated: bool,
+    },
 }
 
 impl MasterKey {
@@ -299,11 +339,36 @@ impl MasterKey {
         }
     }
 
-    /// The same key at another endpoint (AWS, GCP), such as a VPC
+    /// A KMIP key: unset, a new data key makes one on the server (see
+    /// [`key_id`](Self::key_id) and [`delegated`](Self::delegated)).
+    pub fn kmip() -> Self {
+        MasterKey::Kmip { key_id: None, endpoint: None, delegated: false }
+    }
+
+    /// The KMIP object that wraps data keys, by its unique identifier.
+    pub fn key_id(mut self, id: &str) -> Self {
+        if let MasterKey::Kmip { key_id, .. } = &mut self {
+            *key_id = Some(id.to_owned());
+        }
+        self
+    }
+
+    /// The KMIP server wraps and unwraps data keys itself, with an AES-256
+    /// key it keeps (`Encrypt` and `Decrypt`).
+    pub fn delegated(mut self) -> Self {
+        if let MasterKey::Kmip { delegated, .. } = &mut self {
+            *delegated = true;
+        }
+        self
+    }
+
+    /// The same key at another endpoint (AWS, GCP, KMIP), such as a VPC
     /// endpoint or an emulator.
     pub fn endpoint(mut self, host: &str) -> Self {
         match &mut self {
-            MasterKey::Aws { endpoint, .. } | MasterKey::Gcp { endpoint, .. } => *endpoint = Some(host.to_owned()),
+            MasterKey::Aws { endpoint, .. } | MasterKey::Gcp { endpoint, .. } | MasterKey::Kmip { endpoint, .. } => {
+                *endpoint = Some(host.to_owned())
+            }
             MasterKey::Azure { key_vault_endpoint, .. } => *key_vault_endpoint = host.to_owned(),
             MasterKey::Local => {}
         }
@@ -325,6 +390,7 @@ impl MasterKey {
             MasterKey::Aws { .. } => "aws",
             MasterKey::Azure { .. } => "azure",
             MasterKey::Gcp { .. } => "gcp",
+            MasterKey::Kmip { .. } => "kmip",
         }
     }
 
@@ -356,6 +422,13 @@ impl MasterKey {
                 opt(w, "keyVersion", key_version);
                 opt(w, "endpoint", endpoint);
             }
+            MasterKey::Kmip { key_id, endpoint, delegated } => {
+                opt(w, "keyId", key_id);
+                if *delegated {
+                    w.boolean("delegated", true);
+                }
+                opt(w, "endpoint", endpoint);
+            }
         }
     }
 
@@ -379,9 +452,14 @@ impl MasterKey {
                 key_version: o("keyVersion")?,
                 endpoint: o("endpoint")?,
             },
+            "kmip" => MasterKey::Kmip {
+                key_id: o("keyId")?,
+                endpoint: o("endpoint")?,
+                delegated: d.get::<Option<bool>>("delegated")?.unwrap_or(false),
+            },
             _ => {
                 return Err(Error::Unsupported(
-                    "a data key wrapped by a KMS provider other than local, aws, azure and gcp",
+                    "a data key wrapped by a KMS provider other than local, aws, azure, gcp and kmip",
                 ));
             }
         })
@@ -396,7 +474,23 @@ pub(crate) enum Op {
 }
 
 impl KmsProviders {
-    fn timeout_or_default(&self) -> Duration {
+    pub(crate) fn kmip_endpoint(&self) -> Option<&str> {
+        self.kmip.as_ref().and_then(|k| k.endpoint.as_deref())
+    }
+
+    /// The TLS handshake with a KMIP server, showing the client certificate.
+    #[cfg(feature = "tls")]
+    pub(crate) async fn kmip_tls<S: Connect>(&self, sock: S, host: &str) -> Result<S> {
+        let cert = self.kmip.as_ref().and_then(|k| k.cert.as_ref());
+        tls_with::<S>(sock, host, self.ca(), cert.map(|c| (c.0.clone(), c.1.clone()))).await
+    }
+
+    #[cfg(not(feature = "tls"))]
+    pub(crate) async fn kmip_tls<S: Connect>(&self, _: S, _: &str) -> Result<S> {
+        Err(Error::Config("the kmip provider needs this crate's tls feature"))
+    }
+
+    pub(crate) fn timeout_or_default(&self) -> Duration {
         self.timeout.unwrap_or(DEFAULT_TIMEOUT)
     }
 
@@ -410,7 +504,9 @@ impl KmsProviders {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         match key {
-            MasterKey::Local => Err(Error::Usage("the local provider makes no request")),
+            MasterKey::Local | MasterKey::Kmip { .. } => {
+                Err(Error::Usage("the local and kmip providers are not called this way"))
+            }
             MasterKey::Aws { region, key, endpoint } => {
                 self.aws_call::<S>(region, key, endpoint.as_deref(), op, data, out).await
             }
@@ -725,6 +821,19 @@ impl Endpoint {
         Ok(Endpoint { tls, host: host.to_owned(), port })
     }
 
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
     /// The `Host` header: the port only when it is not the scheme's.
     pub(crate) fn host_header(&self) -> String {
         if self.port == if self.tls { 443 } else { 80 } {
@@ -754,10 +863,13 @@ async fn request<S: Connect>(
     head.clear();
     let host = ep.host.trim_start_matches('[').trim_end_matches(']');
     let mut sock = S::connect_tcp(host, ep.port, Some(timeout)).await.map_err(Error::Io)?;
+    let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+    // The handshake is bounded too: a server that takes the connection and
+    // says nothing does not hold the call.
+    sock.set_timeout(Some(left())).map_err(Error::Io)?;
     if ep.tls {
         sock = tls::<S>(sock, host, ca).await?;
     }
-    let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
     sock.set_timeout(Some(left())).map_err(Error::Io)?;
     let r = transport::write_all(&mut sock, &msg).await;
     msg.fill(0);
@@ -793,13 +905,20 @@ async fn request<S: Connect>(
 
 #[cfg(feature = "tls")]
 async fn tls<S: Connect>(sock: S, host: &str, ca: Option<&std::path::Path>) -> Result<S> {
+    tls_with::<S>(sock, host, ca, None).await
+}
+
+#[cfg(feature = "tls")]
+async fn tls_with<S: Connect>(
+    sock: S,
+    host: &str,
+    ca: Option<&std::path::Path>,
+    cert: Option<(std::path::PathBuf, std::path::PathBuf)>,
+) -> Result<S> {
     use dbio_core::tls::{TlsError, TlsMode, TlsOptions};
-    let options = TlsOptions {
-        mode: TlsMode::VerifyFull,
-        root_cert: ca.map(|p| p.to_path_buf()),
-        client_cert: None,
-        client_key: None,
-    };
+    let (client_cert, client_key) = cert.map_or((None, None), |(c, k)| (Some(c), Some(k)));
+    let options =
+        TlsOptions { mode: TlsMode::VerifyFull, root_cert: ca.map(|p| p.to_path_buf()), client_cert, client_key };
     sock.start_tls(&options, host).await.map_err(|e| match e {
         TlsError::Config(m) => Error::Config(m),
         TlsError::Handshake(_) => Error::Tls("the TLS handshake with the KMS failed"),

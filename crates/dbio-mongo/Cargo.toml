@@ -58,3 +58,7 @@ required-features = ["csfle"]
 [[test]]
 name = "kms"
 required-features = ["csfle"]
+
+[[test]]
+name = "kmip"
+required-features = ["csfle", "tls"]

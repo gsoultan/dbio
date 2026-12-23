@@ -7,6 +7,7 @@ on:
     - main
     paths:
     - crates/dbio-mongo/**
+    - .github/kmip/**
     - crates/dbio-core/**
     - bench/harness/**
     - Cargo.toml
@@ -15,6 +16,7 @@ on:
   pull_request:
     paths:
     - crates/dbio-mongo/**
+    - .github/kmip/**
     - crates/dbio-core/**
     - bench/harness/**
     - Cargo.toml
@@ -80,6 +82,10 @@ jobs:
         docker exec mongoent mongosh --port 27030 -u root -p root --quiet --eval '
           db.getSiblingDB("$external").createUser({user: "dbio@DBIO.TEST", roles: [{role: "readWrite", db: "dbio_test"}]})'
         echo 'MONGO_KRB_URL=mongodb://dbio%40DBIO.TEST@localhost:27030/dbio_test?authMechanism=GSSAPI' >> "$GITHUB_ENV"
+    # A KMIP server for the kmip KMS provider. Sets KMIP_ENDPOINT, KMIP_CA
+    # and KMIP_CERT for tests/kmip.rs.
+    - name: Start a KMIP server
+      run: .github/kmip/server.sh
     - run: cargo clippy -p dbio-mongo --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-mongo --all-features
     - run: cargo clippy -p dbio-mongo --all-targets -- -D warnings
