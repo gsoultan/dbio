@@ -182,3 +182,41 @@ fn json_plans_meta_and_scans() {
         assert!(found);
     });
 }
+
+#[test]
+fn poll_stream() {
+    run(|u| async move {
+        // The tag and its index, made and ready, by the blocking API.
+        let mut b = dbio_nebula::Conn::connect(&u).unwrap();
+        b.execute("CREATE TAG IF NOT EXISTS pollev(run string, seq int, k string, gone bool)", &()).unwrap();
+        b.execute("CREATE TAG INDEX IF NOT EXISTS pollev_seq ON pollev(seq)", &()).unwrap();
+        let run = format!("k{}", std::process::id());
+        let start = std::time::Instant::now();
+        while b.execute("REBUILD TAG INDEX pollev_seq", &()).is_err()
+            || b.execute("MATCH (v:pollev) RETURN v LIMIT 1", &()).is_err()
+        {
+            assert!(start.elapsed() < std::time::Duration::from_secs(90));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let mut o = dbio_nebula::PollOptions::vertices("pollev", "seq");
+        let filter = format!("v.pollev.run == \"{run}\"");
+        o.filter(&filter).interval(std::time::Duration::from_millis(10));
+        let mut s = Conn::connect(&u).await.unwrap().poll_stream(&o).await.unwrap();
+        assert!(s.next_timeout(std::time::Duration::from_millis(50)).await.unwrap().is_none());
+        let mut c = Conn::connect(&u).await.unwrap();
+        for i in 0..3 {
+            c.execute(
+                &format!("INSERT VERTEX pollev(run, seq, k, gone) VALUES '{run}{i}':('{run}', {i}, 'k', false)"),
+                &(),
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..3 {
+            let ch = s.next_timeout(std::time::Duration::from_secs(5)).await.unwrap().unwrap();
+            assert_eq!(ch.position().to_string(), format!("[{i},\"{run}{i}\"]"));
+        }
+        drop(s.next());
+        assert!(s.next_timeout(std::time::Duration::from_millis(30)).await.unwrap().is_none());
+    });
+}
