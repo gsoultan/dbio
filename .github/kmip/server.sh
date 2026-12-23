@@ -23,14 +23,20 @@ done
 cat client.pem client.key > client-bundle.pem
 python3 -m venv venv
 ./venv/bin/pip install -q pykmip 'sqlalchemy<2'
+# The server starts worker processes: guarded, so a start method that
+# imports this file again (Python 3.14's default, forkserver) does not
+# start a second server.
 cat > server.py <<PY
 import logging
+import multiprocessing
 from kmip.services.server import KmipServer
 d = "$dir/"
-with KmipServer(hostname="127.0.0.1", port=5698, certificate_path=d + "server.pem", key_path=d + "server.key",
-                ca_path=d + "ca.pem", config_path=None, auth_suite="TLS1.2", log_path=d + "server.log",
-                database_path=d + "db.sqlite", logging_level=logging.INFO, enable_tls_client_auth=False) as s:
-    s.serve()
+if __name__ == "__main__":
+    multiprocessing.set_start_method("fork")
+    with KmipServer(hostname="127.0.0.1", port=5698, certificate_path=d + "server.pem", key_path=d + "server.key",
+                    ca_path=d + "ca.pem", config_path=None, auth_suite="TLS1.2", log_path=d + "server.log",
+                    database_path=d + "db.sqlite", logging_level=logging.INFO, enable_tls_client_auth=False) as s:
+        s.serve()
 PY
 nohup ./venv/bin/python server.py > server.out 2>&1 &
 for i in $(seq 1 30); do
