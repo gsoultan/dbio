@@ -965,6 +965,12 @@ impl<S: Connect> Core<S> {
         Ok(SearchResult { b, scratch, meta: *search, hits })
     }
 
+    /// The last search's answer again, read from the response in hand.
+    pub(crate) fn last_search(&self) -> SearchResult<'_> {
+        let b = self.io.as_ref().map(|io| io.slice(self.page)).unwrap_or_default();
+        SearchResult { b, scratch: &self.scratch, meta: self.search, hits: &self.hits }
+    }
+
     pub(crate) async fn search(&mut self, index: &str, body: &str) -> Result<SearchResult<'_>> {
         self.ready().await?;
         self.begin_index("POST", index, "/_search");
