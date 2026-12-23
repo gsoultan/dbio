@@ -3,7 +3,7 @@
 
 use dbio_weaviate::{
     Aggregate, Batch, Bm25, Conn, GetRequest, GrpcAggregate, GrpcAggregation, GrpcBatch, GrpcConn, GrpcObject,
-    GrpcPropKind, GrpcSearch, Metrics, NearVector, Object, Prop, RefProperty, Reference, Value, Where,
+    GrpcPropKind, GrpcSearch, Metrics, NearVector, Object, PollOptions, Prop, RefProperty, Reference, Value, Where,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -89,6 +89,79 @@ fn steady_state_allocates_nothing() {
     grpc_steady_state(&url);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url);
+    let class = poll_class(&url);
+    poll(&url, &class);
+    #[cfg(feature = "kinetio")]
+    kinetio_poll(&url, &class);
+    Conn::connect(&url).unwrap().delete_class(&class).unwrap();
+}
+
+/// 1000 objects whose `seq` is their number, with timestamps indexed.
+fn poll_class(url: &str) -> String {
+    let mut c = Conn::connect(url).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let class = format!("DbioAllocPoll{nanos}");
+    c.create_class(&format!(
+        r#"{{"class":"{class}","vectorizer":"none","invertedIndexConfig":{{"indexTimestamps":true}},"properties":[{{"name":"seq","dataType":["int"]}},{{"name":"k","dataType":["text"]}}]}}"#
+    ))
+    .unwrap();
+    for chunk in 0..10 {
+        let mut batch = Batch::new();
+        let props: Vec<String> = (0..100).map(|i| format!(r#"{{"seq":{},"k":"customer"}}"#, chunk * 100 + i)).collect();
+        for p in &props {
+            batch.add(&Object { class: &class, properties: p, ..Default::default() }).unwrap();
+        }
+        assert_eq!(c.batch_create(&mut batch).unwrap().failed(), 0);
+    }
+    class
+}
+
+fn poll_options(class: &str) -> PollOptions {
+    let mut o = PollOptions::new(class);
+    o.cursor("seq").properties(&["k"]).from_beginning().batch(100).interval(std::time::Duration::from_millis(5));
+    o
+}
+
+/// 25 runs of 40 changes: 1000 objects over ten polls.
+fn poll(url: &str, class: &str) {
+    let c = Conn::connect(url).unwrap();
+    let mut s = c.poll_stream(&poll_options(class)).unwrap();
+    let mut text = String::with_capacity(64);
+    let mut want = 0;
+    let n = allocs(|_| {
+        for _ in 0..40 {
+            let ch = s.next().unwrap();
+            assert_eq!(ch.get::<i64, _>("seq").unwrap(), want);
+            assert_eq!(ch.get::<&str, _>("k").unwrap(), "customer");
+            text.clear();
+            ch.write_position(&mut text).unwrap();
+            want += 1;
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_poll(url: &str, class: &str) {
+    use dbio_weaviate::kinetio::Conn;
+    kinetio::block_on(async {
+        let c = Conn::connect(url).await.unwrap();
+        let mut s = c.poll_stream(&poll_options(class)).await.unwrap();
+        let mut text = String::with_capacity(64);
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for _ in 0..450 {
+                let ch = s.next().await.unwrap();
+                text.clear();
+                ch.write_position(&mut text).unwrap();
+            }
+            ON.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
+    });
 }
 
 /// The gRPC client: batches, searches near a vector with a filter, and

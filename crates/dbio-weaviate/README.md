@@ -223,6 +223,7 @@ func BenchmarkZZWeaviate(b *testing.B) {
 | **Modules** | `GetRequest::generate` (a prompt per hit, a task over all) and `GetRequest::rerank`: `Hit::generated`, `Hit::grouped`, `Hit::rerank_score` |
 | **Backups** | `create_backup`, `backup_status`, `cancel_backup`, `restore_backup`, `restore_status`, and `wait_backup` with a bound |
 | **Users and roles** | `create_role` with permissions, `delete_role`, `roles`, `role`, `add_permissions`, `remove_permissions`; database users: `create_user` (returns its API key), `rotate_user_key`, `set_user_active`, `delete_user`, `users`, `assign_roles`, `revoke_roles`, `user_roles`, `own_info` |
+| **Change data capture** | `poll_stream`: a class's objects followed by polling, one GraphQL `Get` a poll for the objects past the last one handed on, sorted by the cursor and then by id, a batch at a time, waiting an interval after a poll that found nothing. The cursor is each object's last update time by default (the class needs `invertedIndexConfig.indexTimestamps`), so creates come as inserts and updates as replaces; `created` follows creation times, `cursor` and `date_cursor` a property that grows with every write. A filter, the properties to carry, a tenant, vectors, soft deletes (`deleted`) as deletes, `replacing`. Each object's position is its cursor value and id, `after` resumes there; `next_timeout` bounds the wait. Polls and their objects allocate nothing once warm |
 
 ```rust
 use dbio_weaviate::{Aggregate, Conn, Metrics, Value};
