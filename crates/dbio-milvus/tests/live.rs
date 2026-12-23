@@ -836,3 +836,94 @@ fn int8_vectors() {
     assert_eq!(hits.next().unwrap().id, Id::Int(3));
     c.drop_collection(&coll).unwrap();
 }
+
+/// A loaded collection of `id` (Int64 key), `name`, `gone` and a vector.
+fn poll_collection(c: &mut Conn, coll: &str) {
+    let fields = [
+        Field { name: "id", data_type: DataType::INT64, primary_key: true, ..Default::default() },
+        Field { name: "name", data_type: DataType::VARCHAR, max_length: 32, ..Default::default() },
+        Field { name: "gone", data_type: DataType::BOOL, ..Default::default() },
+        Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 2, ..Default::default() },
+    ];
+    c.create_collection(&Schema { name: coll, fields: &fields, ..Default::default() }, &STRONG).unwrap();
+    c.create_index(coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).unwrap();
+    c.load_collection(coll).unwrap();
+}
+
+fn put_rows(c: &mut Conn, coll: &str, ids: &[i64], gone: i64) {
+    let names: Vec<String> = ids.iter().map(|i| format!("n{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let gone: Vec<bool> = ids.iter().map(|i| *i == gone).collect();
+    let v: Vec<f32> = ids.iter().flat_map(|_| [1.0, 0.5]).collect();
+    c.insert(
+        coll,
+        "",
+        &[
+            Column::int64("id", ids),
+            Column::varchar("name", &names),
+            Column::bool("gone", &gone),
+            Column::float_vector("v", 2, &v),
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn poll_stream() {
+    use dbio_milvus::{Op, PollOptions};
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("poll");
+    poll_collection(&mut c, &coll);
+    put_rows(&mut c, &coll, &[3, 1, 2, 0, 4, 5, 7, 6], 5);
+    let mut o = PollOptions::new(&coll, "id");
+    o.fields(&["name"]).deleted("gone").from_beginning().batch(3).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let mut want = 0;
+    let mut last = None;
+    while want < 8 {
+        let ch = s.next().unwrap();
+        assert!(ch.len() <= 3 && !ch.is_empty());
+        assert_eq!(ch.table().table, coll);
+        for i in 0..ch.len() {
+            assert_eq!(ch.row(i).get::<i64>("id").unwrap(), want);
+            assert_eq!(ch.row(i).get::<&str>("name").unwrap(), format!("n{want}"));
+            assert_eq!(ch.op(i).unwrap(), if want == 5 { Op::Delete } else { Op::Insert });
+            let mut text = String::new();
+            ch.write_position(i, &mut text).unwrap();
+            assert_eq!(text, format!("[{want}]"));
+            assert_eq!(ch.position(i).unwrap().to_string(), text);
+            if want == 2 {
+                last = Some(ch.position(i).unwrap());
+            }
+            want += 1;
+        }
+    }
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    put_rows(s.conn(), &coll, &[9], -1);
+    let ch = s.next_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(ch.position(0).unwrap().to_string(), "[9]");
+    let c = s.into_conn();
+
+    // Resumes after a saved position.
+    let mut o = PollOptions::new(&coll, "id");
+    o.after(last.unwrap()).replacing().batch(100).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let ch = s.next().unwrap();
+    assert_eq!(ch.len(), 6);
+    assert_eq!((ch.row(0).get::<i64>("id").unwrap(), ch.op(0).unwrap()), (3, Op::Replace));
+    let c = s.into_conn();
+
+    // From now, with a filter.
+    let mut o = PollOptions::new(&coll, "id");
+    o.filter("id % 2 == 0").interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    put_rows(s.conn(), &coll, &[10, 11], -1);
+    let ch = s.next().unwrap();
+    assert_eq!((ch.len(), ch.row(0).get::<i64>("id").unwrap()), (1, 10));
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut c = s.into_conn();
+    c.drop_collection(&coll).unwrap();
+    assert!(matches!(c.poll_stream(&PollOptions::new("", "id")), Err(Error::Usage(_))));
+}

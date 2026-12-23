@@ -195,3 +195,45 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_milvus::{CollectionOptions, Column, ConsistencyLevel, DataType, Field, Index, Op, PollOptions, Schema};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let coll = name("poll");
+        let fields = [
+            Field { name: "id", data_type: DataType::VARCHAR, primary_key: true, max_length: 8, ..Default::default() },
+            Field { name: "gone", data_type: DataType::BOOL, ..Default::default() },
+            Field { name: "v", data_type: DataType::FLOAT_VECTOR, dim: 2, ..Default::default() },
+        ];
+        let strong = CollectionOptions { shards: 1, consistency: ConsistencyLevel::STRONG, properties: &[] };
+        c.create_collection(&Schema { name: &coll, fields: &fields, ..Default::default() }, &strong).await.unwrap();
+        c.create_index(&coll, "v", &Index { index_type: "FLAT", metric: "L2", ..Default::default() }).await.unwrap();
+        c.load_collection(&coll).await.unwrap();
+        let v = [1.0f32, 0.5].repeat(5);
+        let cols = [
+            Column::varchar("id", &["a", "b", "c", "d", "e"]),
+            Column::bool("gone", &[false, false, false, true, false]),
+            Column::float_vector("v", 2, &v),
+        ];
+        c.insert(&coll, "", &cols).await.unwrap();
+        let mut o = PollOptions::new(&coll, "id");
+        o.deleted("gone").from_beginning().batch(2).interval(Duration::from_millis(20));
+        let mut s = c.poll_stream(&o).await.unwrap();
+        let mut seen = String::new();
+        while seen.len() < 5 {
+            let ch = s.next().await.unwrap();
+            for i in 0..ch.len() {
+                let id: &str = ch.row(i).get("id").unwrap();
+                assert_eq!(ch.op(i).unwrap(), if id == "d" { Op::Delete } else { Op::Insert });
+                assert_eq!(ch.position(i).unwrap().to_string(), format!("[\"{id}\"]"));
+                seen.push_str(id);
+            }
+        }
+        assert_eq!(seen, "abcde");
+        assert!(s.next_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        let mut c = s.into_conn();
+        c.drop_collection(&coll).await.unwrap();
+    });
+}

@@ -494,6 +494,11 @@ impl<S: Connect + Nap> Core<S> {
     }
 
     /// A call whose response holds a status at field 1.
+    /// The response of the last call.
+    pub(crate) fn page(&self) -> &[u8] {
+        self.io.as_ref().map(|io| io.slice(self.page)).unwrap_or_default()
+    }
+
     async fn checked(&mut self, path: &[u8]) -> Result<&[u8]> {
         let b = self.call(path).await?;
         status_in(b)?;

@@ -97,23 +97,26 @@ mod iter;
 mod json;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+pub mod poll;
 mod pool;
 mod proto;
 mod rg;
 mod schema;
 
 pub use admin::{Grant, Grants, Member, Members};
-pub use blocking::Conn;
+pub use blocking::{Conn, PollStream};
 pub use config::{Config, DEFAULT_PORT, MAX_RESPONSE, Tls};
 pub use conn::{Query, Search};
 pub use data::{
     Column, ColumnRef, Data, FromValue, Hit, Hits, Id, Ids, IdsIter, Mutation, Results, Row, SparseRef, SparseVector,
     ValueRef, Values, ValuesIter, int8_bytes,
 };
+pub use dbio_core::cdc::poll::PollPosition;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, code_name};
 pub use import::{Import, ImportJob, ImportJobs, ImportStatus};
 pub use iter::{HybridSearch, QueryIterator, Ranker, SearchIterator};
+pub use poll::{Changes, Op, PollOptions, Table};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use proto::Floats;
 pub use rg::{LoadedReplicas, ResourceGroup, ResourceGroupConfig};

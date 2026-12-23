@@ -2,8 +2,8 @@
 //! allocator; skipped unless MILVUS_URL is set.
 
 use dbio_milvus::{
-    CollectionOptions, Column, Conn, ConsistencyLevel, DataType, Field, HybridSearch, Id, Index, Query, QueryIterator,
-    Ranker, Schema, Search, SearchIterator, SparseVector,
+    CollectionOptions, Column, Conn, ConsistencyLevel, DataType, Field, HybridSearch, Id, Index, PollOptions, Query,
+    QueryIterator, Ranker, Schema, Search, SearchIterator, SparseVector,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -190,6 +190,9 @@ fn steady_state_allocates_nothing() {
     let mut c = Conn::connect(&url).unwrap();
     let f = fixture(&mut c);
     let coll = f.coll.as_str();
+    poll(&url, coll);
+    #[cfg(feature = "kinetio")]
+    kinetio_poll(&url, coll);
     let refs: Vec<&str> = f.names.iter().map(String::as_str).collect();
     let sv = sparse(10);
 
@@ -414,5 +417,55 @@ fn kinetio_steady_state(url: &str, f: &Fixture) {
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+    });
+}
+
+fn poll_options(coll: &str) -> PollOptions {
+    let mut o = PollOptions::new(coll, "id");
+    o.fields(&["name", "n"]).from_beginning().batch(4).interval(std::time::Duration::from_millis(5));
+    o
+}
+
+/// 25 polls of 4 rows: the fixture's 100.
+fn poll(url: &str, coll: &str) {
+    let c = Conn::connect(url).unwrap();
+    let mut s = c.poll_stream(&poll_options(coll)).unwrap();
+    let mut text = String::with_capacity(64);
+    let mut want = 0;
+    let n = allocs(|_| {
+        let ch = s.next().unwrap();
+        assert_eq!(ch.len(), 4);
+        for i in 0..ch.len() {
+            assert_eq!(ch.row(i).get::<i64>("id").unwrap(), want);
+            let _: &str = ch.row(i).get("name").unwrap();
+            ch.op(i).unwrap();
+            text.clear();
+            ch.write_position(i, &mut text).unwrap();
+            want += 1;
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_poll(url: &str, coll: &str) {
+    use dbio_milvus::kinetio::Conn;
+    kinetio::block_on(async {
+        let c = Conn::connect(url).await.unwrap();
+        let mut s = c.poll_stream(&poll_options(coll)).await.unwrap();
+        let mut text = String::with_capacity(64);
+        for k in 0..25 {
+            if k == 5 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            let ch = s.next().await.unwrap();
+            for i in 0..ch.len() {
+                text.clear();
+                ch.write_position(i, &mut text).unwrap();
+            }
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
     });
 }
