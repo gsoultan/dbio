@@ -1342,8 +1342,23 @@ impl<S: Connect + Pause> Core<S> {
         self.cols.get(..self.ncols).unwrap_or_default()
     }
 
+    /// Whether a row of the query is left, reading on to the next segment
+    /// or page if the one in hand is read.
+    pub(crate) async fn more(&mut self) -> Result<bool> {
+        while self.pos >= self.end {
+            if self.next_segment().await? {
+                continue;
+            }
+            if self.next.is_empty() {
+                return Ok(false);
+            }
+            self.fetch().await?;
+        }
+        Ok(true)
+    }
+
     /// Reads the row at `pos`, and moves past it.
-    fn row(&mut self) -> Result<Row<'_>> {
+    pub(crate) fn row(&mut self) -> Result<Row<'_>> {
         let Core { io, cols, ncols, cells, scratch, pos, end, in_seg, seg_buf, .. } = self;
         let page = if *in_seg { seg_buf.as_slice() } else { io.as_ref().map(|io| io.body()).unwrap_or_default() };
         let cols = cols.get(..*ncols).unwrap_or_default();
@@ -1570,14 +1585,8 @@ impl<S: Connect + Pause> RawRows<'_, S> {
     }
 
     pub(crate) async fn next(&mut self) -> Result<Option<Row<'_>>> {
-        while !self.ready() {
-            if self.core.next_segment().await? {
-                continue;
-            }
-            if self.core.next.is_empty() {
-                return Ok(None);
-            }
-            self.core.fetch().await?;
+        if !self.core.more().await? {
+            return Ok(None);
         }
         self.take().map(Some)
     }

@@ -327,3 +327,71 @@ fn spooled_segments_in_every_encoding() {
         assert_eq!(c.query_scalar::<i64, _>("SELECT 41 + 1", &()).unwrap(), 42);
     }
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_trino::{Op, PollOptions};
+    use std::time::Duration;
+    let Some(mut c) = conn() else { return };
+    let t = table("poll");
+    c.execute(&format!("CREATE TABLE {t} (ts timestamp(3), k varchar, gone boolean)"), &()).unwrap();
+    let ts = |i: i64| format!("2024-01-01 00:00:{:02}.000", i / 2);
+    let mut values = String::new();
+    for i in 0..8i64 {
+        if i > 0 {
+            values.push_str(", ");
+        }
+        values.push_str(&format!("(TIMESTAMP '{}', 'k{i}', {})", ts(i), i == 5));
+    }
+    c.execute(&format!("INSERT INTO {t} VALUES {values}"), &()).unwrap();
+    let mut o = PollOptions::new(&t, "ts");
+    o.tiebreak("k").deleted("gone").from_beginning().batch(3).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let mut last = None;
+    for i in 0..8i64 {
+        let ch = s.next().unwrap();
+        assert_eq!(ch.table().table, t);
+        assert_eq!(ch.op(), if i == 5 { Op::Delete } else { Op::Insert });
+        assert_eq!(ch.get::<&str, _>("k").unwrap(), format!("k{i}"));
+        let mut text = String::new();
+        ch.write_position(&mut text).unwrap();
+        assert_eq!(text, format!("[\"{}\",\"k{i}\"]", ts(i)));
+        assert_eq!(ch.position().to_string(), text);
+        last = Some(ch.position());
+    }
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    s.conn().execute(&format!("INSERT INTO {t} VALUES (TIMESTAMP '2024-01-02 00:00:00', 'k9', false)"), &()).unwrap();
+    let ch = s.next_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(ch.position().to_string(), "[\"2024-01-02 00:00:00.000\",\"k9\"]");
+    let c = s.into_conn();
+
+    // Resumes after a saved position, with the columns asked for.
+    let mut o = PollOptions::new(&t, "ts");
+    o.tiebreak("k").columns(&["k"]).after(last.unwrap()).replacing().interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let ch = s.next().unwrap();
+    assert_eq!(ch.op(), Op::Replace);
+    assert_eq!(ch.columns().len(), 2);
+    assert_eq!(ch.get::<&str, _>("k").unwrap(), "k9");
+    let c = s.into_conn();
+
+    // From now, with a unique cursor and a filter.
+    let mut o = PollOptions::new(&t, "ts");
+    o.filter("k <> 'k11'").interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    s.conn()
+        .execute(
+            &format!(
+                "INSERT INTO {t} VALUES (TIMESTAMP '2024-01-03 00:00:00', 'k10', false), \
+                 (TIMESTAMP '2024-01-04 00:00:00', 'k11', false)"
+            ),
+            &(),
+        )
+        .unwrap();
+    assert_eq!(s.next().unwrap().get::<&str, _>("k").unwrap(), "k10");
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut c = s.into_conn();
+    c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+    assert!(matches!(c.poll_stream(&PollOptions::new("", "ts")), Err(Error::Usage(_))));
+}
