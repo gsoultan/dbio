@@ -165,6 +165,26 @@ fn steady_state(url: &str) {
         if i % 2 == 0 { c.commit().unwrap() } else { c.abort().unwrap() }
     });
     assert_eq!(n, 0, "stream transactions");
+
+    // A poll stream: batches of 10 read through, a poll after each.
+    c.create_collection("ev", &CollectionOptions::default()).unwrap();
+    c.execute("FOR i IN 0..299 INSERT {_key: CONCAT('e', i), seq: FLOOR(i / 3)} INTO ev", &()).unwrap();
+    let mut s = Conn::connect(url).unwrap();
+    s.use_database(&f.db).unwrap();
+    let mut o = dbio_arangodb::PollOptions::new("ev", "seq");
+    o.from_beginning().batch(10);
+    let mut s = s.poll_stream(&o).unwrap();
+    let mut pos = String::with_capacity(64);
+    let n = allocs(|_| {
+        for _ in 0..10 {
+            let ch = s.next().unwrap();
+            pos.clear();
+            ch.write_position(&mut pos).unwrap();
+            assert!(ch.json().contains("seq"));
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+    drop(s);
     c.use_database("_system").unwrap();
     c.drop_database(&f.db).unwrap();
 }
@@ -198,6 +218,24 @@ fn kinetio_steady_state(url: &str) {
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+
+        bc.create_collection("ev", &CollectionOptions::default()).unwrap();
+        bc.execute("FOR i IN 0..299 INSERT {_key: CONCAT('e', i), seq: FLOOR(i / 3)} INTO ev", &()).unwrap();
+        let mut s = Conn::connect(&url).await.unwrap();
+        s.use_database(&f.db).await.unwrap();
+        let mut o = dbio_arangodb::PollOptions::new("ev", "seq");
+        o.from_beginning().batch(10);
+        let mut s = s.poll_stream(&o).await.unwrap();
+        for i in 0..250 {
+            if i == 50 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            assert!(s.next().await.unwrap().json().contains("seq"));
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
+        drop(s);
         drop(c);
         bc.use_database("_system").unwrap();
         bc.drop_database(&f.db).unwrap();
