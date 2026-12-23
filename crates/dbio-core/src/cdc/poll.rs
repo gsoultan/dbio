@@ -124,6 +124,11 @@ impl Slot {
             Value::Str(s) => {
                 self.kind = Kind::Str;
                 self.text.clear();
+                // Room to spare: ids that grow by a digit now and then (a
+                // counter's, a graph's element ids) do not grow it each time.
+                if self.text.capacity() < s.len() {
+                    self.text.reserve(s.len().next_power_of_two().max(64));
+                }
                 self.text.push_str(s);
             }
         }

@@ -229,7 +229,10 @@ fn poll_stream() {
         .unwrap();
         for i in 0..5 {
             let p = format!(r#"{{"seq":{i},"gone":{}}}"#, i == 3);
-            c.create(&Object { class: &class, properties: &p, ..Default::default() }).await.unwrap();
+            // Ids in order: objects made in the same millisecond come in
+            // the order of their ids.
+            let id = format!("00000000-0000-0000-0000-{i:012}");
+            c.create(&Object { class: &class, id: &id, properties: &p, ..Default::default() }).await.unwrap();
         }
         let mut o = PollOptions::new(&class);
         o.created().properties(&["seq"]).deleted("gone").from_beginning().batch(2);

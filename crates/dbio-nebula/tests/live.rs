@@ -513,6 +513,14 @@ fn poll_stream() {
         )
         .unwrap();
     }
+    // A stream from now starts after the last vertex the index shows:
+    // wait until it shows these (a rebuild may still be running).
+    let start = Instant::now();
+    let count = format!("MATCH (v:pollev) WHERE v.pollev.seq >= 0 AND {filter} RETURN count(v)");
+    while c.query_scalar::<i64, _>(&count, &()).unwrap() < 3 {
+        assert!(start.elapsed() < StdDuration::from_secs(60), "the old vertices never showed");
+        std::thread::sleep(StdDuration::from_millis(200));
+    }
     let mut o = PollOptions::vertices("pollev", "seq");
     o.tiebreak("k").filter(&filter).interval(StdDuration::from_millis(20)).batch(2).deleted("gone");
     let mut now = Conn::connect(&u).unwrap().poll_stream(&o).unwrap();
