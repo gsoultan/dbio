@@ -175,3 +175,30 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_druid::{Op, PollOptions};
+    run(|u| async move {
+        let c = Conn::connect(&u).await.unwrap();
+        let rows = "(SELECT MILLIS_TO_TIMESTAMP(1767225600000 + x * 1000) AS ts, x AS seq, \
+                    CASE WHEN x = 3 THEN 1 ELSE 0 END AS gone FROM UNNEST(ARRAY[0, 1, 2, 3, 4]) AS u(x))";
+        let mut o = PollOptions::new(rows, "ts");
+        o.tiebreak("seq").columns(&["gone"]).deleted("gone").from_beginning().batch(2);
+        o.interval(Duration::from_millis(20));
+        let mut s = c.poll_stream(&o).await.unwrap();
+        for i in 0..5i64 {
+            let ch = s.next().await.unwrap();
+            assert_eq!(ch.op(), if i == 3 { Op::Delete } else { Op::Insert });
+            assert_eq!(ch.get::<i64, _>("seq").unwrap(), i);
+            assert_eq!(ch.position().to_string(), format!("[{},{i}]", 1_767_225_600_000 + i * 1000));
+        }
+        assert!(s.next_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        // Resumes after a position, a time sent back as a TIMESTAMP.
+        let mut o2 = o.clone();
+        o2.after("[1767225602000,2]".parse().unwrap());
+        let mut s = s.into_conn().poll_stream(&o2).await.unwrap();
+        assert_eq!(s.next().await.unwrap().get::<i64, _>("seq").unwrap(), 3);
+        s.into_conn().close().await.unwrap();
+    });
+}

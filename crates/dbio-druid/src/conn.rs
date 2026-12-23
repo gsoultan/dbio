@@ -132,6 +132,8 @@ pub(crate) struct Core<S> {
     /// The query's rows are being read, or were dropped unread: it is to
     /// be cancelled before the next request.
     owes: bool,
+    /// Where the row [`Core::step`] read ends in the buffer.
+    row_end: usize,
     cols: Vec<Column>,
     ncols: usize,
     cells: Vec<Cell>,
@@ -269,6 +271,7 @@ impl<S: Connect + Pause> Core<S> {
             count: 0,
             query_id: String::new(),
             owes: false,
+            row_end: 0,
             cols: Vec::new(),
             ncols: 0,
             cells: Vec::new(),
@@ -590,8 +593,17 @@ impl<S: Connect + Pause> Core<S> {
 
     /// Reads the next row, or the end.
     async fn row(&mut self) -> Result<Option<Row<'_>>> {
-        if !self.owes {
+        if !self.step().await? {
             return Ok(None);
+        }
+        Ok(Some(self.current()))
+    }
+
+    /// Reads the next row, which [`Core::current`] then lends; false at the
+    /// end.
+    pub(crate) async fn step(&mut self) -> Result<bool> {
+        if !self.owes {
+            return Ok(false);
         }
         let max = self.config.max_row;
         let io = self.io.as_mut().ok_or(Error::Closed)?;
@@ -609,7 +621,7 @@ impl<S: Connect + Pause> Core<S> {
             return match io.rest(0).await {
                 Ok(_) => {
                     self.owes = false;
-                    Ok(None)
+                    Ok(false)
                 }
                 Err(e) => Err(self.fail(e)),
             };
@@ -626,10 +638,16 @@ impl<S: Connect + Pause> Core<S> {
         if let Err(e) = split {
             return Err(self.fail(e));
         }
-        let Core { io, cols, ncols, cells, scratch, .. } = self;
-        let page = io.as_ref().map(|io| io.buf().get(..r.1).unwrap_or_default()).unwrap_or_default();
+        self.row_end = r.1;
+        Ok(true)
+    }
+
+    /// The row [`Core::step`] read.
+    pub(crate) fn current(&self) -> Row<'_> {
+        let Core { io, cols, ncols, cells, scratch, row_end, .. } = self;
+        let page = io.as_ref().map(|io| io.buf().get(..*row_end).unwrap_or_default()).unwrap_or_default();
         let cols = cols.get(..*ncols).unwrap_or_default();
-        Ok(Some(Row { page, scratch, cells, cols }))
+        Row { page, scratch, cells, cols }
     }
 
     /// Ends the query on an error: its connection is closed and the query

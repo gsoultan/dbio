@@ -1,7 +1,7 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless DRUID_URL is set.
 
-use dbio_druid::{Conn, Row, Timestamp};
+use dbio_druid::{Conn, PollOptions, Row, Timestamp};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -66,6 +66,64 @@ fn steady_state_allocates_nothing() {
     steady_state(&url);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url);
+    poll(&url);
+    #[cfg(feature = "kinetio")]
+    kinetio_poll(&url);
+}
+
+/// 2400 rows, a second apart, as a subquery.
+fn poll_options() -> PollOptions {
+    let list = (0..2400).map(|i: i64| i.to_string()).collect::<Vec<_>>().join(",");
+    let rows = format!(
+        "(SELECT MILLIS_TO_TIMESTAMP(1767225600000 + x * 1000) AS ts, x AS seq, 'k' || CAST(x AS VARCHAR) AS k \
+         FROM UNNEST(ARRAY[{list}]) AS u(x))"
+    );
+    let mut o = PollOptions::new(&rows, "ts");
+    o.tiebreak("seq").columns(&["k"]).from_beginning().batch(400).interval(std::time::Duration::from_millis(5));
+    o
+}
+
+/// 110 runs of 10 changes: 1100 rows over three polls, the time cursor
+/// sent back as a TIMESTAMP.
+fn poll(url: &str) {
+    let c = Conn::connect(url).unwrap();
+    let mut s = c.poll_stream(&poll_options()).unwrap();
+    let mut text = String::with_capacity(64);
+    let mut want = 0;
+    let n = allocs(|_| {
+        for _ in 0..10 {
+            let ch = s.next().unwrap();
+            assert_eq!(ch.get::<i64, _>("seq").unwrap(), want);
+            let _: &str = ch.get("k").unwrap();
+            text.clear();
+            ch.write_position(&mut text).unwrap();
+            want += 1;
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_poll(url: &str) {
+    use dbio_druid::kinetio::Conn;
+    kinetio::block_on(async {
+        let c = Conn::connect(url).await.unwrap();
+        let mut s = c.poll_stream(&poll_options()).await.unwrap();
+        let mut text = String::with_capacity(64);
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for _ in 0..900 {
+                let ch = s.next().await.unwrap();
+                text.clear();
+                ch.write_position(&mut text).unwrap();
+            }
+            ON.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
+    });
 }
 
 fn steady_state(url: &str) {
