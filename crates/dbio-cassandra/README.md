@@ -23,7 +23,7 @@ b.send()?;
 | :--- | :--- |
 | **Connect** | `cassandra://` (or `scylla://`, `cql://`) URLs with one or more hosts, tried in turn; connect and I/O timeouts, consistency and serial consistency, page size. Native protocol v4 and v5 (`protocol_version=5`, or `auto` for v5 where the node speaks it: v5's segments with their CRC24 and CRC32 checks, LZ4 per segment, the result metadata id that lets a prepared statement follow a changed table in the same reply, v5's failure maps), `PasswordAuthenticator` (SASL PLAIN), LZ4 and Snappy frame compression (`compression=lz4`, `compression=snappy`). TLS with the `tls` feature: `tls`, `tls_ca`, `tls_server_name` |
 | **Statements** | `execute`, `query` (rows streamed page by page: the next page is asked for when the last row of this one is read), `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`; parameters as tuples or `&[&dyn ToCql]`. A statement with parameters is prepared once, cached by its CQL (LRU, 512 by default) and executed without its result metadata; an unprepared or changed statement is prepared again and retried once, and a schema change clears the cache. `prepare` for statements kept apart |
-| **Session** | `Session::connect` takes the whole cluster: it reads the nodes from `system.local` and `system.peers` and each keyspace's replication, registers for topology, status and schema events, and keeps a pool of connections to each node (`conns_per_host`). A statement whose partition key is bound goes to a replica of its partition: the key hashed with Murmur3, the replicas placed as Cassandra places them (`SimpleStrategy`, `NetworkTopologyStrategy` with racks, `EverywhereStrategy`), spread over in turn but for lightweight transactions. On ScyllaDB each node's connections are spread over its shards and a statement goes to the shard that owns its token, and tables on tablets are routed by the tablets the nodes name. `local_dc` first, nodes down last with a growing backoff. A node that fails is passed over: always if the statement was not sent, and for reads and `idempotent` writes if it was; overloaded, bootstrapping and unavailable answers go to the next node too. A schema change waits for the nodes to agree on it. `execute`, `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, `conn_for` (a routed connection, for rows as they come or a batch), `nodes`, `replicas`. Safe to share between threads; kinetio's is per core |
+| **Session** | `Session::connect` takes the whole cluster: it reads the nodes from `system.local` and `system.peers` and each keyspace's replication, registers for topology, status and schema events, and keeps a pool of connections to each node (`conns_per_host`). A statement whose partition key is bound goes to a replica of its partition: the key hashed with Murmur3, the replicas placed as Cassandra places them (`SimpleStrategy`, `NetworkTopologyStrategy` with racks, `EverywhereStrategy`), spread over in turn but for lightweight transactions. On ScyllaDB each node's connections are spread over its shards and a statement goes to the shard that owns its token, and tables on tablets are routed by the tablets the nodes name. `local_dc` first, nodes down last with a growing backoff. A node that fails is passed over: always if the statement was not sent, and for reads and `idempotent` writes if it was; overloaded, bootstrapping and unavailable answers go to the next node too. With the `socket2` feature (blocking) or on kinetio, shard connections go through the shard-aware port (below). A schema change waits for the nodes to agree on it. `execute`, `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`, `conn_for` (a routed connection, for rows as they come or a batch), `nodes`, `replicas`. Safe to share between threads; kinetio's is per core |
 | **Speculative execution** | `speculative_execution(Some(delay))` or `speculative_delay_ms=`: on a `Session`, a read, or a write marked `idempotent`, that its node has not answered within the delay goes to the plan's next node too; the first answer wins and the other request is dropped, its connection closed. Never for a lightweight transaction. On the blocking `Session`, whose thread waits on one socket at a time, the two requests are read in turn, a slice of the delay each (a quarter, 100 µs to 2 ms), an answer that comes in pieces resumed where it stopped; the race is bounded by the I/O timeout. `speculative_executions()` counts them. Armed, it allocates nothing until it fires |
 | **Tracing** | `set_tracing` on a connection or a session, `trace_id`, `execute_traced`, and `trace` to read what each node recorded from `system_traces`, waiting for the coordinator to finish writing it |
 | **Batch** | logged, unlogged and counter batches in one frame, of prepared statements |
@@ -190,10 +190,18 @@ func BenchmarkZZCass(b *testing.B) {
 }
 ```
 
-## Still to come
+## The shard-aware port
 
-ScyllaDB's shard-aware port: it needs the local port chosen before
-connecting, which `std` does not offer without `unsafe` (Linux also gives
-`connect` even ports only, so picking among the ports it hands out cannot
-reach odd shards), and kinetio has no such call yet; connections are spread
-over shards by retrying instead.
+ScyllaDB hands a connection on its shard-aware port (`19042`, and
+`19142` for TLS) to the shard its source port names: `port % shards`. A
+session reads the port from the node's first connection and opens each
+shard's connections there from a source port in 49152–65535 chosen for
+that shard, so a connection lands on its shard the first time instead of
+being opened and dropped until one does. A port another socket holds is
+skipped. If the port cannot be reached, or a NAT on the way rewrites
+source ports (the node then reports another shard), the pool goes back to
+the normal port and retries as before.
+
+The kinetio API binds through kinetio. The blocking API needs the
+`socket2` feature, since `std` cannot bind before connecting without
+`unsafe` code; without it, the blocking API uses the normal port.

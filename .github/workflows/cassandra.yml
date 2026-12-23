@@ -52,15 +52,20 @@ jobs:
           sleep 2
         done
         docker exec cassandra cqlsh -u cassandra -p cassandra -e "CREATE ROLE IF NOT EXISTS dbio WITH PASSWORD = 'dbio' AND LOGIN = true AND SUPERUSER = true; CREATE KEYSPACE IF NOT EXISTS dbio_test WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"
-    - name: Start ScyllaDB, for change data capture
+    - name: Start ScyllaDB, for change data capture and the shard-aware port
+      # On the host's network, with two shards: a published port goes
+      # through docker's proxy, which rewrites the source ports the
+      # shard-aware port reads.
       run: |
-        docker run -d --name scylla -p 9043:9042 scylladb/scylla:2025.1 \
-          --smp 1 --memory 750M --overprovisioned 1 --authenticator PasswordAuthenticator
+        docker run -d --name scylla --network host scylladb/scylla:2025.1 \
+          --smp 2 --memory 1G --overprovisioned 1 --authenticator PasswordAuthenticator \
+          --listen-address 127.0.0.1 --rpc-address 127.0.0.1 \
+          --native-transport-port 9043 --native-shard-aware-transport-port 19043
         for i in $(seq 1 120); do
-          docker exec scylla cqlsh -u cassandra -p cassandra -e 'SELECT now() FROM system.local' >/dev/null 2>&1 && break
+          docker exec scylla cqlsh 127.0.0.1 9043 -u cassandra -p cassandra -e 'SELECT now() FROM system.local' >/dev/null 2>&1 && break
           sleep 2
         done
-        docker exec scylla cqlsh -u cassandra -p cassandra -e "CREATE ROLE IF NOT EXISTS dbio WITH PASSWORD = 'dbio' AND LOGIN = true AND SUPERUSER = true"
+        docker exec scylla cqlsh 127.0.0.1 9043 -u cassandra -p cassandra -e "CREATE ROLE IF NOT EXISTS dbio WITH PASSWORD = 'dbio' AND LOGIN = true AND SUPERUSER = true"
     - run: cargo clippy -p dbio-cassandra --all-targets --all-features -- -D warnings
     - run: cargo test -p dbio-cassandra --all-features
     - run: cargo clippy -p dbio-cassandra --all-targets -- -D warnings

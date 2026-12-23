@@ -12,6 +12,21 @@ pub trait Connect: Transport + Sized {
     /// Nagle's algorithm off.
     fn connect_tcp(host: &str, port: u16, timeout: Option<Duration>) -> impl Future<Output = io::Result<Self>>;
 
+    /// Connects over TCP from local port `local_port`, bound before the
+    /// connect, to the first address `host` resolves to: for ScyllaDB's
+    /// shard-aware port, which picks a connection's shard by its source
+    /// port. A port another socket holds fails with
+    /// [`io::ErrorKind::AddrInUse`] or [`io::ErrorKind::AddrNotAvailable`];
+    /// a transport that cannot bind first fails with
+    /// [`io::ErrorKind::Unsupported`] (the blocking API without the
+    /// `socket2` feature).
+    fn connect_tcp_from(
+        host: &str,
+        port: u16,
+        local_port: u16,
+        timeout: Option<Duration>,
+    ) -> impl Future<Output = io::Result<Self>>;
+
     /// Connects to a Unix socket.
     fn connect_unix(path: &Path) -> impl Future<Output = io::Result<Self>>;
 
@@ -86,6 +101,38 @@ impl Connect for crate::stream::Stream {
             }
         }
         Err(last.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
+    }
+
+    async fn connect_tcp_from(host: &str, port: u16, local_port: u16, timeout: Option<Duration>) -> io::Result<Self> {
+        #[cfg(feature = "socket2")]
+        {
+            use socket2::{Domain, Socket, Type};
+            use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+            let addr = (host, port).to_socket_addrs()?.next().ok_or(io::ErrorKind::NotFound)?;
+            let local: SocketAddr = if addr.is_ipv4() {
+                (Ipv4Addr::UNSPECIFIED, local_port).into()
+            } else {
+                (Ipv6Addr::UNSPECIFIED, local_port).into()
+            };
+            let s = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+            // A port whose last connection is in TIME_WAIT may be used again;
+            // on Windows the option would let another socket take the port.
+            #[cfg(unix)]
+            s.set_reuse_address(true)?;
+            s.bind(&local.into())?;
+            match timeout {
+                Some(t) => s.connect_timeout(&addr.into(), t)?,
+                None => s.connect(&addr.into())?,
+            }
+            let s: std::net::TcpStream = s.into();
+            s.set_nodelay(true)?;
+            Ok(Self::Tcp(s))
+        }
+        #[cfg(not(feature = "socket2"))]
+        {
+            let _ = (host, port, local_port, timeout);
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     async fn connect_unix(path: &Path) -> io::Result<Self> {

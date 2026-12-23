@@ -65,8 +65,9 @@ pub(crate) trait Lender: Sized {
     /// A lent connection.
     type Lent;
     /// A pool opening connections with `config` (one host), to `shard`
-    /// when one is asked for.
-    fn open(config: Config, shard: Option<u16>, size: usize) -> Self;
+    /// when one is asked for, through the node's shard-aware `port` when
+    /// it has one.
+    fn open(config: Config, shard: Option<u16>, port: Option<ShardPort>, size: usize) -> Self;
     /// Lends a connection.
     fn lend(&self) -> impl Future<Output = Result<Self::Lent>>;
     /// The connection's core.
@@ -88,6 +89,119 @@ pub(crate) fn pool_error(e: PoolError<Error>) -> Error {
 /// before it settles for the last: the node picks the shard.
 pub(crate) fn shard_tries(shard: Option<u16>, shards: u16) -> usize {
     if shard.is_some() { 4 * shards.max(1) as usize } else { 1 }
+}
+
+/// A ScyllaDB node's shard-aware port, as its first connection found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShardPort {
+    /// The port.
+    pub(crate) port: u16,
+    /// How many shards the node has: a connection's source port modulo
+    /// this is the shard that serves it.
+    pub(crate) shards: u16,
+    /// The protocol version the node speaks.
+    pub(crate) version: u8,
+}
+
+impl ShardPort {
+    /// The node's shard-aware port, if `core` (a connection to it) found
+    /// one.
+    pub(crate) fn of<S>(core: &Core<S>) -> Option<ShardPort> {
+        let (_, sh) = core.shard?;
+        (core.shard_port != 0).then_some(ShardPort {
+            port: core.shard_port,
+            shards: sh.shards,
+            version: core.io.version,
+        })
+    }
+}
+
+/// The source ports the shard-aware port is reached from: the top of the
+/// range, which systems keep for such use and drivers share.
+const LOCAL_PORTS: (u32, u32) = (49152, 65536);
+
+/// How many source ports one connect tries before it falls back to the
+/// normal port: a port is skipped when another socket holds it.
+const PORT_TRIES: usize = 16;
+
+/// The shard-aware port of one node, shared by the connects of one pool.
+pub(crate) struct Door {
+    port: Option<ShardPort>,
+    /// Set once the port turned out unusable from here (a firewall, a NAT
+    /// that rewrites source ports, or a blocking API built without
+    /// `socket2`): connects go to the normal port from then on.
+    shut: AtomicBool,
+    /// Where the next source port is looked for.
+    next: AtomicU32,
+}
+
+impl Door {
+    pub(crate) fn new(port: Option<ShardPort>) -> Door {
+        let mut seed = [0u8; 4];
+        let _ = dbio_core::random::fill_random(&mut seed);
+        Door { port, shut: AtomicBool::new(false), next: AtomicU32::new(u32::from_ne_bytes(seed)) }
+    }
+
+    /// The source port for the next try at `shard`: one in the range whose
+    /// remainder is the shard. `None` if no port in the range has it.
+    fn local_port(&self, shard: u16, shards: u16) -> Option<u16> {
+        let n = u32::from(shards.max(1));
+        let (lo, hi) = LOCAL_PORTS;
+        let base = lo.div_ceil(n) * n;
+        let slots = hi.checked_sub(base)? / n;
+        if slots == 0 || u32::from(shard) >= n {
+            return None;
+        }
+        let k = self.next.fetch_add(1, Ordering::Relaxed) % slots;
+        u16::try_from(base + k * n + u32::from(shard)).ok()
+    }
+}
+
+/// Whether a connect failed only because the source port was taken.
+fn port_taken(e: &Error) -> bool {
+    matches!(e, Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable))
+}
+
+/// Opens a connection to the node `config` names, to `shard` when one is
+/// asked for. On ScyllaDB with a shard-aware port, the connection goes
+/// there from a source port that names the shard, and lands on it the
+/// first time. Otherwise the node picks the shard, the one with the
+/// fewest connections: connections to others are held until one lands on
+/// the shard wanted, then let go. Past a bound, any will do.
+pub(crate) async fn open_on_shard<S: Connect>(config: &Config, shard: Option<u16>, door: &Door) -> Result<Core<S>> {
+    if let (Some(want), Some(p), Some((host, _))) = (shard, door.port, config.hosts.first())
+        && !door.shut.load(Ordering::Relaxed)
+    {
+        for _ in 0..PORT_TRIES {
+            let Some(from) = door.local_port(want, p.shards) else { break };
+            match Core::<S>::open_from(config, host, p.port, from, p.version).await {
+                Ok(c) if c.shard.map(|s| s.0) == Some(want) => return Ok(c),
+                // The node saw another source port: something on the way
+                // rewrites them.
+                Ok(_) => {
+                    door.shut.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(e) if port_taken(&e) => {}
+                // The port cannot be reached, or bound to, from here: the
+                // normal port still serves.
+                Err(Error::Io(_)) => {
+                    door.shut.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let mut held = Vec::new();
+    loop {
+        let c = Core::<S>::connect_config(config).await?;
+        let shards = c.shard.map_or(1, |s| s.1.shards);
+        if shard.is_none() || c.shard.map(|s| s.0) == shard || held.len() + 1 >= shard_tries(shard, shards) {
+            return Ok(c);
+        }
+        held.push(c);
+    }
 }
 
 /// What the public API shows of a node.
@@ -654,11 +768,13 @@ impl<L: Lender> Shared<L> {
                 let config = self.host_config(&host.info);
                 let probe = Core::<L::S>::open(&config, &host.info.host, host.info.port).await?;
                 let sharding = probe.shard.map(|s| s.1).filter(|_| self.config.shard_aware);
+                let port = ShardPort::of(&probe).filter(|_| self.config.shard_aware);
                 drop(probe);
                 let shards = sharding.map_or(1, |s| s.shards as usize);
                 let per = self.config.conns_per_host.div_ceil(shards).max(1);
-                let pools =
-                    (0..shards).map(|i| L::open(config.clone(), sharding.map(|_| i as u16), per)).collect::<Vec<_>>();
+                let pools = (0..shards)
+                    .map(|i| L::open(config.clone(), sharding.map(|_| i as u16), port, per))
+                    .collect::<Vec<_>>();
                 let fresh = Arc::new(HostPools { sharding, pools });
                 let mut g = host.pools.write().unwrap_or_else(|e| e.into_inner());
                 match &*g {
@@ -1164,5 +1280,60 @@ mod tests {
         assert!(is_lwt("INSERT INTO t (a) VALUES (1) IF NOT EXISTS"));
         assert!(is_lwt("UPDATE t SET a = 1 WHERE k = 1 if a = 0"));
         assert!(!is_lwt("SELECT ifnull FROM t"));
+    }
+
+    #[test]
+    fn local_ports_name_their_shard() {
+        let d = Door::new(None);
+        for shards in [1u16, 2, 3, 7, 64, 1000] {
+            for shard in 0..shards.min(20) {
+                for _ in 0..50 {
+                    let p = d.local_port(shard, shards).unwrap();
+                    assert!(u32::from(p) >= LOCAL_PORTS.0);
+                    assert_eq!(p % shards, shard);
+                }
+            }
+            assert_eq!(d.local_port(shards, shards), None);
+        }
+        // More shards than ports in the range: none fits.
+        assert_eq!(d.local_port(0, u16::MAX), None);
+    }
+
+    /// Against SCYLLA_URL: a connection for each shard lands on it through
+    /// the shard-aware port the first time.
+    #[test]
+    fn shard_aware_port() {
+        let Some(u) = std::env::var("SCYLLA_URL").ok().filter(|u| !u.is_empty()) else { return };
+        let config: Config = u.parse().unwrap();
+        let probe = dbio_core::transport::block_on(Core::<dbio_core::stream::Stream>::connect_config(&config)).unwrap();
+        let Some(port) = ShardPort::of(&probe) else { panic!("no shard-aware port") };
+        assert!(port.shards > 1, "run ScyllaDB with --smp 2 or more");
+        drop(probe);
+        let door = Door::new(Some(port));
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            for shard in 0..port.shards {
+                let c = dbio_core::transport::block_on(open_on_shard::<dbio_core::stream::Stream>(
+                    &config,
+                    Some(shard),
+                    &door,
+                ))
+                .unwrap();
+                assert_eq!(c.shard.map(|s| s.0), Some(shard));
+                held.push(c);
+            }
+        }
+        // Without socket2 the blocking transport cannot bind first, and
+        // the normal port served.
+        assert_eq!(door.shut.load(Ordering::Relaxed), !cfg!(feature = "socket2"));
+        #[cfg(feature = "kinetio")]
+        kinetio::block_on(async {
+            let door = Door::new(Some(port));
+            for shard in 0..port.shards {
+                let c = open_on_shard::<dbio_core::kinetio::KStream>(&config, Some(shard), &door).await.unwrap();
+                assert_eq!(c.shard.map(|s| s.0), Some(shard));
+            }
+            assert!(!door.shut.load(Ordering::Relaxed));
+        });
     }
 }

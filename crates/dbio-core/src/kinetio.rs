@@ -166,6 +166,25 @@ impl Connect for KStream {
         Err(last.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
     }
 
+    async fn connect_tcp_from(host: &str, port: u16, local_port: u16, timeout: Option<Duration>) -> io::Result<Self> {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+        let addr = (host, port).to_socket_addrs()?.next().ok_or(io::ErrorKind::NotFound)?;
+        let local: SocketAddr = if addr.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, local_port).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, local_port).into()
+        };
+        let s = match timeout {
+            Some(t) => match ::kinetio::time::timeout(t, TcpStream::connect_from(addr, local)).await {
+                Ok(r) => r?,
+                Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+            },
+            None => TcpStream::connect_from(addr, local).await?,
+        };
+        s.set_nodelay(true)?;
+        Ok(Self::new(Inner::Tcp(PollStream::new(s))))
+    }
+
     async fn connect_unix(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
