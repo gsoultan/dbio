@@ -153,6 +153,8 @@ func BenchmarkOracle(b *testing.B) {
 ## Still to come
 
 RADIUS and other external logons besides Kerberos: no open client speaks
-RADIUS over Oracle Net to port from (python-oracledb's thin mode has none),
-and it cannot be tested without an Oracle server set up with a RADIUS
-adapter.
+RADIUS over Oracle Net to port from (python-oracledb's thin mode has none).
+Oracle 23ai and later take RADIUS logons over TCPS only, and on a test
+server set up for it (TCPS, a RADIUS server, users identified externally)
+Oracle's own SQL*Plus did not log in either, so there was nothing to
+observe or to test a port against.
