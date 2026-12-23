@@ -2,7 +2,7 @@
 //! every point. The client must return an error or a result, never panic
 //! and never hang. A fake server answers each request from a script.
 
-use dbio_arangodb::{CollectionOptions, Config, Conn, QueryOptions, Value, WriteOptions};
+use dbio_arangodb::{CollectionOptions, Config, Conn, Format, QueryOptions, Value, WriteOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -396,4 +396,262 @@ fn a_transaction_id_goes_with_every_request() {
     assert!(seen[3].starts_with("PUT /_db/_system/_api/transaction/123 "), "{}", seen[3]);
     assert!(!seen[4].contains("x-arango-trx-id"), "{}", seen[4]);
     assert!(c.commit().is_err());
+}
+
+// ---- VelocyPack ---------------------------------------------------------------
+
+/// A value to write as VelocyPack.
+enum V {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    F(f64),
+    S(&'static str),
+    A(Vec<V>),
+    O(Vec<(&'static str, V)>),
+}
+
+/// Writes `v` as VelocyPack, its arrays and objects in the layout `l`
+/// picks: compact, or with an index table of 1, 2 or 8-byte offsets.
+fn vp(v: &V, l: &mut usize, out: &mut Vec<u8>) {
+    match v {
+        V::Null => out.push(0x18),
+        V::Bool(b) => out.push(if *b { 0x1a } else { 0x19 }),
+        V::Int(n) if (0..=9).contains(n) => out.push(0x30 + *n as u8),
+        V::Int(n) if (-6..0).contains(n) => out.push((0x40 + *n) as u8),
+        V::Int(n) => {
+            out.push(0x27);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        V::UInt(n) => {
+            out.push(0x2f);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        V::F(f) => {
+            out.push(0x1b);
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        V::S(s) if s.len() <= 126 => {
+            out.push(0x40 + s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        V::S(s) => {
+            out.push(0xbf);
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        V::A(items) if items.is_empty() => out.push(0x01),
+        V::O(items) if items.is_empty() => out.push(0x0a),
+        V::A(_) | V::O(_) => {
+            let object = matches!(v, V::O(_));
+            let mut body = Vec::new();
+            let mut offs = Vec::new();
+            match v {
+                V::A(items) => {
+                    for it in items {
+                        offs.push(body.len());
+                        vp(it, l, &mut body);
+                    }
+                }
+                V::O(items) => {
+                    for (k, it) in items {
+                        offs.push(body.len());
+                        vp(&V::S(k), l, &mut body);
+                        vp(it, l, &mut body);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            *l += 1;
+            let n = offs.len();
+            match *l % 3 {
+                0 => {
+                    // Compact: lengths 7 bits a byte.
+                    let var = |mut x: usize, o: &mut Vec<u8>| loop {
+                        let b = (x & 0x7f) as u8;
+                        x >>= 7;
+                        if x == 0 {
+                            o.push(b);
+                            break;
+                        }
+                        o.push(b | 0x80);
+                    };
+                    let mut tail = Vec::new();
+                    var(n, &mut tail);
+                    tail.reverse();
+                    let mut total = 1 + body.len() + tail.len();
+                    let mut head = Vec::new();
+                    loop {
+                        head.clear();
+                        var(total + head.len(), &mut head);
+                        let mut h2 = Vec::new();
+                        var(1 + head.len() + body.len() + tail.len(), &mut h2);
+                        if h2.len() == head.len() {
+                            total = 1 + head.len() + body.len() + tail.len();
+                            head.clear();
+                            var(total, &mut head);
+                            break;
+                        }
+                        total += 1;
+                    }
+                    out.push(if object { 0x14 } else { 0x13 });
+                    out.extend_from_slice(&head);
+                    out.extend_from_slice(&body);
+                    out.extend_from_slice(&tail);
+                }
+                1 if 3 + 2 + body.len() + n <= 255 => {
+                    // 1-byte lengths, with two bytes of padding.
+                    let start = 3 + 2;
+                    let len = start + body.len() + n;
+                    out.extend_from_slice(&[if object { 0x0f } else { 0x06 }, len as u8, n as u8, 0, 0]);
+                    out.extend_from_slice(&body);
+                    out.extend(offs.iter().map(|o| (start + o) as u8));
+                }
+                _ => {
+                    // 8-byte lengths, the count at the end.
+                    let start = 9;
+                    let len = start + body.len() + 8 * n + 8;
+                    out.push(if object { 0x12 } else { 0x09 });
+                    out.extend_from_slice(&(len as u64).to_le_bytes());
+                    out.extend_from_slice(&body);
+                    for o in &offs {
+                        out.extend_from_slice(&((start + o) as u64).to_le_bytes());
+                    }
+                    out.extend_from_slice(&(n as u64).to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// [`BODY`] as VelocyPack.
+fn vp_body() -> Vec<u8> {
+    use V::*;
+    let doc = O(vec![
+        ("_key", S("a\"1")),
+        ("n", Int(1)),
+        ("s", S("x\u{e9}\"")),
+        ("f", F(1.5)),
+        ("b", Bool(true)),
+        ("z", Null),
+        ("o", O(vec![("p", A(vec![Int(1), O(vec![("q", Null)])]))])),
+    ]);
+    let body = O(vec![
+        (
+            "result",
+            A(vec![
+                doc,
+                Int(2),
+                S("s"),
+                A(vec![Int(1), Int(2)]),
+                O(vec![("name", S("c")), ("id", S("9")), ("type", Int(3)), ("isSystem", Bool(false))]),
+                F(3.0),
+                UInt(u64::MAX),
+                Int(-3),
+                Int(-1_000_000),
+                S(
+                    "a long string, longer than one hundred and twenty-six bytes, so that it takes the head with an eight-byte length.....",
+                ),
+            ]),
+        ),
+        ("hasMore", Bool(false)),
+        ("count", Int(10)),
+        ("cached", Bool(false)),
+        ("extra", O(vec![("stats", O(vec![("writesExecuted", Int(0))])), ("warnings", A(vec![]))])),
+        ("error", Bool(false)),
+        ("code", Int(201)),
+        ("_id", S("c/a\"1")),
+        ("_key", S("a\"1")),
+        ("_rev", S("_r\u{e9}")),
+        ("new", O(vec![("x", Int(1))])),
+        ("version", S("3.12.4")),
+    ]);
+    let mut out = Vec::new();
+    vp(&body, &mut 0, &mut out);
+    out
+}
+
+fn ok_vp(body: &[u8]) -> Vec<u8> {
+    let mut r =
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-velocypack\r\nContent-Length: {}\r\n\r\n", body.len())
+            .into_bytes();
+    r.extend_from_slice(body);
+    r
+}
+
+#[test]
+fn velocypack_reads() {
+    let body = vp_body();
+    let mut version = Vec::new();
+    vp(&V::O(vec![("server", V::S("arango")), ("version", V::S("3.12.4"))]), &mut 0, &mut version);
+    let err = br#"{"code":404,"error":true,"errorMessage":"no such cursor","errorNum":1600}"#;
+    let mut reply404 = ok(err);
+    reply404.splice(9..15, b"404 NF".iter().copied());
+    let (port, seen) =
+        serve(vec![ok_vp(&version), ok_vp(&body), ok_vp(&body), ok_vp(&body), ok_vp(&version), ok_vp(&body), reply404]);
+    let mut cfg = config(port);
+    cfg.format(Format::VelocyPack);
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let mut cur = c.query("RETURN 1", &()).unwrap();
+    assert_eq!((cur.count(), cur.extra()), (Some(10), r#"{"stats":{"writesExecuted":0},"warnings":[]}"#));
+    let r = cur.next().unwrap().unwrap();
+    assert_eq!((r.len(), r.key(0), r.get::<&str, _>("_key").unwrap()), (7, Some("_key"), "a\"1"));
+    assert_eq!((r.get::<i64, _>("n").unwrap(), r.get::<&str, _>("s").unwrap()), (1, "x\u{e9}\""));
+    assert_eq!(r.get::<f64, _>("f").unwrap(), 1.5);
+    assert_eq!(r.value("o").unwrap(), Value::Json(r#"{"p":[1,{"q":null}]}"#));
+    assert!(r.is_null("z") && r.get::<bool, _>("b").unwrap() && r.is_object());
+    assert_eq!(r.json(), r#"{"_key":"a\"1","n":1,"s":"xé\"","f":1.5,"b":true,"z":null,"o":{"p":[1,{"q":null}]}}"#);
+    assert_eq!(format!("{r:?}"), r.json());
+    let r = cur.next().unwrap().unwrap();
+    assert_eq!((r.len(), r.get::<i64, _>(0).unwrap(), r.is_object(), r.json()), (1, 2, false, "2"));
+    assert_eq!(cur.next().unwrap().unwrap().get::<&str, _>(0).unwrap(), "s");
+    let r = cur.next().unwrap().unwrap();
+    assert_eq!((r.get::<&str, _>(0).unwrap(), r.json()), ("[1,2]", "[1,2]"));
+    assert!(cur.next().unwrap().unwrap().is_object());
+    // A whole double is an integer, as the server's JSON writes it; one past
+    // i64 a double.
+    assert_eq!(cur.next().unwrap().unwrap().value(0).unwrap(), Value::Int(3));
+    assert_eq!(cur.next().unwrap().unwrap().value(0).unwrap(), Value::Double(u64::MAX as f64));
+    assert_eq!(cur.next().unwrap().unwrap().value(0).unwrap(), Value::Int(-3));
+    assert_eq!(cur.next().unwrap().unwrap().value(0).unwrap(), Value::Int(-1_000_000));
+    assert!(cur.next().unwrap().unwrap().get::<&str, _>(0).unwrap().ends_with("length....."));
+    assert!(cur.next().unwrap().is_none());
+    let m = c.create_document("c", "{}", &WriteOptions { return_new: true, ..Default::default() }).unwrap();
+    assert_eq!((m.key, m.id, m.rev, m.new), ("a\"1", "c/a\"1", "_r\u{e9}", r#"{"x":1}"#));
+    let d = c.read_document("c", "k").unwrap();
+    assert_eq!(d.rev, "_r\u{e9}");
+    assert!(d.json.starts_with(r#"{"result":[{"_key":"a\"1","n":1,"#));
+    assert_eq!(c.version().unwrap(), "3.12.4");
+    assert!(c.request("GET", "/_api/x", "").unwrap().ends_with(r#""version":"3.12.4"}"#));
+    // An error that comes as JSON is read as JSON.
+    let e = c.read_document("c", "k").unwrap_err();
+    assert!(e.to_string().contains("no such cursor"), "{e}");
+    assert!(seen.lock().unwrap()[1].contains("Accept: application/x-velocypack"));
+}
+
+#[test]
+fn broken_velocypack_never_panics() {
+    let body = vp_body();
+    let f = fake();
+    let run = |reply: Vec<u8>, ops: [usize; 2]| {
+        *f.reply.lock().unwrap() = reply;
+        for n in ops {
+            let mut cfg = config(f.port);
+            cfg.format(Format::VelocyPack);
+            if let Ok(mut c) = Conn::connect_config(&cfg) {
+                op(&mut c, n);
+            }
+        }
+    };
+    for cut in 0..body.len() {
+        run(ok_vp(&body[..cut]), [cut % OPS, (cut + 3) % OPS]);
+    }
+    for at in 0..body.len() {
+        for (k, b) in [0x00u8, 0x01, 0x0b, 0x13, 0x18, 0x27, 0x3f, 0x7f, 0xbf, 0xc8, 0xff].into_iter().enumerate() {
+            let mut v = body.clone();
+            v[at] = b;
+            run(ok_vp(&v), [(at + k) % OPS, (at + k + 5) % OPS]);
+        }
+    }
 }

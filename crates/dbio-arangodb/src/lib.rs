@@ -29,6 +29,14 @@
 //! A result is a [`Row`]: an object's attributes are its values, by name or
 //! by place; anything else, such as `RETURN b.title`, is one value.
 //!
+//! # VelocyPack
+//!
+//! With `format=velocypack` ([`Format::VelocyPack`]) the server answers in
+//! VelocyPack, its binary JSON. A batch of results is then read where it
+//! lies, with no parsing; what the client hands out as JSON (a whole
+//! result, an array or object value, a document read, an error) is written
+//! as JSON from it when asked for, into buffers the client keeps.
+//!
 //! # Blocking and async
 //!
 //! [`Conn`] blocks the calling thread. With the `kinetio` feature,
@@ -81,9 +89,10 @@ mod pool;
 mod result;
 mod row;
 mod value;
+mod vpack;
 
 pub use blocking::{Conn, Cursor, PollStream};
-pub use config::{Config, MAX_RESPONSE, Tls};
+pub use config::{Config, Format, MAX_RESPONSE, Tls};
 pub use dbio_core::cdc::poll::PollPosition;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};

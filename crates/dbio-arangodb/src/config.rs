@@ -38,6 +38,7 @@ pub struct Config {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) read_timeout: Duration,
     pub(crate) max_response: usize,
+    pub(crate) format: Format,
     /// Other coordinators, tried in turn when one cannot be reached.
     pub(crate) failover: Vec<(String, u16)>,
 }
@@ -64,6 +65,7 @@ impl Config {
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: Duration::from_secs(60),
             max_response: MAX_RESPONSE,
+            format: Format::Json,
             failover: Vec::new(),
         }
     }
@@ -129,12 +131,33 @@ impl Config {
         self
     }
 
+    /// What the server answers in: [`Format::Json`] by default.
+    pub fn format(&mut self, f: Format) -> &mut Self {
+        self.format = f;
+        self
+    }
+
     /// The largest response body taken, in bytes.
     pub fn max_response(&mut self, n: usize) -> &mut Self {
         // Positions in a body are kept in 32 bits.
         self.max_response = n.clamp(1024, u32::MAX as usize >> 1);
         self
     }
+}
+
+/// What the server answers in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Format {
+    /// JSON, the default.
+    #[default]
+    Json,
+    /// VelocyPack, ArangoDB's binary JSON: smaller responses, written by
+    /// the server with no JSON step, and results read with no JSON
+    /// parsing. What the client hands out as JSON (whole results, nested
+    /// values, documents, [`request`](crate::Conn::request)'s answers) is
+    /// written as JSON from it when asked for.
+    VelocyPack,
 }
 
 /// A `host:port`, `[v6]:port` or bare host of a URL; 8529 by default.
@@ -236,6 +259,13 @@ impl std::str::FromStr for Config {
                     let n: usize = v.parse().map_err(|_| Error::Config("an invalid max_response_size"))?;
                     c.max_response(n);
                 }
+                "format" => {
+                    c.format = match v.as_str() {
+                        "json" => Format::Json,
+                        "velocypack" | "vpack" => Format::VelocyPack,
+                        _ => return Err(Error::Config("format is json or velocypack")),
+                    }
+                }
                 "pool_max_conns" | "pool_min_conns" | "pool_max_conn_lifetime" | "pool_max_conn_idle_time" => {}
                 _ => return Err(Error::Config("an unknown option")),
             }
@@ -267,6 +297,10 @@ mod tests {
         let c: Config = "arangodb://root:p%40ss@db.example:9000/shop?batch_size=50&read_timeout=5s".parse().unwrap();
         assert_eq!((c.host.as_str(), c.port, c.database.as_str()), ("db.example", 9000, "shop"));
         assert_eq!((c.user.as_str(), c.password.as_str(), c.batch_size), ("root", "p@ss", 50));
+        assert_eq!(c.format, Format::Json);
+        let v: Config = "arangodb://h/?format=velocypack".parse().unwrap();
+        assert_eq!((v.format, v.database.as_str()), (Format::VelocyPack, "_system"));
+        assert!("arangodb://h/?format=xml".parse::<Config>().is_err());
         assert_eq!((c.tls, c.read_timeout), (Tls::Off, Duration::from_secs(5)));
         let c: Config = "https://[::1]".parse().unwrap();
         assert_eq!((c.host.as_str(), c.port, c.database.as_str(), c.tls), ("::1", 8529, "_system", Tls::Verify));

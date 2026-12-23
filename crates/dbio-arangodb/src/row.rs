@@ -3,6 +3,8 @@
 use crate::error::{Error, Result};
 use crate::json;
 use crate::value::{FromValue, ToJson, Value};
+use crate::vpack;
+use std::cell::OnceCell;
 
 /// What a value of the current result is, and where.
 pub(crate) const C_NULL: u8 = 0;
@@ -16,6 +18,11 @@ pub(crate) const C_STR: u8 = 4;
 pub(crate) const C_SCRATCH: u8 = 5;
 /// An array or object, its JSON in the page.
 pub(crate) const C_JSON: u8 = 6;
+/// A VelocyPack number, at `s` in the page.
+pub(crate) const C_VNUM: u8 = 7;
+/// A VelocyPack array or object: the `s`th value of the result's JSON,
+/// written when it is first asked for.
+pub(crate) const C_VJSON: u8 = 8;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Cell {
@@ -75,6 +82,96 @@ pub(crate) fn split(
     Ok(())
 }
 
+/// Splits the VelocyPack result at `buf[s..]` as [`split`] does JSON: the
+/// keys and strings are where they lie, numbers are read when asked for,
+/// and arrays and objects are written as JSON only when asked for.
+pub(crate) fn split_vpack(
+    buf: &[u8],
+    s: usize,
+    cells: &mut Vec<Cell>,
+    keys: &mut Vec<(u32, u32)>,
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
+    cells.clear();
+    keys.clear();
+    scratch.clear();
+    if vpack::is_object(buf, s) {
+        let mut it = vpack::items(buf, s)?;
+        while let Some(k) = it.next() {
+            let (k, ke) = k?;
+            let key = vpack::str_at(buf, k)?;
+            keys.push(((ke - key.len()) as u32, ke as u32));
+            let (v, ve) = it.next().ok_or(MISMATCH)??;
+            cells.push(vcell(buf, v, ve, cells.len())?);
+        }
+    } else {
+        cells.push(vcell(buf, s, vpack::size(buf, s)? + s, 0)?);
+    }
+    Ok(())
+}
+
+#[inline]
+fn vcell(buf: &[u8], at: usize, e: usize, n: usize) -> Result<Cell> {
+    Ok(match vpack::scalar(buf, at)? {
+        vpack::Scalar::Null => Cell { tag: C_NULL, s: 0, e: 0 },
+        vpack::Scalar::Bool(true) => Cell { tag: C_TRUE, s: 0, e: 0 },
+        vpack::Scalar::Bool(false) => Cell { tag: C_FALSE, s: 0, e: 0 },
+        vpack::Scalar::Str(t) => Cell { tag: C_STR, s: (e - t.len()) as u32, e: e as u32 },
+        vpack::Scalar::Nested => Cell { tag: C_VJSON, s: n as u32, e: 0 },
+        vpack::Scalar::Int(_) | vpack::Scalar::Double(_) => Cell { tag: C_VNUM, s: at as u32, e: 0 },
+    })
+}
+
+/// A VelocyPack result's JSON, written the first time it is asked for into
+/// buffers the connection keeps, and where each of its values went.
+#[derive(Default)]
+pub(crate) struct Lazy {
+    done: OnceCell<Written>,
+    spare: std::cell::Cell<Written>,
+}
+
+/// JSON written, and where each value of the result went in it.
+type Written = (Vec<u8>, Vec<(u32, u32)>);
+
+impl std::fmt::Debug for Lazy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lazy")
+    }
+}
+
+/// The most a result's JSON buffer keeps between results.
+const LAZY_KEEP: usize = 1 << 20;
+
+impl Lazy {
+    /// Forgets the JSON written, keeping its buffers.
+    pub(crate) fn reset(&mut self) {
+        if let Some(mut v) = self.done.take() {
+            if v.0.capacity() > LAZY_KEEP {
+                v.0 = Vec::new();
+            }
+            self.spare.set(v);
+        }
+    }
+
+    /// The JSON of the value at `at`, written when first asked for.
+    pub(crate) fn text(&self, page: &[u8], at: usize) -> &str {
+        std::str::from_utf8(&self.get(page, at).0).unwrap_or_default()
+    }
+
+    fn get(&self, page: &[u8], at: usize) -> &Written {
+        self.done.get_or_init(|| {
+            let (mut json, mut pos) = self.spare.take();
+            json.clear();
+            pos.clear();
+            if vpack::row_json(page, at, &mut json, &mut pos).is_err() {
+                json.clear();
+                pos.clear();
+            }
+            (json, pos)
+        })
+    }
+}
+
 /// One query result, borrowing the batch it came in. It lives until the
 /// next result is read, and copies nothing: `&str` values point into the
 /// connection's read buffer, or, for text with escapes, into a buffer the
@@ -91,6 +188,8 @@ pub struct Row<'r> {
     pub(crate) cells: &'r [Cell],
     pub(crate) keys: &'r [(u32, u32)],
     pub(crate) whole: (u32, u32),
+    /// For a VelocyPack result, its JSON when asked for.
+    pub(crate) lazy: Option<&'r Lazy>,
 }
 
 const MISMATCH: Error = Error::Protocol("a malformed value");
@@ -115,12 +214,18 @@ impl<'r> Row<'r> {
     /// Whether the result is an object, such as a document.
     #[inline]
     pub fn is_object(&self) -> bool {
+        if self.lazy.is_some() {
+            return vpack::is_object(self.page, self.whole.0 as usize);
+        }
         self.page.get(self.whole.0 as usize) == Some(&b'{')
     }
 
     /// The whole result, as JSON.
     #[inline]
     pub fn json(&self) -> &'r str {
+        if let Some(lazy) = self.lazy {
+            return lazy.text(self.page, self.whole.0 as usize);
+        }
         self.page
             .get(self.whole.0 as usize..self.whole.1 as usize)
             .and_then(|b| std::str::from_utf8(b).ok())
@@ -158,6 +263,16 @@ impl<'r> Row<'r> {
             }
             C_STR => Value::Str(utf8(self.page.get(s..e).ok_or(MISMATCH)?)?),
             C_SCRATCH => Value::Str(utf8(self.scratch.get(s..e).ok_or(MISMATCH)?)?),
+            C_VNUM => match vpack::scalar(self.page, s)? {
+                vpack::Scalar::Int(n) => Value::Int(n),
+                vpack::Scalar::Double(f) => Value::Double(f),
+                _ => return Err(MISMATCH),
+            },
+            C_VJSON => {
+                let (json, pos) = self.lazy.ok_or(MISMATCH)?.get(self.page, self.whole.0 as usize);
+                let &(a, b) = pos.get(s).ok_or(MISMATCH)?;
+                Value::Json(utf8(json.get(a as usize..b as usize).ok_or(MISMATCH)?)?)
+            }
             _ => return Err(MISMATCH),
         })
     }
@@ -344,7 +459,7 @@ mod tests {
         let page = br#"{"a":1,"s":"x\"y","d":1.5,"b":true,"o":{"k":[1]},"n":null}"#;
         let (mut cells, mut keys, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
         split(page, 0, page.len(), &mut cells, &mut keys, &mut scratch).unwrap();
-        let r = Row { page, scratch: &scratch, cells: &cells, keys: &keys, whole: (0, page.len() as u32) };
+        let r = Row { page, scratch: &scratch, cells: &cells, keys: &keys, whole: (0, page.len() as u32), lazy: None };
         assert!(r.is_object());
         assert_eq!((r.len(), r.key(1)), (6, Some("s")));
         assert_eq!(r.get::<i64, _>("a").unwrap(), 1);
@@ -357,7 +472,7 @@ mod tests {
         assert!(matches!(r.value("zz"), Err(Error::ColumnNotFound)));
         let page = br#"["a",7]"#;
         split(page, 5, 6, &mut cells, &mut keys, &mut scratch).unwrap();
-        let r = Row { page, scratch: &scratch, cells: &cells, keys: &keys, whole: (5, 6) };
+        let r = Row { page, scratch: &scratch, cells: &cells, keys: &keys, whole: (5, 6), lazy: None };
         assert_eq!((r.get::<i32, _>(0).unwrap(), r.json(), r.is_object()), (7, "7", false));
 
         let mut out = Vec::new();
