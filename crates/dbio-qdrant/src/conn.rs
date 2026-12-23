@@ -428,6 +428,32 @@ impl<S: Connect> Core<S> {
         Ok(Points::new(b, 1, 6, 3))
     }
 
+    /// A query whose filter is `given`, a filter's fields as written,
+    /// and `ours`: two writings of a message merge, their conditions
+    /// joined.
+    pub(crate) async fn query_merged(
+        &mut self,
+        collection: &str,
+        q: &Query<'_>,
+        given: &[u8],
+        ours: &Filter<'_>,
+    ) -> Result<Points<'_>> {
+        self.ready()?;
+        q.write(&mut self.req, collection, None)?;
+        proto::message(&mut self.req, 5, |b| {
+            b.extend_from_slice(given);
+            ours.write_fields(b, 0)
+        })?;
+        put_shards(&mut self.req, 13, &self.shards);
+        let b = self.call(b"/qdrant.Points/Query").await?;
+        Ok(Points::new(b, 1, 6, 3))
+    }
+
+    /// The response of the last call.
+    pub(crate) fn page(&self) -> &[u8] {
+        self.io.as_ref().map(|io| io.slice(self.page)).unwrap_or_default()
+    }
+
     pub(crate) async fn query_batch(&mut self, collection: &str, qs: &[Query<'_>]) -> Result<Batches<'_>> {
         self.ready()?;
         let r = &mut self.req;

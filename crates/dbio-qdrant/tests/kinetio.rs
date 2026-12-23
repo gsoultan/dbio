@@ -217,3 +217,54 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_qdrant::{FieldType, Op, PollOptions};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let coll = name("poll");
+        c.create_collection(&CollectionConfig {
+            name: &coll,
+            vectors: Some(VectorParams { size: 2, ..Default::default() }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        c.create_field_index(&coll, "t", FieldType::Float).await.unwrap();
+        let put = |i: u64| [("t", Value::Float(i as f64 + 0.5)), ("gone", Value::Bool(i == 3))];
+        let payloads: Vec<_> = (0..5).map(put).collect();
+        let points: Vec<Point<'_>> = (0..5u64)
+            .map(|i| Point {
+                id: PointId::Num(i),
+                vector: &[1.0, 0.5],
+                payload: &payloads[i as usize],
+                ..Default::default()
+            })
+            .collect();
+        c.upsert(&coll, &points, true).await.unwrap();
+        let mut o = PollOptions::new(&coll, "t");
+        o.deleted("gone").from_beginning().batch(2).interval(Duration::from_millis(20));
+        let mut s = c.poll_stream(&o).await.unwrap();
+        for i in 0..5u64 {
+            let ch = s.next().await.unwrap();
+            assert_eq!(ch.point().id, PointId::Num(i));
+            assert_eq!(ch.op(), if i == 3 { Op::Delete } else { Op::Insert });
+            assert_eq!(ch.position().to_string(), format!("[{}.5,{i}]", i));
+        }
+        assert!(s.next_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        let p = put(7);
+        s.conn()
+            .upsert(
+                &coll,
+                &[Point { id: PointId::Num(7), vector: &[1.0, 0.5], payload: &p, ..Default::default() }],
+                true,
+            )
+            .await
+            .unwrap();
+        let ch = s.next_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
+        assert_eq!(ch.position().to_string(), "[7.5,7]");
+        let mut c = s.into_conn();
+        c.delete_collection(&coll).await.unwrap();
+    });
+}

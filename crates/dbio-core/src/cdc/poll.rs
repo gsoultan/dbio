@@ -131,10 +131,15 @@ impl Slot {
 }
 
 /// The cursor of the last record a poll stream handed on: one value per
-/// cursor field, reused from record to record.
+/// cursor field, reused from record to record. A cursor that holds a
+/// variable number of values (a value and the ids tied on it) grows with
+/// [`Cursor::push`] and shrinks with [`Cursor::truncate`], keeping the
+/// buffers of the values let go of for the next.
 #[derive(Clone, Debug, Default)]
 pub struct Cursor {
     slots: Vec<Slot>,
+    /// How many of the slots are in use.
+    n: usize,
     set: bool,
 }
 
@@ -142,7 +147,7 @@ impl Cursor {
     /// A cursor of `n` fields, not yet set: the stream reads from the
     /// beginning.
     pub fn new(n: usize) -> Cursor {
-        Cursor { slots: vec![Slot::EMPTY; n], set: false }
+        Cursor { slots: vec![Slot::EMPTY; n], n, set: false }
     }
 
     /// A cursor at `p`; an error if `p` does not have `n` values.
@@ -150,7 +155,16 @@ impl Cursor {
         if p.values.len() != n {
             return Err(PositionError("the position does not have a value for each cursor field"));
         }
-        let mut c = Cursor::new(n);
+        Cursor::at_least(n, p)
+    }
+
+    /// A cursor at `p`, of as many values as it has; an error if it has
+    /// fewer than `n`.
+    pub fn at_least(n: usize, p: &PollPosition) -> Result<Cursor, PositionError> {
+        if p.values.len() < n {
+            return Err(PositionError("the position does not have a value for each cursor field"));
+        }
+        let mut c = Cursor::new(p.values.len());
         for (s, v) in c.slots.iter_mut().zip(&p.values) {
             s.set(v.get());
         }
@@ -166,30 +180,55 @@ impl Cursor {
 
     /// How many fields the cursor has.
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.n
     }
 
     /// Whether the cursor has no fields.
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.n == 0
     }
 
     /// Field `i`'s value; `Null` past the end.
     pub fn get(&self, i: usize) -> Value<'_> {
+        if i >= self.n {
+            return Value::Null;
+        }
         self.slots.get(i).map_or(Value::Null, Slot::get)
     }
 
     /// The values in order.
     pub fn values(&self) -> impl Iterator<Item = Value<'_>> {
-        self.slots.iter().map(Slot::get)
+        self.slots.iter().take(self.n).map(Slot::get)
     }
 
     /// Sets field `i` (ignored past the end) and marks the cursor set.
     pub fn put(&mut self, i: usize, v: Value<'_>) {
-        if let Some(s) = self.slots.get_mut(i) {
-            s.set(v);
+        if i < self.n {
+            if let Some(s) = self.slots.get_mut(i) {
+                s.set(v);
+            }
         }
         self.set = true;
+    }
+
+    /// Adds a value at the end, reusing the buffer of one let go of, and
+    /// marks the cursor set.
+    pub fn push(&mut self, v: Value<'_>) {
+        match self.slots.get_mut(self.n) {
+            Some(s) => s.set(v),
+            None => {
+                let mut s = Slot::EMPTY;
+                s.set(v);
+                self.slots.push(s);
+            }
+        }
+        self.n += 1;
+        self.set = true;
+    }
+
+    /// Keeps the first `n` values, if there are more.
+    pub fn truncate(&mut self, n: usize) {
+        self.n = self.n.min(n);
     }
 
     /// Writes the cursor as a JSON array, as [`PollPosition`] prints it.
@@ -206,7 +245,7 @@ impl Cursor {
 
     /// The cursor as a position to keep.
     pub fn position(&self) -> PollPosition {
-        PollPosition { values: self.slots.clone() }
+        PollPosition { values: self.slots.iter().take(self.n).cloned().collect() }
     }
 }
 
@@ -518,6 +557,20 @@ mod tests {
         let d = Cursor::at(2, &p).unwrap();
         assert_eq!(d.values().collect::<Vec<_>>(), c.values().collect::<Vec<_>>());
         assert!(Cursor::at(3, &p).is_err());
+        // Grows and shrinks, keeping what it let go of for the next.
+        c.push(Value::Str("id1"));
+        c.push(Value::Int(7));
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.position().to_string(), r#"[5,"k","id1",7]"#);
+        c.truncate(1);
+        assert_eq!((c.len(), c.get(1)), (1, Value::Null));
+        c.put(1, Value::Int(3));
+        assert_eq!(c.position().to_string(), "[5]");
+        c.push(Value::Str("id2"));
+        assert_eq!(c.position().to_string(), r#"[5,"id2"]"#);
+        let d = Cursor::at_least(1, &c.position()).unwrap();
+        assert_eq!(d.len(), 2);
+        assert!(Cursor::at_least(3, &c.position()).is_err());
     }
 
     #[test]

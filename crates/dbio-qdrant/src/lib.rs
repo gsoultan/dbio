@@ -90,20 +90,23 @@ mod json;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 mod point;
+pub mod poll;
 mod pool;
 mod proto;
 mod query;
 mod shard;
 mod value;
 
-pub use blocking::Conn;
+pub use blocking::{Conn, PollStream};
 pub use collection::{CollectionConfig, CollectionInfo, CollectionStatus, Distance, FieldType, Update, VectorParams};
 pub use config::{Config, MAX_RESPONSE, Tls};
 pub use conn::Names;
+pub use dbio_core::cdc::poll::PollPosition;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result, code_name};
 pub use filter::{Condition, Filter, Match, Range};
 pub use point::{Batch, Point, PointId, PointRef, Points, Search, Vector, VectorRef, Vectors};
+pub use poll::{Change, Op, PollOptions, Table};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use proto::{Floats, Varints};
 pub use query::{

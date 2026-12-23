@@ -193,6 +193,11 @@ impl<'a> Fields<'a> {
         Fields { b }
     }
 
+    /// How many bytes are left to read.
+    pub(crate) fn left(&self) -> usize {
+        self.b.len()
+    }
+
     /// The next field's number and value.
     pub(crate) fn next(&mut self) -> Result<Option<(u32, Val<'a>)>> {
         if self.b.is_empty() {

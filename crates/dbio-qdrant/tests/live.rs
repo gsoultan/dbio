@@ -731,3 +731,94 @@ fn custom_sharding() {
     assert_eq!(c.count(&coll, None, true).unwrap(), 2);
     c.delete_collection(&coll).unwrap();
 }
+
+/// Writes points `ids`, with `t` of each from `t_of`, and kind `k`.
+fn put_points(c: &mut Conn, coll: &str, ids: std::ops::Range<u64>, t_of: impl Fn(u64) -> i64, gone: u64) {
+    let payloads: Vec<[(&str, Value<'_>); 3]> = ids
+        .clone()
+        .map(|i| {
+            [
+                ("t", Value::Int(t_of(i))),
+                ("kind", Value::from(if i % 2 == 0 { "even" } else { "odd" })),
+                ("gone", Value::Bool(i == gone)),
+            ]
+        })
+        .collect();
+    let points: Vec<Point<'_>> = ids
+        .clone()
+        .zip(&payloads)
+        .map(|(i, p)| Point { id: PointId::Num(i), vector: &[1.0, 0.5], payload: p, ..Default::default() })
+        .collect();
+    c.upsert(coll, &points, true).unwrap();
+}
+
+#[test]
+fn poll_stream() {
+    use dbio_qdrant::{Op, PollOptions};
+    let Some(u) = url() else { return };
+    let mut c = Conn::connect(&u).unwrap();
+    let coll = name("poll");
+    create(&mut c, &coll, 2);
+    c.create_field_index(&coll, "t", FieldType::Integer).unwrap();
+    c.create_field_index(&coll, "kind", FieldType::Keyword).unwrap();
+    // Two points a value: ties the stream tells apart by id.
+    put_points(&mut c, &coll, 0..8, |i| (i / 2) as i64, 5);
+    let mut o = PollOptions::new(&coll, "t");
+    o.deleted("gone").from_beginning().batch(3).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let mut seen = Vec::new();
+    let mut last = None;
+    for k in 0..8i64 {
+        let ch = s.next().unwrap();
+        let PointId::Num(id) = ch.point().id else { panic!() };
+        assert_eq!(ch.table().table, coll);
+        assert_eq!(ch.point().get::<i64>("t").unwrap(), k / 2);
+        assert_eq!(ch.op(), if id == 5 { Op::Delete } else { Op::Insert });
+        let text = ch.position().to_string();
+        assert!(text.starts_with(&format!("[{},", k / 2)) && text.ends_with(&format!("{id}]")), "{text}");
+        let mut w = String::new();
+        ch.write_position(&mut w).unwrap();
+        assert_eq!(w, text);
+        if k == 2 {
+            last = Some(ch.position());
+        }
+        seen.push(id);
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (0..8).collect::<Vec<_>>());
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    put_points(s.conn(), &coll, 9..10, |_| 9, 0);
+    let ch = s.next_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(ch.position().to_string(), "[9,9]");
+    let c = s.into_conn();
+
+    // Resumes after a position inside a tie: the other point of it next.
+    let p = last.unwrap();
+    let mut o = PollOptions::new(&coll, "t");
+    o.after(p.clone()).replacing().with_vectors().interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let ch = s.next().unwrap();
+    assert_eq!(ch.op(), Op::Replace);
+    assert_eq!(ch.point().get::<i64>("t").unwrap(), 1);
+    assert!(!p.to_string().ends_with(&format!(",{}]", ch.point().id)));
+    assert!(ch.point().vectors.vector().unwrap().is_some());
+    let mut n = 1;
+    while s.next_timeout(Duration::from_millis(100)).unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 6);
+    let c = s.into_conn();
+
+    // From now, and a filter.
+    let mut o = PollOptions::new(&coll, "t");
+    let must = [Condition::keyword("kind", "even")];
+    o.filter(&Filter { must: &must, ..Default::default() }).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    put_points(s.conn(), &coll, 10..12, |i| i as i64, 0);
+    assert_eq!(s.next().unwrap().point().id, PointId::Num(10));
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut c = s.into_conn();
+    c.delete_collection(&coll).unwrap();
+    assert!(matches!(c.poll_stream(&PollOptions::new("", "t")), Err(Error::Usage(_))));
+}

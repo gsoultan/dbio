@@ -36,6 +36,13 @@ macro_rules! conn_api {
             Ok(Conn { core: $aw!(Core::connect_config(config))? })
         }
 
+        /// Follows a collection's points by polling; see [`poll`](crate::poll).
+        pub $($kw)? fn poll_stream(mut self, opts: &crate::poll::PollOptions) -> Result<PollStream> {
+            let mut state = crate::poll::PollState::new(opts)?;
+            $aw!(crate::poll::open(&mut self.core, &mut state, opts.starts_now()))?;
+            Ok(PollStream { conn: self, state })
+        }
+
         /// The server's version: `HealthCheck`.
         pub $($kw)? fn health(&mut self) -> Result<&str> {
             $aw!(self.core.health())
@@ -321,6 +328,35 @@ macro_rules! conn_api {
         /// Closes the client.
         pub fn close(&mut self) {
             self.core.close_now()
+        }
+    };
+}
+
+macro_rules! poll_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The next change, polling until one comes.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<crate::poll::Change<'_>> {
+            // With no deadline, a poll comes back only with a change.
+            $aw!(crate::poll::next(&mut self.conn.core, &mut self.state, None))?.ok_or(crate::Error::Closed)
+        }
+
+        /// Waits up to about `timeout` for the next change; `None` if none
+        /// came.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<crate::poll::Change<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            $aw!(crate::poll::next(&mut self.conn.core, &mut self.state, Some(deadline)))
+        }
+
+        /// The connection, to run statements between polls.
+        pub fn conn(&mut self) -> &mut Conn {
+            self.state.let_go();
+            &mut self.conn
+        }
+
+        /// Gives the connection back.
+        pub fn into_conn(self) -> Conn {
+            self.conn
         }
     };
 }
