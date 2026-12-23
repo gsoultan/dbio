@@ -468,3 +468,84 @@ fn pooled_sessions_are_not_reused() {
     assert!(!c.in_session());
     assert!(c.query_one::<i64, _>("y", &()).is_err());
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_gremlin::{Op, PollOptions};
+    let Some(mut c) = conn() else { return };
+    let l = label("pollev");
+    let add = "g.addV(l).property('seq', s).property('k', k).property('gone', d)";
+    for i in 0..8i64 {
+        c.execute(add, &(("l", l.as_str()), ("s", i / 2), ("k", format!("k{i}").as_str()), ("d", i == 5))).unwrap();
+    }
+    let mut o = PollOptions::vertices(&l, "seq");
+    o.tiebreak("k").deleted("gone").from_beginning().batch(3).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let mut last = None;
+    for i in 0..8i64 {
+        let ch = s.next().unwrap();
+        assert_eq!(ch.table().table, l);
+        assert_eq!(ch.op(), if i == 5 { Op::Delete } else { Op::Insert });
+        let Value::Vertex(v) = ch.element() else { panic!("{:?}", ch.element()) };
+        assert_eq!(v.value::<i64>("seq").unwrap(), i / 2);
+        assert_eq!(v.value::<&str>("k").unwrap(), format!("k{i}"));
+        let mut text = String::new();
+        ch.write_position(&mut text).unwrap();
+        assert_eq!(text, format!("[{},\"k{i}\"]", i / 2));
+        assert_eq!(ch.position().to_string(), text);
+        last = Some(ch.position());
+    }
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    s.conn().execute(add, &(("l", l.as_str()), ("s", 9i64), ("k", "k9"), ("d", false))).unwrap();
+    let ch = s.next_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(ch.position().to_string(), "[9,\"k9\"]");
+    let c = s.into_conn();
+
+    // Resumes after a saved position.
+    let mut o = PollOptions::vertices(&l, "seq");
+    o.tiebreak("k").after(last.unwrap()).replacing().interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let ch = s.next().unwrap();
+    assert_eq!(ch.op(), Op::Replace);
+    assert_eq!(ch.position().to_string(), "[9,\"k9\"]");
+    let c = s.into_conn();
+
+    // From now: only what comes after, ordered by element id by default.
+    let mut o = PollOptions::vertices(&l, "seq");
+    o.interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    s.conn().execute(add, &(("l", l.as_str()), ("s", 10i64), ("k", "k10"), ("d", false))).unwrap();
+    let Value::Vertex(v) = s.next().unwrap().element() else { panic!() };
+    assert_eq!(v.value::<&str>("k").unwrap(), "k10");
+    let c = s.into_conn();
+
+    // A filter, and edges.
+    let mut o = PollOptions::vertices(&l, "seq");
+    let mut f = dbio_gremlin::Bytecode::new();
+    f.step("has", &[&"k", &"k3"]);
+    o.filter(f).from_beginning().interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert_eq!(s.next().unwrap().position().to_string().split(',').next(), Some("[1"));
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut c = s.into_conn();
+    let e = label("polled");
+    c.execute(
+        "g.V().hasLabel(l).as('a').V().hasLabel(l).has('seq', 0).addE(e).from('a').property('seq', 1)",
+        &(("l", l.as_str()), ("e", e.as_str())),
+    )
+    .unwrap();
+    let mut o = PollOptions::edges(&e, "seq");
+    o.from_beginning().batch(4).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let mut n = 0;
+    while let Some(ch) = s.next_timeout(Duration::from_millis(200)).unwrap() {
+        assert!(matches!(ch.element(), Value::Edge(_)));
+        n += 1;
+    }
+    assert_eq!(n, 10 * 2);
+    let mut c = s.into_conn();
+    c.execute("g.V().hasLabel(l).drop()", &(("l", l.as_str()),)).unwrap();
+
+    assert!(matches!(c.poll_stream(&PollOptions::vertices("", "seq")), Err(Error::Usage(_))));
+}

@@ -32,3 +32,15 @@ pub struct Results<'c> {
 impl Results<'_> {
     results_api!(; blocking);
 }
+
+/// A stream of a label's vertices or edges, found by polling; see
+/// [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(; blocking);
+}

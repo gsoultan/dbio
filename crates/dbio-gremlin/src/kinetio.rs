@@ -105,3 +105,15 @@ pub type PooledConn = LocalPooled<Manager>;
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
 }
+
+/// A stream of a label's vertices or edges, found by polling; see
+/// [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(async; awaiting);
+}
