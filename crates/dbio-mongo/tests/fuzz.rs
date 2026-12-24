@@ -119,7 +119,9 @@ fn request(s: &mut TcpStream) -> Option<(i32, String)> {
     Some((id, body.first_key().ok()??.to_string()))
 }
 
-fn serve(mut s: TcpStream, seed: u64) {
+/// Serves `s` until the client leaves; an error says a write found the
+/// client not reading for 5 s.
+fn serve(mut s: TcpStream, seed: u64) -> Result<(), String> {
     let mut rng = Rng(seed);
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
     while let Some((id, cmd)) = request(&mut s) {
@@ -136,14 +138,19 @@ fn serve(mut s: TcpStream, seed: u64) {
             3 if rng.below(4) == 0 => {
                 // Silence: the driver's I/O timeout must end the wait.
                 std::thread::sleep(Duration::from_millis(400));
-                return;
+                return Ok(());
             }
             _ => {}
         }
-        if s.write_all(&reply).is_err() {
-            return;
+        match s.write_all(&reply) {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return Err(format!("a write to the client blocked for 5 s, answering {cmd}"));
+            }
+            Err(_) => return Ok(()),
+            Ok(()) => {}
         }
     }
+    Ok(())
 }
 
 fn client(cfg: &Config) {
@@ -192,16 +199,15 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
                     Ok((s, _)) => {
                         s.set_nonblocking(false).ok();
                         s.set_write_timeout(Some(Duration::from_secs(5))).ok();
-                        serve(s, seed);
-                        return true;
+                        return serve(s, seed);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2))
                     }
-                    Err(_) => return false,
+                    Err(e) => return Err(format!("accept failed: {e}")),
                 }
             }
-            false
+            Err("the client never connected in 30 s".to_string())
         });
         let mut cfg = Config::new();
         cfg.host("127.0.0.1", port)
@@ -226,7 +232,9 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
             assert!(Instant::now() < until, "seed {seed}: the fake server still serves after the client left");
             std::thread::sleep(Duration::from_millis(2));
         }
-        server.join().unwrap();
+        if let Err(e) = server.join().unwrap() {
+            panic!("seed {seed}: {e}");
+        }
     }
 }
 
