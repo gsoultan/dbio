@@ -368,29 +368,6 @@ pub(crate) fn version(b: &[u8]) -> Result<String> {
     Ok(v)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn responses() {
-        let b = br#"{"_id":"c/k\"1","_key":"k\"1","_rev":"_abc","new":{"a":1}}"#;
-        let mut scratch = Vec::new();
-        let m = MetaPos::parse(b, &mut scratch).unwrap().get(b, &scratch);
-        assert_eq!((m.key, m.id, m.rev, m.new), ("k\"1", "c/k\"1", "_abc", r#"{"a":1}"#));
-        let b = br#"{"result":[1,{"a":[2]},"x"],"hasMore":true,"id":"123","count":9,"extra":{"stats":{}}}"#;
-        let (mut rows, mut id) = (Vec::new(), String::new());
-        let batch = Batch::parse(b, &mut rows, &mut id).unwrap();
-        assert_eq!((rows.len(), id.as_str(), batch.more, batch.count), (3, "123", true, Some(9)));
-        assert_eq!(raw(b, batch.extra), r#"{"stats":{}}"#);
-        assert!(Batch::parse(br#"{"result":[],"hasMore":true}"#, &mut rows, &mut id).is_err());
-        let l = CollectionInfo::parse_list(br#"{"result":[{"name":"e","id":"1","type":3,"isSystem":false}]}"#).unwrap();
-        assert!(l[0].is_edge());
-        assert_eq!(string_list(br#"{"result":["_system","shop"]}"#).unwrap(), ["_system", "shop"]);
-        assert_eq!(version(br#"{"server":"arango","version":"3.12.4"}"#).unwrap(), "3.12.4");
-    }
-}
-
 /// The collections a transaction locks, and how it runs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransactionOptions<'a> {
@@ -540,5 +517,28 @@ impl ViewInfo {
             Ok(())
         })?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses() {
+        let b = br#"{"_id":"c/k\"1","_key":"k\"1","_rev":"_abc","new":{"a":1}}"#;
+        let mut scratch = Vec::new();
+        let m = MetaPos::parse(b, &mut scratch).unwrap().get(b, &scratch);
+        assert_eq!((m.key, m.id, m.rev, m.new), ("k\"1", "c/k\"1", "_abc", r#"{"a":1}"#));
+        let b = br#"{"result":[1,{"a":[2]},"x"],"hasMore":true,"id":"123","count":9,"extra":{"stats":{}}}"#;
+        let (mut rows, mut id) = (Vec::new(), String::new());
+        let batch = Batch::parse(b, &mut rows, &mut id).unwrap();
+        assert_eq!((rows.len(), id.as_str(), batch.more, batch.count), (3, "123", true, Some(9)));
+        assert_eq!(raw(b, batch.extra), r#"{"stats":{}}"#);
+        assert!(Batch::parse(br#"{"result":[],"hasMore":true}"#, &mut rows, &mut id).is_err());
+        let l = CollectionInfo::parse_list(br#"{"result":[{"name":"e","id":"1","type":3,"isSystem":false}]}"#).unwrap();
+        assert!(l[0].is_edge());
+        assert_eq!(string_list(br#"{"result":["_system","shop"]}"#).unwrap(), ["_system", "shop"]);
+        assert_eq!(version(br#"{"server":"arango","version":"3.12.4"}"#).unwrap(), "3.12.4");
     }
 }
