@@ -182,10 +182,24 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
     for seed in seeds {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
+        // The fake server waits a bounded time for the client, so a client
+        // that never connects fails the test instead of hanging it.
+        l.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            if let Ok((s, _)) = l.accept() {
-                serve(s, seed);
+            let until = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < until {
+                match l.accept() {
+                    Ok((s, _)) => {
+                        s.set_nonblocking(false).ok();
+                        s.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                        serve(s, seed);
+                        return true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(2)),
+                    Err(_) => return false,
+                }
             }
+            false
         });
         let mut cfg = Config::new();
         cfg.host("127.0.0.1", port)
@@ -194,9 +208,22 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
         if login {
             cfg.user("u").password("p");
         }
+        // The client runs on its own thread, so one that hangs fails the
+        // test, naming its seed, instead of hanging it.
         let t = Instant::now();
-        client(&cfg);
+        let (done, wait) = std::sync::mpsc::channel();
+        let c = std::thread::spawn(move || {
+            client(&cfg);
+            done.send(()).ok();
+        });
+        assert!(wait.recv_timeout(Duration::from_secs(60)).is_ok(), "seed {seed}: the client still runs after 60 s");
+        c.join().unwrap();
         assert!(t.elapsed() < Duration::from_secs(20), "seed {seed} took {:?}", t.elapsed());
+        let until = Instant::now() + Duration::from_secs(40);
+        while !server.is_finished() {
+            assert!(Instant::now() < until, "seed {seed}: the fake server still serves after the client left");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         server.join().unwrap();
     }
 }
