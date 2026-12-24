@@ -102,7 +102,7 @@ fn reading_changes_allocates_nothing() {
     .unwrap();
     let mut o = CdcOptions::new(&[&t]);
     o.confidence_window(Duration::from_millis(300))
-        .window(Duration::from_secs(5))
+        .window(Duration::from_secs(120))
         .poll_interval(Duration::from_millis(50));
     let mut s = Conn::connect(&url).unwrap().cdc_stream(&o).unwrap();
     let insert = format!("INSERT INTO {t} (p, c, v) VALUES (?, ?, ?)");
@@ -115,12 +115,19 @@ fn reading_changes_allocates_nothing() {
             c.execute(&delete, &(i, 1)).unwrap();
         }
     };
-    // Warm: twice what is counted, so the buffers have grown to hold any
-    // split of the counted changes over windows.
+    // A window holds what was written between two polls, older than the
+    // confidence window: read as the changes are written, its size follows
+    // the polls' timing, and a counted window larger than every warm one
+    // grows the buffers. So each read waits out the confidence window
+    // first, and takes all written before it in one window (with a window
+    // long enough): the warm one twice the size of the counted one.
+    let settle = || std::thread::sleep(Duration::from_millis(600));
     batch(&mut c, 0);
     batch(&mut c, 1000);
+    settle();
     read(&mut s, 600, false);
     batch(&mut c, 2000);
+    settle();
     ALLOCS.store(0, Ordering::SeqCst);
     let sum = read(&mut s, 300, true);
     let n = ALLOCS.load(Ordering::SeqCst);
