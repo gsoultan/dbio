@@ -1123,8 +1123,28 @@ impl Column {
 
     /// Follows `Nullable` and `LowCardinality` from node `k` to the value
     /// they wrap: its node and row, or `None` for NULL.
+    ///
+    /// Small enough to inline into every read of a value: a plain column,
+    /// `Nullable` or not, ends here, and the rest go on to
+    /// [`leaf_wrapped`](Self::leaf_wrapped).
     #[inline]
-    pub(crate) fn leaf(&self, data: &[u8], mut k: usize, mut row: usize) -> Option<(usize, usize)> {
+    pub(crate) fn leaf(&self, data: &[u8], mut k: usize, row: usize) -> Option<(usize, usize)> {
+        let mut n = self.nodes.get(k)?;
+        if n.ty == Ty::Nullable {
+            if data.get(n.off + row).is_none_or(|&b| b != 0) {
+                return None;
+            }
+            k += 1;
+            n = self.nodes.get(k)?;
+        }
+        let wrapped =
+            matches!(n.ty, Ty::Nullable | Ty::LowCard | Ty::Nothing | Ty::Variant | Ty::Dynamic | Ty::AggState);
+        if wrapped || n.sparse { self.leaf_wrapped(data, k, row) } else { Some((k, row)) }
+    }
+
+    /// [`leaf`](Self::leaf) for every type that wraps another, and for a
+    /// sparse column.
+    fn leaf_wrapped(&self, data: &[u8], mut k: usize, mut row: usize) -> Option<(usize, usize)> {
         loop {
             let n = self.nodes.get(k)?;
             match n.ty {
