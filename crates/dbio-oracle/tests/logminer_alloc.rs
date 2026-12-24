@@ -67,7 +67,13 @@ fn mining_allocates_nothing() {
         return;
     };
     if let Some(u) = std::env::var("ORACLE_CDB_URL").ok().filter(|u| !u.is_empty()) {
-        let _ = Conn::connect(&u).unwrap().execute("ALTER DATABASE ADD SUPPLEMENTAL LOG DATA", &());
+        let mut root = Conn::connect(&u).unwrap();
+        let _ = root.execute("ALTER DATABASE ADD SUPPLEMENTAL LOG DATA", &());
+        // Start on an empty redo log, so that none fills up while counting:
+        // just after a log switch the server can answer ORA-01291, and the
+        // stream's recovery from it (the error's message, a checkpoint) is
+        // one of the few things that allocates, once a switch.
+        root.execute("ALTER SYSTEM SWITCH LOGFILE", &()).unwrap();
     }
     let mut app = Conn::connect(&app_url).unwrap();
     let schema: String = app.query_scalar("SELECT USER FROM DUAL", &()).unwrap();
