@@ -197,20 +197,30 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
     for seed in seeds {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        // The fake server waits a bounded time for the client, so a client
+        // The fake server waits for the client until the client has left:
+        // a client whose connect fails never comes (Windows refuses a
+        // connect now and then with WSAEADDRINUSE, when the port it picks
+        // makes a pair still in TIME_WAIT from an earlier seed), and a
+        // blocking accept then hung the test. And at most 30 s, so a client
         // that never connects fails the test instead of hanging it.
         l.set_nonblocking(true).unwrap();
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone = left.clone();
         let born = Instant::now();
         let server = std::thread::spawn(move || {
             let late = born.elapsed();
             let until = Instant::now() + Duration::from_secs(30);
             while Instant::now() < until {
+                // Read before the accept, so a connection made before the
+                // client left is still served.
+                let client_left = gone.load(std::sync::atomic::Ordering::SeqCst);
                 match l.accept() {
                     Ok((s, _)) => {
                         s.set_nonblocking(false).ok();
                         s.set_write_timeout(Some(Duration::from_secs(5))).ok();
                         return serve(s, seed);
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && client_left => return Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2))
                     }
@@ -236,6 +246,7 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
         let how = wait.recv_timeout(Duration::from_secs(60));
         assert!(how.is_ok(), "seed {seed}: the client still runs after 60 s");
         c.join().unwrap();
+        left.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(t.elapsed() < Duration::from_secs(20), "seed {seed} took {:?}", t.elapsed());
         let until = Instant::now() + Duration::from_secs(40);
         while !server.is_finished() {
