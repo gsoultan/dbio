@@ -218,3 +218,40 @@ fn bad_options_are_refused() {
     while s.next_timeout(Duration::from_millis(300)).unwrap().is_some() {}
     assert!(t.elapsed() < Duration::from_secs(30));
 }
+
+#[test]
+fn a_poll_that_loses_a_lock_is_run_again() {
+    let Some(mut c) = conn() else { return };
+    let (t, inst) = table(&mut c, "id int PRIMARY KEY, name nvarchar(50) NULL");
+    // The stream's polls give up on a lock after 300 ms: a lock timeout, as
+    // a deadlock, is a poll that loses for a while and is run again.
+    let mut sc = Conn::connect(&url().unwrap()).unwrap();
+    sc.execute("SET LOCK_TIMEOUT 300", &()).unwrap();
+    let mut o = CdcOptions::new();
+    o.from_oldest().capture_instances(&[&inst]).poll_interval(Duration::from_millis(200));
+    let mut s = sc.cdc_stream(&o).unwrap();
+    c.execute(&format!("INSERT INTO dbo.{t} VALUES (1, N'a')"), &()).unwrap();
+    // Once the change is captured (the stream polls only when asked),
+    // another session holds the DDL history, which each poll reads and the
+    // capture job leaves alone, locked for a second.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while c.query_scalar::<i32, _>(&format!("SELECT COUNT(*) FROM cdc.{inst}_CT"), &()).unwrap() == 0 {
+        assert!(Instant::now() < deadline, "not captured");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let url = url().unwrap();
+    let (locked, wait) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let mut h = Conn::connect(&url).unwrap();
+        h.execute("BEGIN TRAN; SELECT COUNT(*) FROM cdc.ddl_history WITH (TABLOCKX, HOLDLOCK)", &()).unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        h.execute("COMMIT", &()).unwrap();
+    });
+    wait.recv().unwrap();
+    let (seen, _) = read(&mut s, &t, 1);
+    assert_eq!(seen[0].after, Some((1, Some("a".into()))));
+    holder.join().unwrap();
+    s.close().unwrap();
+    drop_table(&mut c, &t, &inst);
+}

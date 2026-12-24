@@ -9,21 +9,30 @@ use std::time::Duration;
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
+static FIRST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn count(size: usize) {
+    if ON.swap(false, Ordering::SeqCst) {
+        if ALLOCS.fetch_add(1, Ordering::SeqCst) == 0 {
+            let at = format!("{size} bytes at\n{}", std::backtrace::Backtrace::force_capture());
+            if let Ok(mut f) = FIRST.lock() {
+                *f = at;
+            }
+        }
+        ON.store(true, Ordering::SeqCst);
+    }
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count(l.size());
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count(n);
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -217,7 +226,7 @@ fn steady_state(url: &str) {
         assert_eq!(r.len(), 100);
         std::thread::sleep(Duration::from_millis(1));
     });
-    assert_eq!(n, 0, "gzip and sniffing");
+    assert_eq!(n, 0, "gzip and sniffing: {}", FIRST.lock().unwrap());
     c.delete_index(ix).unwrap();
 
     // A poll stream: batches of 10 read through, polls with search_after.

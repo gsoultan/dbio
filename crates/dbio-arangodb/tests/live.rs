@@ -435,3 +435,60 @@ fn poll_stream() {
     drop((now, all, again));
     drop_db(c, &db);
 }
+
+#[test]
+fn velocypack_reads_as_json_does() {
+    let Some(url) = url() else { return };
+    let (mut c, db) = fresh(&url, "vpack");
+    let mut config: Config = url.parse().unwrap();
+    config.database(&db).format(dbio_arangodb::Format::VelocyPack);
+    let mut v = Conn::connect_config(&config).unwrap();
+    assert_eq!(v.version().unwrap(), c.version().unwrap());
+    c.create_collection("t", &CollectionOptions::default()).unwrap();
+    let doc = r#"{"_key":"k","s":"h\"i é \n","n":{"x":[1.5,null,true,"é"]},"big":18446744073709551615,"neg":-5,"d":3.0,"f":0.1,"e":[],"o":{}}"#;
+    let m = v.create_document("t", doc, &WriteOptions { return_new: true, ..Default::default() }).unwrap();
+    assert_eq!((m.key, m.id), ("k", "t/k"));
+    assert!(m.new.contains(r#""s":"h\"i é \n""#), "{}", m.new);
+    let rev = m.rev.to_owned();
+    assert_eq!(v.read_document("t", "k").unwrap().rev, rev);
+    let aql = "FOR d IN t RETURN MERGE(UNSET(d, '_rev'), {third: 1/3, many: 1..3, now: DATE_NOW() > 0, long: CONCAT(d.s, '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789')})";
+    let mut a = c.query(aql, &()).unwrap();
+    let ra = a.next().unwrap().unwrap();
+    let keys: Vec<String> = (0..ra.len()).map(|i| ra.key(i).unwrap().to_owned()).collect();
+    let vals: Vec<String> = (0..ra.len()).map(|i| format!("{:?}", ra.value(i).unwrap())).collect();
+    let mut b = v.query(aql, &()).unwrap();
+    let rb = b.next().unwrap().unwrap();
+    assert_eq!(rb.len(), keys.len());
+    for (i, k) in keys.iter().enumerate() {
+        assert_eq!(rb.key(i).unwrap(), k);
+        let (want, got) = (&vals[i], format!("{:?}", rb.value(i).unwrap()));
+        // Nested values are the same JSON, give or take how a number or a
+        // non-ASCII letter is written.
+        let want = want.replace(".0,", ",").replace("\\\\u00E9", "é");
+        assert_eq!(got.replace(".0,", ","), want, "{k}");
+    }
+    assert_eq!(rb.get::<&str, _>("s").unwrap(), "h\"i é \n");
+    assert_eq!(rb.get::<i64, _>("d").unwrap(), 3);
+    assert!(rb.json().starts_with(r#"{"_key":"k","#) || rb.json().contains(r#""_key":"k""#));
+    // Batches by the cursor, and an error.
+    let mut n = 0;
+    let mut cur = v
+        .query_with(
+            "FOR i IN 1..2500 RETURN {i, s: TO_STRING(i)}",
+            &(),
+            &QueryOptions { batch_size: 1000, count: true, ..Default::default() },
+        )
+        .unwrap();
+    assert_eq!(cur.count(), Some(2500));
+    while let Some(r) = cur.next().unwrap() {
+        n += r.get::<i64, _>("i").unwrap();
+        assert_eq!(r.get::<String, _>("s").unwrap(), r.get::<i64, _>("i").unwrap().to_string());
+    }
+    assert_eq!(n, 2500 * 2501 / 2);
+    assert!(cur.extra().contains("stats"));
+    let e = v.read_document("t", "missing").unwrap_err();
+    assert!(e.is_not_found(), "{e}");
+    assert!(v.request("GET", "/_api/version", "").unwrap().contains("\"version\""));
+    v.close().unwrap();
+    drop_db(c, &db);
+}

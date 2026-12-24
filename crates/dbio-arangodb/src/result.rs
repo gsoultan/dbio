@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::json;
+use crate::vpack;
 use std::time::Duration;
 
 const BAD: Error = Error::Protocol("a malformed response");
@@ -76,6 +77,8 @@ pub(crate) struct MetaPos {
     id: Span,
     rev: Span,
     new: (u32, u32),
+    /// `new` is in the scratch buffer.
+    new_json: bool,
 }
 
 impl MetaPos {
@@ -95,12 +98,45 @@ impl MetaPos {
         Ok(m)
     }
 
+    /// Reads a write's answer sent as VelocyPack: the strings where they
+    /// lie, the document written (`new`) as JSON into `scratch`.
+    pub(crate) fn parse_vpack(b: &[u8], scratch: &mut Vec<u8>) -> Result<MetaPos> {
+        scratch.clear();
+        let mut m = MetaPos { new_json: true, ..MetaPos::default() };
+        if !vpack::is_object(b, 0) {
+            return Err(BAD);
+        }
+        let mut it = vpack::items(b, 0)?;
+        while let Some(k) = it.next() {
+            let (k, _) = k?;
+            let key = vpack::str_at(b, k)?;
+            let (v, ve) = it.next().ok_or(BAD)??;
+            let span = |b: &[u8]| -> Result<Span> {
+                Ok(match vpack::scalar(b, v)? {
+                    vpack::Scalar::Str(t) => Span { scratch: false, s: (ve - t.len()) as u32, e: ve as u32 },
+                    _ => Span::default(),
+                })
+            };
+            match key {
+                b"_key" => m.key = span(b)?,
+                b"_id" => m.id = span(b)?,
+                b"_rev" => m.rev = span(b)?,
+                b"new" => {
+                    vpack::json(b, v, scratch)?;
+                    m.new = (0, scratch.len() as u32);
+                }
+                _ => {}
+            }
+        }
+        Ok(m)
+    }
+
     pub(crate) fn get<'a>(&self, b: &'a [u8], scratch: &'a [u8]) -> Meta<'a> {
         Meta {
             key: self.key.get(b, scratch),
             id: self.id.get(b, scratch),
             rev: self.rev.get(b, scratch),
-            new: raw(b, self.new),
+            new: raw(if self.new_json { scratch } else { b }, self.new),
         }
     }
 }
@@ -268,6 +304,51 @@ impl Batch {
             }
             Ok(e)
         })?;
+        if m.more && id.is_empty() {
+            return Err(Error::Protocol("more results, but no cursor"));
+        }
+        Ok(m)
+    }
+}
+
+impl Batch {
+    /// Reads a batch sent as VelocyPack: its results' positions into
+    /// `rows`, its cursor's id into `id`; its `extra` is where it lies, in
+    /// `extra.0`, written as JSON only when asked for.
+    pub(crate) fn parse_vpack(b: &[u8], rows: &mut Vec<(u32, u32)>, id: &mut String) -> Result<Batch> {
+        rows.clear();
+        id.clear();
+        let mut m = Batch::default();
+        if !vpack::is_object(b, 0) {
+            return Err(BAD);
+        }
+        let mut it = vpack::items(b, 0)?;
+        while let Some(k) = it.next() {
+            let (k, _) = k?;
+            let key = vpack::str_at(b, k)?;
+            let (v, _) = it.next().ok_or(BAD)??;
+            match key {
+                b"result" => {
+                    for r in vpack::items(b, v)? {
+                        let (s, e) = r?;
+                        rows.push((s as u32, e as u32));
+                    }
+                }
+                b"hasMore" => m.more = b.get(v) == Some(&0x1a),
+                b"id" => {
+                    if let vpack::Scalar::Str(s) = vpack::scalar(b, v)? {
+                        id.push_str(std::str::from_utf8(s).map_err(|_| BAD)?);
+                    }
+                }
+                b"count" => {
+                    if let vpack::Scalar::Int(n) = vpack::scalar(b, v)? {
+                        m.count = u64::try_from(n).ok();
+                    }
+                }
+                b"extra" => m.extra = (v as u32, 1),
+                _ => {}
+            }
+        }
         if m.more && id.is_empty() {
             return Err(Error::Protocol("more results, but no cursor"));
         }

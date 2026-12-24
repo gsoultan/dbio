@@ -14,11 +14,22 @@ use crate::result::{
     Batch, Batched, CollectionInfo, CollectionOptions, Document, EdgeDefinition, ImportOptions, ImportStats, Meta,
     MetaPos, OnDuplicate, QueryOptions, TransactionOptions, ViewInfo, WriteOptions, raw, string_list, version,
 };
-use crate::row::{BindVars, Binder, Cell, FromRow, Row, split};
+use crate::row::{BindVars, Binder, Cell, FromRow, Lazy, Row, split, split_vpack};
 use crate::value::json_string;
+use crate::vpack;
 use dbio_core::connect::Connect;
 use std::fmt::Write as _;
 use std::time::Duration;
+
+/// The most the buffer of JSON written from VelocyPack keeps between
+/// responses.
+const VJSON_KEEP: usize = 1 << 20;
+
+/// The body of the last response, as JSON: the response itself, or the
+/// JSON written from it.
+fn page_of<'a, S: Connect>(io: &'a Option<Io<S>>, page: (usize, usize), vjson: &'a [u8], json: bool) -> &'a [u8] {
+    if json { vjson } else { io.as_ref().map(|io| io.slice(page)).unwrap_or_default() }
+}
 
 /// How long closing a cursor may wait for the server.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,6 +75,19 @@ pub(crate) struct Core<S> {
     cells: Vec<Cell>,
     keys: Vec<(u32, u32)>,
     cell_scratch: Vec<u8>,
+    /// Responses are asked for in VelocyPack.
+    vpack: bool,
+    /// The last response came in VelocyPack.
+    got_vpack: bool,
+    /// The page was written as JSON from VelocyPack, into `vjson`.
+    page_json: bool,
+    vjson: Vec<u8>,
+    /// The batch in hand is VelocyPack, read where it lies.
+    rows_vpack: bool,
+    /// A VelocyPack result's JSON, and its batch's `extra`'s, when asked
+    /// for.
+    lazy: Lazy,
+    extra: Lazy,
     /// Which coordinator the connection goes to: 0 the configuration's
     /// host, then its failover ones.
     at: usize,
@@ -184,6 +208,13 @@ impl<S: Connect> Core<S> {
             cells: Vec::new(),
             keys: Vec::new(),
             cell_scratch: Vec::new(),
+            vpack: config.format == crate::Format::VelocyPack,
+            got_vpack: false,
+            page_json: false,
+            vjson: Vec::new(),
+            rows_vpack: false,
+            lazy: Lazy::default(),
+            extra: Lazy::default(),
             at: 0,
             trx: String::new(),
         };
@@ -290,7 +321,11 @@ impl<S: Connect> Core<S> {
         r.extend_from_slice(&self.target);
         r.extend_from_slice(b" HTTP/1.1\r\nHost: ");
         r.extend_from_slice(self.host.as_bytes());
-        r.extend_from_slice(b"\r\nAccept: application/json\r\n");
+        r.extend_from_slice(if self.vpack {
+            b"\r\nAccept: application/x-velocypack\r\n"
+        } else {
+            b"\r\nAccept: application/json\r\n"
+        });
         if !self.auth.is_empty() {
             r.extend_from_slice(b"Authorization: ");
             r.extend_from_slice(self.auth.as_bytes());
@@ -337,11 +372,19 @@ impl<S: Connect> Core<S> {
             io.reset();
             let served = io.served;
             let no_body = *method == "HEAD";
+            let mut vp = false;
             let r = async {
                 io.flush(req).await?;
-                io.read_head(no_body, |_, _| {}).await
+                io.read_head(no_body, |name, value| {
+                    if name.eq_ignore_ascii_case(b"content-type") {
+                        const VP: &[u8] = b"application/x-velocypack";
+                        vp = value.get(..VP.len()).is_some_and(|v| v.eq_ignore_ascii_case(VP));
+                    }
+                })
+                .await
             }
             .await;
+            self.got_vpack = vp;
             match r {
                 Ok(h) => {
                     self.reopen = h.close;
@@ -371,27 +414,51 @@ impl<S: Connect> Core<S> {
         }
     }
 
-    fn slice(&self, r: (usize, usize)) -> &[u8] {
-        self.io.as_ref().map(|io| io.slice(r)).unwrap_or_default()
+    /// The body of the last response, as JSON.
+    fn body(&self) -> &[u8] {
+        page_of(&self.io, self.page, &self.vjson, self.page_json)
     }
 
     /// Sends the request begun and reads its whole response; returns its
-    /// status, its body kept as the page results are read from.
-    async fn exchange(&mut self, body: Option<&[u8]>) -> Result<u16> {
+    /// status, its body kept as the page results are read from. A body in
+    /// VelocyPack is written as JSON, unless it is a success the caller
+    /// reads where it lies (`rows`).
+    async fn exchange(&mut self, body: Option<&[u8]>, rows: bool) -> Result<u16> {
+        self.page_json = false;
+        self.rows_vpack = false;
+        if self.vjson.capacity() > VJSON_KEEP {
+            self.vjson = Vec::new();
+        }
         let head = self.send(body).await?;
-        let max = if (200..300).contains(&head.status) { self.config.max_response } else { MAX_ERROR };
+        let ok = (200..300).contains(&head.status);
+        let max = if ok { self.config.max_response } else { MAX_ERROR };
         self.page = self.rest(max).await?;
+        if self.got_vpack && !(rows && ok) {
+            let Core { io, page, vjson, .. } = self;
+            let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+            vjson.clear();
+            if !b.is_empty() {
+                vpack::json(b, 0, vjson)?;
+            }
+            self.page_json = true;
+        }
         Ok(head.status)
     }
 
     /// Sends the request begun, with `self.body` if `with_body`, and reads
     /// its whole response, which must be a success.
     async fn call(&mut self, with_body: bool) -> Result<&[u8]> {
+        self.call_as(with_body, false).await
+    }
+
+    /// [`call`](Self::call), keeping a success's body in VelocyPack if it
+    /// comes so (`rows`): a batch of results, or a write's answer.
+    async fn call_as(&mut self, with_body: bool, rows: bool) -> Result<&[u8]> {
         let body = std::mem::take(&mut self.body);
-        let r = self.exchange(with_body.then_some(&body[..])).await;
+        let r = self.exchange(with_body.then_some(&body[..]), rows).await;
         self.body = body;
         let status = r?;
-        let b = self.slice(self.page);
+        let b = self.body();
         if (200..300).contains(&status) { Ok(b) } else { Err(refused(status, b)) }
     }
 
@@ -456,8 +523,8 @@ impl<S: Connect> Core<S> {
         }
         self.ready().await?;
         self.begin(method).extend_from_slice(path.as_bytes());
-        let status = self.exchange((!body.is_empty()).then_some(body.as_bytes())).await?;
-        let b = self.slice(self.page);
+        let status = self.exchange((!body.is_empty()).then_some(body.as_bytes()), false).await?;
+        let b = self.body();
         if !(200..300).contains(&status) {
             return Err(refused(status, b));
         }
@@ -540,11 +607,20 @@ impl<S: Connect> Core<S> {
 
     /// Sends the request begun and reads its answer as a batch of results.
     async fn batch_page(&mut self, with_body: bool) -> Result<()> {
-        self.call(with_body).await?;
+        self.lazy.reset();
+        self.extra.reset();
+        self.call_as(with_body, true).await?;
+        let vp = self.got_vpack && !self.page_json;
         let Core { io, page, rows, cursor, .. } = self;
         let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
         let count = self.batch.count;
-        let mut batch = Batch::parse(b, rows, cursor)?;
+        let mut batch = if vp {
+            let r = Batch::parse_vpack(b, rows, cursor);
+            self.rows_vpack = true;
+            r?
+        } else {
+            Batch::parse(b, rows, cursor)?
+        };
         if batch.count.is_none() {
             batch.count = count;
         }
@@ -584,11 +660,16 @@ impl<S: Connect> Core<S> {
         }
         let at = self.next_row;
         self.next_row += 1;
-        let Core { io, page, rows, cells, keys, cell_scratch, .. } = self;
+        self.lazy.reset();
+        let Core { io, page, rows, cells, keys, cell_scratch, rows_vpack, lazy, .. } = self;
         let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
         let (s, e) = rows.get(at).copied().unwrap_or_default();
+        if *rows_vpack {
+            split_vpack(b, s as usize, cells, keys, cell_scratch)?;
+            return Ok(Some(Row { page: b, scratch: cell_scratch, cells, keys, whole: (s, e), lazy: Some(lazy) }));
+        }
         split(b, s as usize, e as usize, cells, keys, cell_scratch)?;
-        Ok(Some(Row { page: b, scratch: cell_scratch, cells, keys, whole: (s, e) }))
+        Ok(Some(Row { page: b, scratch: cell_scratch, cells, keys, whole: (s, e), lazy: None }))
     }
 
     pub(crate) async fn query<B: BindVars + ?Sized>(
@@ -693,10 +774,11 @@ impl<S: Connect> Core<S> {
             reserve(&mut self.body, doc.len());
             self.body.extend_from_slice(doc.as_bytes());
         }
-        self.call(doc.is_some()).await?;
-        let Core { io, page, scratch, .. } = self;
-        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
-        let m = MetaPos::parse(b, scratch)?;
+        self.call_as(doc.is_some(), true).await?;
+        let vp = self.got_vpack && !self.page_json;
+        let Core { io, page, scratch, vjson, page_json, .. } = self;
+        let b = page_of(io, *page, vjson, *page_json);
+        let m = if vp { MetaPos::parse_vpack(b, scratch)? } else { MetaPos::parse(b, scratch)? };
         Ok(m.get(b, scratch))
     }
 
@@ -753,9 +835,19 @@ impl<S: Connect> Core<S> {
     pub(crate) async fn read_document(&mut self, collection: &str, key: &str) -> Result<Document<'_>> {
         self.ready().await?;
         self.begin_document("GET", collection, Some(key))?;
-        self.call(false).await?;
-        let Core { io, page, scratch, .. } = self;
-        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        self.call_as(false, true).await?;
+        if self.got_vpack && !self.page_json {
+            // The revision where it lies, the document written as JSON.
+            let Core { io, page, scratch, vjson, .. } = self;
+            let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+            let m = MetaPos::parse_vpack(b, scratch)?;
+            vjson.clear();
+            vpack::json(b, 0, vjson)?;
+            let json = std::str::from_utf8(vjson).map_err(|_| Error::Protocol("a response that is not UTF-8"))?;
+            return Ok(Document { json, rev: m.get(b, scratch).rev });
+        }
+        let Core { io, page, scratch, vjson, page_json, .. } = self;
+        let b = page_of(io, *page, vjson, *page_json);
         let m = MetaPos::parse(b, scratch)?;
         let json = std::str::from_utf8(b).map_err(|_| Error::Protocol("a response that is not UTF-8"))?.trim();
         Ok(Document { json, rev: m.get(b, scratch).rev })
@@ -1012,8 +1104,8 @@ impl<S: Connect> Core<S> {
         b.push(b'}');
         self.begin("POST").extend_from_slice(b"/_api/transaction/begin");
         self.call(true).await?;
-        let Core { io, page, trx, .. } = self;
-        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        let Core { io, page, trx, vjson, page_json, .. } = self;
+        let b = page_of(io, *page, vjson, *page_json);
         let found = transaction_id(b, trx);
         if found.is_err() || trx.is_empty() || !header_safe(trx) {
             trx.clear();
@@ -1241,7 +1333,11 @@ impl<S: Connect> RawCursor<'_, S> {
     }
 
     pub(crate) fn stats(&self) -> &str {
-        raw(self.core.slice(self.core.page), self.core.batch.extra)
+        if self.core.rows_vpack {
+            let (at, set) = self.core.batch.extra;
+            return if set == 0 { "" } else { self.core.extra.text(self.core.body(), at as usize) };
+        }
+        raw(self.core.body(), self.core.batch.extra)
     }
 
     pub(crate) async fn finish(&mut self) -> Result<u64> {

@@ -18,7 +18,7 @@ dbio-mssql = { path = "crates/dbio-mssql", version = "0.1.0" }
 dbio-bench-harness = { path = "bench/harness" }
 # The async runtime the async API runs on: thread per core, io_uring (or
 # epoll) on Linux, kqueue on macOS, I/O completion ports on Windows.
-kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "e98203e9895e826a4243690f83d16588dc399b56", default-features = false }
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "c769823cfd176a0af5b66ab5039010826271cacc", default-features = false }
 
 [profile.release]
 lto = "fat"

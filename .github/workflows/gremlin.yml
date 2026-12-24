@@ -56,3 +56,8 @@ jobs:
     - run: cargo test -p dbio-gremlin --all-features --test kinetio
       env:
         KINETIO_DRIVER: epoll
+    # The same live tests, with requests and replies in GraphBinary.
+    - run: cargo test -p dbio-gremlin --all-features --test live --test kinetio
+      env:
+        GREMLIN_URL: gremlin://127.0.0.1:8182/gremlin?serializer=graphbinary
+        GREMLIN_TX_URL: gremlin://127.0.0.1:8183/gremlin?serializer=graphbinary

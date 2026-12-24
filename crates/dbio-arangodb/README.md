@@ -18,7 +18,7 @@ while let Some(book) = books.next()? {
 
 | | |
 | :--- | :--- |
-| **Connect** | `arangodb://user:pass@host:8529/database` (`http://` too; `arangodbs://` or `https://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); HTTP basic; connect and read timeouts, a bound on responses. Its own HTTP/1.1, one kept-alive connection |
+| **Connect** | `arangodb://user:pass@host:8529/database` (`http://` too; `arangodbs://` or `https://` with the `tls` feature, `tls=insecure` to skip the certificate check, `tls_ca`); HTTP basic; connect and read timeouts, a bound on responses; `format=velocypack` for answers in VelocyPack. Its own HTTP/1.1, one kept-alive connection |
 | **AQL** | `query` with bind variables (`@name`, `@@collection`) as tuples or `&[(&str, &dyn ToJson)]`, results read a batch at a time by the cursor and in place, the cursor deleted if the results are dropped; `query_with` (batch size, count, full count, streaming, max runtime, memory limit, TTL), `execute`, `query_one`, `query_opt`, `query_scalar`, `query_all`, `for_each`. A result that is an object is read by attribute name or place; any other is one value |
 | **Documents** | `create_document`, `read_document`, `replace_document`, `update_document`, `remove_document`, with `If-Match` revisions, `waitForSync` and `returnNew`; the key, id and revision borrowed from the response |
 | **Many at once** | `create_documents`, `replace_documents`, `update_documents`, `remove_documents` with a JSON array, one request, each document succeeding or failing on its own (`Batched::errors`); `import` of JSON lines through `/_api/import` (on duplicates: error, replace, update or ignore; overwrite, all or nothing) |
@@ -27,6 +27,7 @@ while let Some(book) = books.next()? {
 | **Cluster** | several coordinators (`host1:8529,host2:8529` or `failover`): when the one in use cannot be reached, the next is opened, in turn |
 | **Change data capture** | `poll_stream`: a collection's new documents by polling, one AQL query a poll, in the order of a cursor attribute (a time, a sequence) and a tie-break (`_key` by default), a `batch` at a time, waiting an `interval` after an empty poll; from now, `from_beginning` or `after` a saved position (the two values as a JSON array); a `filter` condition, `replacing` and a `deleted` flag for soft deletes. Each change has its op, collection, document and position. A persistent index on the two attributes keeps polls short. Allocation-free once warm. Removed documents, and updates that leave the cursor, are not seen |
 | **More** | collections (of documents or edges), databases, named graphs, `use_database`, `request` for any other API, `version`, `ping`, `check_conn`, a pool |
+| **VelocyPack** | `format=velocypack` (or `Config::format(Format::VelocyPack)`) asks for every answer in ArangoDB's binary JSON: about a quarter smaller, and written by the server with no JSON step. A batch of results is read where it lies, with no parsing: strings in place, numbers read when asked for, every length checked; arrays, objects and whole results are written as JSON only when asked for, into buffers the client keeps. A write's key, id and revision are read the same way; any other answer (a document read, errors, `request`) is written as JSON whole and read as before. Values are the same as from JSON: a double that is a whole number is an integer, as the server's JSON writes it. On the 1000-document queries it takes 14 to 29% less client CPU than JSON (31% fewer instructions); reading or writing one document takes 2 to 7% more, for its JSON. Allocation-free once warm, fuzzed, and the live and kinetio suites run in both formats in CI |
 
 ### Performance
 
@@ -209,6 +210,5 @@ func BenchmarkZZArango(b *testing.B) {
 
 ## Not supported
 
-VelocyPack: ArangoDB 3.12 dropped VelocyStream, and over HTTP its JSON is
-what every API speaks; dbio reads that JSON in place, which leaves
-VelocyPack little to gain.
+VelocyStream: ArangoDB 3.12 dropped it. VelocyPack over HTTP is supported
+(`format=velocypack`).

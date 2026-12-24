@@ -2,15 +2,18 @@
 //! written once over any transport.
 
 use crate::bytecode::Bytecode;
-use crate::config::{Config, Tls, check_headers};
+use crate::config::{Config, Serializer, Tls, check_headers};
 use crate::error::{Error, Result, ServerError, status};
+use crate::graphbinary::{self, Bin, Envelope, uuid_bytes};
 use crate::graphson::{Bindings, FromValue, Value, base64, decode, value_at};
-use crate::io::{Io, OP_BINARY, OP_CLOSE, OP_PING};
+use crate::graphson::{List, Map, Node};
+use crate::io::{HEAD, Io, OP_BINARY, OP_CLOSE, OP_PING};
 use crate::json::{Doc, Items, Parsed, Raw, check, write_int, write_str};
 use dbio_core::connect::Connect;
 use std::time::Instant;
 
-/// The request format: GraphSON 3.0.
+/// The request format: GraphSON 3.0 (rewritten as GraphBinary after,
+/// when the connection speaks it).
 const MIME: &[u8] = b"application/vnd.gremlin-v3.0+json";
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// The most items traversers may stand for, in one request's results.
@@ -46,6 +49,13 @@ pub(crate) struct Core<S> {
     manage_transaction: bool,
     /// Whether a request has gone in the session, so the server has it.
     session_sent: bool,
+    /// Whether requests and replies are GraphBinary; then `end` counts the
+    /// items left of the reply's results.
+    bin: bool,
+    /// A GraphBinary request, as it is transcoded.
+    tbuf: Vec<u8>,
+    /// Room to work a GraphBinary reply's big numbers in.
+    scratch: Vec<u8>,
 }
 
 /// A request: a script, a traversal's bytecode, the end of a transaction,
@@ -108,6 +118,9 @@ impl<S: Connect> Core<S> {
             session: None,
             manage_transaction: false,
             session_sent: false,
+            bin: config.serializer == Serializer::GraphBinary,
+            tbuf: Vec::new(),
+            scratch: Vec::new(),
         };
         c.io.deadline = deadline;
         let r = async {
@@ -328,6 +341,24 @@ impl<S: Connect> Core<S> {
         w.extend_from_slice(b"\"}}");
     }
 
+    /// Rewrites the request written as GraphSON as GraphBinary, when the
+    /// connection speaks it.
+    fn finish_request(&mut self) -> Result<()> {
+        if !self.bin {
+            return Ok(());
+        }
+        let json = self.io.wbuf.get(HEAD + 1 + MIME.len()..).unwrap_or_default();
+        check(json, &mut self.parsed)?;
+        self.tbuf.clear();
+        graphbinary::transcode_request(Doc { json, parsed: &self.parsed }, &mut self.tbuf)?;
+        self.io.wbuf.truncate(HEAD);
+        self.io.wbuf.extend_from_slice(&self.tbuf);
+        if self.tbuf.capacity() > 1 << 20 {
+            self.tbuf = Vec::new();
+        }
+        Ok(())
+    }
+
     /// Sends a request and reads its first reply.
     pub(crate) async fn submit<B: Bindings + ?Sized>(&mut self, req: Req<'_, B>) -> Result<()> {
         self.check()?;
@@ -341,6 +372,7 @@ impl<S: Connect> Core<S> {
         self.bulk = 0;
         self.new_id();
         self.write_request(&req)?;
+        self.finish_request()?;
         if let Err(e) = self.io.send_frame(OP_BINARY).await {
             return Err(self.fatal(e));
         }
@@ -365,6 +397,9 @@ impl<S: Connect> Core<S> {
                         ));
                     }
                     self.write_auth();
+                    if let Err(e) = self.finish_request() {
+                        return Err(self.fatal(e));
+                    }
                     if let Err(e) = self.io.send_frame(OP_BINARY).await {
                         return Err(self.fatal(e));
                     }
@@ -407,13 +442,31 @@ impl<S: Connect> Core<S> {
         self.empty();
         self.msg = self.io.read_message().await?;
         let payload = self.io.buf.get(self.msg.0..self.msg.1).unwrap_or_default();
-        check(payload, &mut self.parsed)?;
-        let r = parse(self.doc(), &self.id)?;
+        let r = if self.bin {
+            let env = graphbinary::check(payload, &mut self.parsed, &mut self.scratch)?;
+            parse_bin(self.doc(), &env, &self.id)?
+        } else {
+            check(payload, &mut self.parsed)?;
+            parse(self.doc(), &self.id)?
+        };
         self.cur = r.cur;
         self.end = r.end;
         self.one = r.one;
         self.streaming = r.code == status::PARTIAL_CONTENT;
         Ok(r.code)
+    }
+
+    /// The next item of a GraphBinary reply's results: how many times it
+    /// stands, and where its value lies.
+    #[inline(never)]
+    fn bin_item(&mut self) -> Result<Option<(u64, usize)>> {
+        if self.end == 0 {
+            return Ok(None);
+        }
+        self.end -= 1;
+        let (bulk, at, next) = graphbinary::result_item(self.doc(), self.cur)?;
+        self.cur = next;
+        Ok(Some((bulk, at)))
     }
 
     /// The next result of the reply being served, where its value lies.
@@ -423,8 +476,13 @@ impl<S: Connect> Core<S> {
             return Ok(Some(self.repeat_at));
         }
         loop {
-            let (item, next) = next_item(self.doc(), self.cur, self.end, self.one)?;
-            self.cur = next;
+            let item = if self.bin {
+                self.bin_item()?
+            } else {
+                let (item, next) = next_item(self.doc(), self.cur, self.end, self.one)?;
+                self.cur = next;
+                item
+            };
             let Some((bulk, at)) = item else { return Ok(None) };
             if bulk == 0 {
                 continue;
@@ -555,7 +613,15 @@ impl<S: Connect> Core<S> {
     /// The value at `at` in the reply being served.
     #[inline]
     pub(crate) fn value(&self, at: usize) -> Result<Value<'_>> {
+        if self.bin {
+            return graphbinary::decode(self.doc(), at);
+        }
         value_at(self.doc(), at)
+    }
+
+    /// The format the connection speaks.
+    pub(crate) fn serializer(&self) -> Serializer {
+        if self.bin { Serializer::GraphBinary } else { Serializer::GraphSON }
     }
 
     /// Sends a WebSocket ping and waits for its pong.
@@ -651,7 +717,8 @@ fn next_item(doc: Doc<'_>, cur: usize, end: usize, one: bool) -> Result<(Option<
     if raw.first() == b'{' {
         if let Value::Traverser(t) = decode(raw)? {
             let bulk = u64::try_from(t.bulk()?).map_err(|_| Error::Protocol("a traverser with a negative bulk"))?;
-            let at = t.raw.member("value").ok_or(Error::Protocol("a traverser without its value"))?.at;
+            let Node::J(raw) = t.n else { return Err(BAD_REPLY) };
+            let at = raw.member("value").ok_or(Error::Protocol("a traverser without its value"))?.at;
             return Ok((Some((bulk, at)), next));
         }
     }
@@ -705,9 +772,40 @@ fn parse(doc: Doc<'_>, id: &[u8; 36]) -> Result<Reply> {
     let Some(data) = data else { return Ok(Reply { code, cur: 0, end: 0, one: false }) };
     Ok(match decode(data)? {
         Value::Null => Reply { code, cur: 0, end: 0, one: false },
-        Value::List(l) => Reply { code, cur: l.raw.at + 1, end: l.raw.end, one: false },
+        Value::List(List { n: Node::J(raw) }) => Reply { code, cur: raw.at + 1, end: raw.end, one: false },
         _ => Reply { code, cur: data.at, end: data.end, one: true },
     })
+}
+
+/// Reads a GraphBinary reply's envelope, checked when it came.
+fn parse_bin(doc: Doc<'_>, env: &Envelope, id: &[u8; 36]) -> Result<Reply> {
+    if env.id.is_none() || env.id != uuid_bytes(id) {
+        return Err(Error::Protocol("a reply to another request"));
+    }
+    let code = u16::try_from(env.code).map_err(|_| BAD_REPLY)?;
+    match code {
+        status::SUCCESS | status::PARTIAL_CONTENT | status::NO_CONTENT => {}
+        status::AUTHENTICATE => return Ok(Reply { code, cur: 0, end: 0, one: false }),
+        _ => {
+            let message = env
+                .message
+                .and_then(|(a, b)| doc.json.get(a..b))
+                .and_then(|m| std::str::from_utf8(m).ok())
+                .map_or_else(String::new, |m| m.trim().chars().take(4096).collect());
+            let mut exceptions = Vec::new();
+            let attributes = Map { n: Node::B(Bin { doc, at: env.attributes }) };
+            if let Ok(Some(Value::List(l))) = attributes.value("exceptions") {
+                for e in l.iter().take(64) {
+                    if let Ok(Value::String(s)) = e {
+                        exceptions.push(s.as_str().to_owned());
+                    }
+                }
+            }
+            return Err(server_error(code, message, exceptions));
+        }
+    }
+    let (cur, end, one) = graphbinary::results(doc, env.data)?;
+    Ok(Reply { code, cur, end, one })
 }
 
 #[cfg(feature = "tls")]

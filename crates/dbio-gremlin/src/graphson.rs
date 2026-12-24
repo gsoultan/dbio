@@ -6,6 +6,7 @@
 //! list, a map, a vertex or a path is read item by item as it is walked.
 
 use crate::error::{Error, Result};
+use crate::graphbinary::Bin;
 use crate::json::{Doc, Raw, Str, write_float, write_int, write_str};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -178,7 +179,7 @@ pub(crate) fn decode(raw: Raw<'_>) -> Result<Value<'_>> {
         b't' => Value::Bool(true),
         b'f' => Value::Bool(false),
         b'"' => Value::String(raw.str().ok_or(BADV)?),
-        b'[' => Value::List(List { raw }),
+        b'[' => Value::List(List { n: Node::J(raw) }),
         b'-' | b'0'..=b'9' => {
             let b = raw.bytes();
             if b.iter().any(|c| matches!(c, b'.' | b'e' | b'E')) {
@@ -214,10 +215,10 @@ pub(crate) fn decode(raw: Raw<'_>) -> Result<Value<'_>> {
 
 fn typed<'a>(t: Str<'a>, v: Option<Raw<'a>>, whole: Raw<'a>) -> Result<Value<'a>> {
     let Some(v) = v else {
-        return Ok(Value::Typed(Typed { type_name: t, value: None, whole }));
+        return Ok(Value::Typed(Typed { type_name: t.as_str(), n: Node::J(whole), value: None }));
     };
     let s = || v.str().ok_or(BADV);
-    let arr = |l: fn(List<'a>) -> Value<'a>| if v.first() == b'[' { Ok(l(List { raw: v })) } else { Err(BADV) };
+    let arr = |l: fn(List<'a>) -> Value<'a>| if v.first() == b'[' { Ok(l(List { n: Node::J(v) })) } else { Err(BADV) };
     let obj = || if v.first() == b'{' { Ok(v) } else { Err(BADV) };
     Ok(match t.as_bytes() {
         b"g:Int64" => Value::Int(int(v, 64)?),
@@ -235,18 +236,18 @@ fn typed<'a>(t: Str<'a>, v: Option<Raw<'a>>, whole: Raw<'a>) -> Result<Value<'a>
         b"g:Direction" => Value::Direction(s()?),
         b"g:List" => arr(Value::List)?,
         b"g:Set" => arr(Value::Set)?,
-        b"g:Map" => arr(|l| Value::Map(Map { raw: l.raw }))?,
-        b"g:BulkSet" => arr(|l| Value::BulkSet(BulkSet { raw: l.raw }))?,
-        b"g:Vertex" => Value::Vertex(Vertex { raw: obj()? }),
-        b"g:Edge" => Value::Edge(Edge { raw: obj()? }),
-        b"g:VertexProperty" => Value::VertexProperty(VertexProperty { raw: obj()? }),
-        b"g:Property" => Value::Property(Property { raw: obj()? }),
-        b"g:Path" => Value::Path(Path { raw: obj()? }),
-        b"g:Traverser" => Value::Traverser(Traverser { raw: obj()? }),
+        b"g:Map" => arr(|l| Value::Map(Map { n: l.n }))?,
+        b"g:BulkSet" => arr(|l| Value::BulkSet(BulkSet { n: l.n }))?,
+        b"g:Vertex" => Value::Vertex(Vertex { n: Node::J(obj()?) }),
+        b"g:Edge" => Value::Edge(Edge { n: Node::J(obj()?) }),
+        b"g:VertexProperty" => Value::VertexProperty(VertexProperty { n: Node::J(obj()?) }),
+        b"g:Property" => Value::Property(Property { n: Node::J(obj()?) }),
+        b"g:Path" => Value::Path(Path { n: Node::J(obj()?) }),
+        b"g:Traverser" => Value::Traverser(Traverser { n: Node::J(obj()?) }),
         b"janusgraph:RelationIdentifier" => {
             Value::RelationId(obj()?.member("relationId").and_then(|r| r.str()).ok_or(BADV)?)
         }
-        _ => Value::Typed(Typed { type_name: t, value: Some(v), whole }),
+        _ => Value::Typed(Typed { type_name: t.as_str(), n: Node::J(whole), value: Some(Node::J(v)) }),
     })
 }
 
@@ -262,92 +263,177 @@ fn member_str<'a>(raw: Raw<'a>, key: &str) -> &'a str {
     raw.member(key).and_then(|v| v.str()).map_or("", |s| s.as_str())
 }
 
+/// Where a list, a map, a vertex or another compound value lies: in a
+/// GraphSON reply or a GraphBinary one.
+#[derive(Clone, Copy)]
+pub(crate) enum Node<'a> {
+    J(Raw<'a>),
+    B(Bin<'a>),
+    /// Nothing: an empty list.
+    Empty,
+}
+
 /// A list's or a set's items.
 #[derive(Clone, Copy)]
 pub struct List<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
+}
+
+/// The values of the items a list's iterator gives, in either format.
+enum Either<A, B> {
+    A(A),
+    B(B),
+    None,
+}
+
+impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Either<A, B> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Either::A(a) => a.next(),
+            Either::B(b) => b.next(),
+            Either::None => None,
+        }
+    }
 }
 
 impl<'a> List<'a> {
     /// The items.
-    pub fn iter(&self) -> impl Iterator<Item = Result<Value<'a>>> + 'a {
-        self.raw.array().into_iter().flatten().map(decode)
+    pub fn iter(&self) -> impl Iterator<Item = Result<Value<'a>>> + use<'a> {
+        match self.n {
+            Node::J(raw) => Either::A(raw.array().into_iter().flatten().map(decode)),
+            Node::B(b) => Either::B(b.items(1).map(move |i| i.and_then(|i| b.value(i)))),
+            Node::Empty => Either::None,
+        }
     }
 
     /// The items, converted to `T`.
-    pub fn iter_as<T: FromValue<'a>>(&self) -> impl Iterator<Item = Result<T>> + 'a {
+    pub fn iter_as<T: FromValue<'a>>(&self) -> impl Iterator<Item = Result<T>> + use<'a, T> {
         self.iter().map(|v| v.and_then(T::from_value))
     }
 
-    /// The number of items, counted.
+    /// The number of items.
     pub fn len(&self) -> usize {
-        self.raw.array().map_or(0, Iterator::count)
+        match self.n {
+            Node::J(raw) => raw.array().map_or(0, Iterator::count),
+            Node::B(b) => b.count(),
+            Node::Empty => 0,
+        }
     }
 
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
-        self.raw.array().and_then(|mut i| i.next()).is_none()
+        match self.n {
+            Node::J(raw) => raw.array().and_then(|mut i| i.next()).is_none(),
+            _ => self.len() == 0,
+        }
     }
 
     /// Item `i`.
     pub fn get(&self, i: usize) -> Result<Option<Value<'a>>> {
-        self.raw.array().and_then(|mut it| it.nth(i)).map(decode).transpose()
+        self.iter().nth(i).transpose()
     }
 }
 
 /// A `g:Map`'s entries, keys of any type.
 #[derive(Clone, Copy)]
 pub struct Map<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
+}
+
+/// The values a list of alternating keys and values gives, paired.
+fn pairs<'a>(
+    mut items: impl Iterator<Item = Result<Value<'a>>> + 'a,
+    odd: &'static str,
+) -> impl Iterator<Item = Result<(Value<'a>, Value<'a>)>> + 'a {
+    std::iter::from_fn(move || {
+        let k = items.next()?;
+        Some(match items.next() {
+            Some(v) => k.and_then(|k| Ok((k, v?))),
+            None => Err(Error::Protocol(odd)),
+        })
+    })
 }
 
 impl<'a> Map<'a> {
     /// The entries.
-    pub fn iter(&self) -> impl Iterator<Item = Result<(Value<'a>, Value<'a>)>> + 'a {
-        let mut items = self.raw.array().into_iter().flatten();
-        std::iter::from_fn(move || {
-            let k = items.next()?;
-            Some(match items.next() {
-                Some(v) => decode(k).and_then(|k| Ok((k, decode(v)?))),
-                None => Err(Error::Protocol("a map with an odd number of entries")),
-            })
-        })
+    pub fn iter(&self) -> impl Iterator<Item = Result<(Value<'a>, Value<'a>)>> + use<'a> {
+        let items = match self.n {
+            Node::J(raw) => Either::A(raw.array().into_iter().flatten().map(decode)),
+            Node::B(b) => Either::B(b.items(2).map(move |i| i.and_then(|i| b.value(i)))),
+            Node::Empty => Either::None,
+        };
+        pairs(items, "a map with an odd number of entries")
     }
 
-    /// The number of entries, counted.
+    /// The number of entries.
     pub fn len(&self) -> usize {
-        self.raw.array().map_or(0, Iterator::count) / 2
+        match self.n {
+            Node::J(raw) => raw.array().map_or(0, Iterator::count) / 2,
+            Node::B(b) => b.count(),
+            Node::Empty => 0,
+        }
     }
 
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
-        self.raw.array().and_then(|mut i| i.next()).is_none()
+        match self.n {
+            Node::J(raw) => raw.array().and_then(|mut i| i.next()).is_none(),
+            _ => self.len() == 0,
+        }
     }
 
     /// The value of the string key `key`, if there is one.
+    #[inline]
     pub fn value(&self, key: &str) -> Result<Option<Value<'a>>> {
-        let mut items = self.raw.array().into_iter().flatten();
-        while let (Some(k), Some(v)) = (items.next(), items.next()) {
-            if let Some(s) = k.str() {
-                if s.eq_str(key) {
-                    return decode(v).map(Some);
-                }
-            } else if k.first() == b'{' {
-                // A key such as a `g:T`: compared by its name.
-                if let Ok(Value::T(s) | Value::String(s)) = decode(k) {
-                    if s.eq_str(key) {
-                        return decode(v).map(Some);
-                    }
-                }
-            }
+        match self.n {
+            Node::J(raw) => map_value(raw, key),
+            Node::B(b) => map_value_bin(b, key),
+            Node::Empty => Ok(None),
         }
-        Ok(None)
     }
 
     /// The value of `key` converted to `T`; a missing one converts as null.
     pub fn get<T: FromValue<'a>>(&self, key: &str) -> Result<T> {
         T::from_value(self.value(key)?.unwrap_or(Value::Null))
     }
+}
+
+/// The value of the string key `key` of a GraphSON map.
+#[inline]
+fn map_value<'a>(raw: Raw<'a>, key: &str) -> Result<Option<Value<'a>>> {
+    let mut items = raw.array().into_iter().flatten();
+    while let (Some(k), Some(v)) = (items.next(), items.next()) {
+        if let Some(s) = k.str() {
+            if s.eq_str(key) {
+                return decode(v).map(Some);
+            }
+        } else if k.first() == b'{' {
+            // A key such as a `g:T`: compared by its name.
+            if let Ok(Value::T(s) | Value::String(s)) = decode(k) {
+                if s.eq_str(key) {
+                    return decode(v).map(Some);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The value of the string key `key` of a GraphBinary map.
+#[inline(never)]
+fn map_value_bin<'a>(b: Bin<'a>, key: &str) -> Result<Option<Value<'a>>> {
+    let mut items = b.items(2);
+    while let (Some(k), Some(v)) = (items.next(), items.next()) {
+        if let Value::T(s) | Value::String(s) = b.value(k?)? {
+            if s.eq_str(key) {
+                return b.value(v?).map(Some);
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A plain JSON object's members.
@@ -376,56 +462,130 @@ impl<'a> Object<'a> {
 /// A `g:BulkSet`: items, each with how many times it stands.
 #[derive(Clone, Copy)]
 pub struct BulkSet<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
 }
 
 impl<'a> BulkSet<'a> {
     /// The items and their counts.
-    pub fn iter(&self) -> impl Iterator<Item = Result<(Value<'a>, i64)>> + 'a {
-        let mut items = self.raw.array().into_iter().flatten();
-        std::iter::from_fn(move || {
-            let k = items.next()?;
-            Some(match items.next() {
-                Some(n) => decode(k).and_then(|k| Ok((k, i64::from_value(decode(n)?)?))),
-                None => Err(Error::Protocol("a bulk set with an odd number of entries")),
-            })
-        })
+    pub fn iter(&self) -> impl Iterator<Item = Result<(Value<'a>, i64)>> + use<'a> {
+        match self.n {
+            Node::J(raw) => {
+                let mut items = raw.array().into_iter().flatten();
+                Either::A(std::iter::from_fn(move || {
+                    let k = items.next()?;
+                    Some(match items.next() {
+                        Some(n) => decode(k).and_then(|k| Ok((k, i64::from_value(decode(n)?)?))),
+                        None => Err(Error::Protocol("a bulk set with an odd number of entries")),
+                    })
+                }))
+            }
+            Node::B(b) => Either::B(b.bulk_items()),
+            Node::Empty => Either::None,
+        }
+    }
+}
+
+const NOT_ELEMENT: Error = Error::Protocol("a malformed element");
+
+/// The fields of an element read from GraphBinary: where each lies.
+#[inline]
+fn bin_fields<const N: usize>(n: Node<'_>, strs: [bool; N]) -> Result<(Bin<'_>, [usize; N])> {
+    match n {
+        Node::B(b) => Ok((b, b.fields(strs)?)),
+        _ => Err(NOT_ELEMENT),
+    }
+}
+
+/// A bare string field, "" if it cannot be read.
+#[inline]
+fn bin_str<'a>(b: Bin<'a>, i: usize) -> &'a str {
+    b.str(i).map_or("", |s| s.as_str())
+}
+
+/// The id of an element, as GraphSON.
+fn id_json<'a>(n: Node<'a>) -> RawJson<'a> {
+    match n {
+        Node::J(raw) => RawJson(raw.member("id").map_or(&b"null"[..], |r| r.bytes())),
+        Node::B(b) => RawJson(match b.id_json(b.at) {
+            [] => b"null",
+            j => j,
+        }),
+        Node::Empty => RawJson(b"null"),
     }
 }
 
 /// A vertex.
 #[derive(Clone, Copy)]
 pub struct Vertex<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
 }
+
+/// A vertex in GraphBinary: id, label, properties.
+const VERTEX: [bool; 3] = [false, true, false];
 
 impl<'a> Vertex<'a> {
     /// The id, whatever type the graph gives it.
     pub fn id(&self) -> Result<Value<'a>> {
-        member(self.raw, "id")
+        match self.n {
+            Node::J(raw) => member(raw, "id"),
+            Node::B(b) => b.value(b.at),
+            Node::Empty => Err(NOT_ELEMENT),
+        }
     }
 
-    /// The id's JSON, to send back as a binding.
+    /// The id's GraphSON, to send back as a binding. For a reply read as
+    /// GraphBinary it is made from the id when the reply comes, for an id
+    /// that is a number, a string or a UUID; `null` for any other.
     pub fn id_json(&self) -> RawJson<'a> {
-        RawJson(self.raw.member("id").map_or(&b"null"[..], |r| r.bytes()))
+        id_json(self.n)
     }
 
     /// The label.
     pub fn label(&self) -> &'a str {
-        member_str(self.raw, "label")
+        match self.n {
+            Node::J(raw) => member_str(raw, "label"),
+            _ => bin_fields(self.n, VERTEX).map_or("", |(b, f)| bin_str(b, f[1])),
+        }
     }
 
     /// Every property, key by key; a key with more than one value (a
     /// multi-property) gives each.
     pub fn properties(&self) -> impl Iterator<Item = Result<VertexProperty<'a>>> + 'a {
-        let props = self.raw.member("properties").and_then(|p| p.object());
-        props.into_iter().flatten().flat_map(|(_, list)| list.array().into_iter().flatten()).map(vertex_property)
+        match self.n {
+            Node::J(raw) => {
+                let props = raw.member("properties").and_then(|p| p.object());
+                Either::A(
+                    props
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|(_, list)| list.array().into_iter().flatten())
+                        .map(vertex_property),
+                )
+            }
+            _ => Either::B(bin_props(self.n, VERTEX, 2).map(|v| match v? {
+                Value::VertexProperty(p) => Ok(p),
+                _ => Err(Error::Protocol("a vertex property that is not one")),
+            })),
+        }
     }
 
     /// The first property named `key`, if it has one.
     pub fn property(&self, key: &str) -> Result<Option<VertexProperty<'a>>> {
-        let Some(list) = self.raw.member("properties").and_then(|p| p.member(key)) else { return Ok(None) };
-        list.array().and_then(|mut i| i.next()).map(vertex_property).transpose()
+        match self.n {
+            Node::J(raw) => {
+                let Some(list) = raw.member("properties").and_then(|p| p.member(key)) else { return Ok(None) };
+                list.array().and_then(|mut i| i.next()).map(vertex_property).transpose()
+            }
+            _ => {
+                for p in self.properties() {
+                    let p = p?;
+                    if p.label() == key {
+                        return Ok(Some(p));
+                    }
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// The value of the first property named `key`, converted to `T`; a
@@ -436,6 +596,23 @@ impl<'a> Vertex<'a> {
             None => T::from_value(Value::Null),
         }
     }
+}
+
+/// The items of the list field `field` of a GraphBinary element: none if
+/// it is null.
+fn bin_props<'a, const N: usize>(
+    n: Node<'a>,
+    strs: [bool; N],
+    field: usize,
+) -> impl Iterator<Item = Result<Value<'a>>> + 'a {
+    let list = bin_fields(n, strs).and_then(|(b, f)| b.value(f.get(field).copied().ok_or(NOT_ELEMENT)?));
+    let (err, list) = match list {
+        Ok(Value::List(l) | Value::Set(l)) => (None, Some(l)),
+        Ok(Value::Null) => (None, None),
+        Ok(_) => (Some(Error::Protocol("an element whose properties are not a list")), None),
+        Err(e) => (Some(e), None),
+    };
+    err.map(Err).into_iter().chain(list.into_iter().flat_map(|l| l.iter()))
 }
 
 fn vertex_property(raw: Raw<'_>) -> Result<VertexProperty<'_>> {
@@ -457,134 +634,225 @@ fn prop_value<'a>(raw: Raw<'a>, key: &str) -> Result<Value<'a>> {
     }
 }
 
-fn props<'a>(raw: Raw<'a>) -> impl Iterator<Item = Result<(&'a str, Value<'a>)>> + 'a {
-    let props = raw.member("properties").and_then(|p| p.object());
-    props.into_iter().flatten().map(|(k, v)| {
-        Ok((
-            k.as_str(),
-            match decode(v)? {
-                Value::Property(p) => p.value()?,
-                v => v,
-            },
-        ))
-    })
+/// The properties of an edge or a vertex property, as key and value.
+fn props<'a, const N: usize>(
+    n: Node<'a>,
+    strs: [bool; N],
+    field: usize,
+) -> impl Iterator<Item = Result<(&'a str, Value<'a>)>> + 'a {
+    match n {
+        Node::J(raw) => {
+            let props = raw.member("properties").and_then(|p| p.object());
+            Either::A(props.into_iter().flatten().map(|(k, v)| {
+                Ok((
+                    k.as_str(),
+                    match decode(v)? {
+                        Value::Property(p) => p.value()?,
+                        v => v,
+                    },
+                ))
+            }))
+        }
+        _ => Either::B(bin_props(n, strs, field).map(|v| match v? {
+            Value::Property(p) => Ok((p.key(), p.value()?)),
+            _ => Err(Error::Protocol("a property that is not one")),
+        })),
+    }
+}
+
+/// The property `key` of an edge or a vertex property.
+fn prop<'a, const N: usize>(n: Node<'a>, strs: [bool; N], field: usize, key: &str) -> Result<Value<'a>> {
+    match n {
+        Node::J(raw) => prop_value(raw, key),
+        _ => {
+            for p in props(n, strs, field) {
+                let (k, v) = p?;
+                if k == key {
+                    return Ok(v);
+                }
+            }
+            Ok(Value::Null)
+        }
+    }
 }
 
 /// An edge.
 #[derive(Clone, Copy)]
 pub struct Edge<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
 }
 
+/// An edge in GraphBinary: id, label, in-vertex id and label, out-vertex
+/// id and label, parent, properties.
+const EDGE: [bool; 8] = [false, true, false, true, false, true, false, false];
+
 impl<'a> Edge<'a> {
-    /// The id.
-    pub fn id(&self) -> Result<Value<'a>> {
-        member(self.raw, "id")
+    fn field(&self, json: &str, i: usize) -> Result<Value<'a>> {
+        match self.n {
+            Node::J(raw) => member(raw, json),
+            _ => {
+                let (b, f) = bin_fields(self.n, EDGE)?;
+                b.value(f.get(i).copied().ok_or(NOT_ELEMENT)?)
+            }
+        }
     }
 
-    /// The id's JSON, to send back as a binding.
+    fn str_field(&self, json: &str, i: usize) -> &'a str {
+        match self.n {
+            Node::J(raw) => member_str(raw, json),
+            _ => bin_fields(self.n, EDGE).map_or("", |(b, f)| f.get(i).map_or("", |&i| bin_str(b, i))),
+        }
+    }
+
+    /// The id.
+    pub fn id(&self) -> Result<Value<'a>> {
+        self.field("id", 0)
+    }
+
+    /// The id's GraphSON, to send back as a binding; see
+    /// [`Vertex::id_json`].
     pub fn id_json(&self) -> RawJson<'a> {
-        RawJson(self.raw.member("id").map_or(&b"null"[..], |r| r.bytes()))
+        id_json(self.n)
     }
 
     /// The label.
     pub fn label(&self) -> &'a str {
-        member_str(self.raw, "label")
+        self.str_field("label", 1)
     }
 
     /// The id of the vertex it goes out of.
     pub fn out_v(&self) -> Result<Value<'a>> {
-        member(self.raw, "outV")
+        self.field("outV", 4)
     }
 
     /// The label of the vertex it goes out of.
     pub fn out_v_label(&self) -> &'a str {
-        member_str(self.raw, "outVLabel")
+        self.str_field("outVLabel", 5)
     }
 
     /// The id of the vertex it goes into.
     pub fn in_v(&self) -> Result<Value<'a>> {
-        member(self.raw, "inV")
+        self.field("inV", 2)
     }
 
     /// The label of the vertex it goes into.
     pub fn in_v_label(&self) -> &'a str {
-        member_str(self.raw, "inVLabel")
+        self.str_field("inVLabel", 3)
     }
 
     /// The properties.
     pub fn properties(&self) -> impl Iterator<Item = Result<(&'a str, Value<'a>)>> + 'a {
-        props(self.raw)
+        props(self.n, EDGE, 7)
     }
 
     /// The property `key` converted to `T`; a missing one converts as null.
     pub fn value<T: FromValue<'a>>(&self, key: &str) -> Result<T> {
-        T::from_value(prop_value(self.raw, key)?)
+        T::from_value(prop(self.n, EDGE, 7, key)?)
     }
 }
 
 /// A vertex's property, with its meta-properties.
 #[derive(Clone, Copy)]
 pub struct VertexProperty<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
 }
+
+/// A vertex property in GraphBinary: id, label, value, parent,
+/// properties.
+const VERTEX_PROPERTY: [bool; 5] = [false, true, false, false, false];
 
 impl<'a> VertexProperty<'a> {
     /// The id.
     pub fn id(&self) -> Result<Value<'a>> {
-        member(self.raw, "id")
+        match self.n {
+            Node::J(raw) => member(raw, "id"),
+            Node::B(b) => b.value(b.at),
+            Node::Empty => Err(NOT_ELEMENT),
+        }
     }
 
     /// The key.
     pub fn label(&self) -> &'a str {
-        member_str(self.raw, "label")
+        match self.n {
+            Node::J(raw) => member_str(raw, "label"),
+            _ => bin_fields(self.n, VERTEX_PROPERTY).map_or("", |(b, f)| bin_str(b, f[1])),
+        }
     }
 
     /// The value.
     pub fn value(&self) -> Result<Value<'a>> {
-        member(self.raw, "value")
+        match self.n {
+            Node::J(raw) => member(raw, "value"),
+            _ => {
+                let (b, f) = bin_fields(self.n, VERTEX_PROPERTY)?;
+                b.value(f[2])
+            }
+        }
     }
 
     /// The meta-properties.
     pub fn properties(&self) -> impl Iterator<Item = Result<(&'a str, Value<'a>)>> + 'a {
-        props(self.raw)
+        props(self.n, VERTEX_PROPERTY, 4)
     }
 
     /// The meta-property `key` converted to `T`; a missing one converts as
     /// null.
     pub fn meta<T: FromValue<'a>>(&self, key: &str) -> Result<T> {
-        T::from_value(prop_value(self.raw, key)?)
+        T::from_value(prop(self.n, VERTEX_PROPERTY, 4, key)?)
     }
 }
 
 /// An edge's property, or a meta-property.
 #[derive(Clone, Copy)]
 pub struct Property<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
 }
+
+/// A property in GraphBinary: key, value, parent.
+const PROPERTY: [bool; 3] = [true, false, false];
 
 impl<'a> Property<'a> {
     /// The key.
     pub fn key(&self) -> &'a str {
-        member_str(self.raw, "key")
+        match self.n {
+            Node::J(raw) => member_str(raw, "key"),
+            Node::B(b) => bin_str(b, b.at),
+            Node::Empty => "",
+        }
     }
 
     /// The value.
     pub fn value(&self) -> Result<Value<'a>> {
-        member(self.raw, "value")
+        match self.n {
+            Node::J(raw) => member(raw, "value"),
+            _ => {
+                let (b, f) = bin_fields(self.n, PROPERTY)?;
+                b.value(f[1])
+            }
+        }
     }
 }
 
 /// A path: the objects it went through, and the labels each had.
 #[derive(Clone, Copy)]
 pub struct Path<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
 }
 
 impl<'a> Path<'a> {
+    fn field(&self, json: &str, i: usize) -> Result<Value<'a>> {
+        match self.n {
+            Node::J(raw) => member(raw, json),
+            _ => {
+                let (b, f) = bin_fields(self.n, [false, false])?;
+                b.value(f.get(i).copied().ok_or(NOT_ELEMENT)?)
+            }
+        }
+    }
+
     /// The objects.
     pub fn objects(&self) -> Result<List<'a>> {
-        match member(self.raw, "objects")? {
+        match self.field("objects", 1)? {
             Value::List(l) => Ok(l),
             _ => Err(Error::Protocol("a path without its objects")),
         }
@@ -592,9 +860,9 @@ impl<'a> Path<'a> {
 
     /// The labels, a set per object.
     pub fn labels(&self) -> Result<List<'a>> {
-        match member(self.raw, "labels")? {
+        match self.field("labels", 0)? {
             Value::List(l) => Ok(l),
-            Value::Null => Ok(List { raw: Raw { at: 0, end: 0, ..self.raw } }),
+            Value::Null => Ok(List { n: Node::Empty }),
             _ => Err(Error::Protocol("a path whose labels are not a list")),
         }
     }
@@ -603,43 +871,60 @@ impl<'a> Path<'a> {
 /// A traverser: a value, standing `bulk` times.
 #[derive(Clone, Copy)]
 pub struct Traverser<'a> {
-    pub(crate) raw: Raw<'a>,
+    pub(crate) n: Node<'a>,
 }
 
 impl<'a> Traverser<'a> {
     /// How many times the value stands.
     pub fn bulk(&self) -> Result<i64> {
-        i64::from_value(member(self.raw, "bulk")?)
+        match self.n {
+            Node::J(raw) => i64::from_value(member(raw, "bulk")?),
+            Node::B(b) => b.i64(b.at),
+            Node::Empty => Err(NOT_ELEMENT),
+        }
     }
 
     /// The value.
     pub fn value(&self) -> Result<Value<'a>> {
-        member(self.raw, "value")
+        match self.n {
+            Node::J(raw) => member(raw, "value"),
+            Node::B(b) => b.value(b.at + 8),
+            Node::Empty => Err(NOT_ELEMENT),
+        }
     }
 }
 
 /// A typed value of a type this driver does not know.
 #[derive(Clone, Copy)]
 pub struct Typed<'a> {
-    type_name: Str<'a>,
-    value: Option<Raw<'a>>,
-    whole: Raw<'a>,
+    pub(crate) type_name: &'a str,
+    pub(crate) n: Node<'a>,
+    pub(crate) value: Option<Node<'a>>,
 }
 
 impl<'a> Typed<'a> {
-    /// Its `@type`.
+    /// Its `@type`: for a GraphBinary value, the name GraphSON gives its
+    /// type.
     pub fn type_name(&self) -> &'a str {
-        self.type_name.as_str()
+        self.type_name
     }
 
-    /// Its `@value`, `null` if it has none.
+    /// Its `@value`, `null` if it has none. A GraphBinary enum (such as a
+    /// `g:Order`) gives its name; other GraphBinary types give `null`.
     pub fn value(&self) -> Result<Value<'a>> {
-        self.value.map_or(Ok(Value::Null), decode)
+        match self.value {
+            Some(Node::J(raw)) => decode(raw),
+            Some(Node::B(b)) => b.value(b.at),
+            _ => Ok(Value::Null),
+        }
     }
 
-    /// The whole value's JSON.
+    /// The whole value's GraphSON; empty for a GraphBinary one.
     pub fn json(&self) -> RawJson<'a> {
-        RawJson(self.whole.bytes())
+        match self.n {
+            Node::J(raw) => RawJson(raw.bytes()),
+            _ => RawJson(b""),
+        }
     }
 }
 
@@ -1167,35 +1452,47 @@ impl ToValue for RawJson<'_> {
 }
 
 impl ToValue for Value<'_> {
-    /// A value read from a reply goes back as it came.
+    /// A value read from a reply goes back as it came: a scalar, or a list
+    /// or a typed value of a GraphSON reply.
     fn to_value(&self, out: &mut Vec<u8>) -> Result<()> {
-        let raw = match self {
-            Value::Null => b"null".as_slice(),
-            Value::Bool(true) => b"true",
-            Value::Bool(false) => b"false",
-            Value::Int(n) => {
-                typed_int(out, "g:Int64", *n as i128);
-                return Ok(());
-            }
+        let typed_str = |out: &mut Vec<u8>, t: &[u8], s: &str| {
+            out.extend_from_slice(b"{\"@type\":\"");
+            out.extend_from_slice(t);
+            out.extend_from_slice(b"\",\"@value\":");
+            write_str(out, s);
+            out.push(b'}');
+        };
+        match self {
+            Value::Null => out.extend_from_slice(b"null"),
+            Value::Bool(b) => return b.to_value(out),
+            Value::Int(n) => typed_int(out, "g:Int64", *n as i128),
             Value::Float(f) => return f.to_value(out),
-            Value::Date(ms) => {
-                typed_int(out, "g:Date", *ms as i128);
-                return Ok(());
-            }
-            Value::String(s) => {
-                write_str(out, s.as_str());
-                return Ok(());
+            Value::Date(ms) => typed_int(out, "g:Date", *ms as i128),
+            Value::String(s) => write_str(out, s.as_str()),
+            Value::Uuid(s) => typed_str(out, b"g:UUID", s.as_str()),
+            Value::BigInteger(s) => typed_str(out, b"gx:BigInteger", s),
+            Value::BigDecimal(s) => typed_str(out, b"gx:BigDecimal", s),
+            Value::Bytes(s) => typed_str(out, b"gx:ByteBuffer", s.as_str()),
+            Value::T(s) => typed_str(out, b"g:T", s.as_str()),
+            Value::Direction(s) => typed_str(out, b"g:Direction", s.as_str()),
+            Value::List(List { n: Node::J(raw) }) | Value::Set(List { n: Node::J(raw) }) => {
+                out.extend_from_slice(b"{\"@type\":\"g:List\",\"@value\":");
+                out.extend_from_slice(raw.bytes());
+                out.push(b'}');
             }
             Value::List(l) | Value::Set(l) => {
-                out.extend_from_slice(b"{\"@type\":\"g:List\",\"@value\":");
-                out.extend_from_slice(l.raw.bytes());
-                out.push(b'}');
-                return Ok(());
+                out.extend_from_slice(b"{\"@type\":\"g:List\",\"@value\":[");
+                for (i, v) in l.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    v?.to_value(out)?;
+                }
+                out.extend_from_slice(b"]}");
             }
-            Value::Typed(t) => t.whole.bytes(),
+            Value::Typed(Typed { n: Node::J(raw), .. }) => out.extend_from_slice(raw.bytes()),
             _ => return Err(Error::Usage("this value cannot be sent back as a binding; send its id")),
-        };
-        out.extend_from_slice(raw);
+        }
         Ok(())
     }
 }

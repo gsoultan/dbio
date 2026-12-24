@@ -45,7 +45,7 @@ fn allocs(mut f: impl FnMut(usize)) -> u64 {
 }
 
 fn read(r: &Row<'_>) -> usize {
-    r.get::<i64, _>("n").unwrap() as usize + r.get::<&str, _>("name").unwrap().len()
+    r.get::<i64, _>("n").unwrap() as usize + r.get::<&str, _>("name").unwrap().len() + r.json().len()
 }
 
 /// Keys and documents, made before counting, in a fresh database.
@@ -75,9 +75,19 @@ const ONE: &str = "FOR d IN n FILTER d.n == @n RETURN d";
 #[test]
 fn steady_state_allocates_nothing() {
     let Some(url) = std::env::var("ARANGO_URL").ok().filter(|u| !u.is_empty()) else { return };
-    steady_state(&url);
-    #[cfg(feature = "kinetio")]
-    kinetio_steady_state(&url);
+    // In JSON, then in VelocyPack.
+    let sep = if url.contains('?') {
+        "&"
+    } else if url.ends_with('/') {
+        "?"
+    } else {
+        "/?"
+    };
+    for url in [url.clone(), format!("{url}{sep}format=velocypack")] {
+        steady_state(&url);
+        #[cfg(feature = "kinetio")]
+        kinetio_steady_state(&url);
+    }
 }
 
 fn steady_state(url: &str) {

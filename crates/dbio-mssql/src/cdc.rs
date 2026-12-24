@@ -236,6 +236,8 @@ pub(crate) struct CdcState {
     order: Vec<u32>,
     at: usize,
     commit_owed: Option<Commit>,
+    /// Polls in a row that lost to the server for a reason that passes.
+    busy: u32,
 }
 
 /// The poll's leading columns: the commit time, `__$start_lsn`,
@@ -286,6 +288,7 @@ impl CdcState {
             order: Vec::with_capacity(64),
             at: 0,
             commit_owed: None,
+            busy: 0,
         };
         let on: Option<bool> = {
             let mut rows = core.query("SELECT is_cdc_enabled FROM sys.databases WHERE name = DB_NAME()", &()).await?;
@@ -299,7 +302,18 @@ impl CdcState {
         if on != Some(true) {
             return Err(Error::Config("CDC is not enabled for the database: run sys.sp_cdc_enable_db"));
         }
-        st.discover(core).await?;
+        // Reading the capture instances can lose a deadlock to the
+        // capture job or to a table's capture being turned on: tried again.
+        let mut busy = 0;
+        loop {
+            match st.discover(core).await {
+                Err(e) if e.is_retryable() && busy < MAX_BUSY => {
+                    busy += 1;
+                    wait_on_server(core, opts.poll_interval).await?;
+                }
+                r => break r?,
+            }
+        }
         st.from = match &opts.start {
             Start::Oldest => [0; 10],
             Start::After(lsn) => {
@@ -408,7 +422,20 @@ impl CdcState {
             if self.at < self.order.len() {
                 return Ok(Some(self.emit()?));
             }
-            if self.poll_once(core).await? {
+            // A poll is chosen as a deadlock victim when it meets the
+            // capture job or a schema change; it read nothing for good, so
+            // it is run again after the poll interval, a few times.
+            let more = match self.poll_once(core).await {
+                Err(e) if e.is_retryable() && self.busy < MAX_BUSY => {
+                    self.busy += 1;
+                    false
+                }
+                r => {
+                    self.busy = 0;
+                    r?
+                }
+            };
+            if more {
                 continue;
             }
             let mut wait = self.poll;
@@ -579,6 +606,10 @@ impl CdcState {
     }
 }
 
+/// Polls in a row that may lose to a deadlock or lock timeout before the
+/// error is returned.
+const MAX_BUSY: u32 = 5;
+
 /// The LSN a one-value query returns; `None` for NULL or no row.
 async fn lsn_scalar<S: Connect, P: crate::row::Params + ?Sized>(
     core: &mut Core<S>,
@@ -629,7 +660,9 @@ async fn wait_on_server<S: Connect>(core: &mut Core<S>, d: Duration) -> Result<(
 
 /// The error the poll raises for a capture instance with no valid range yet.
 fn not_ready(e: &Error) -> bool {
-    matches!(e, Error::Db(d) if d.number == 50313)
+    // SQL Server reports an LSN range the function cannot serve as too few
+    // arguments (313); 50313 is the same from inside the function.
+    matches!(e, Error::Db(d) if d.number == 313 || d.number == 50313)
 }
 
 #[cfg(test)]

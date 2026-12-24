@@ -159,10 +159,16 @@ impl FromValue<'_> for String {
 }
 
 /// Appends `s` as a JSON string, quoted and escaped.
+#[inline]
 pub(crate) fn json_string(out: &mut Vec<u8>, s: &str) {
+    json_bytes(out, s.as_bytes());
+}
+
+/// Appends the text `b` as a JSON string, quoted and escaped; what is not
+/// UTF-8 stays so, for the caller to check once.
+pub(crate) fn json_bytes(out: &mut Vec<u8>, b: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');
-    let b = s.as_bytes();
     let mut start = 0;
     for (i, &c) in b.iter().enumerate() {
         let esc: &[u8] = match c {

@@ -119,7 +119,9 @@ fn request(s: &mut TcpStream) -> Option<(i32, String)> {
     Some((id, body.first_key().ok()??.to_string()))
 }
 
-fn serve(mut s: TcpStream, seed: u64) {
+/// Serves `s` until the client leaves; an error says a write found the
+/// client not reading for 5 s.
+fn serve(mut s: TcpStream, seed: u64) -> Result<(), String> {
     let mut rng = Rng(seed);
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
     while let Some((id, cmd)) = request(&mut s) {
@@ -136,18 +138,30 @@ fn serve(mut s: TcpStream, seed: u64) {
             3 if rng.below(4) == 0 => {
                 // Silence: the driver's I/O timeout must end the wait.
                 std::thread::sleep(Duration::from_millis(400));
-                return;
+                return Ok(());
             }
             _ => {}
         }
-        if s.write_all(&reply).is_err() {
-            return;
+        match s.write_all(&reply) {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return Err(format!("a write to the client blocked for 5 s, answering {cmd}"));
+            }
+            Err(_) => return Ok(()),
+            Ok(()) => {}
         }
     }
+    Ok(())
 }
 
-fn client(cfg: &Config) {
-    let Ok(mut c) = Conn::connect_config(cfg) else { return };
+/// Runs every command against the fake server; says how connecting went,
+/// for a failure's message.
+fn client(cfg: &Config) -> String {
+    let t = Instant::now();
+    let mut c = match Conn::connect_config(cfg) {
+        Ok(c) => c,
+        Err(e) => return format!("connecting failed after {:?}: {e:?}", t.elapsed()),
+    };
+    let connected = format!("connected in {:?}", t.elapsed());
     let _ = c.ping();
     let mut t = c.collection("db", "c");
     if let Ok(Some(d)) = t.find_one(&doc! { "_id": 1 }) {
@@ -176,16 +190,44 @@ fn client(cfg: &Config) {
         while let Ok(Some(_)) = cur.next() {}
     }
     let _ = c.run_command("admin", &doc! { "ping": 1 }).map(|d| d.to_string());
+    connected
 }
 
 fn run(login: bool, seeds: std::ops::Range<u64>) {
     for seed in seeds {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
+        // The fake server waits for the client until the client has left:
+        // a client whose connect fails never comes (Windows refuses a
+        // connect now and then with WSAEADDRINUSE, when the port it picks
+        // makes a pair still in TIME_WAIT from an earlier seed), and a
+        // blocking accept then hung the test. And at most 30 s, so a client
+        // that never connects fails the test instead of hanging it.
+        l.set_nonblocking(true).unwrap();
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone = left.clone();
+        let born = Instant::now();
         let server = std::thread::spawn(move || {
-            if let Ok((s, _)) = l.accept() {
-                serve(s, seed);
+            let late = born.elapsed();
+            let until = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < until {
+                // Read before the accept, so a connection made before the
+                // client left is still served.
+                let client_left = gone.load(std::sync::atomic::Ordering::SeqCst);
+                match l.accept() {
+                    Ok((s, _)) => {
+                        s.set_nonblocking(false).ok();
+                        s.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                        return serve(s, seed);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && client_left => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => return Err(format!("accept failed: {e}")),
+                }
             }
+            Err(format!("the client never connected in 30 s (the server started {late:?} late)"))
         });
         let mut cfg = Config::new();
         cfg.host("127.0.0.1", port)
@@ -194,10 +236,26 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
         if login {
             cfg.user("u").password("p");
         }
+        // The client runs on its own thread, so one that hangs fails the
+        // test, naming its seed, instead of hanging it.
         let t = Instant::now();
-        client(&cfg);
+        let (done, wait) = std::sync::mpsc::channel();
+        let c = std::thread::spawn(move || {
+            done.send(client(&cfg)).ok();
+        });
+        let how = wait.recv_timeout(Duration::from_secs(60));
+        assert!(how.is_ok(), "seed {seed}: the client still runs after 60 s");
+        c.join().unwrap();
+        left.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(t.elapsed() < Duration::from_secs(20), "seed {seed} took {:?}", t.elapsed());
-        server.join().unwrap();
+        let until = Instant::now() + Duration::from_secs(40);
+        while !server.is_finished() {
+            assert!(Instant::now() < until, "seed {seed}: the fake server still serves after the client left");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Err(e) = server.join().unwrap() {
+            panic!("seed {seed}: {e}; the client: {}", how.unwrap_or_default());
+        }
     }
 }
 

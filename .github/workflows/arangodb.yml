@@ -51,3 +51,7 @@ jobs:
     - run: cargo test -p dbio-arangodb --all-features --test kinetio
       env:
         KINETIO_DRIVER: epoll
+    - name: The live and kinetio tests, answered in VelocyPack
+      run: cargo test -p dbio-arangodb --all-features --test live --test kinetio
+      env:
+        ARANGO_URL: arangodb://root:dbio-secret@127.0.0.1:8529/?format=velocypack
