@@ -148,13 +148,19 @@ impl Connect for KStream {
         // Name resolution is the system resolver's, and blocks this core
         // for its duration; an address literal resolves without a lookup.
         for addr in (host, port).to_socket_addrs()? {
-            let r = match timeout {
-                Some(t) => match ::kinetio::time::timeout(t, TcpStream::connect(addr)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(io::ErrorKind::TimedOut.into()),
-                },
-                None => TcpStream::connect(addr).await,
-            };
+            let mut r = Err(io::ErrorKind::AddrInUse.into());
+            for _ in 0..crate::connect::PORT_TRIES {
+                r = match timeout {
+                    Some(t) => match ::kinetio::time::timeout(t, TcpStream::connect(addr)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(io::ErrorKind::TimedOut.into()),
+                    },
+                    None => TcpStream::connect(addr).await,
+                };
+                if !crate::connect::port_clash(&r) {
+                    break;
+                }
+            }
             match r {
                 Ok(s) => {
                     s.set_nodelay(true)?;

@@ -6,6 +6,19 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+/// Connects tried in a row when the system refuses one with
+/// [`io::ErrorKind::AddrInUse`]: Windows does, now and then, when the local
+/// port it picks makes, with the address connected to, a pair still in
+/// TIME_WAIT. The next try picks another port. Fails at once, so the tries
+/// add no wait.
+pub(crate) const PORT_TRIES: u32 = 3;
+
+/// Whether a connect failed as [`PORT_TRIES`] tries again.
+#[inline]
+pub(crate) fn port_clash<T>(r: &io::Result<T>) -> bool {
+    r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+}
+
 /// A [`Transport`] the drivers can open and manage.
 pub trait Connect: Transport + Sized {
     /// Connects over TCP, trying each address `host` resolves to, with
@@ -88,10 +101,16 @@ impl Connect for crate::stream::Stream {
         use std::net::{TcpStream, ToSocketAddrs};
         let mut last = None;
         for addr in (host, port).to_socket_addrs()? {
-            let r = match timeout {
-                Some(t) => TcpStream::connect_timeout(&addr, t),
-                None => TcpStream::connect(addr),
-            };
+            let mut r = Err(io::ErrorKind::AddrInUse.into());
+            for _ in 0..PORT_TRIES {
+                r = match timeout {
+                    Some(t) => TcpStream::connect_timeout(&addr, t),
+                    None => TcpStream::connect(addr),
+                };
+                if !port_clash(&r) {
+                    break;
+                }
+            }
             match r {
                 Ok(s) => {
                     s.set_nodelay(true)?;
