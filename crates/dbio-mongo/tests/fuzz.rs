@@ -195,7 +195,9 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
                         serve(s, seed);
                         return true;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(2)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
                     Err(_) => return false,
                 }
             }
