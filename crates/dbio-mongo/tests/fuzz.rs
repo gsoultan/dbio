@@ -153,8 +153,15 @@ fn serve(mut s: TcpStream, seed: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn client(cfg: &Config) {
-    let Ok(mut c) = Conn::connect_config(cfg) else { return };
+/// Runs every command against the fake server; says how connecting went,
+/// for a failure's message.
+fn client(cfg: &Config) -> String {
+    let t = Instant::now();
+    let mut c = match Conn::connect_config(cfg) {
+        Ok(c) => c,
+        Err(e) => return format!("connecting failed after {:?}: {e:?}", t.elapsed()),
+    };
+    let connected = format!("connected in {:?}", t.elapsed());
     let _ = c.ping();
     let mut t = c.collection("db", "c");
     if let Ok(Some(d)) = t.find_one(&doc! { "_id": 1 }) {
@@ -183,6 +190,7 @@ fn client(cfg: &Config) {
         while let Ok(Some(_)) = cur.next() {}
     }
     let _ = c.run_command("admin", &doc! { "ping": 1 }).map(|d| d.to_string());
+    connected
 }
 
 fn run(login: bool, seeds: std::ops::Range<u64>) {
@@ -192,7 +200,9 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
         // The fake server waits a bounded time for the client, so a client
         // that never connects fails the test instead of hanging it.
         l.set_nonblocking(true).unwrap();
+        let born = Instant::now();
         let server = std::thread::spawn(move || {
+            let late = born.elapsed();
             let until = Instant::now() + Duration::from_secs(30);
             while Instant::now() < until {
                 match l.accept() {
@@ -207,7 +217,7 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
                     Err(e) => return Err(format!("accept failed: {e}")),
                 }
             }
-            Err("the client never connected in 30 s".to_string())
+            Err(format!("the client never connected in 30 s (the server started {late:?} late)"))
         });
         let mut cfg = Config::new();
         cfg.host("127.0.0.1", port)
@@ -221,10 +231,10 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
         let t = Instant::now();
         let (done, wait) = std::sync::mpsc::channel();
         let c = std::thread::spawn(move || {
-            client(&cfg);
-            done.send(()).ok();
+            done.send(client(&cfg)).ok();
         });
-        assert!(wait.recv_timeout(Duration::from_secs(60)).is_ok(), "seed {seed}: the client still runs after 60 s");
+        let how = wait.recv_timeout(Duration::from_secs(60));
+        assert!(how.is_ok(), "seed {seed}: the client still runs after 60 s");
         c.join().unwrap();
         assert!(t.elapsed() < Duration::from_secs(20), "seed {seed} took {:?}", t.elapsed());
         let until = Instant::now() + Duration::from_secs(40);
@@ -233,7 +243,7 @@ fn run(login: bool, seeds: std::ops::Range<u64>) {
             std::thread::sleep(Duration::from_millis(2));
         }
         if let Err(e) = server.join().unwrap() {
-            panic!("seed {seed}: {e}");
+            panic!("seed {seed}: {e}; the client: {}", how.unwrap_or_default());
         }
     }
 }
