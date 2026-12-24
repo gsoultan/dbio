@@ -180,7 +180,7 @@ fn ints(b: &mut Vec<u8>, field: u32, v: &[i64]) -> Result<()> {
 }
 
 impl Filter<'_> {
-    fn write_fields(&self, b: &mut Vec<u8>, depth: usize) -> Result<()> {
+    pub(crate) fn write_fields(&self, b: &mut Vec<u8>, depth: usize) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err(Error::Usage("a filter nested more than 32 deep"));
         }

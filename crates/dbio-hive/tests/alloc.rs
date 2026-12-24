@@ -1,9 +1,10 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless HIVE_URL is set.
 
-use dbio_hive::{Config, Conn, Row};
+use dbio_hive::{Config, Conn, PollOptions, Row};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +62,22 @@ fn steady_state_allocates_nothing() {
     steady_state(&cfg);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg);
+    let t = format!("dbio_allocpoll_{}", std::process::id());
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).unwrap();
+    c.execute(&format!("CREATE TABLE {t} (seq INT, k STRING)"), &()).unwrap();
+    c.execute(
+        &format!(
+            "INSERT INTO {t} SELECT pos, concat('k', cast(pos AS STRING)) \
+             FROM (SELECT posexplode(split(space(2399), ' ')) AS (pos, v)) x"
+        ),
+        &(),
+    )
+    .unwrap();
+    poll(&cfg, &t);
+    #[cfg(feature = "kinetio")]
+    kinetio_poll(&cfg, &t);
+    c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
     // The same over HTTP, when a server for it is given.
     if let Some(url) = std::env::var("HIVE_HTTP_URL").ok().filter(|u| !u.is_empty()) {
         let mut cfg: Config = url.parse().unwrap();
@@ -155,5 +172,53 @@ fn kinetio_steady_state(cfg: &Config) {
         }
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
         c.close().await.unwrap();
+    });
+}
+
+fn poll_options(table: &str) -> PollOptions {
+    let mut o = PollOptions::new(table, "seq");
+    o.from_beginning().batch(600).interval(Duration::from_millis(5));
+    o
+}
+
+/// 110 runs of 10 changes: 1100 rows in batches of 100, over two polls.
+fn poll(cfg: &Config, table: &str) {
+    let c = Conn::connect_config(cfg).unwrap();
+    let mut s = c.poll_stream(&poll_options(table)).unwrap();
+    let mut text = String::with_capacity(64);
+    let mut want = 0;
+    let n = allocs(|_| {
+        for _ in 0..10 {
+            let ch = s.next().unwrap();
+            assert_eq!(ch.get::<i64, _>("seq").unwrap(), want);
+            let _: &str = ch.get("k").unwrap();
+            text.clear();
+            ch.write_position(&mut text).unwrap();
+            want += 1;
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_poll(cfg: &Config, table: &str) {
+    use dbio_hive::kinetio::Conn;
+    kinetio::block_on(async {
+        let c = Conn::connect_config(cfg).await.unwrap();
+        let mut s = c.poll_stream(&poll_options(table)).await.unwrap();
+        let mut text = String::with_capacity(64);
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for _ in 0..900 {
+                let ch = s.next().await.unwrap();
+                text.clear();
+                ch.write_position(&mut text).unwrap();
+            }
+            ON.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
     });
 }

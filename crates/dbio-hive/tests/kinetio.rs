@@ -179,3 +179,31 @@ fn submitted_statements_and_http() {
         }
     });
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_hive::{Op, PollOptions};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let t = format!("dbio_kpoll_{}", std::process::id());
+        c.execute(&format!("DROP TABLE IF EXISTS {t}"), &()).await.unwrap();
+        c.execute(&format!("CREATE TABLE {t} (seq INT, gone BOOLEAN)"), &()).await.unwrap();
+        c.execute(&format!("INSERT INTO {t} VALUES (0, false), (1, false), (2, false), (3, true), (4, false)"), &())
+            .await
+            .unwrap();
+        let mut o = PollOptions::new(&t, "seq");
+        o.deleted("gone").from_beginning().batch(2).interval(Duration::from_millis(20));
+        let mut s = c.poll_stream(&o).await.unwrap();
+        for i in 0..5i64 {
+            let ch = s.next().await.unwrap();
+            assert_eq!(ch.op(), if i == 3 { Op::Delete } else { Op::Insert });
+            assert_eq!(ch.get::<i64, _>("seq").unwrap(), i);
+        }
+        assert!(s.next_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        s.conn().execute(&format!("INSERT INTO {t} VALUES (7, false)"), &()).await.unwrap();
+        let ch = s.next_timeout(Duration::from_secs(60)).await.unwrap().unwrap();
+        assert_eq!(ch.position().to_string(), "[7]");
+        let mut c = s.into_conn();
+        c.execute(&format!("DROP TABLE {t}"), &()).await.unwrap();
+    });
+}

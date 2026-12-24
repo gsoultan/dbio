@@ -40,3 +40,15 @@ impl Cursor<'_> {
 }
 
 cursor_debug!();
+
+/// A stream of a collection's new documents, found by polling; see
+/// [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(; blocking);
+}

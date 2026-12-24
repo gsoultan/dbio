@@ -199,6 +199,15 @@ fn steady_state(url: &str) {
     cfg.compression(true).sniff_interval(Some(Duration::from_millis(1)));
     let mut g = Conn::connect_config(&cfg).unwrap();
     let mut bulk = Bulk::with_capacity(16 << 10);
+    // The documents differ in size: every batch measured is sent once
+    // first, so the buffers have met the largest packed body and answer.
+    for i in 0..30 {
+        for j in 0..20 {
+            bulk.index(ix, &f.ids[(i + j) % 100], &f.docs[(i + j) % 100]);
+        }
+        assert!(!g.bulk(&mut bulk, Refresh::No).unwrap().errors());
+        assert_eq!(g.search(ix, r#"{"size":100}"#).unwrap().len(), 100);
+    }
     let n = allocs(|i| {
         for j in 0..20 {
             bulk.index(ix, &f.ids[(i + j) % 100], &f.docs[(i + j) % 100]);
@@ -210,6 +219,33 @@ fn steady_state(url: &str) {
     });
     assert_eq!(n, 0, "gzip and sniffing");
     c.delete_index(ix).unwrap();
+
+    // A poll stream: batches of 10 read through, polls with search_after.
+    let pix = poll_index(&mut c);
+    let mut o = dbio_elastic::PollOptions::new(&pix, "seq");
+    o.tiebreak("k").from_beginning().batch(10);
+    let mut s = Conn::connect(url).unwrap().poll_stream(&o).unwrap();
+    let n = allocs(|_| {
+        for _ in 0..10 {
+            let ch = s.next().unwrap();
+            assert!(!ch.id().is_empty() && !ch.source().is_empty() && !ch.position_json().is_empty());
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+    c.delete_index(&pix).unwrap();
+}
+
+/// An index of 300 documents with a cursor and a tie-break, for polls.
+fn poll_index(c: &mut Conn) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let ix = format!("dbio_apoll_{nanos}");
+    c.create_index(&ix, r#"{"mappings":{"properties":{"seq":{"type":"long"},"k":{"type":"keyword"}}}}"#).unwrap();
+    let mut bulk = Bulk::new();
+    for i in 0..300 {
+        bulk.index(&ix, &format!("p{i:03}"), &format!(r#"{{"seq":{},"k":"p{i:03}"}}"#, i / 3));
+    }
+    assert!(!c.bulk(&mut bulk, Refresh::WaitFor).unwrap().errors());
+    ix
 }
 
 #[cfg(feature = "kinetio")]
@@ -253,6 +289,22 @@ fn kinetio_steady_state(url: &str) {
         }
         ON.store(false, Ordering::SeqCst);
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+
+        let pix = poll_index(&mut bc);
+        let mut o = dbio_elastic::PollOptions::new(&pix, "seq");
+        o.tiebreak("k").from_beginning().batch(10);
+        let mut s = Conn::connect(&url).await.unwrap().poll_stream(&o).await.unwrap();
+        for i in 0..250 {
+            if i == 50 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            let ch = s.next().await.unwrap();
+            assert!(!ch.id().is_empty());
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
+        bc.delete_index(&pix).unwrap();
 
         let mut ms = dbio_elastic::MultiSearch::with_capacity(4096);
         for (i, id) in f.ids.iter().take(30).enumerate() {

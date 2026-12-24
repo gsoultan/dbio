@@ -2,8 +2,8 @@
 //! allocator; skipped unless QDRANT_URL is set.
 
 use dbio_qdrant::{
-    Batch, CollectionConfig, Condition, Conn, FieldType, Filter, Fusion, Input, Point, PointId, Prefetch, Query,
-    QueryKind, Range, Search, ShardKey, ShardKeyOptions, Value, VectorParams,
+    Batch, CollectionConfig, Condition, Conn, FieldType, Filter, Fusion, Input, Point, PointId, PollOptions, Prefetch,
+    Query, QueryKind, Range, Search, ShardKey, ShardKeyOptions, Value, VectorParams,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -82,6 +82,11 @@ fn steady_state_allocates_nothing() {
     steady_state(&url);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url);
+    let coll = poll_fixture(&url);
+    poll(&url, &coll);
+    #[cfg(feature = "kinetio")]
+    kinetio_poll(&url, &coll);
+    Conn::connect(&url).unwrap().delete_collection(&coll).unwrap();
     // Shard keys need a server in distributed mode.
     if let Some(url) = std::env::var("QDRANT_CLUSTER_URL").ok().filter(|u| !u.is_empty()) {
         shard_keyed(&url);
@@ -347,5 +352,76 @@ fn kinetio_steady_state(url: &str) {
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
         drop(c);
         bc.delete_collection(coll).unwrap();
+    });
+}
+
+/// 1200 points, two to a value of `t`.
+fn poll_fixture(url: &str) -> String {
+    let mut c = Conn::connect(url).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let coll = format!("dbio_allocpoll_{nanos}");
+    c.create_collection(&CollectionConfig {
+        name: &coll,
+        vectors: Some(VectorParams { size: 2, ..Default::default() }),
+        ..Default::default()
+    })
+    .unwrap();
+    c.create_field_index(&coll, "t", FieldType::Integer).unwrap();
+    let mut batch = Batch::new();
+    for i in 0..1200u64 {
+        let payload = [("t", Value::Int((i / 2) as i64)), ("name", Value::from("customer"))];
+        batch
+            .add(&Point { id: PointId::Num(i), vector: &[1.0, 0.5], payload: &payload, ..Default::default() })
+            .unwrap();
+    }
+    c.upsert_batch(&coll, &mut batch, true).unwrap();
+    coll
+}
+
+fn poll_options(coll: &str) -> PollOptions {
+    let mut o = PollOptions::new(coll, "t");
+    o.from_beginning().batch(100).interval(std::time::Duration::from_millis(5));
+    o
+}
+
+/// 25 runs of 40 changes: 1000 points over ten polls.
+fn poll(url: &str, coll: &str) {
+    let c = Conn::connect(url).unwrap();
+    let mut s = c.poll_stream(&poll_options(coll)).unwrap();
+    let mut text = String::with_capacity(64);
+    let mut want = 0;
+    let n = allocs(|_| {
+        for _ in 0..40 {
+            let ch = s.next().unwrap();
+            assert_eq!(ch.point().get::<i64>("t").unwrap(), want / 2);
+            assert_eq!(ch.point().get::<&str>("name").unwrap(), "customer");
+            text.clear();
+            ch.write_position(&mut text).unwrap();
+            want += 1;
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_poll(url: &str, coll: &str) {
+    use dbio_qdrant::kinetio::Conn;
+    kinetio::block_on(async {
+        let c = Conn::connect(url).await.unwrap();
+        let mut s = c.poll_stream(&poll_options(coll)).await.unwrap();
+        let mut text = String::with_capacity(64);
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for _ in 0..500 {
+                let ch = s.next().await.unwrap();
+                text.clear();
+                ch.write_position(&mut text).unwrap();
+            }
+            ON.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
     });
 }

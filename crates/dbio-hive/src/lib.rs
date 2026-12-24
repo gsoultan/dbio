@@ -82,16 +82,19 @@ mod error;
 mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+pub mod poll;
 mod pool;
 mod row;
 mod thrift;
 mod value;
 
-pub use blocking::{Conn, Rows};
+pub use blocking::{Conn, PollStream, Rows};
 pub use config::{Auth, Config, DEFAULT_HTTP_PORT, DEFAULT_PORT, FETCH_SIZE, MAX_MESSAGE, Tls, Transport};
 pub use conn::{OpState, OpStatus};
+pub use dbio_core::cdc::poll::PollPosition;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
+pub use poll::{Change, Op, PollOptions, Table};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use row::{Binder, Column, ColumnIndex, FromRow, Params, Row, type_id};
 pub use value::{Date, FromValue, Timestamp, ToSql, Value};

@@ -109,6 +109,7 @@ impl Conn {
 pub struct NodeManager {
     config: Config,
     shard: Option<u16>,
+    door: crate::session::Door,
 }
 
 impl dbio_core::pool::Manage for NodeManager {
@@ -116,21 +117,12 @@ impl dbio_core::pool::Manage for NodeManager {
     type Error = Error;
 
     fn connect(&self) -> Result<Conn> {
-        // The node picks the shard a connection lands on, the one with the
-        // fewest: connections to others are held until one lands on the
-        // shard wanted, then let go. Past a bound, any will do.
-        let mut held = Vec::new();
-        loop {
-            let c = Conn::connect_config(&self.config)?;
-            let shards = c.core.shard.map_or(1, |s| s.1.shards);
-            if self.shard.is_none()
-                || c.core.shard.map(|s| s.0) == self.shard
-                || held.len() + 1 >= crate::session::shard_tries(self.shard, shards)
-            {
-                return Ok(c);
-            }
-            held.push(c);
-        }
+        let core = dbio_core::transport::block_on(crate::session::open_on_shard::<Stream>(
+            &self.config,
+            self.shard,
+            &self.door,
+        ))?;
+        Ok(Conn { core })
     }
 
     fn is_valid(&self, conn: &mut Conn, idle: std::time::Duration) -> bool {
@@ -148,9 +140,9 @@ impl crate::session::Lender for Lender {
     type S = Stream;
     type Lent = SessionConn;
 
-    fn open(config: Config, shard: Option<u16>, size: usize) -> Self {
+    fn open(config: Config, shard: Option<u16>, port: Option<crate::session::ShardPort>, size: usize) -> Self {
         let pc = dbio_core::pool::PoolConfig { max_size: size, ..Default::default() };
-        Lender(dbio_core::pool::Pool::new(NodeManager { config, shard }, pc))
+        Lender(dbio_core::pool::Pool::new(NodeManager { config, shard, door: crate::session::Door::new(port) }, pc))
     }
 
     async fn lend(&self) -> Result<SessionConn> {

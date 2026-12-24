@@ -704,3 +704,67 @@ fn routes_and_runs_through_a_cluster() {
     // A seed that does not answer: no table.
     assert!(dbio_neo4j::Cluster::connect("neo4j://127.0.0.1:1?connect_timeout=1s").is_err());
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_neo4j::{Op, PollOptions, PollPosition};
+    let Some(url) = url() else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let label = format!("Ev{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    c.execute(&format!("UNWIND range(0, 2) AS i CREATE (:{label} {{seq: i, k: 'old' + i}})"), &()).unwrap();
+    let mut o = PollOptions::nodes(&label, "seq");
+    o.tiebreak("k").interval(StdDuration::from_millis(20)).batch(2).deleted("gone");
+    let mut now = Conn::connect(&url).unwrap().poll_stream(&o).unwrap();
+    let mut all = Conn::connect(&url).unwrap().poll_stream(o.clone().from_beginning()).unwrap();
+    assert!(now.next_timeout(StdDuration::from_millis(100)).unwrap().is_none());
+    c.execute(
+        &format!(
+            "UNWIND [[5,'n0'],[5,'n1'],[5,'n2'],[6,'n3'],[7,'n4']] AS x CREATE (:{label} {{seq: x[0], k: x[1], gone: x[1] = 'n4'}})"
+        ),
+        &(),
+    )
+    .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let ch = now.next_timeout(StdDuration::from_secs(5)).unwrap().expect("a change");
+        assert_eq!(ch.table().table, label);
+        let n: Node = ch.get().unwrap();
+        assert!(n.labels().any(|l| l.unwrap() == label));
+        let mut p = String::new();
+        ch.write_position(&mut p).unwrap();
+        assert_eq!(p, ch.position().to_string());
+        seen.push((p, ch.op()));
+    }
+    assert_eq!(
+        seen,
+        [
+            (r#"[5,"n0"]"#.to_string(), Op::Insert),
+            (r#"[5,"n1"]"#.to_string(), Op::Insert),
+            (r#"[5,"n2"]"#.to_string(), Op::Insert),
+            (r#"[6,"n3"]"#.to_string(), Op::Insert),
+            (r#"[7,"n4"]"#.to_string(), Op::Delete),
+        ]
+    );
+    let mut n = 0;
+    while all.next_timeout(StdDuration::from_millis(300)).unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 8);
+    let p: PollPosition = r#"[5,"n2"]"#.parse().unwrap();
+    let mut again = Conn::connect(&url).unwrap().poll_stream(o.clone().after(p).replacing()).unwrap();
+    let ch = again.next().unwrap();
+    assert_eq!((ch.position().to_string(), ch.op()), (r#"[6,"n3"]"#.to_string(), Op::Replace));
+    // The element id as the tie-break, and relationships.
+    let mut r = PollOptions::relationships(&format!("{label}_R"), "seq");
+    r.from_beginning().interval(StdDuration::from_millis(20));
+    let mut rs = Conn::connect(&url).unwrap().poll_stream(&r).unwrap();
+    c.execute(
+        &format!("MATCH (a:{label} {{k:'n0'}}), (b:{label} {{k:'n1'}}) CREATE (a)-[:{label}_R {{seq: 1}}]->(b)"),
+        &(),
+    )
+    .unwrap();
+    let ch = rs.next_timeout(StdDuration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(ch.table().table, format!("{label}_R"));
+    assert!(ch.position().to_string().starts_with("[1,\""));
+    c.execute(&format!("MATCH (n:{label}) DETACH DELETE n"), &()).unwrap();
+}

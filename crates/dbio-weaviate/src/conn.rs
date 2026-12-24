@@ -17,7 +17,7 @@ use crate::result::{
     stored,
 };
 use crate::row::Cell;
-use crate::search::{GetRequest, HitPos, Hits, hits};
+use crate::search::{GetRequest, Hit, HitPos, Hits, hits, read_hit};
 use crate::value::json_string;
 use dbio_core::connect::Connect;
 use std::time::{Duration, Instant};
@@ -694,6 +694,32 @@ impl<S: Connect> Core<S> {
         let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
         hits(b, data, req.class, positions)?;
         Ok(Hits { page: b, hits: positions, next: 0, cells, keys, scratch })
+    }
+
+    /// The GraphQL query buffer, cleared, for a `Get` to write and send
+    /// with [`Core::get_written`].
+    pub(crate) fn gql(&mut self) -> Result<&mut Vec<u8>> {
+        self.ready()?;
+        self.gql.clear();
+        Ok(&mut self.gql)
+    }
+
+    /// Sends the `Get` written in the query buffer and finds the hits of
+    /// `class`: how many there are, read with [`Core::hit`].
+    pub(crate) async fn get_written(&mut self, class: &str) -> Result<usize> {
+        let data = self.graphql_call("").await?;
+        let Core { io, page, hits: positions, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        hits(b, data, class, positions)?;
+        Ok(positions.len())
+    }
+
+    /// Hit `i` of the last search.
+    pub(crate) fn hit(&mut self, i: usize) -> Result<Option<Hit<'_>>> {
+        let Core { io, page, hits: positions, cells, keys, scratch, .. } = self;
+        let b = io.as_ref().map(|io| io.slice(*page)).unwrap_or_default();
+        let Some(&pos) = positions.get(i) else { return Ok(None) };
+        read_hit(b, pos, cells, keys, scratch).map(Some)
     }
 
     pub(crate) async fn count(&mut self, class: &str, filter: Option<&Where<'_>>, tenant_name: &str) -> Result<u64> {

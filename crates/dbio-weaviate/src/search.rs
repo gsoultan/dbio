@@ -422,79 +422,90 @@ impl Hits<'_> {
     /// call.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Hit<'_>>> {
-        let Some(&(s, e)) = self.hits.get(self.next) else { return Ok(None) };
+        let Some(&pos) = self.hits.get(self.next) else { return Ok(None) };
         self.next += 1;
-        let b = self.page;
-        split(b, s as usize, e as usize, self.cells, self.keys, self.scratch)?;
-        let mut id = Span::default();
-        let (mut distance, mut certainty, mut sc, mut rerank) = (None, None, None, None);
-        let (mut generated, mut grouped, mut gen_error) = (Span::default(), Span::default(), Span::default());
-        let mut vector = (0, 0);
-        let add = self.keys.iter().position(|&(ks, ke)| b.get(ks as usize..ke as usize) == Some(b"_additional"));
-        if let Some(c) = add.and_then(|i| self.cells.get(i)) {
-            let at = c.s as usize;
-            if b.get(at) == Some(&b'{') {
-                let scratch = &mut *self.scratch;
-                json::object(b, at, |k, s, e| {
-                    match k {
-                        b"id" => id = Span::of(b, s, e, scratch)?,
-                        b"distance" => distance = score(b, s, e),
-                        b"certainty" => certainty = score(b, s, e),
-                        b"score" => sc = score(b, s, e),
-                        b"rerank" if b.get(s) == Some(&b'[') => {
-                            json::array(b, s, |s, _| {
-                                if rerank.is_none() && b.get(s) == Some(&b'{') {
-                                    json::object(b, s, |k, s, e| {
-                                        if k == b"score" {
-                                            rerank = score(b, s, e);
-                                        }
-                                        Ok(())
-                                    })?;
-                                }
-                                Ok(())
-                            })?;
-                        }
-                        b"generate" if b.get(s) == Some(&b'{') => {
-                            json::object(b, s, |k, s, e| {
-                                match k {
-                                    b"singleResult" => generated = Span::of(b, s, e, scratch)?,
-                                    b"groupedResult" => grouped = Span::of(b, s, e, scratch)?,
-                                    b"error" => gen_error = Span::of(b, s, e, scratch)?,
-                                    _ => {}
-                                }
-                                Ok(())
-                            })?;
-                        }
-                        b"vector" if b.get(s) == Some(&b'[') => {
-                            json::array(b, s, |s, e| {
-                                if json::float(b.get(s..e).unwrap_or_default()).is_none() {
-                                    return Err(BAD);
-                                }
-                                Ok(())
-                            })?;
-                            vector = (s, e);
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        let scratch: &[u8] = self.scratch;
-        let text = |s: usize, e: usize| b.get(s..e).and_then(|t| std::str::from_utf8(t).ok()).unwrap_or_default();
-        Ok(Some(Hit {
-            id: id.get(b, scratch),
-            distance,
-            certainty,
-            score: sc,
-            vector: Vector::from_raw(text(vector.0, vector.1)),
-            rerank_score: rerank,
-            generated: generated.get(b, scratch),
-            grouped: grouped.get(b, scratch),
-            generate_error: gen_error.get(b, scratch),
-            row: Row { page: b, scratch, cells: self.cells, keys: self.keys, whole: (s, e) },
-        }))
+        read_hit(self.page, pos, self.cells, self.keys, self.scratch).map(Some)
     }
+}
+
+/// Reads the hit at `(s, e)` of the response `b`, its properties split
+/// into `cells` and `keys`.
+pub(crate) fn read_hit<'h>(
+    b: &'h [u8],
+    (s, e): HitPos,
+    cells: &'h mut Vec<Cell>,
+    keys: &'h mut Vec<(u32, u32)>,
+    scratch: &'h mut Vec<u8>,
+) -> Result<Hit<'h>> {
+    split(b, s as usize, e as usize, cells, keys, scratch)?;
+    let mut id = Span::default();
+    let (mut distance, mut certainty, mut sc, mut rerank) = (None, None, None, None);
+    let (mut generated, mut grouped, mut gen_error) = (Span::default(), Span::default(), Span::default());
+    let mut vector = (0, 0);
+    let add = keys.iter().position(|&(ks, ke)| b.get(ks as usize..ke as usize) == Some(b"_additional"));
+    if let Some(c) = add.and_then(|i| cells.get(i)) {
+        let at = c.s as usize;
+        if b.get(at) == Some(&b'{') {
+            let scratch = &mut *scratch;
+            json::object(b, at, |k, s, e| {
+                match k {
+                    b"id" => id = Span::of(b, s, e, scratch)?,
+                    b"distance" => distance = score(b, s, e),
+                    b"certainty" => certainty = score(b, s, e),
+                    b"score" => sc = score(b, s, e),
+                    b"rerank" if b.get(s) == Some(&b'[') => {
+                        json::array(b, s, |s, _| {
+                            if rerank.is_none() && b.get(s) == Some(&b'{') {
+                                json::object(b, s, |k, s, e| {
+                                    if k == b"score" {
+                                        rerank = score(b, s, e);
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    b"generate" if b.get(s) == Some(&b'{') => {
+                        json::object(b, s, |k, s, e| {
+                            match k {
+                                b"singleResult" => generated = Span::of(b, s, e, scratch)?,
+                                b"groupedResult" => grouped = Span::of(b, s, e, scratch)?,
+                                b"error" => gen_error = Span::of(b, s, e, scratch)?,
+                                _ => {}
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    b"vector" if b.get(s) == Some(&b'[') => {
+                        json::array(b, s, |s, e| {
+                            if json::float(b.get(s..e).unwrap_or_default()).is_none() {
+                                return Err(BAD);
+                            }
+                            Ok(())
+                        })?;
+                        vector = (s, e);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let scratch: &[u8] = scratch;
+    let text = |s: usize, e: usize| b.get(s..e).and_then(|t| std::str::from_utf8(t).ok()).unwrap_or_default();
+    Ok(Hit {
+        id: id.get(b, scratch),
+        distance,
+        certainty,
+        score: sc,
+        vector: Vector::from_raw(text(vector.0, vector.1)),
+        rerank_score: rerank,
+        generated: generated.get(b, scratch),
+        grouped: grouped.get(b, scratch),
+        generate_error: gen_error.get(b, scratch),
+        row: Row { page: b, scratch, cells, keys, whole: (s, e) },
+    })
 }
 
 impl std::fmt::Debug for Hits<'_> {

@@ -16,6 +16,12 @@ tls = ["dbio-core/tls"]
 # The async API on the kinetio runtime (Linux, macOS, Windows), on by
 # default. `default-features = false` builds the blocking API alone.
 kinetio = ["dbio-core/kinetio", "dep:kinetio"]
+# On the blocking API, connections to a ScyllaDB node's shard-aware port,
+# which takes a source port bound before the connect (the socket2 crate;
+# std cannot without unsafe code). Without it the blocking API reaches a
+# shard by retrying on the normal port; the kinetio API binds through
+# kinetio and always uses the shard-aware port.
+socket2 = ["dbio-core/socket2"]
 
 [dependencies]
 dbio-core.workspace = true

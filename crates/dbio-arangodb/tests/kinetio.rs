@@ -180,3 +180,31 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn poll_stream() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let db = db_name("poll");
+        c.create_database(&db).await.unwrap();
+        c.use_database(&db).await.unwrap();
+        c.create_collection("ev", &CollectionOptions::default()).await.unwrap();
+        let mut s = Conn::connect(&u).await.unwrap();
+        s.use_database(&db).await.unwrap();
+        let mut o = dbio_arangodb::PollOptions::new("ev", "seq");
+        o.interval(std::time::Duration::from_millis(10));
+        let mut s = s.poll_stream(&o).await.unwrap();
+        assert!(s.next_timeout(std::time::Duration::from_millis(50)).await.unwrap().is_none());
+        c.execute("FOR i IN 0..2 INSERT {_key: CONCAT('e', i), seq: i} INTO ev", &()).await.unwrap();
+        for i in 0..3 {
+            let ch = s.next_timeout(std::time::Duration::from_secs(5)).await.unwrap().unwrap();
+            assert_eq!(ch.position().to_string(), format!("[{i},\"e{i}\"]"));
+        }
+        // A future dropped part way leaves the stream usable.
+        drop(s.next());
+        assert!(s.next_timeout(std::time::Duration::from_millis(30)).await.unwrap().is_none());
+        drop(s);
+        c.use_database("_system").await.unwrap();
+        c.drop_database(&db).await.unwrap();
+    });
+}

@@ -25,6 +25,9 @@ is still to come for it, is in its crate's README.
 | 16 | Redis: streams (`XREAD`, consumer groups) and keyspace notifications as CDC sources | done |
 | 17 | ClickHouse: polling CDC on cursor columns, as caduceus's (`ReplacingMergeTree` replaces and deletes, lag, resume from a position) | done |
 | 18 | Apache Cassandra: the commit log in `cdc_raw` as a CDC source (versions 6 to 8, LZ4, Snappy and Deflate, schema read again on new tables, resume and acknowledged-segment removal) | done |
+| 19 | Polling CDC for the databases with no change feed, on one shape in `dbio-core` (`cdc::poll`: cursor, position, pacing): Elasticsearch, ArangoDB, Neo4j, NebulaGraph, Gremlin, Hive, Trino, Druid, Qdrant, Milvus and Weaviate | done |
+| 20 | ScyllaDB: the shard-aware port (a connection opened from a source port that lands on the wanted shard) | done |
+| 21 | MongoDB: the KMIP KMS provider (a secret the server holds, or delegated encryption by the server) | done |
 
 Done for PostgreSQL in this round: every built-in type in binary (network,
 time, geometry, ranges, multiranges, arrays of any dimension, numeric),

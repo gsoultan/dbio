@@ -118,3 +118,14 @@ impl crate::conn::Pause for KStream {
         ::kinetio::time::sleep(d).await;
     }
 }
+
+/// A stream of a datasource's rows, found by polling; see [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(async; awaiting);
+}

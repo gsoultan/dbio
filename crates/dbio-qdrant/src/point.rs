@@ -374,6 +374,12 @@ impl<'a> Points<'a> {
         Ok(None)
     }
 
+    /// How many bytes of the response are left to read: the points after
+    /// these are its last as many bytes.
+    pub(crate) fn left(&self) -> usize {
+        self.fields.left()
+    }
+
     /// The offset of the next page of a scroll; `None` after the last.
     pub fn next_offset(&self) -> Option<PointId<'a>> {
         self.next

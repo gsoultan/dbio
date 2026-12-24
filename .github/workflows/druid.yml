@@ -34,7 +34,7 @@ jobs:
         components: clippy
     - uses: Swatinem/rust-cache@v2
     # The gssapi feature links the system's Kerberos library.
-    - run: sudo apt-get install -y -qq libkrb5-dev
+    - run: sudo apt-get update -qq && sudo apt-get install -y -qq libkrb5-dev
     - name: Start Druid
       run: |
         docker run -d --name druid -p 8888:8888 --entrypoint bash apache/druid:34.0.0 -c '

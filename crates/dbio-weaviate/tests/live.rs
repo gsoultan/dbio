@@ -540,3 +540,78 @@ fn users_and_roles() {
     assert!(c.delete_user("bad/name").is_err());
     c.delete_class(&class).unwrap();
 }
+
+/// A class that indexes its timestamps, of `seq`, `k` and `gone`.
+fn poll_class(c: &mut Conn, tag: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let class = format!("Dbio{tag}{nanos}");
+    c.create_class(&format!(
+        r#"{{"class":"{class}","vectorizer":"none","invertedIndexConfig":{{"indexTimestamps":true}},"properties":[{{"name":"seq","dataType":["int"]}},{{"name":"k","dataType":["text"]}},{{"name":"gone","dataType":["boolean"]}}]}}"#
+    ))
+    .unwrap();
+    class
+}
+
+fn put(c: &mut Conn, class: &str, i: u32, gone: bool) {
+    let props = format!(r#"{{"seq":{i},"k":"k{i}","gone":{gone}}}"#);
+    c.create(&Object { class, id: &id(i), properties: &props, ..Default::default() }).unwrap();
+}
+
+#[test]
+fn poll_stream() {
+    use dbio_weaviate::PollOptions;
+    use dbio_weaviate::poll::Op;
+    let Some(url) = url() else { return };
+    let mut c = Conn::connect(&url).unwrap();
+    let class = poll_class(&mut c, "Poll");
+    for i in 0..8 {
+        put(&mut c, &class, i, i == 5);
+    }
+    let mut o = PollOptions::new(&class);
+    o.properties(&["seq", "k"]).deleted("gone").from_beginning().batch(3).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let mut last = None;
+    for i in 0..8u32 {
+        let ch = s.next().unwrap();
+        assert_eq!(ch.table().table, class);
+        assert_eq!(ch.id(), id(i));
+        assert_eq!(ch.get::<i64, _>("seq").unwrap(), i64::from(i));
+        assert_eq!(ch.op(), if i == 5 { Op::Delete } else { Op::Insert });
+        let mut text = String::new();
+        ch.write_position(&mut text).unwrap();
+        assert!(text.ends_with(&format!(",\"{}\"]", id(i))), "{text}");
+        assert_eq!(ch.position().to_string(), text);
+        last = Some(ch.position());
+    }
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    std::thread::sleep(Duration::from_millis(5));
+    s.conn()
+        .merge(&Object { class: &class, id: &id(2), properties: r#"{"k":"again"}"#, ..Default::default() })
+        .unwrap();
+    let ch = s.next_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!((ch.id(), ch.op(), ch.get::<&str, _>("k").unwrap()), (id(2).as_str(), Op::Replace, "again"));
+    let c = s.into_conn();
+
+    // Resumes after a saved position.
+    let mut o = PollOptions::new(&class);
+    o.after(last.unwrap()).with_vector().interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert_eq!(s.next().unwrap().id(), id(2));
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let c = s.into_conn();
+
+    // A property cursor, from now, with a filter.
+    let mut o = PollOptions::new(&class);
+    let odd = Where::ne(&["k"], "k11");
+    o.cursor("seq").filter(&odd).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    put(s.conn(), &class, 10, false);
+    put(s.conn(), &class, 11, false);
+    let ch = s.next().unwrap();
+    assert_eq!(ch.position().to_string(), format!("[10,\"{}\"]", id(10)));
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut c = s.into_conn();
+    c.delete_class(&class).unwrap();
+    assert!(c.poll_stream(&PollOptions::new("no such")).is_err());
+}

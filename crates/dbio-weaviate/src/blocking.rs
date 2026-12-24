@@ -50,3 +50,14 @@ impl crate::conn::Pause for Stream {
         std::thread::sleep(d);
     }
 }
+
+/// A stream of a class's objects, found by polling; see [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(; blocking);
+}

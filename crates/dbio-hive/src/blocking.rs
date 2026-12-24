@@ -34,3 +34,14 @@ pub struct Rows<'c> {
 impl Rows<'_> {
     rows_api!(; blocking);
 }
+
+/// A stream of a table's rows, found by polling; see [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(; blocking);
+}

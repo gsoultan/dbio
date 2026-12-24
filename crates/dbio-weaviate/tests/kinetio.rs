@@ -214,3 +214,41 @@ fn grpc_search_and_batch() {
         c.delete_class(&class).await.unwrap();
     });
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_weaviate::poll::Op;
+    use dbio_weaviate::{Object, PollOptions};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let class = class_name("Poll");
+        c.create_class(&format!(
+            r#"{{"class":"{class}","vectorizer":"none","invertedIndexConfig":{{"indexTimestamps":true}},"properties":[{{"name":"seq","dataType":["int"]}},{{"name":"gone","dataType":["boolean"]}}]}}"#
+        ))
+        .await
+        .unwrap();
+        for i in 0..5 {
+            let p = format!(r#"{{"seq":{i},"gone":{}}}"#, i == 3);
+            // Ids in order: objects made in the same millisecond come in
+            // the order of their ids.
+            let id = format!("00000000-0000-0000-0000-{i:012}");
+            c.create(&Object { class: &class, id: &id, properties: &p, ..Default::default() }).await.unwrap();
+        }
+        let mut o = PollOptions::new(&class);
+        o.created().properties(&["seq"]).deleted("gone").from_beginning().batch(2);
+        o.interval(Duration::from_millis(20));
+        let mut s = c.poll_stream(&o).await.unwrap();
+        for i in 0..5i64 {
+            let ch = s.next().await.unwrap();
+            assert_eq!(ch.get::<i64, _>("seq").unwrap(), i);
+            assert_eq!(ch.op(), if i == 3 { Op::Delete } else { Op::Insert });
+        }
+        assert!(s.next_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        let p = r#"{"seq":7,"gone":false}"#;
+        s.conn().create(&Object { class: &class, properties: p, ..Default::default() }).await.unwrap();
+        let ch = s.next_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
+        assert_eq!(ch.get::<i64, _>("seq").unwrap(), 7);
+        let mut c = s.into_conn();
+        c.delete_class(&class).await.unwrap();
+    });
+}

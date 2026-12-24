@@ -28,6 +28,7 @@
 use crate::config::Config;
 use crate::conn::{Core, RawPit, RawRows, RawScroll};
 use crate::error::{Error, Result};
+use crate::poll::Change;
 use crate::result::{
     Bulk, BulkResult, Info, MgetResult, MultiSearch, MultiSearchResult, Refresh, SearchResult, WriteResult,
 };
@@ -135,4 +136,16 @@ pub type PooledConn = LocalPooled<Manager>;
 /// Builds a pool for the current kinetio core from a connection string.
 pub fn pool(params: &str, config: PoolConfig) -> Result<Pool> {
     Ok(Pool::new(Manager::new(params.parse()?), config))
+}
+
+/// A stream of an index's new documents, found by polling; see
+/// [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(async; awaiting);
 }

@@ -93,12 +93,14 @@ mod io;
 mod json;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+pub mod poll;
 mod pool;
 mod sigv4;
 
-pub use blocking::{Conn, Results};
+pub use blocking::{Conn, PollStream, Results};
 pub use bytecode::{Bytecode, Enum, P};
 pub use config::{Config, DEFAULT_PORT, MAX_MESSAGE, Tls};
+pub use dbio_core::cdc::poll::PollPosition;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, Error, Result, ServerError, status};
 pub use graphson::{
@@ -106,4 +108,5 @@ pub use graphson::{
     Traverser, Typed, Uuid, Value, Vertex, VertexProperty,
 };
 pub use json::Str;
+pub use poll::{Change, Op, PollOptions, Table};
 pub use pool::{Manager, Pool, PooledConn, pool};

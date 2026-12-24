@@ -319,6 +319,7 @@ dependencies = [
  "getrandom 0.2.17",
  "kinetio",
  "rustls",
+ "socket2",
  "webpki-roots",
 ]
 
@@ -633,16 +634,16 @@ dependencies = [
 
 [[package]]
 name = "kinetio"
-version = "0.2.0"
-source = "git+https://github.com/gsoultan/kinetio?rev=40ced537496a1c5717657bfac810e947fd55b7a4#40ced537496a1c5717657bfac810e947fd55b7a4"
+version = "0.3.0"
+source = "git+https://github.com/gsoultan/kinetio?rev=e98203e9895e826a4243690f83d16588dc399b56#e98203e9895e826a4243690f83d16588dc399b56"
 dependencies = [
  "kinetio-macros",
 ]
 
 [[package]]
 name = "kinetio-macros"
-version = "0.2.0"
-source = "git+https://github.com/gsoultan/kinetio?rev=40ced537496a1c5717657bfac810e947fd55b7a4#40ced537496a1c5717657bfac810e947fd55b7a4"
+version = "0.3.0"
+source = "git+https://github.com/gsoultan/kinetio?rev=e98203e9895e826a4243690f83d16588dc399b56#e98203e9895e826a4243690f83d16588dc399b56"
 
 [[package]]
 name = "lazy_static"
@@ -933,7 +934,7 @@ dependencies = [
  "getrandom 0.2.17",
  "libc",
  "untrusted",
- "windows-sys",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1069,6 +1070,16 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "spin"
@@ -1250,6 +1261,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
 dependencies = [
  "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
 ]
 
 [[package]]

@@ -25,6 +25,7 @@ while let Some(book) = books.next()? {
 | **Transactions** | stream transactions (`begin_transaction` with read, write and exclusive collections, lock timeout and size; every request after carries its id until `commit` or `abort`; a pool aborts one left open), and JavaScript transactions (`js_transaction`, with parameters) |
 | **Views** | `create_view` (`arangosearch` or `search-alias`, with links or indexes), `drop_view`, `views`, `view_properties`, `update_view`, `replace_view`; searched with AQL's `SEARCH` |
 | **Cluster** | several coordinators (`host1:8529,host2:8529` or `failover`): when the one in use cannot be reached, the next is opened, in turn |
+| **Change data capture** | `poll_stream`: a collection's new documents by polling, one AQL query a poll, in the order of a cursor attribute (a time, a sequence) and a tie-break (`_key` by default), a `batch` at a time, waiting an `interval` after an empty poll; from now, `from_beginning` or `after` a saved position (the two values as a JSON array); a `filter` condition, `replacing` and a `deleted` flag for soft deletes. Each change has its op, collection, document and position. A persistent index on the two attributes keeps polls short. Allocation-free once warm. Removed documents, and updates that leave the cursor, are not seen |
 | **More** | collections (of documents or edges), databases, named graphs, `use_database`, `request` for any other API, `version`, `ping`, `check_conn`, a pool |
 
 ### Performance

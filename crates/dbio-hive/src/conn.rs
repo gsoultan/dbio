@@ -982,7 +982,18 @@ pub(crate) struct RawRows<'c, S> {
     pub(crate) count: u64,
 }
 
-impl<S: Connect> RawRows<'_, S> {
+impl<'c, S: Connect> RawRows<'c, S> {
+    /// Takes up rows read part-way: the next row of the batch in hand is
+    /// `row`, and `done` once the last batch came.
+    pub(crate) fn resume(core: &'c mut Core<S>, (row, done): (usize, bool)) -> Self {
+        RawRows { core, row, done, count: 0 }
+    }
+
+    /// Where the rows stand, for [`RawRows::resume`].
+    pub(crate) fn state(&self) -> (usize, bool) {
+        (self.row, self.done)
+    }
+
     /// Whether a row of the batch in hand is left.
     #[inline]
     pub(crate) fn ready(&self) -> bool {
@@ -1000,12 +1011,18 @@ impl<S: Connect> RawRows<'_, S> {
     }
 
     pub(crate) async fn next(&mut self) -> Result<Option<Row<'_>>> {
+        if self.more().await? { Ok(Some(self.take())) } else { Ok(None) }
+    }
+
+    /// Whether a row is left, fetching the next batch if the one in hand
+    /// is read.
+    pub(crate) async fn more(&mut self) -> Result<bool> {
         loop {
             if self.ready() {
-                return Ok(Some(self.take()));
+                return Ok(true);
             }
             if self.done {
-                return Ok(None);
+                return Ok(false);
             }
             // The end is a batch with no rows: Hive's hasMoreRows is false
             // even with rows to come.

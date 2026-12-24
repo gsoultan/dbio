@@ -40,6 +40,14 @@ macro_rules! conn_api {
             $aw!(self.core.info())
         }
 
+        /// Follows an index's new documents by polling; see
+        /// [`poll`](crate::poll).
+        pub $($kw)? fn poll_stream(mut self, opts: &crate::poll::PollOptions) -> Result<PollStream> {
+            let mut state = crate::poll::PollState::new(opts)?;
+            $aw!(crate::poll::open(&mut self.core, &mut state, opts.starts_now()))?;
+            Ok(PollStream { conn: self, state })
+        }
+
         /// A round trip: `HEAD /`.
         pub $($kw)? fn ping(&mut self) -> Result<()> {
             $aw!(self.core.ping())
@@ -351,6 +359,38 @@ macro_rules! pit_api {
         /// Closes the point in time now, before its end.
         pub $($kw)? fn close(mut self) {
             $aw!(self.raw.close())
+        }
+    };
+}
+
+macro_rules! poll_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The next change, polling until one comes.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<Change<'_>> {
+            while !$aw!(crate::poll::fill(&mut self.conn.core, &mut self.state, None))? {}
+            self.state.take(&self.conn.core)
+        }
+
+        /// Waits up to about `timeout` for the next change; `None` if none
+        /// came.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<Change<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            if !$aw!(crate::poll::fill(&mut self.conn.core, &mut self.state, Some(deadline)))? {
+                return Ok(None);
+            }
+            self.state.take(&self.conn.core).map(Some)
+        }
+
+        /// The client, to search or write between polls.
+        pub fn conn(&mut self) -> &mut Conn {
+            self.state.let_go();
+            &mut self.conn
+        }
+
+        /// Gives the client back.
+        pub fn into_conn(self) -> Conn {
+            self.conn
         }
     };
 }

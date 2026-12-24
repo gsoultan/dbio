@@ -477,3 +477,94 @@ fn meta_and_storage_scans() {
     assert!(edges.contains(&("scan2".into(), 7, "scan3".into(), 2002)), "{edges:?}");
     assert!(m.scan_vertices(&space, "nope", dbio_nebula::ScanOptions::new()).is_err());
 }
+
+/// A tag of polled events with an index on its cursor, ready for
+/// `MATCH`: index changes reach the storage service with a heartbeat.
+fn poll_schema(c: &mut Conn) {
+    c.execute("CREATE TAG IF NOT EXISTS pollev(run string, seq int, k string, gone bool)", &()).unwrap();
+    c.execute("CREATE TAG INDEX IF NOT EXISTS pollev_seq ON pollev(seq)", &()).unwrap();
+    let start = Instant::now();
+    loop {
+        let r = c.execute("INSERT VERTEX pollev(run, seq, k, gone) VALUES 'pollprobe':('probe', -1, 'p', false)", &());
+        let r = r.map(|_| ()).and_then(|_| c.execute("REBUILD TAG INDEX pollev_seq", &()).map(|_| ()));
+        let m = r.and_then(|_| {
+            c.execute("MATCH (v:pollev) WHERE v.pollev.seq == -1 RETURN v LIMIT 1", &()).map(|r| r.len())
+        });
+        match m {
+            Ok(1) => return,
+            m if start.elapsed() > StdDuration::from_secs(90) => panic!("poll schema not ready: {m:?}"),
+            _ => std::thread::sleep(StdDuration::from_millis(500)),
+        }
+    }
+}
+
+#[test]
+fn poll_stream() {
+    use dbio_nebula::{Op, PollOptions, PollPosition};
+    let Some(mut c) = conn() else { return };
+    let u = url().unwrap();
+    poll_schema(&mut c);
+    let run = vid("run");
+    let filter = format!("v.pollev.run == \"{run}\"");
+    for i in 0..3 {
+        c.execute(
+            &format!("INSERT VERTEX pollev(run, seq, k, gone) VALUES '{run}o{i}':('{run}', {i}, 'old{i}', false)"),
+            &(),
+        )
+        .unwrap();
+    }
+    // A stream from now starts after the last vertex the index shows:
+    // wait until it shows these (a rebuild may still be running).
+    let start = Instant::now();
+    let count = format!("MATCH (v:pollev) WHERE v.pollev.seq >= 0 AND {filter} RETURN count(v)");
+    while c.query_scalar::<i64, _>(&count, &()).unwrap() < 3 {
+        assert!(start.elapsed() < StdDuration::from_secs(60), "the old vertices never showed");
+        std::thread::sleep(StdDuration::from_millis(200));
+    }
+    let mut o = PollOptions::vertices("pollev", "seq");
+    o.tiebreak("k").filter(&filter).interval(StdDuration::from_millis(20)).batch(2).deleted("gone");
+    let mut now = Conn::connect(&u).unwrap().poll_stream(&o).unwrap();
+    let mut all = Conn::connect(&u).unwrap().poll_stream(o.clone().from_beginning()).unwrap();
+    assert!(now.next_timeout(StdDuration::from_millis(100)).unwrap().is_none());
+    for (i, seq) in [5, 5, 5, 6, 7].iter().enumerate() {
+        c.execute(
+            &format!("INSERT VERTEX pollev(run, seq, k, gone) VALUES '{run}n{i}':('{run}', {seq}, 'n{i}', {})", i == 4),
+            &(),
+        )
+        .unwrap();
+    }
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let ch = now.next_timeout(StdDuration::from_secs(5)).unwrap().expect("a change");
+        assert_eq!(ch.table().table, "pollev");
+        assert!(matches!(ch.value().unwrap(), Value::Vertex(_)));
+        let mut p = String::new();
+        ch.write_position(&mut p).unwrap();
+        assert_eq!(p, ch.position().to_string());
+        seen.push((p, ch.op()));
+    }
+    assert_eq!(
+        seen,
+        [
+            (r#"[5,"n0"]"#.to_string(), Op::Insert),
+            (r#"[5,"n1"]"#.to_string(), Op::Insert),
+            (r#"[5,"n2"]"#.to_string(), Op::Insert),
+            (r#"[6,"n3"]"#.to_string(), Op::Insert),
+            (r#"[7,"n4"]"#.to_string(), Op::Delete),
+        ]
+    );
+    let mut n = 0;
+    while all.next_timeout(StdDuration::from_millis(300)).unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 8);
+    let p: PollPosition = r#"[5,"n2"]"#.parse().unwrap();
+    let mut again = Conn::connect(&u).unwrap().poll_stream(o.clone().after(p).replacing()).unwrap();
+    let ch = again.next().unwrap();
+    assert_eq!((ch.position().to_string(), ch.op()), (r#"[6,"n3"]"#.to_string(), Op::Replace));
+    // The vertex id as the tie-break.
+    let mut v = PollOptions::vertices("pollev", "seq");
+    v.filter(&filter).from_beginning();
+    let mut vs = Conn::connect(&u).unwrap().poll_stream(&v).unwrap();
+    assert_eq!(vs.next().unwrap().position().to_string(), format!(r#"[0,"{run}o0"]"#));
+}

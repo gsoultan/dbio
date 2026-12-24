@@ -104,6 +104,14 @@ macro_rules! conn_api {
             self.core.result()
         }
 
+        /// Follows a tag's vertices, or an edge type's edges, by polling;
+        /// see [`poll`](crate::poll).
+        pub $($kw)? fn poll_stream(mut self, opts: &crate::poll::PollOptions) -> Result<PollStream> {
+            let mut state = crate::poll::PollState::new(opts)?;
+            $aw!(crate::poll::open(&mut self.core, &mut state, opts.starts_now()))?;
+            Ok(PollStream { conn: self, state })
+        }
+
         /// Checks that the session works, with a statement that touches no
         /// data: `YIELD 1`.
         pub $($kw)? fn ping(&mut self) -> Result<()> {
@@ -230,6 +238,38 @@ macro_rules! scan_api {
         /// The rows read so far.
         pub fn rows(&self) -> u64 {
             self.core.rows()
+        }
+    };
+}
+
+macro_rules! poll_api {
+    ($($kw:ident)?; $aw:ident) => {
+        /// The next change, polling until one comes.
+        #[allow(clippy::should_implement_trait)]
+        pub $($kw)? fn next(&mut self) -> Result<crate::poll::Change<'_>> {
+            while !$aw!(crate::poll::fill(&mut self.conn.core, &mut self.state, None))? {}
+            self.state.take(&self.conn.core)
+        }
+
+        /// Waits up to about `timeout` for the next change; `None` if none
+        /// came.
+        pub $($kw)? fn next_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<crate::poll::Change<'_>>> {
+            let deadline = std::time::Instant::now() + timeout;
+            if !$aw!(crate::poll::fill(&mut self.conn.core, &mut self.state, Some(deadline)))? {
+                return Ok(None);
+            }
+            self.state.take(&self.conn.core).map(Some)
+        }
+
+        /// The connection, to run statements between polls.
+        pub fn conn(&mut self) -> &mut Conn {
+            self.state.let_go();
+            &mut self.conn
+        }
+
+        /// Gives the connection back.
+        pub fn into_conn(self) -> Conn {
+            self.conn
         }
     };
 }

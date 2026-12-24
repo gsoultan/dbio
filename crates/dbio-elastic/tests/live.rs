@@ -428,3 +428,79 @@ fn sniffs_the_nodes() {
         }
     }
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_elastic::{Op, PollOptions, PollPosition};
+    for url in urls() {
+        let mut c = Conn::connect(&url).unwrap();
+        let index = fresh_index(
+            &mut c,
+            "poll",
+            r#"{"settings":{"number_of_replicas":0},"mappings":{"properties":{"seq":{"type":"long"},"k":{"type":"keyword"},"gone":{"type":"boolean"}}}}"#,
+        );
+        // Documents already there: one stream starts after them, another
+        // reads them too.
+        for i in 0..3 {
+            c.index(&index, &format!("old{i}"), &format!(r#"{{"seq":{i},"k":"old{i}"}}"#), Refresh::WaitFor).unwrap();
+        }
+        let mut o = PollOptions::new(&index, "seq");
+        o.tiebreak("k").interval(Duration::from_millis(20)).batch(2).deleted("gone");
+        let mut now = Conn::connect(&url).unwrap().poll_stream(&o).unwrap();
+        let mut all = Conn::connect(&url).unwrap().poll_stream(o.clone().from_beginning()).unwrap();
+        assert!(now.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+        // Ties on the cursor, more than a batch of them.
+        for (i, seq) in [5, 5, 5, 6, 7].iter().enumerate() {
+            let gone = i == 4;
+            c.index(
+                &index,
+                &format!("new{i}"),
+                &format!(r#"{{"seq":{seq},"k":"new{i}","gone":{gone}}}"#),
+                Refresh::WaitFor,
+            )
+            .unwrap();
+        }
+        let mut seen = Vec::new();
+        let mut last = None;
+        for _ in 0..5 {
+            let ch = now.next_timeout(Duration::from_secs(5)).unwrap().expect("a change");
+            assert_eq!(ch.table().table, index);
+            seen.push((ch.id().to_string(), ch.op(), ch.json().get("seq").unwrap().as_i64().unwrap()));
+            last = Some(ch.position());
+            assert_eq!(ch.position().to_string(), ch.position_json());
+        }
+        assert_eq!(
+            seen,
+            [
+                ("new0".to_string(), Op::Insert, 5),
+                ("new1".to_string(), Op::Insert, 5),
+                ("new2".to_string(), Op::Insert, 5),
+                ("new3".to_string(), Op::Insert, 6),
+                ("new4".to_string(), Op::Delete, 7)
+            ]
+        );
+        assert!(now.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+        let mut n = 0;
+        while let Some(ch) = all.next_timeout(Duration::from_millis(500)).unwrap() {
+            n += 1;
+            if n == 1 {
+                assert_eq!(ch.id(), "old0");
+            }
+        }
+        assert_eq!(n, 8);
+        // Resumed after the third change: the last two again.
+        let p: PollPosition = r#"[5,"new2"]"#.parse().unwrap();
+        let mut again = Conn::connect(&url).unwrap().poll_stream(o.clone().after(p)).unwrap();
+        let ids: Vec<String> =
+            (0..2).map(|_| again.next_timeout(Duration::from_secs(5)).unwrap().unwrap().id().to_string()).collect();
+        assert_eq!(ids, ["new3", "new4"]);
+        assert_eq!(last.unwrap().to_string(), r#"[7,"new4"]"#);
+        // A wrong position, an index that is not there.
+        assert!(Conn::connect(&url).unwrap().poll_stream(o.clone().after("[1]".parse().unwrap())).is_err());
+        let mut gone = PollOptions::new("dbio_no_such_index", "seq");
+        gone.from_beginning();
+        let mut s = Conn::connect(&url).unwrap().poll_stream(&gone).unwrap();
+        assert!(s.next_timeout(Duration::from_millis(100)).is_err());
+        c.delete_index(&index).unwrap();
+    }
+}

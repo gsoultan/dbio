@@ -301,11 +301,22 @@ impl ClientEncryption {
         self.local.as_ref().ok_or(Error::Config("a data key of the local provider, which is not set"))
     }
 
-    /// Wraps `material` with `master`, appending the result to `out`.
-    async fn wrap<S: Connect>(&mut self, master: &MasterKey, material: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    /// Wraps `material` with `master`, appending the result to `out`;
+    /// returns the KMIP key id made for a master key that had none.
+    async fn wrap<S: Connect>(
+        &mut self,
+        master: &MasterKey,
+        material: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<String>> {
         match master {
-            MasterKey::Local => seal(self.local()?, false, &[], material, out),
-            _ => self.kms.call::<S>(master, Op::Wrap, material, out).await,
+            MasterKey::Local => seal(self.local()?, false, &[], material, out).map(|()| None),
+            MasterKey::Kmip { .. } => {
+                let seal =
+                    |secret: &[u8], m: &[u8], out: &mut Vec<u8>| seal(&DataKey::new(secret)?, false, &[], m, out);
+                crate::kmip::wrap::<S>(&self.kms, master, material, out, seal).await
+            }
+            _ => self.kms.call::<S>(master, Op::Wrap, material, out).await.map(|()| None),
         }
     }
 
@@ -313,6 +324,10 @@ impl ClientEncryption {
     async fn unwrap<S: Connect>(&mut self, master: &MasterKey, wrapped: &[u8], out: &mut Vec<u8>) -> Result<()> {
         match master {
             MasterKey::Local => open(self.local()?, &[], wrapped, out),
+            MasterKey::Kmip { .. } => {
+                let open = |secret: &[u8], w: &[u8], out: &mut Vec<u8>| open(&DataKey::new(secret)?, &[], w, out);
+                crate::kmip::unwrap::<S>(&self.kms, master, wrapped, out, open).await
+            }
             _ => self.kms.call::<S>(master, Op::Unwrap, wrapped, out).await,
         }
     }
@@ -338,11 +353,19 @@ impl ClientEncryption {
         }
         let mut wrapped = Vec::with_capacity(KEY_LEN + 2 * BLOCK + TAG);
         let r = match self.wrap::<S>(master, &material, &mut wrapped).await {
-            Ok(()) => DataKey::new(&material),
+            Ok(made) => DataKey::new(&material).map(|k| (k, made)),
             Err(e) => Err(e),
         };
         material.fill(0);
-        let key = r?;
+        let (key, made) = r?;
+        let filled;
+        let master = match made {
+            Some(id) => {
+                filled = master.clone().key_id(&id);
+                &filled
+            }
+            None => master,
+        };
         let now = DateTime::now();
         let d = crate::doc! {
             "_id": Binary { subtype: 4, bytes: &id },

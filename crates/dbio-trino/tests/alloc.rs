@@ -1,9 +1,10 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless TRINO_URL is set.
 
-use dbio_trino::{Conn, Row};
+use dbio_trino::{Conn, PollOptions, Row};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
@@ -171,6 +172,68 @@ fn steady_state_allocates_nothing() {
     steady_state(&url);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&url);
+    let t = format!("dbio_allocpoll_{}", std::process::id());
+    let mut c = Conn::connect(&url).unwrap();
+    c.execute(
+        &format!(
+            "CREATE TABLE {t} AS SELECT n AS seq, CAST(TIMESTAMP '2024-01-01 00:00:00' + n * INTERVAL '1' SECOND AS timestamp(3)) AS ts, \
+             'k' || CAST(n AS varchar) AS k FROM UNNEST(sequence(0, 2399)) AS x(n)"
+        ),
+        &(),
+    )
+    .unwrap();
+    poll(&url, &t);
+    #[cfg(feature = "kinetio")]
+    kinetio_poll(&url, &t);
+    c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+}
+
+fn poll_options(table: &str) -> PollOptions {
+    let mut o = PollOptions::new(table, "ts");
+    o.tiebreak("k").from_beginning().batch(400).interval(Duration::from_millis(5));
+    o
+}
+
+/// 110 runs of 10 changes: 1100 rows over three polls, a timestamp cursor
+/// cast back to its type.
+fn poll(url: &str, table: &str) {
+    let c = Conn::connect(url).unwrap();
+    let mut s = c.poll_stream(&poll_options(table)).unwrap();
+    let mut text = String::with_capacity(64);
+    let mut want = 0;
+    let n = allocs(|_| {
+        for _ in 0..10 {
+            let ch = s.next().unwrap();
+            assert_eq!(ch.get::<i64, _>("seq").unwrap(), want);
+            text.clear();
+            ch.write_position(&mut text).unwrap();
+            want += 1;
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_poll(url: &str, table: &str) {
+    use dbio_trino::kinetio::Conn;
+    kinetio::block_on(async {
+        let c = Conn::connect(url).await.unwrap();
+        let mut s = c.poll_stream(&poll_options(table)).await.unwrap();
+        let mut text = String::with_capacity(64);
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for _ in 0..900 {
+                let ch = s.next().await.unwrap();
+                text.clear();
+                ch.write_position(&mut text).unwrap();
+            }
+            ON.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
+    });
 }
 
 fn steady_state(url: &str) {

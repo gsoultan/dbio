@@ -371,3 +371,67 @@ fn coordinator_failover() {
     assert_eq!(c.query_scalar::<i64, _>("RETURN 1", &()).unwrap(), 1);
     c.close().unwrap();
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_arangodb::{Op, PollOptions, PollPosition};
+    let Some(url) = url() else { return };
+    let (mut c, db) = fresh(&url, "poll");
+    c.create_collection("ev", &CollectionOptions::default()).unwrap();
+    c.execute("FOR i IN 0..2 INSERT {_key: CONCAT('old', i), seq: i} INTO ev", &()).unwrap();
+    let open = |o: &PollOptions| {
+        let mut s = Conn::connect(&url).unwrap();
+        s.use_database(&db).unwrap();
+        s.poll_stream(o).unwrap()
+    };
+    let mut o = PollOptions::new("ev", "seq");
+    o.interval(Duration::from_millis(20)).batch(2).deleted("gone");
+    let mut now = open(&o);
+    let mut all = open(o.clone().from_beginning());
+    assert!(now.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    // Ties on the cursor, more than a batch of them; the last a soft delete.
+    c.execute(
+        "FOR x IN [[5,'n0'],[5,'n1'],[5,'n2'],[6,'n3'],[7,'n4']] INSERT {_key: x[1], seq: x[0], gone: x[1] == 'n4'} INTO ev",
+        &(),
+    )
+    .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let ch = now.next_timeout(Duration::from_secs(5)).unwrap().expect("a change");
+        assert_eq!(ch.table().table, "ev");
+        assert!(ch.json().contains("\"seq\""));
+        let mut p = String::new();
+        ch.write_position(&mut p).unwrap();
+        assert_eq!(p, ch.position().to_string());
+        seen.push((p, ch.op()));
+    }
+    assert_eq!(
+        seen,
+        [
+            (r#"[5,"n0"]"#.to_string(), Op::Insert),
+            (r#"[5,"n1"]"#.to_string(), Op::Insert),
+            (r#"[5,"n2"]"#.to_string(), Op::Insert),
+            (r#"[6,"n3"]"#.to_string(), Op::Insert),
+            (r#"[7,"n4"]"#.to_string(), Op::Delete),
+        ]
+    );
+    assert!(now.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut n = 0;
+    while all.next_timeout(Duration::from_millis(300)).unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 8);
+    let p: PollPosition = r#"[5,"n2"]"#.parse().unwrap();
+    let mut again = open(o.clone().after(p).replacing());
+    let ch = again.next().unwrap();
+    assert_eq!((ch.position().to_string(), ch.op()), (r#"[6,"n3"]"#.to_string(), Op::Replace));
+    // A filter, and a bad attribute name.
+    let mut f = o.clone();
+    f.from_beginning().filter("d.seq >= 6");
+    assert_eq!(open(&f).next().unwrap().position().to_string(), r#"[6,"n3"]"#);
+    let mut s = Conn::connect(&url).unwrap();
+    s.use_database(&db).unwrap();
+    assert!(s.poll_stream(&PollOptions::new("ev", "seq; REMOVE")).is_err());
+    drop((now, all, again));
+    drop_db(c, &db);
+}

@@ -265,3 +265,90 @@ fn per_client_context() {
     c.clear_context();
     assert_eq!(c.query_scalar::<i64, _>("SELECT 1", &()).unwrap(), 1);
 }
+
+/// Loads rows of `{"t": ms, "k", "seq", "gone"}` into `ds`, replacing it or
+/// appending, and waits until it holds `total` rows.
+fn load(c: &mut Conn, ds: &str, rows: &[(i64, String, i64, bool)], replace: bool, total: i64) {
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|(t, k, seq, gone)| format!(r#"{{"t":{t},"k":"{k}","seq":{seq},"gone":{}}}"#, u8::from(*gone)))
+        .collect();
+    let data = lines.join("\n").replace('"', "\\\"").replace('\n', "\\n");
+    let input = format!(r#"{{"type":"inline","data":"{data}"}}"#);
+    let verb = if replace { format!(r#"REPLACE INTO "{ds}" OVERWRITE ALL"#) } else { format!(r#"INSERT INTO "{ds}""#) };
+    let sql = format!(
+        r#"{verb}
+SELECT MILLIS_TO_TIMESTAMP("t") AS __time, "k", "seq", "gone"
+FROM TABLE(EXTERN(?, '{{"type":"json"}}', '[{{"name":"t","type":"long"}},{{"name":"k","type":"string"}},{{"name":"seq","type":"long"}},{{"name":"gone","type":"long"}}]'))
+PARTITIONED BY DAY"#
+    );
+    let id = c.submit_sql_task(&sql, &(input.as_str(),)).unwrap();
+    let task = c.wait_task(&id, Duration::from_secs(240)).unwrap();
+    assert_eq!(task.status, "SUCCESS");
+    for _ in 0..240 {
+        if c.query_scalar::<i64, _>(&format!(r#"SELECT COUNT(*) FROM "{ds}""#), &()).ok() == Some(total) {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    panic!("the datasource never loaded");
+}
+
+#[test]
+fn poll_stream() {
+    use dbio_druid::{Op, PollOptions};
+    let Some(mut c) = conn() else { return };
+    let _t = tasks();
+    let ds = format!("dbio_poll_{}", std::process::id());
+    const T0: i64 = 1_767_225_600_000; // 2026-01-01
+    let rows: Vec<_> = (0..8i64).map(|i| (T0 + i / 2 * 1000, format!("k{i}"), i, i == 5)).collect();
+    load(&mut c, &ds, &rows, true, 8);
+    let mut o = PollOptions::new(&ds, "__time");
+    o.tiebreak("k").columns(&["seq"]).deleted("gone").from_beginning().batch(3).interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let mut last = None;
+    for i in 0..8i64 {
+        let ch = s.next().unwrap();
+        assert_eq!(ch.table().table, ds);
+        assert_eq!(ch.op(), if i == 5 { Op::Delete } else { Op::Insert });
+        assert_eq!(ch.get::<i64, _>("seq").unwrap(), i);
+        assert_eq!(ch.get::<Timestamp, _>("__time").unwrap().millis, T0 + i / 2 * 1000);
+        let mut text = String::new();
+        ch.write_position(&mut text).unwrap();
+        assert_eq!(text, format!("[{},\"k{i}\"]", T0 + i / 2 * 1000));
+        assert_eq!(ch.position().to_string(), text);
+        last = Some(ch.position());
+    }
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    load(s.conn(), &ds, &[(T0 + 9000, "k9".into(), 9, false)], false, 9);
+    let ch = s.next_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(ch.position().to_string(), format!("[{},\"k9\"]", T0 + 9000));
+    let c = s.into_conn();
+
+    // Resumes after a saved position, with the columns asked for.
+    let mut o = PollOptions::new(&ds, "__time");
+    o.tiebreak("k").columns(&["seq"]).after(last.unwrap()).replacing().interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    let ch = s.next().unwrap();
+    assert_eq!(ch.op(), Op::Replace);
+    assert_eq!(ch.columns().len(), 3);
+    assert_eq!(ch.get::<i64, _>("seq").unwrap(), 9);
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let c = s.into_conn();
+
+    // From now, a unique cursor and a filter.
+    let mut o = PollOptions::new(&ds, "seq");
+    o.columns(&["k"]).filter("k <> 'k9'").interval(Duration::from_millis(20));
+    let mut s = c.poll_stream(&o).unwrap();
+    assert!(s.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut o = PollOptions::new(&ds, "seq");
+    o.columns(&["k"]).filter("k <> 'k9'").from_beginning();
+    let mut s2 = s.into_conn().poll_stream(&o).unwrap();
+    for i in 0..8i64 {
+        assert_eq!(s2.next().unwrap().get::<i64, _>("seq").unwrap(), i);
+    }
+    assert!(s2.next_timeout(Duration::from_millis(100)).unwrap().is_none());
+    let mut c = s2.into_conn();
+    c.drop_datasource(&ds).unwrap();
+    assert!(matches!(c.poll_stream(&PollOptions::new("", "seq")), Err(Error::Usage(_))));
+}

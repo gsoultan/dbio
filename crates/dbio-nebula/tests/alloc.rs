@@ -141,7 +141,54 @@ fn steady_state(cfg: &Config, id: &str) {
         assert!(pages >= 9, "{pages}");
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "scan pages");
     }
+
+    // A poll stream over 600 vertices (110 runs of 5): a poll each other run.
+    let run = poll_fixture(&mut c, id);
+    let mut o = dbio_nebula::PollOptions::vertices("pollev", "seq");
+    let filter = format!("v.pollev.run == \"{run}\"");
+    o.filter(&filter).tiebreak("k").from_beginning().batch(10);
+    let mut s = Conn::connect_config(cfg).unwrap().poll_stream(&o).unwrap();
+    let mut pos = String::with_capacity(64);
+    let n = allocs(|_| {
+        for _ in 0..5 {
+            let ch = s.next().unwrap();
+            pos.clear();
+            ch.write_position(&mut pos).unwrap();
+            assert!(matches!(ch.value().unwrap(), dbio_nebula::Value::Vertex(_)));
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+    drop(s);
     c.execute(&format!("DELETE VERTEX '{id}'"), &()).unwrap();
+}
+
+/// 600 vertices of a tag with an index on its cursor, ready for `MATCH`
+/// (index changes reach the storage service with a heartbeat); their run.
+fn poll_fixture(c: &mut Conn, id: &str) -> String {
+    c.execute("CREATE TAG IF NOT EXISTS pollev(run string, seq int, k string, gone bool)", &()).unwrap();
+    c.execute("CREATE TAG INDEX IF NOT EXISTS pollev_seq ON pollev(seq)", &()).unwrap();
+    let run = format!(
+        "{id}_{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000
+    );
+    let mut ins = String::from("INSERT VERTEX pollev(run, seq, k, gone) VALUES ");
+    for i in 0..600 {
+        if i > 0 {
+            ins.push(',');
+        }
+        ins.push_str(&format!("'{run}{i}':('{run}', {}, 'k{i:03}', false)", i / 3));
+    }
+    let start = Instant::now();
+    loop {
+        let r = c.execute(&ins, &()).map(|_| ());
+        let r = r.and_then(|_| c.execute("REBUILD TAG INDEX pollev_seq", &()).map(|_| ()));
+        let q = format!("MATCH (v:pollev) WHERE v.pollev.seq == 0 AND v.pollev.run == \"{run}\" RETURN v");
+        match r.and_then(|_| c.execute(&q, &()).map(|r| r.len())) {
+            Ok(3) => return run,
+            m if start.elapsed() > Duration::from_secs(90) => panic!("poll schema not ready: {m:?}"),
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
 }
 
 #[cfg(feature = "kinetio")]
@@ -170,6 +217,22 @@ fn kinetio_steady_state(cfg: &Config, _id: &str) {
             ON.store(false, Ordering::SeqCst);
         }
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
+
+        let run = poll_fixture(&mut dbio_nebula::Conn::connect_config(cfg).unwrap(), _id);
+        let mut o = dbio_nebula::PollOptions::vertices("pollev", "seq");
+        let filter = format!("v.pollev.run == \"{run}\"");
+        o.filter(&filter).tiebreak("k").from_beginning().batch(10);
+        let mut s = Conn::connect_config(cfg).await.unwrap().poll_stream(&o).await.unwrap();
+        for i in 0..500 {
+            if i == 100 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            assert!(matches!(s.next().await.unwrap().value().unwrap(), dbio_nebula::Value::Vertex(_)));
+        }
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
+        drop(s);
         c.close().await.unwrap();
     });
 }

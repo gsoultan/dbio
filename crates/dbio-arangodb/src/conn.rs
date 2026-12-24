@@ -477,7 +477,12 @@ impl<S: Connect> Core<S> {
 
     // ---- queries ----------------------------------------------------------------
 
-    async fn query_start<B: BindVars + ?Sized>(&mut self, aql: &str, bind: &B, opts: &QueryOptions) -> Result<()> {
+    pub(crate) async fn query_start<B: BindVars + ?Sized>(
+        &mut self,
+        aql: &str,
+        bind: &B,
+        opts: &QueryOptions,
+    ) -> Result<()> {
         self.ready().await?;
         let b = &mut self.body;
         b.clear();
@@ -550,7 +555,12 @@ impl<S: Connect> Core<S> {
     }
 
     /// Reads the next result, or the end.
-    async fn row(&mut self) -> Result<Option<Row<'_>>> {
+    /// Whether a result of the batch in hand is left to read.
+    pub(crate) fn has_row(&self) -> bool {
+        self.next_row < self.rows.len()
+    }
+
+    pub(crate) async fn row(&mut self) -> Result<Option<Row<'_>>> {
         if self.next_row >= self.rows.len() {
             if !self.batch.more || !self.owes {
                 return Ok(None);

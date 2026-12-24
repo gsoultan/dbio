@@ -34,3 +34,14 @@ impl Drop for Conn {
         self.core.drop_close();
     }
 }
+
+/// A stream of a collection's rows, found by polling; see [`poll`](crate::poll).
+#[derive(Debug)]
+pub struct PollStream {
+    conn: Conn,
+    state: crate::poll::PollState,
+}
+
+impl PollStream {
+    poll_api!(; blocking);
+}

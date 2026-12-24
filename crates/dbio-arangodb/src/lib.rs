@@ -76,15 +76,18 @@ mod http;
 mod json;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
+pub mod poll;
 mod pool;
 mod result;
 mod row;
 mod value;
 
-pub use blocking::{Conn, Cursor};
+pub use blocking::{Conn, Cursor, PollStream};
 pub use config::{Config, MAX_RESPONSE, Tls};
+pub use dbio_core::cdc::poll::PollPosition;
 pub use dbio_core::pool::{PoolConfig, PoolError, PoolStat};
 pub use error::{ConversionError, DbError, Error, Result};
+pub use poll::{Change, Op, PollOptions, Table};
 pub use pool::{Manager, Pool, PooledConn, pool};
 pub use result::{
     Batched, CollectionInfo, CollectionOptions, Document, EdgeDefinition, ImportOptions, ImportStats, Meta,

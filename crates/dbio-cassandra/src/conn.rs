@@ -94,6 +94,10 @@ pub(crate) struct Core<S> {
     /// On ScyllaDB, the shard the connection is served by and how the node
     /// splits its tokens.
     pub(crate) shard: Option<(u16, Sharding)>,
+    /// On ScyllaDB, the node's shard-aware port (for TLS if the connection
+    /// uses it): a connection there is served by the shard its source
+    /// port names, `port % shards`. 0 where there is none.
+    pub(crate) shard_port: u16,
     /// Whether statements are traced.
     pub(crate) tracing: bool,
     /// The trace of the last reply, if it was traced.
@@ -158,27 +162,39 @@ impl<S: Connect> Core<S> {
 
     pub(crate) async fn open(config: &Config, host: &str, port: u16) -> Result<Self> {
         if config.protocol_version != 0 {
-            return Self::open_version(config, host, port, config.protocol_version).await;
+            return Self::open_version(config, host, port, config.protocol_version, 0).await;
         }
         if config.compression == Some(Compressor::Snappy) {
             // v5 compresses with LZ4 only.
-            return Self::open_version(config, host, port, 4).await;
+            return Self::open_version(config, host, port, 4, 0).await;
         }
-        match Self::open_version(config, host, port, 5).await {
+        match Self::open_version(config, host, port, 5, 0).await {
             // A node that does not speak v5 answers in the version it
             // speaks, or refuses with a protocol error.
             Err(Error::Protocol(_)) => {}
             Err(e) if e.code() == Some(code::PROTOCOL) => {}
             r => return r,
         }
-        Self::open_version(config, host, port, 4).await
+        Self::open_version(config, host, port, 4, 0).await
     }
 
-    async fn open_version(config: &Config, host: &str, port: u16, version: u8) -> Result<Self> {
+    /// Opens a connection to a ScyllaDB node's shard-aware port `port`
+    /// from local port `from`, in the protocol `version` the node was
+    /// found to speak (a second try from the same port could find it in
+    /// TIME_WAIT).
+    pub(crate) async fn open_from(config: &Config, host: &str, port: u16, from: u16, version: u8) -> Result<Self> {
+        Self::open_version(config, host, port, version, from).await
+    }
+
+    async fn open_version(config: &Config, host: &str, port: u16, version: u8, from: u16) -> Result<Self> {
         if version >= 5 && config.compression == Some(Compressor::Snappy) {
             return Err(Error::Config("protocol v5 compresses with lz4 only"));
         }
-        let mut stream = S::connect_tcp(host, port, config.connect_timeout).await?;
+        let mut stream = if from == 0 {
+            S::connect_tcp(host, port, config.connect_timeout).await?
+        } else {
+            S::connect_tcp_from(host, port, from, config.connect_timeout).await?
+        };
         stream.set_timeout(config.connect_timeout)?;
         if config.tls != Tls::Off {
             stream = start_tls(config, host, stream).await?;
@@ -208,6 +224,7 @@ impl<S: Connect> Core<S> {
             serial: (config.serial_consistency != Consistency::Serial).then_some(config.serial_consistency as u16),
             page_size: config.page_size,
             shard: None,
+            shard_port: 0,
             tracing: false,
             trace_id: None,
             tablet: None,
@@ -245,6 +262,12 @@ impl<S: Connect> Core<S> {
             return Err(Error::Config("the node does not offer the compression asked for"));
         }
         self.shard = sharding(self.frame_body());
+        let key: &[u8] =
+            if config.tls == Tls::Off { b"SCYLLA_SHARD_AWARE_PORT" } else { b"SCYLLA_SHARD_AWARE_PORT_SSL" };
+        self.shard_port = supported(self.frame_body(), key)
+            .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+            .filter(|_| self.shard.is_some())
+            .unwrap_or(0);
         self.begin(OP_STARTUP);
         let mut pairs: [(&str, &str); 4] = [
             ("CQL_VERSION", "3.0.0"),

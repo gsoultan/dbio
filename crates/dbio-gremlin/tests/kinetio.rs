@@ -177,3 +177,31 @@ fn a_pool_per_core() {
         assert!(Conn::connect_config(&cfg).await.is_err());
     });
 }
+
+#[test]
+fn poll_stream() {
+    use dbio_gremlin::{Op, PollOptions, Value};
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let l = format!("kpoll{}", std::process::id());
+        let add = "g.addV(l).property('seq', s).property('gone', d)";
+        for i in 0..5i64 {
+            c.execute(add, &(("l", l.as_str()), ("s", i), ("d", i == 3))).await.unwrap();
+        }
+        let mut o = PollOptions::vertices(&l, "seq");
+        o.deleted("gone").from_beginning().batch(2).interval(Duration::from_millis(20));
+        let mut s = c.poll_stream(&o).await.unwrap();
+        for i in 0..5i64 {
+            let ch = s.next().await.unwrap();
+            assert_eq!(ch.op(), if i == 3 { Op::Delete } else { Op::Insert });
+            let Value::Vertex(v) = ch.element() else { panic!() };
+            assert_eq!(v.value::<i64>("seq").unwrap(), i);
+        }
+        assert!(s.next_timeout(Duration::from_millis(100)).await.unwrap().is_none());
+        s.conn().execute(add, &(("l", l.as_str()), ("s", 7i64), ("d", false))).await.unwrap();
+        let ch = s.next_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
+        assert!(ch.position().to_string().starts_with("[7,"));
+        let mut c = s.into_conn();
+        c.execute("g.V().hasLabel(l).drop()", &(("l", l.as_str()),)).await.unwrap();
+    });
+}

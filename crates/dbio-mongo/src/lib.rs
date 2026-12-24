@@ -100,6 +100,8 @@ mod io;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 #[cfg(feature = "csfle")]
+pub mod kmip;
+#[cfg(feature = "csfle")]
 pub mod kms;
 mod monitor;
 mod options;

@@ -223,3 +223,27 @@ fn point_in_time_mget_msearch_and_gzip() {
         c.close().await.unwrap();
     });
 }
+
+#[test]
+fn poll_stream() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let ix = index_name("poll");
+        c.create_index(&ix, r#"{"mappings":{"properties":{"seq":{"type":"long"}}}}"#).await.unwrap();
+        let mut o = dbio_elastic::PollOptions::new(&ix, "seq");
+        o.interval(Duration::from_millis(10));
+        let mut s = Conn::connect(&u).await.unwrap().poll_stream(&o).await.unwrap();
+        assert!(s.next_timeout(Duration::from_millis(50)).await.unwrap().is_none());
+        for i in 0..3 {
+            c.index(&ix, &format!("d{i}"), &format!(r#"{{"seq":{i}}}"#), Refresh::WaitFor).await.unwrap();
+        }
+        for i in 0..3 {
+            let ch = s.next_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
+            assert_eq!(ch.id(), format!("d{i}"));
+        }
+        // Dropped mid-wait, the stream's client goes with it.
+        let fut = s.next();
+        drop(fut);
+        s.conn().delete_index(&ix).await.unwrap();
+    });
+}

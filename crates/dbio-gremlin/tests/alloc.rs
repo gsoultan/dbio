@@ -1,9 +1,10 @@
 //! Once warm, the common operations allocate nothing. Counted with a global
 //! allocator; skipped unless GREMLIN_URL is set.
 
-use dbio_gremlin::{Bytecode, Config, Conn, List, Map, P, Vertex};
+use dbio_gremlin::{Bytecode, Config, Conn, List, Map, P, PollOptions, Vertex};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
@@ -71,6 +72,16 @@ fn steady_state_allocates_nothing() {
     steady_state(&cfg, &label);
     #[cfg(feature = "kinetio")]
     kinetio_steady_state(&cfg, &label);
+    let pl = format!("allocpoll{}", std::process::id());
+    c.execute(
+        "(0..<1200).each { g.addV(l).property('seq', it).property('k', 'k' + it).iterate() }",
+        &(("l", pl.as_str()),),
+    )
+    .unwrap();
+    poll(&cfg, &pl);
+    #[cfg(feature = "kinetio")]
+    kinetio_poll(&cfg, &pl);
+    c.execute("g.V().hasLabel(l).drop()", &(("l", pl.as_str()),)).unwrap();
     c.execute("g.V().hasLabel(l).drop()", &(("l", label.as_str()),)).unwrap();
 }
 
@@ -173,5 +184,53 @@ fn kinetio_steady_state(cfg: &Config, label: &str) {
         }
         assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio");
         c.close().await.unwrap();
+    });
+}
+
+fn poll_options(label: &str) -> PollOptions {
+    let mut o = PollOptions::vertices(label, "seq");
+    o.tiebreak("k").from_beginning().batch(50).interval(Duration::from_millis(5));
+    o
+}
+
+/// 110 runs of 10 changes, 1100 of the 1200 vertices, over many polls.
+fn poll(cfg: &Config, label: &str) {
+    let c = Conn::connect_config(cfg).unwrap();
+    let mut s = c.poll_stream(&poll_options(label)).unwrap();
+    let mut text = String::with_capacity(64);
+    let mut want = 0;
+    let n = allocs(|_| {
+        for _ in 0..10 {
+            let ch = s.next().unwrap();
+            let dbio_gremlin::Value::Vertex(v) = ch.element() else { panic!() };
+            assert_eq!(v.value::<i64>("seq").unwrap(), want);
+            text.clear();
+            ch.write_position(&mut text).unwrap();
+            want += 1;
+        }
+    });
+    assert_eq!(n, 0, "poll stream");
+}
+
+#[cfg(feature = "kinetio")]
+fn kinetio_poll(cfg: &Config, label: &str) {
+    use dbio_gremlin::kinetio::Conn;
+    kinetio::block_on(async {
+        let c = Conn::connect_config(cfg).await.unwrap();
+        let mut s = c.poll_stream(&poll_options(label)).await.unwrap();
+        let mut text = String::with_capacity(64);
+        for round in 0..2 {
+            if round == 1 {
+                ALLOCS.store(0, Ordering::SeqCst);
+                ON.store(true, Ordering::SeqCst);
+            }
+            for _ in 0..500 {
+                let ch = s.next().await.unwrap();
+                text.clear();
+                ch.write_position(&mut text).unwrap();
+            }
+            ON.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "kinetio poll stream");
     });
 }

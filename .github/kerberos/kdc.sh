@@ -8,6 +8,8 @@
 set -euo pipefail
 KRB_DIR="${KRB_DIR:-${RUNNER_TEMP:-/tmp}/krb}"
 mkdir -p "$KRB_DIR"
+# The runner image's package index can be older than the mirror: refresh it.
+sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq krb5-kdc krb5-admin-server krb5-user libkrb5-dev >/dev/null
 sudo tee /etc/krb5.conf >/dev/null <<'CONF'
 [libdefaults]

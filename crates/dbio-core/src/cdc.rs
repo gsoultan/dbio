@@ -33,6 +33,8 @@
 
 use std::fmt;
 
+pub mod poll;
+
 /// What a change did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
