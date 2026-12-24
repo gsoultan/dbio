@@ -1206,6 +1206,15 @@ impl<S: Connect> Core<S> {
     /// server's errors, counts what statements report, and applies the rest.
     #[inline]
     pub(crate) async fn advance(&mut self) -> Result<Tok> {
+        // Most tokens of a result are rows already read from the socket:
+        // those are taken here, with no future to build and drop for each.
+        if !self.ended && !self.io.cancelled && self.io.r < self.io.w {
+            if let Some(&t @ (TOK_ROW | TOK_NBCROW)) = self.io.buf.get(self.io.r) {
+                self.io.mark = self.io.r;
+                self.io.r += 1;
+                return Ok(Tok::Row(t == TOK_NBCROW));
+            }
+        }
         match self.advance_inner().await {
             Ok(t) => Ok(t),
             Err(e) => Err(self.fatal(e)),
@@ -2145,8 +2154,10 @@ fn to_utf8(buf: &[u8], arena: &[u8], text: &mut Vec<u8>, spans: &mut [Span], col
         if span.loc == Loc::Null {
             continue;
         }
-        let mut info = span.ty.unwrap_or(col.info);
-        if !matches!(info.kind, Kind::NChar | Kind::Char | Kind::Variant) {
+        // The kind alone, read in place: copying the whole `TypeInfo` for every
+        // value costs more than the conversion of a short string.
+        let mut kind = span.ty.as_ref().unwrap_or(&col.info).kind;
+        if !matches!(kind, Kind::NChar | Kind::Char | Kind::Variant) {
             continue;
         }
         let (s, e) = (span.start as usize, span.start as usize + span.len as usize);
@@ -2156,21 +2167,22 @@ fn to_utf8(buf: &[u8], arena: &[u8], text: &mut Vec<u8>, spans: &mut [Span], col
         }
         .ok_or_else(|| Error::Protocol("a value outside its row"))?;
         let mut v = src;
-        if info.kind == Kind::Variant {
+        if kind == Kind::Variant {
             let (base, data) = TypeInfo::variant(src).ok_or_else(|| Error::Protocol("an invalid sql_variant"))?;
             span.start += (src.len() - data.len()) as u32;
             span.len = data.len() as u32;
             span.ty = Some(base);
-            info = base;
+            kind = base.kind;
             v = data;
         }
-        match info.kind {
+        match kind {
             Kind::NChar => {
                 let at = text.len();
                 utf16_to_utf8(v, text);
                 *span = Span { start: at as u32, len: (text.len() - at) as u32, loc: Loc::Text, ty: span.ty };
             }
             Kind::Char => {
+                let info = span.ty.unwrap_or(col.info);
                 let at = text.len();
                 match char_to_utf8(v, info.collation, text) {
                     Ok(false) => {}
