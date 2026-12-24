@@ -634,16 +634,18 @@ dependencies = [
 
 [[package]]
 name = "kinetio"
-version = "0.3.0"
-source = "git+https://github.com/gsoultan/kinetio?rev=c769823cfd176a0af5b66ab5039010826271cacc#c769823cfd176a0af5b66ab5039010826271cacc"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad10c49ce5588e19dbaff184b6538c49e2dd4125f0341282d3759ee1f17719d4"
 dependencies = [
  "kinetio-macros",
 ]
 
 [[package]]
 name = "kinetio-macros"
-version = "0.3.0"
-source = "git+https://github.com/gsoultan/kinetio?rev=c769823cfd176a0af5b66ab5039010826271cacc#c769823cfd176a0af5b66ab5039010826271cacc"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "533f3bc7c31e29e22d9e7a06da6e5050911287c6b19d2af123f47ecb7201c957"
 
 [[package]]
 name = "lazy_static"
