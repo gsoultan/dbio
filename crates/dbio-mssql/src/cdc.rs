@@ -302,7 +302,18 @@ impl CdcState {
         if on != Some(true) {
             return Err(Error::Config("CDC is not enabled for the database: run sys.sp_cdc_enable_db"));
         }
-        st.discover(core).await?;
+        // Reading the capture instances can lose a deadlock to the
+        // capture job or to a table's capture being turned on: tried again.
+        let mut busy = 0;
+        loop {
+            match st.discover(core).await {
+                Err(e) if e.is_retryable() && busy < MAX_BUSY => {
+                    busy += 1;
+                    wait_on_server(core, opts.poll_interval).await?;
+                }
+                r => break r?,
+            }
+        }
         st.from = match &opts.start {
             Start::Oldest => [0; 10],
             Start::After(lsn) => {
