@@ -1,0 +1,33 @@
+name: Publish
+
+# Publishes dbio's crates to crates.io when a GitHub release is published.
+# The release's tag must match the version in Cargo.toml (v0.1.0 for 0.1.0).
+# Needs a crates.io API token (scopes: publish-new, publish-update) stored as
+# the CRATES_IO_TOKEN repository secret.
+#
+# The first release takes about three hours: crates.io lets an account
+# publish five new crates at once, then one every ten minutes. If a run stops
+# part way, re-run it: crates already published are skipped.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - run: python3 ci/publish.py "$TAG"
+      env:
+        TAG: ${{ github.event.release.tag_name }}
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
