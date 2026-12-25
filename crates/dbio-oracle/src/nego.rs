@@ -606,51 +606,6 @@ pub(crate) fn parse_address(s: &str) -> Option<Redirect> {
     Some(Redirect { host: host.into(), port })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gss_framing() {
-        for n in [0usize, 5, 120, 200, 70_000] {
-            let inner: Vec<u8> = (0..n).map(|i| i as u8).collect();
-            let t = gss_wrap(&inner, 1);
-            assert_eq!(gss_inner(&t, 1), Some(&inner[..]));
-            assert_eq!(gss_inner(&t, 2), None);
-            for cut in 0..t.len().min(20) {
-                assert!(gss_inner(t.get(..cut).unwrap(), 1).is_none());
-            }
-        }
-        assert!(gss_inner(&[0x6e, 1, 2], 1).is_none());
-        assert!(gss_inner(&[0x60, 0x85, 0, 0, 0, 0, 1], 1).is_none());
-    }
-
-    #[test]
-    fn addresses() {
-        let r = parse_address("(ADDRESS=(PROTOCOL=tcp)(HOST=db2.example)(PORT=1530))").unwrap();
-        assert_eq!((r.host.as_str(), r.port), ("db2.example", 1530));
-        let r = parse_address("(address=(host=h))").unwrap();
-        assert_eq!((r.host.as_str(), r.port), ("h", 1521));
-        assert!(parse_address("(ADDRESS=(PORT=1))").is_none());
-        assert!(parse_address("garbage").is_none());
-    }
-
-    #[test]
-    fn refusals() {
-        let msg = b"(DESCRIPTION=(ERR=12514)(VSNNUM=0))";
-        let mut b = vec![0, 0];
-        b.extend_from_slice(&(msg.len() as u16).to_be_bytes());
-        b.extend_from_slice(msg);
-        assert_eq!(refused(&b).code(), Some(12514));
-        assert_eq!(refused(&[]).code(), Some(12564));
-    }
-
-    #[test]
-    fn header_room() {
-        assert_eq!(crate::io::HDR, 10);
-    }
-}
-
 /// What the server answered the advanced negotiation with.
 #[derive(Default)]
 struct AnoReply {
@@ -765,4 +720,49 @@ fn gss_wrap(inner: &[u8], id: u8) -> Vec<u8> {
     t.extend_from_slice(&[id, 0]);
     t.extend_from_slice(inner);
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gss_framing() {
+        for n in [0usize, 5, 120, 200, 70_000] {
+            let inner: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let t = gss_wrap(&inner, 1);
+            assert_eq!(gss_inner(&t, 1), Some(&inner[..]));
+            assert_eq!(gss_inner(&t, 2), None);
+            for cut in 0..t.len().min(20) {
+                assert!(gss_inner(t.get(..cut).unwrap(), 1).is_none());
+            }
+        }
+        assert!(gss_inner(&[0x6e, 1, 2], 1).is_none());
+        assert!(gss_inner(&[0x60, 0x85, 0, 0, 0, 0, 1], 1).is_none());
+    }
+
+    #[test]
+    fn addresses() {
+        let r = parse_address("(ADDRESS=(PROTOCOL=tcp)(HOST=db2.example)(PORT=1530))").unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("db2.example", 1530));
+        let r = parse_address("(address=(host=h))").unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("h", 1521));
+        assert!(parse_address("(ADDRESS=(PORT=1))").is_none());
+        assert!(parse_address("garbage").is_none());
+    }
+
+    #[test]
+    fn refusals() {
+        let msg = b"(DESCRIPTION=(ERR=12514)(VSNNUM=0))";
+        let mut b = vec![0, 0];
+        b.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        b.extend_from_slice(msg);
+        assert_eq!(refused(&b).code(), Some(12514));
+        assert_eq!(refused(&[]).code(), Some(12564));
+    }
+
+    #[test]
+    fn header_room() {
+        assert_eq!(crate::io::HDR, 10);
+    }
 }
