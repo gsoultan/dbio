@@ -144,6 +144,22 @@ jobs:
         env:
           MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3307/dbio_test?allow-public-key-retrieval=true
 
+  # The oldest Rust the crates say they build on: Cargo.toml's rust-version.
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read rust-version
+        id: rust
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libkrb5-dev
+      - run: cargo check --workspace --exclude dbio-bench --exclude dbio-bench-harness --locked --all-features
+      - run: cargo check --workspace --exclude dbio-bench --exclude dbio-bench-harness --locked --no-default-features
+
   # The blocking and kinetio APIs on macOS (kqueue) and Windows (I/O
   # completion ports), against a local PostgreSQL. The MySQL and SQL Server
   # tests skip here: no MYSQL_URL or MSSQL_URL.

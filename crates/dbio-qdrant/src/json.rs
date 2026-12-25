@@ -255,9 +255,11 @@ impl Json<'_> {
             }
         }
         let text = std::str::from_utf8(self.s.get(from..self.i).ok_or(BAD)?).map_err(|_| BAD)?;
-        if whole && let Ok(v) = text.parse::<i64>() {
-            proto::int(b, 3, v);
-            return Ok(());
+        if whole {
+            if let Ok(v) = text.parse::<i64>() {
+                proto::int(b, 3, v);
+                return Ok(());
+            }
         }
         let v: f64 = text.parse().map_err(|_| BAD)?;
         if !v.is_finite() {

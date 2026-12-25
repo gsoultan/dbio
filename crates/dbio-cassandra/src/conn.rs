@@ -256,10 +256,10 @@ impl<S: Connect> Core<S> {
         if op != OP_SUPPORTED {
             return Err(Error::Protocol("an unexpected reply to OPTIONS"));
         }
-        if let Some(c) = config.compression
-            && !supports(self.frame_body(), b"COMPRESSION", c.name().as_bytes())
-        {
-            return Err(Error::Config("the node does not offer the compression asked for"));
+        if let Some(c) = config.compression {
+            if !supports(self.frame_body(), b"COMPRESSION", c.name().as_bytes()) {
+                return Err(Error::Config("the node does not offer the compression asked for"));
+            }
         }
         self.shard = sharding(self.frame_body());
         let key: &[u8] =
@@ -418,11 +418,10 @@ impl<S: Connect> Core<S> {
     /// compressing it first if the connection compresses.
     async fn send(&mut self, page: bool) -> Result<()> {
         let src = if page { &mut self.pbuf } else { &mut self.io.wbuf };
-        if self.tracing
-            && matches!(src.get(4), Some(&(OP_QUERY | OP_EXECUTE | OP_BATCH)))
-            && let Some(f) = src.get_mut(1)
-        {
-            *f |= FLAG_TRACING;
+        if self.tracing && matches!(src.get(4), Some(&(OP_QUERY | OP_EXECUTE | OP_BATCH))) {
+            if let Some(f) = src.get_mut(1) {
+                *f |= FLAG_TRACING;
+            }
         }
         let src = &*src;
         let bytes: &[u8] = match self.compress {
@@ -533,11 +532,11 @@ impl<S: Connect> Core<S> {
                 for _ in 0..n {
                     let k = r.string().ok_or(MALFORMED)?;
                     let v = r.value().ok_or(MALFORMED)?;
-                    if k == TABLET_PAYLOAD
-                        && let Some(v) = v
-                    {
-                        let end = len - r.rest().len();
-                        tablet = Some((end - v.len(), end));
+                    if k == TABLET_PAYLOAD {
+                        if let Some(v) = v {
+                            let end = len - r.rest().len();
+                            tablet = Some((end - v.len(), end));
+                        }
                     }
                 }
             }

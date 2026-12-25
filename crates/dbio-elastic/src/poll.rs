@@ -151,10 +151,10 @@ impl PollOptions {
         for f in [Some(&self.cursor), self.tiebreak.as_ref(), self.deleted.as_ref()].into_iter().flatten() {
             check_field(f).map_err(|e| Error::Usage(e.0))?;
         }
-        if let Start::After(p) = &self.start
-            && p.values().count() != 1 + self.tiebreak.is_some() as usize
-        {
-            return Err(Error::Usage("the position does not have a value for each sort field"));
+        if let Start::After(p) = &self.start {
+            if p.values().count() != 1 + self.tiebreak.is_some() as usize {
+                return Err(Error::Usage("the position does not have a value for each sort field"));
+            }
         }
         Ok(())
     }
