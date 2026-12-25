@@ -330,3 +330,29 @@ fn lob_streaming() {
         d.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
     });
 }
+
+/// As `cached_lob_query_parsed_again_by_the_server` in `live.rs`.
+#[test]
+fn cached_lob_query_parsed_again() {
+    run(|u| async move {
+        let mut c = Conn::connect(&u).await.unwrap();
+        let mut other = Conn::connect(&u).await.unwrap();
+        let t = table(&mut other, "id NUMBER, b BLOB, c CLOB").await;
+        for id in 1..=3 {
+            let sql = format!("INSERT INTO {t} VALUES (:1, HEXTORAW('00FF'), 'text')");
+            other.execute(&sql, &(id,)).await.unwrap();
+        }
+        let q = format!("SELECT id, b, c FROM {t} ORDER BY id");
+        for k in 0..3 {
+            for _ in 0..2 {
+                let read = c.query_all::<(i32, Vec<u8>, String), _>(&q, &());
+                let rows = kinetio::time::timeout(Duration::from_secs(20), read).await.unwrap().unwrap();
+                let want: Vec<_> = (1..=3).map(|id| (id, vec![0, 255], "text".to_string())).collect();
+                assert_eq!(rows, want);
+            }
+            other.execute(&format!("ALTER TABLE {t} ADD x{k} NUMBER"), &()).await.unwrap();
+        }
+        c.close().await.unwrap();
+        other.execute(&format!("DROP TABLE {t} PURGE"), &()).await.unwrap();
+    });
+}
