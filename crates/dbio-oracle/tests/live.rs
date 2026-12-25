@@ -464,6 +464,98 @@ fn lob_query_after_its_table_changes() {
     drop_table(&mut c, &t);
 }
 
+/// The server parses a cached statement again when its table changes in any
+/// way, its statistics are gathered or the shared pool lets go of it, and
+/// then sends large objects in a form the cached defines do not tell: the
+/// query must run afresh rather than misread them or wait for more.
+#[test]
+fn cached_lob_query_parsed_again_by_the_server() {
+    let Some(u) = url() else { return };
+    let sep = if u.contains('?') { '&' } else { '?' };
+    // Over native encryption and checksums if the server asks, and plain.
+    for u in [u.clone(), format!("{u}{sep}native_encryption=rejected&native_checksum=rejected")] {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.io_timeout(Some(std::time::Duration::from_secs(20)));
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        let mut other = Conn::connect(&u).unwrap();
+        let log = table(&mut other, "n NUMBER");
+        let t = table(&mut other, "id NUMBER, c CLOB, n NCLOB, b BLOB, v VARCHAR2(20)");
+        let big = "abcdé".repeat(20_000);
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        type LobRow = (i64, Option<String>, Option<String>, Option<Vec<u8>>, Option<String>);
+        let mut want: Vec<LobRow> = vec![
+            (1, Some("small".into()), Some("ñ".into()), Some(vec![0, 255]), Some("v".into())),
+            (2, None, None, None, None),
+        ];
+        want.extend((3..20).map(|i| (i, Some(big.clone()), None, Some(bytes.clone()), Some(format!("v{i}")))));
+        for (id, cl, n, b, v) in &want {
+            let sql = format!("INSERT INTO {t} VALUES (:1, :2, :3, :4, :5)");
+            other.execute(&sql, &(*id, cl.as_deref(), n.as_deref(), b.as_deref(), v.as_deref())).unwrap();
+        }
+        // Each query is parsed again while a reply is short (one row) and
+        // while it is long (megabytes, called off part-way).
+        let one = format!("SELECT id, c, n, b, v FROM {t} WHERE id = :1");
+        let all = format!("SELECT id, c, n, b, v FROM {t} ORDER BY id");
+        let mut tx = c.transaction().unwrap();
+        tx.execute(&format!("INSERT INTO {log} VALUES (1)"), &()).unwrap();
+        for k in 0..3 {
+            for _ in 0..2 {
+                assert_eq!(tx.query_one::<LobRow, _>(&one, &(1i64,)).unwrap(), want[0]);
+                assert!(tx.query_all::<LobRow, _>(&all, &()).unwrap() == want);
+            }
+            other.execute(&format!("ALTER TABLE {t} ADD x{k} NUMBER"), &()).unwrap();
+        }
+        // The transaction goes on through it all.
+        assert!(tx.in_transaction());
+        tx.commit().unwrap();
+        let n: i64 = other.query_scalar(&format!("SELECT COUNT(*) FROM {log}"), &()).unwrap();
+        assert_eq!(n, 1);
+        drop(c);
+        drop_table(&mut other, &t);
+        drop_table(&mut other, &log);
+    }
+}
+
+/// A cached query whose table was made again with a column of another type.
+#[test]
+fn cached_query_after_a_column_changes_type() {
+    let Some(u) = url() else { return };
+    let mut cfg: Config = u.parse().unwrap();
+    cfg.io_timeout(Some(std::time::Duration::from_secs(20)));
+    let mut c = Conn::connect_config(&cfg).unwrap();
+    let mut other = conn!();
+    let t = table(&mut other, "id NUMBER");
+    let text = ["VARCHAR2(20)", "CLOB", "CHAR(3)", "NCLOB", "NUMBER", "LONG", "VARCHAR2(20)", "LONG", "CLOB", "NUMBER"];
+    let raw = ["RAW(20)", "BLOB", "LONG RAW", "BLOB", "RAW(20)", "LONG RAW", "RAW(20)"];
+    let q = format!("SELECT * FROM {t}");
+    let mut make = |ty: &str, v: &str| {
+        drop_table(&mut other, &t);
+        other.execute(&format!("CREATE TABLE {t} (id NUMBER, a {ty}, z VARCHAR2(5))"), &()).unwrap();
+        for (id, v) in [(1, v), (2, "NULL"), (3, v)] {
+            other.execute(&format!("INSERT INTO {t} VALUES ({id}, {v}, 'end')"), &()).unwrap();
+        }
+    };
+    for ty in text {
+        make(ty, "'123'");
+        for _ in 0..3 {
+            let rows: Vec<(i64, Option<String>, String)> = c.query_all(&q, &()).unwrap();
+            let v = Some("123".to_string());
+            assert_eq!(rows, [(1, v.clone(), "end".into()), (2, None, "end".into()), (3, v, "end".into())], "{ty}");
+        }
+    }
+    c.clear_statement_cache();
+    for ty in raw {
+        make(ty, "HEXTORAW('00FF')");
+        for _ in 0..3 {
+            let rows: Vec<(i64, Option<Vec<u8>>, String)> = c.query_all(&q, &()).unwrap();
+            let v = Some(vec![0, 255]);
+            assert_eq!(rows, [(1, v.clone(), "end".into()), (2, None, "end".into()), (3, v, "end".into())], "{ty}");
+        }
+    }
+    drop(c);
+    drop_table(&mut conn!(), &t);
+}
+
 #[test]
 fn io_timeout_bounds_a_silent_server() {
     let Some(u) = url() else { return };

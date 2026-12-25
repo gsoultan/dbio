@@ -143,8 +143,9 @@ fn config(host: &str, port: u16) -> Config {
     cfg
 }
 
-/// The session: every kind of reply the driver reads.
-fn client(cfg: &Config) {
+/// The session: every kind of reply the driver reads. `ddl` runs what
+/// another session does meanwhile, which a replay does not need.
+fn client(cfg: &Config, mut ddl: impl FnMut(&str)) {
     let dbg = std::env::var("DBIO_FUZZ_DEBUG").is_ok();
     let t = Instant::now();
     let step = |what: &str, r: &dyn std::fmt::Debug| {
@@ -201,6 +202,15 @@ fn client(cfg: &Config) {
         }
         let _ = tx.rollback();
     }
+    // A cached query the server parses again: its reply is called off.
+    for sql in
+        ["CREATE TABLE dbio_fuzz AS SELECT 1 id, TO_BLOB('00FF') b FROM dual", "ALTER TABLE dbio_fuzz ADD x NUMBER"]
+    {
+        ddl(sql);
+        let r = c.query_all::<(i64, Vec<u8>), _>("SELECT id, b FROM dbio_fuzz", &());
+        step("parsed again", &r);
+    }
+    ddl("DROP TABLE dbio_fuzz PURGE");
     let r = c.ping();
     step("ping", &r);
     let r = c.close();
@@ -228,7 +238,7 @@ fn broken_servers_never_panic_or_hang() {
             continue;
         }
         let t = Instant::now();
-        client(&cfg);
+        client(&cfg, |_| {});
         // Each wait is bounded by the 500 ms timeouts, a few of them in a row.
         assert!(t.elapsed() < Duration::from_secs(8), "case {seed} took {:?}", t.elapsed());
     }
@@ -291,7 +301,10 @@ fn record() {
     let mut cfg = config("127.0.0.1", proxy_port);
     cfg.connect_timeout(Duration::from_secs(10)).io_timeout(Some(Duration::from_secs(10)));
     // Slow enough that each reply is whole before the next request.
-    client(&cfg);
+    let mut other = Conn::connect(&url).unwrap();
+    client(&cfg, |sql| {
+        other.execute(sql, &()).unwrap();
+    });
     proxy.join().unwrap();
     let mut out = Vec::new();
     for (dir, b) in log.lock().unwrap().iter() {

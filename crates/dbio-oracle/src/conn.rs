@@ -74,6 +74,9 @@ enum Ev {
     Flush,
     /// A PL/SQL block's OUT binds, read.
     Out,
+    /// A cached query was described anew, and its rows come in a form that
+    /// cannot be told.
+    Stale,
 }
 
 /// One value of a row as it lies in the message, before it is placed.
@@ -154,10 +157,10 @@ struct Reply {
     lob_data: Vec<u8>,
     lob_amount: Option<i64>,
     ended: bool,
-    described: bool,
-    /// A describe of a statement run on its cached cursor keeps the
-    /// columns' defines, which the server keeps too.
-    keep_defines: bool,
+    /// The reply is to a query run on its cached cursor.
+    reused: bool,
+    /// It described the query again, and not as the cache has it.
+    stale: bool,
     code: u32,
     rows: u64,
     cursor: u32,
@@ -569,7 +572,7 @@ impl<S: Connect> Core<S> {
         self.needs_define = self.last_cols.iter().any(|c| needs_define(c.info.ty));
         self.spans.clear();
         self.reply.has_bitvec = false;
-        self.reply.keep_defines = false;
+        self.reply.reused = false;
         self.reply.ended = true;
         self.reply.err = None;
         self.reply.code = 0;
@@ -617,7 +620,7 @@ impl<S: Connect> Core<S> {
     fn start_reply(&mut self) {
         let r = &mut self.reply;
         r.ended = false;
-        r.described = false;
+        r.stale = false;
         r.code = 0;
         r.rows = 0;
         r.cursor = 0;
@@ -840,7 +843,7 @@ impl<S: Connect> Core<S> {
             self.io.keep = usize::MAX;
             let t = match reuse {
                 Some((slot, cursor, needs_define)) => {
-                    self.reply.keep_defines = true;
+                    self.reply.reused = kind == Kind::Query;
                     self.src = Source::Stmt(slot);
                     self.cursor = cursor;
                     self.own_cursor = false;
@@ -882,13 +885,12 @@ impl<S: Connect> Core<S> {
                     self.write_values(n);
                     self.send_req().await?;
                     let t = self.advance().await?;
-                    if self.reply.described && !retried && self.columns().iter().any(|c| self::needs_define(c.info.ty))
-                    {
-                        // Described again, as the server does when it parsed
-                        // the statement again (its table changed): its LOB
-                        // columns are no longer defined. Run it afresh.
-                        retried = true;
-                        self.drain().await?;
+                    self.reply.reused = false;
+                    if self.reply.stale {
+                        // Parsed again by the server, and its reply called
+                        // off: run it afresh. The slot is gone, so this
+                        // happens once.
+                        self.reply.err = None;
                         if let Some(c) = self.cache.remove(slot) {
                             self.close.push(c);
                         }
@@ -918,7 +920,7 @@ impl<S: Connect> Core<S> {
                     } else {
                         None
                     };
-                    self.reply.keep_defines = false;
+                    self.reply.reused = false;
                     self.src = slot.map_or(Source::Last, Source::Stmt);
                     self.cursor = 0;
                     self.own_cursor = slot.is_none();
@@ -1286,6 +1288,10 @@ impl<S: Connect> Core<S> {
                 }
                 Ev::Flush => {
                     self.io.send_packet(PKT_DATA, &[0, 0, MSG_FLUSH_OUT_BINDS]).await?;
+                }
+                Ev::Stale => {
+                    self.reply.reused = false;
+                    self.io.cancel().await?;
                 }
                 Ev::Other => {}
             }
@@ -2061,9 +2067,13 @@ fn message(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, cols: &mut Vec<Column>, 
     }
     match t {
         MSG_DESCRIBE => {
-            describe(r, cols, caps, st.keep_defines)?;
-            st.described = true;
-            Ok(Ev::Other)
+            let mut changed = false;
+            let d = describe(r, cols, caps, &mut changed);
+            // Kept though the message is cut short: the columns it told
+            // are no longer there to compare when it is read again.
+            st.stale |= changed && st.reused;
+            d?;
+            Ok(if st.stale && st.reused { Ev::Stale } else { Ev::Other })
         }
         MSG_ROW_HEADER => {
             row_header(r, st)?;
@@ -2369,7 +2379,7 @@ fn implicit(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
         let k = r.u8()? as usize;
         r.skip(k)?;
         let child = child_at(st, base + i)?;
-        describe_body(r, &mut child.cols, caps, false)?;
+        describe_body(r, &mut child.cols, caps, &mut false)?;
         child.cursor = r.ub()?.min(u32::MAX as u64) as u32;
     }
     // Counted only once all are read: a message cut short is read again.
@@ -2378,16 +2388,25 @@ fn implicit(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps) -> Parse<()> {
     Ok(())
 }
 
-/// Message 16: the columns of a query.
-fn describe(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, keep_defines: bool) -> Parse<()> {
+/// Message 16: the columns of a query. `changed` as [`describe_body`] sets
+/// it.
+fn describe(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, changed: &mut bool) -> Parse<()> {
     let n = r.u8()? as usize;
     r.skip(n)?;
-    describe_body(r, cols, caps, keep_defines)
+    describe_body(r, cols, caps, changed)
 }
 
 /// The columns of a query, as they also come for a cursor a statement
-/// opened.
-fn describe_body(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, keep_defines: bool) -> Parse<()> {
+/// opened. Sets `changed` if rows cannot be read by the new description of
+/// a cursor that `cols` described before.
+///
+/// A server that parses a cached statement again (its table changed, or it
+/// aged out of the shared pool) sends the rows with the new description,
+/// each value in a form that depends on the old and the new type and on how
+/// the column was defined: a `BLOB` defined as `LONG RAW` comes with no
+/// value at all, a `CLOB` that was a `VARCHAR2` as a `LONG`. Only columns
+/// of the same types, none of them defined, come as they are described.
+fn describe_body(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, changed: &mut bool) -> Parse<()> {
     r.sb()?; // the longest row
     let count = r.count(1000)?;
     if count > 0 {
@@ -2395,6 +2414,7 @@ fn describe_body(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, keep_defin
     }
     // Columns are reused, names and all, so that describing the same
     // columns again allocates nothing.
+    *changed |= cols.len() != count;
     if cols.len() > count {
         cols.truncate(count);
     }
@@ -2403,12 +2423,9 @@ fn describe_body(r: &mut Rd<'_>, cols: &mut Vec<Column>, caps: &Caps, keep_defin
             cols.push(Column::default());
         }
         let Some(col) = cols.get_mut(i) else { return Err(Stop::Bad("column out of range")) };
-        let define = if keep_defines { col.define } else { 0 };
-        let old = col.info.ty;
+        let (old, define) = (col.info.ty, col.define);
         column(r, col, caps)?;
-        if col.info.ty == old {
-            col.define = define;
-        }
+        *changed |= col.info.ty != old || define != 0 || needs_define(old);
     }
     r.skip_dlc()?;
     if caps.ttc >= 3 {
@@ -2577,8 +2594,7 @@ fn row(r: &mut Rd<'_>, st: &mut Reply, cols: &[Column], max: usize) -> Parse<()>
                 }
             }
             ty::CLOB | ty::BLOB | ty::BFILE | ty::JSON | ty::VECTOR if col.define == 0 => {
-                // A locator, which comes only in the reply to a statement
-                // described again on its cached cursor: run afresh.
+                // A locator, of a column not defined.
                 if r.ub()? > 0 {
                     r.skip_clr()?;
                 }
@@ -2651,7 +2667,7 @@ fn out_binds(r: &mut Rd<'_>, st: &mut Reply, caps: &Caps, max: usize) -> Parse<(
             r.u8()?;
             let k = base + opened;
             let child = child_at(st, k)?;
-            describe_body(r, &mut child.cols, caps, false)?;
+            describe_body(r, &mut child.cols, caps, &mut false)?;
             child.cursor = r.ub()?.min(u32::MAX as u64) as u32;
             let open = child.cursor != 0;
             st.raws.push(if open { Raw::Cursor(k as u32) } else { Raw::Null });

@@ -4,6 +4,22 @@
 //! messages, so after the first few operations its capacity covers every
 //! message and these calls never allocate.
 
+/// Buffers up to this size are given room to a power of two.
+const ROUNDED: usize = 1 << 20;
+
+/// Makes room in `out` for the `n` bytes a body unpacks to, with some to
+/// spare: answers to one request differ by a few bytes (a timing or a
+/// counter gains a digit), and one a byte longer than the longest so far
+/// must not grow a warm buffer. Larger bodies get just what they need, as
+/// their buffers are not held.
+pub(crate) fn room(out: &mut Vec<u8>, n: usize) {
+    let need = out.len().saturating_add(n);
+    if out.capacity() < need {
+        let want = if need <= ROUNDED { need.next_power_of_two() } else { need };
+        out.reserve(want - out.len());
+    }
+}
+
 /// Big- and little-endian writers on a growable byte buffer.
 pub trait BufMut {
     /// Appends one byte.

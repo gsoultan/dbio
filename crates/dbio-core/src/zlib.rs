@@ -170,7 +170,7 @@ fn inflate_inner(src: &[u8], n: usize, out: &mut Vec<u8>) -> Result<(), ()> {
 /// reader, aligned to the byte after the last block.
 pub(crate) fn blocks<'a>(body: &'a [u8], n: usize, out: &mut Vec<u8>) -> Result<Bits<'a>, ()> {
     out.clear();
-    out.reserve(n);
+    crate::buf::room(out, n);
     let mut b = Bits { b: body, at: 0, acc: 0, n: 0 };
     loop {
         let last = b.bits(1)?;

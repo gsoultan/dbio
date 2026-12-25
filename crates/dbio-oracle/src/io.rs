@@ -301,6 +301,30 @@ impl<S: Transport> Io<S> {
         Ok(())
     }
 
+    /// Calls the reply being read off, however much of it is still to
+    /// come: sends an interrupt marker, drops what arrives until the server
+    /// answers it with a break, and starts the reply afresh with what
+    /// follows, the error the call ended with (ORA-01013).
+    #[cold]
+    pub(crate) async fn cancel(&mut self) -> Result<()> {
+        self.send_packet(PKT_MARKER, &[1, 0, 3]).await?;
+        loop {
+            let (typ, s, e) = self.packet().await?;
+            match typ {
+                // Opened all the same: the checksums run on from packet to
+                // packet, through the break.
+                PKT_DATA => {
+                    let b = self.inb.get_mut(s + 2..e).unwrap_or_default();
+                    if let Some(sec) = self.sec.as_deref_mut().filter(|_| !b.is_empty()) {
+                        sec.open(b)?;
+                    }
+                }
+                PKT_MARKER => return self.reset().await,
+                _ => return Err(Error::Protocol("a packet that is neither data nor a marker after an interrupt")),
+            }
+        }
+    }
+
     /// Answers the server's break: sends a reset marker, skips the markers
     /// that follow, and starts the reply afresh from the first data packet
     /// after them; what had arrived of it before is dropped.
