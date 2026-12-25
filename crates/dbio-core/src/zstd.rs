@@ -586,7 +586,7 @@ impl Decoder {
     pub fn decompress(&mut self, data: &[u8], n: usize, out: &mut Vec<u8>) -> Result<(), Corrupt> {
         let start = out.len();
         let end = start.checked_add(n).ok_or(Corrupt)?;
-        out.reserve(n);
+        crate::buf::room(out, n);
         let tables = self.tables.get_or_insert_with(|| {
             Box::new(Tables {
                 ll: Fse::new(),

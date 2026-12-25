@@ -150,7 +150,7 @@ fn decompress_inner(src: &[u8], n: usize, out: &mut Vec<u8>) -> Result<(), ()> {
     let mut r = src.get(skip..).ok_or(())?;
     let base = out.len();
     let end = base.checked_add(n).ok_or(())?;
-    out.reserve(n);
+    crate::buf::room(out, n);
     while let Some((&tag, rest)) = r.split_first() {
         r = rest;
         let (len, off) = match tag & 3 {
