@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "dbio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-core",
  "dbio-mssql",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-arangodb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-cassandra"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-clickhouse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-cockroach"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cross-krb5",
  "getrandom 0.2.17",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-druid"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-elastic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-gremlin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-hive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-milvus"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-mongo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "dbio-bench-harness",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-mssql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "dbio-core",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-mysql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-nebula"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-neo4j"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-oracle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "dbio-bench-harness",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-postgres"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-qdrant"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-redis"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-trino"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-weaviate"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbio-bench-harness",
  "dbio-core",

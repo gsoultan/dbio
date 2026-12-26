@@ -241,13 +241,14 @@ impl Ring {
             return &[];
         }
         let i = self.position(token);
-        if let Some(p) = self.by_keyspace.get(keyspace).and_then(|&k| self.placements.get(k as usize))
-            && p.stride > 0
-            && let Some(reps) = p.reps.get(i * p.stride..(i + 1) * p.stride)
-        {
-            let n = reps.iter().position(|&h| h == NONE).unwrap_or(reps.len());
-            if n > 0 {
-                return reps.get(..n).unwrap_or_default();
+        if let Some(p) = self.by_keyspace.get(keyspace).and_then(|&k| self.placements.get(k as usize)) {
+            if p.stride > 0 {
+                if let Some(reps) = p.reps.get(i * p.stride..(i + 1) * p.stride) {
+                    let n = reps.iter().position(|&h| h == NONE).unwrap_or(reps.len());
+                    if n > 0 {
+                        return reps.get(..n).unwrap_or_default();
+                    }
+                }
             }
         }
         self.owners.get(i..i + 1).unwrap_or_default()

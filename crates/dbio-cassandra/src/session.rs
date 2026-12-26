@@ -169,27 +169,27 @@ fn port_taken(e: &Error) -> bool {
 /// fewest connections: connections to others are held until one lands on
 /// the shard wanted, then let go. Past a bound, any will do.
 pub(crate) async fn open_on_shard<S: Connect>(config: &Config, shard: Option<u16>, door: &Door) -> Result<Core<S>> {
-    if let (Some(want), Some(p), Some((host, _))) = (shard, door.port, config.hosts.first())
-        && !door.shut.load(Ordering::Relaxed)
-    {
-        for _ in 0..PORT_TRIES {
-            let Some(from) = door.local_port(want, p.shards) else { break };
-            match Core::<S>::open_from(config, host, p.port, from, p.version).await {
-                Ok(c) if c.shard.map(|s| s.0) == Some(want) => return Ok(c),
-                // The node saw another source port: something on the way
-                // rewrites them.
-                Ok(_) => {
-                    door.shut.store(true, Ordering::Relaxed);
-                    break;
+    if let (Some(want), Some(p), Some((host, _))) = (shard, door.port, config.hosts.first()) {
+        if !door.shut.load(Ordering::Relaxed) {
+            for _ in 0..PORT_TRIES {
+                let Some(from) = door.local_port(want, p.shards) else { break };
+                match Core::<S>::open_from(config, host, p.port, from, p.version).await {
+                    Ok(c) if c.shard.map(|s| s.0) == Some(want) => return Ok(c),
+                    // The node saw another source port: something on the way
+                    // rewrites them.
+                    Ok(_) => {
+                        door.shut.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(e) if port_taken(&e) => {}
+                    // The port cannot be reached, or bound to, from here: the
+                    // normal port still serves.
+                    Err(Error::Io(_)) => {
+                        door.shut.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) if port_taken(&e) => {}
-                // The port cannot be reached, or bound to, from here: the
-                // normal port still serves.
-                Err(Error::Io(_)) => {
-                    door.shut.store(true, Ordering::Relaxed);
-                    break;
-                }
-                Err(e) => return Err(e),
             }
         }
     }
@@ -818,25 +818,25 @@ impl<L: Lender> Shared<L> {
         let targets = plan.as_slice();
         let mut last = None;
         let mut from = 0;
-        if let (Some(delay), true, [t0, t1, ..]) = (self.config.speculative_delay, resend && !is_lwt(cql), targets)
-            && let Some(mut op2) = op.twin()
-        {
-            let raced = if <L::S as dbio_core::transport::Transport>::BLOCKING {
-                self.speculate_sliced(&topo, (t0, t1), delay, cql, params, (&mut op, &mut op2))
-            } else {
-                self.speculate(&topo, (t0, t1), delay, cql, params, (&mut op, &mut op2)).await
-            };
-            match raced {
-                Ok(Step::Done(r)) => return r,
-                Ok(Step::Next(e)) => {
-                    last = Some(e);
-                    from = 2;
-                }
-                Err(e) => {
-                    // The first node failed before the delay was up: go on
-                    // in order, from the second.
-                    last = Some(e);
-                    from = 1;
+        if let (Some(delay), true, [t0, t1, ..]) = (self.config.speculative_delay, resend && !is_lwt(cql), targets) {
+            if let Some(mut op2) = op.twin() {
+                let raced = if <L::S as dbio_core::transport::Transport>::BLOCKING {
+                    self.speculate_sliced(&topo, (t0, t1), delay, cql, params, (&mut op, &mut op2))
+                } else {
+                    self.speculate(&topo, (t0, t1), delay, cql, params, (&mut op, &mut op2)).await
+                };
+                match raced {
+                    Ok(Step::Done(r)) => return r,
+                    Ok(Step::Next(e)) => {
+                        last = Some(e);
+                        from = 2;
+                    }
+                    Err(e) => {
+                        // The first node failed before the delay was up: go on
+                        // in order, from the second.
+                        last = Some(e);
+                        from = 1;
+                    }
                 }
             }
         }
@@ -878,21 +878,21 @@ impl<L: Lender> Shared<L> {
         let mut b = pin!(self.on_target(topo, t1, cql, params, op2, (true, None)));
         let (mut ra, mut rb) = (None, None);
         let first = poll_fn(|cx| {
-            if ra.is_none()
-                && let Poll::Ready(s) = a.as_mut().poll(cx)
-            {
-                if let Step::Done(_) = s {
-                    return Poll::Ready(Some(s));
+            if ra.is_none() {
+                if let Poll::Ready(s) = a.as_mut().poll(cx) {
+                    if let Step::Done(_) = s {
+                        return Poll::Ready(Some(s));
+                    }
+                    ra = Some(s);
                 }
-                ra = Some(s);
             }
-            if rb.is_none()
-                && let Poll::Ready(s) = b.as_mut().poll(cx)
-            {
-                if let Step::Done(_) = s {
-                    return Poll::Ready(Some(s));
+            if rb.is_none() {
+                if let Poll::Ready(s) = b.as_mut().poll(cx) {
+                    if let Step::Done(_) = s {
+                        return Poll::Ready(Some(s));
+                    }
+                    rb = Some(s);
                 }
-                rb = Some(s);
             }
             if ra.is_some() && rb.is_some() { Poll::Ready(None) } else { Poll::Pending }
         })
@@ -1109,8 +1109,10 @@ async fn agree<S: Connect, L>(core: &mut Core<S>, topo: &Topo<L>, now: u64) {
                     // A node the session takes to be down cannot agree.
                     let up =
                         topo.hosts.iter().any(|h| Some(h.info.id) == id && h.down_until.load(Ordering::Relaxed) <= now);
-                    if up && let Some(v) = row.get::<Option<Uuid>, _>(1)? {
-                        versions.push(v.0);
+                    if up {
+                        if let Some(v) = row.get::<Option<Uuid>, _>(1)? {
+                            versions.push(v.0);
+                        }
                     }
                     Ok(())
                 })

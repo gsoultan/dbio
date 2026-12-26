@@ -4,17 +4,17 @@ resolver = "3"
 members = ["crates/*", "bench", "bench/harness"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/gsoultan/dbio"
 
 [workspace.dependencies]
-dbio-core = { path = "crates/dbio-core", version = "0.1.0" }
-dbio-postgres = { path = "crates/dbio-postgres", version = "0.1.0" }
-dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.0" }
-dbio-mssql = { path = "crates/dbio-mssql", version = "0.1.0" }
+dbio-core = { path = "crates/dbio-core", version = "0.1.1" }
+dbio-postgres = { path = "crates/dbio-postgres", version = "0.1.1" }
+dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.1" }
+dbio-mssql = { path = "crates/dbio-mssql", version = "0.1.1" }
 dbio-bench-harness = { path = "bench/harness" }
 # The async runtime the async API runs on: thread per core, io_uring (or
 # epoll) on Linux, kqueue on macOS, I/O completion ports on Windows.

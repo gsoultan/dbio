@@ -666,13 +666,13 @@ impl<S: Connect> Core<S> {
     async fn ready(&mut self) -> Result<()> {
         self.settle().await;
         self.check()?;
-        if let Some(every) = self.config.sniff_interval
-            && self.last_sniff.elapsed() >= every
-        {
-            // A failed sniff keeps the nodes known; it is tried again after
-            // the interval.
-            let _ = self.sniff_now().await;
-            self.check()?;
+        if let Some(every) = self.config.sniff_interval {
+            if self.last_sniff.elapsed() >= every {
+                // A failed sniff keeps the nodes known; it is tried again after
+                // the interval.
+                let _ = self.sniff_now().await;
+                self.check()?;
+            }
         }
         Ok(())
     }

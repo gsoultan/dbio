@@ -57,7 +57,13 @@ fn documents() {
         assert_eq!(c.delete(&index, &auto, Refresh::No).unwrap().result, "deleted");
         assert!(c.delete(&index, &auto, Refresh::No).unwrap_err().is_not_found());
         c.refresh(&index).unwrap();
-        c.refresh("").unwrap();
+        // Every index: the server answers 404 when a test alongside deletes
+        // its own index meanwhile, so that one answer is asked for again.
+        let mut tries = 0;
+        while let Err(e) = c.refresh("") {
+            tries += 1;
+            assert!(e.is_not_found() && !e.to_string().contains(&index) && tries < 20, "{e}");
+        }
         assert_eq!(c.count(&index, "").unwrap(), 2);
 
         let raw = c.request("GET", "/_cluster/health", "").unwrap();

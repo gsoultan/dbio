@@ -1558,11 +1558,12 @@ impl<'c, S: Connect> RawRows<'c, S> {
             let status = conn.end_status(s, e)?;
             conn.status = status;
             // A cursor's rows are all fetched, or this was no cursor's.
-            if let Source::Stmt(slot) = self.src
-                && (status & STATUS_CURSOR_EXISTS == 0 || status & STATUS_LAST_ROW_SENT != 0)
-                && let Ok(info) = conn.cache.info_mut(slot)
-            {
-                info.cursor = false;
+            if let Source::Stmt(slot) = self.src {
+                if status & STATUS_CURSOR_EXISTS == 0 || status & STATUS_LAST_ROW_SENT != 0 {
+                    if let Ok(info) = conn.cache.info_mut(slot) {
+                        info.cursor = false;
+                    }
+                }
             }
             if status & STATUS_MORE_RESULTS != 0 {
                 conn.drain_results().await?;

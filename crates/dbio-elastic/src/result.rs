@@ -1010,10 +1010,10 @@ pub(crate) fn publish_addresses(b: &[u8], mut f: impl FnMut(&str, u16)) -> Resul
                     return Ok(());
                 }
                 json::object(b, s, |k, s, e| {
-                    if k == b"publish_address"
-                        && let Some((host, port)) = b.get(s + 1..e.saturating_sub(1)).and_then(parse_address)
-                    {
-                        f(host, port);
+                    if k == b"publish_address" {
+                        if let Some((host, port)) = b.get(s + 1..e.saturating_sub(1)).and_then(parse_address) {
+                            f(host, port);
+                        }
                     }
                     Ok(())
                 })

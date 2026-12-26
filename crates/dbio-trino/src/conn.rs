@@ -742,12 +742,11 @@ impl<S: Connect + Pause> Core<S> {
     async fn log_in(&mut self) -> Result<()> {
         let Some(ext) = self.config.external_auth.clone() else { return Err(Error::Auth) };
         let current = self.auth.strip_prefix("Bearer ").unwrap_or_default();
-        if let Ok(t) = ext.token.lock()
-            && !t.is_empty()
-            && *t != current
-        {
-            self.auth = format!("Bearer {t}");
-            return Ok(());
+        if let Ok(t) = ext.token.lock() {
+            if !t.is_empty() && *t != current {
+                self.auth = format!("Bearer {t}");
+                return Ok(());
+            }
         }
         let (redirect, token_server) = challenge_uris(&self.challenge).ok_or(Error::Auth)?;
         let mut next = self.local_path(token_server)?;
@@ -1106,10 +1105,10 @@ impl<S: Connect + Pause> Core<S> {
                 if keep && (200..300).contains(&head.status) {
                     seg_buf.extend_from_slice(io.body());
                 }
-                if head.close
-                    && let Some(mut io) = spool.take()
-                {
-                    io.shutdown();
+                if head.close {
+                    if let Some(mut io) = spool.take() {
+                        io.shutdown();
+                    }
                 }
                 Ok(head.status)
             }
