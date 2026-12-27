@@ -1,6 +1,6 @@
 //! Weaviate, over REST and GraphQL.
 
-use crate::lab::{CONNECT, Ctx, Done, Driver, IO, Verdict};
+use crate::lab::{CONNECT, Ctx, Done, Driver, IO, RESTARTED, Verdict};
 use dbio_weaviate::{Batch, Config, Conn, Error, GetRequest, NearVector, Object};
 
 pub struct It;
@@ -100,7 +100,14 @@ macro_rules! ops {
                         ..Default::default()
                     };
                     let mut hits = $aw!(c.search(&r))?;
-                    let Some(h) = hits.next()? else { wrong!("no hit") };
+                    let Some(h) = hits.next()? else {
+                        // Killed, Weaviate 1.33 keeps the objects and can
+                        // lose their vector index: it finds none itself.
+                        if RESTARTED.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        wrong!("no hit")
+                    };
                     let n: i64 = h.get("n")?;
                     // The index is approximate, and an object being replaced
                     // leaves it for a moment.

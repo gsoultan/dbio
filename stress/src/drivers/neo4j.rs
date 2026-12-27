@@ -24,6 +24,8 @@ fn verdict(e: &Error) -> Verdict {
         Error::Db(d) if ["DatabaseUnavailable", "Shutdown", "AuthProvider"].iter().any(|s| d.code.contains(s)) => {
             Verdict::Down
         }
+        // A plan with the index that the churn is just making.
+        Error::Db(d) if d.message.contains("Index is still populating") => Verdict::Fine,
         // The kernel is stopping under the transaction.
         Error::Db(d) if d.code == "Neo.DatabaseError.Transaction.TransactionStartFailed" => Verdict::Down,
         _ => Verdict::Bad,

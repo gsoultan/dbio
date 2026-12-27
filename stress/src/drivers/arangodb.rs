@@ -21,7 +21,8 @@ fn verdict(e: &Error) -> Verdict {
     match e {
         Error::Io(_) | Error::Closed => Verdict::Net,
         Error::Db(d) => match (d.status, d.num) {
-            (503, _) | (_, 30 | 1457 | 21003) => Verdict::Down,
+            // 401 as it starts, before it has read its users.
+            (401 | 503, _) | (_, 30 | 1457 | 21003) => Verdict::Down,
             // A write conflict, a lock timeout.
             (_, 1200 | 18 | 28) => Verdict::Fine,
             _ => Verdict::Bad,

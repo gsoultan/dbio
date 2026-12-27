@@ -80,6 +80,9 @@ pub struct Ctx {
     pub op: &'static str,
 }
 
+/// Whether the server has been killed, for what it does not keep then.
+pub static RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A driver under test.
 pub trait Driver: Sized + Send + Sync + 'static {
     type Error: Display + std::fmt::Debug + Send;
@@ -552,7 +555,10 @@ pub fn run<D: Driver>(name: &str, port: u16, o: Options) -> u64 {
             if let Some(cmd) = o.restart.as_ref().filter(|_| restarted.elapsed().as_secs() >= o.restart_every) {
                 let _down = down.lock().unwrap_or_else(|e| e.into_inner());
                 match std::process::Command::new("sh").args(["-c", cmd]).output() {
-                    Ok(out) if out.status.success() => restarts += 1,
+                    Ok(out) if out.status.success() => {
+                        restarts += 1;
+                        RESTARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     r => println!("restart failed: {r:?}"),
                 }
                 if let Err(e) = direct::<D>(&manager, Duration::from_secs(300)) {
