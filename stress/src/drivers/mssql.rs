@@ -59,7 +59,8 @@ fn churn(c: &mut Conn, x: &mut Ctx) -> Result<(), Error> {
         5 => "UPDATE STATISTICS st_churn".into(),
         6 => "EXEC sp_recompile 'st_churn'".into(),
         7 => "DBCC FREEPROCCACHE WITH NO_INFOMSGS".into(),
-        _ => "TRUNCATE TABLE st_bulk".into(),
+        // Waits for every load under way, and makes the next ones wait.
+        _ => "SET LOCK_TIMEOUT 300; TRUNCATE TABLE st_bulk; SET LOCK_TIMEOUT -1".into(),
     };
     c.execute(&sql, &()).map(drop)
 }

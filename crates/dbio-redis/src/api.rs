@@ -200,10 +200,10 @@ macro_rules! conn_api {
             &self.core.version
         }
 
-        /// Whether the connection was closed, by [`Conn::close`] or after an
-        /// error that left it unusable.
+        /// Whether the connection was closed, by [`Conn::close`], after an
+        /// error that left it unusable, or by a command dropped part way.
         pub fn is_closed(&self) -> bool {
-            self.core.broken
+            self.core.is_closed()
         }
 
         /// Whether the connection looks usable, with no round trip: nothing

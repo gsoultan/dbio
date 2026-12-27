@@ -83,10 +83,12 @@ macro_rules! drivers {
 #[macro_use]
 mod sql;
 
+mod mongo;
 mod mssql;
 mod mysql;
 mod oracle;
 mod postgres;
+mod redis;
 
 drivers! {
     "postgres" postgres 5432,
@@ -94,4 +96,6 @@ drivers! {
     "mysql" mysql 3307,
     "mssql" mssql 1433,
     "oracle" oracle 1521,
+    "redis" redis 6379,
+    "mongo" mongo 27017,
 }

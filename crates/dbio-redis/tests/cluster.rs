@@ -422,3 +422,39 @@ fn kinetio_pipeline_and_replica_reads() {
         p.send().await.unwrap().finish().unwrap();
     });
 }
+
+/// A command or a pipeline dropped while its replies were on their way
+/// costs its connections, not the next command.
+#[cfg(feature = "kinetio")]
+#[test]
+fn kinetio_dropped_commands_leave_the_cluster_usable() {
+    let _serial = serial();
+    let Some(u) = url() else { return };
+    kinetio::block_on(async move {
+        let mut c = dbio_redis::kinetio::Cluster::connect(&u).await.unwrap();
+        let key = format!("kd:{}", std::process::id());
+        for i in 0..20 {
+            c.set(&key, i).await.unwrap();
+            let slow = Duration::from_millis(5);
+            let args = ("BLPOP", format!("{key}:none"), 1);
+            assert!(kinetio::time::timeout(slow, c.cmd::<Option<Vec<String>>, _>(&args)).await.is_err());
+            let v: Option<i64> = c.get(format!("{key}:none")).await.unwrap();
+            assert_eq!(v, None);
+            assert_eq!(c.get::<i64, _>(&key).await.unwrap(), Some(i));
+
+            let mut p = c.pipeline();
+            for n in 0..30 {
+                p.cmd(&("SET", format!("{key}:{n}"), n));
+            }
+            p.cmd(&("BLPOP", format!("{key}:none"), 1));
+            assert!(kinetio::time::timeout(slow, p.send()).await.is_err());
+            for n in 0..30 {
+                assert_eq!(c.get::<i64, _>(format!("{key}:{n}")).await.unwrap(), Some(n), "round {i}");
+            }
+        }
+        for n in 0..30 {
+            let _: i64 = c.cmd(&("DEL", format!("{key}:{n}"))).await.unwrap();
+        }
+        let _: i64 = c.cmd(&("DEL", &key)).await.unwrap();
+    });
+}
