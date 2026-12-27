@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use dbio_core::connect::Connect;
+use dbio_core::kept::Rest;
 use dbio_core::transport;
 use std::io;
 
@@ -66,6 +67,8 @@ pub(crate) struct Io<S> {
     pub(crate) interrupted: bool,
     /// Requests answered on this connection.
     pub(crate) served: u64,
+    /// Since when the connection rests.
+    pub(crate) rest: Rest,
 }
 
 impl<S: Connect> Io<S> {
@@ -87,6 +90,7 @@ impl<S: Connect> Io<S> {
             got: 0,
             interrupted: false,
             served: 0,
+            rest: Rest::new(),
         }
     }
 
@@ -246,6 +250,7 @@ impl<S: Connect> Io<S> {
     pub(crate) fn done(&mut self) {
         self.interrupted = false;
         self.served += 1;
+        self.rest = Rest::new();
     }
 
     /// Bytes of the buffer, from [`Io::line`] or [`Io::rest`].

@@ -20,7 +20,7 @@ fn config(port: u16) -> Config {
 fn verdict(e: &Error) -> Verdict {
     match e {
         Error::Io(_) | Error::Closed => Verdict::Net,
-        Error::Server(e) if ["LOADING", "MASTERDOWN"].contains(&&*e.kind) => Verdict::Down,
+        _ if e.kind().is_some_and(|k| ["LOADING", "MASTERDOWN"].contains(&k)) => Verdict::Down,
         // The key watched changed.
         Error::TxAborted(None) => Verdict::Fine,
         _ => Verdict::Bad,

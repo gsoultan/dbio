@@ -12,6 +12,7 @@ use super::hpack;
 use crate::error::{DbError, Error, Result};
 use dbio_core::connect::Connect;
 use dbio_core::gzip::{self, Gzip};
+use dbio_core::kept::Rest;
 use dbio_core::transport;
 use std::io;
 
@@ -118,6 +119,8 @@ pub(crate) struct H2<S> {
     pub(crate) interrupted: bool,
     /// Calls answered on this connection.
     pub(crate) served: u64,
+    /// Since when the connection rests.
+    rest: Rest,
     /// The server is going away: the connection takes no more calls.
     pub(crate) goaway: bool,
     /// The server did not process the call (GOAWAY or REFUSED_STREAM): it
@@ -186,8 +189,34 @@ impl<S: Connect> H2<S> {
             got: 0,
             interrupted: false,
             served: 0,
+            rest: Rest::new(),
             goaway: false,
             refused: false,
+        }
+    }
+
+    /// Whether a connection that rested is still open, found without a round
+    /// trip: before a call that cannot be made twice. What the server sent
+    /// meanwhile, such as a PING, is kept for the call to read.
+    pub(crate) fn open_still(&mut self) -> bool {
+        if !self.rest.is_long() {
+            return true;
+        }
+        if self.head == self.tail {
+            self.head = 0;
+            self.tail = 0;
+        }
+        let room = self.buf.get_mut(self.tail..).unwrap_or_default();
+        if room.is_empty() {
+            return true;
+        }
+        match self.stream.try_read(room) {
+            Ok(0) => false,
+            Ok(n) => {
+                self.tail += n;
+                true
+            }
+            Err(e) => matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
         }
     }
 
@@ -662,6 +691,7 @@ impl<S: Connect> H2<S> {
     fn finish(&mut self, resp: &Resp, max: usize) -> Result<(usize, usize)> {
         self.interrupted = false;
         self.served += 1;
+        self.rest = Rest::new();
         if resp.http_status != 200 {
             // A proxy, or a server that is not gRPC.
             let code = match resp.http_status {

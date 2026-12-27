@@ -83,9 +83,13 @@ macro_rules! drivers {
 #[macro_use]
 mod sql;
 
+mod arangodb;
+mod cassandra;
+mod clickhouse;
 mod mongo;
 mod mssql;
 mod mysql;
+mod neo4j;
 mod oracle;
 mod postgres;
 mod redis;
@@ -98,4 +102,9 @@ drivers! {
     "oracle" oracle 1521,
     "redis" redis 6379,
     "mongo" mongo 27017,
+    "cassandra" cassandra 9042,
+    "scylla" cassandra 9043,
+    "clickhouse" clickhouse 9000,
+    "neo4j" neo4j 7687,
+    "arangodb" arangodb 8529,
 }

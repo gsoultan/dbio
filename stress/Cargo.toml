@@ -11,6 +11,10 @@ dbio-postgres = { workspace = true, features = ["kinetio"] }
 dbio-mysql = { workspace = true, features = ["kinetio"] }
 dbio-mssql = { workspace = true, features = ["kinetio"] }
 dbio-oracle = { path = "../crates/dbio-oracle", features = ["kinetio"] }
+dbio-cassandra = { path = "../crates/dbio-cassandra", features = ["kinetio"] }
+dbio-clickhouse = { path = "../crates/dbio-clickhouse", features = ["kinetio"] }
+dbio-neo4j = { path = "../crates/dbio-neo4j", features = ["kinetio"] }
+dbio-arangodb = { path = "../crates/dbio-arangodb", features = ["kinetio"] }
 dbio-redis = { path = "../crates/dbio-redis", features = ["kinetio"] }
 dbio-mongo = { path = "../crates/dbio-mongo", features = ["kinetio"] }
 kinetio = { workspace = true, default-features = true }

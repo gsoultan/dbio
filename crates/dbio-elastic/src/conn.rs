@@ -6,7 +6,9 @@
 //! dead timeout and the request sent to the next: any request whose
 //! connection never opened, and a GET, HEAD, PUT or DELETE, which run the
 //! same however many times they arrive, also when the connection fails or
-//! the node answers 502, 503 or 504. A POST is never sent twice.
+//! the node answers 502, 503 or 504. A POST is never sent twice, but for a
+//! search, whose answer is all it is for, on a kept-alive connection the
+//! node closed while idle.
 //!
 //! Each response is read whole into the connection's buffer and parsed
 //! where it lies; what the client returns borrows it until the next
@@ -24,8 +26,17 @@ use crate::result::{
 use crate::row::{Binder, Cell, Column, FromRow, Params, Row, split_row};
 use crate::value::{json_float, json_string};
 use dbio_core::connect::Connect;
+use dbio_core::kept::hung_up;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// Whether a POST to `target` only reads. Not so `/_search/scroll` and a SQL
+/// cursor: asked for twice, they skip a page.
+fn reads(target: &[u8]) -> bool {
+    let path = target.split(|&c| c == b'?').next().unwrap_or_default();
+    let last = path.rsplit(|&c| c == b'/').next().unwrap_or_default();
+    matches!(last, b"_search" | b"_msearch" | b"_mget" | b"_count")
+}
 
 /// How long closing a cursor or a scroll may wait for the server.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -492,6 +503,7 @@ impl<S: Connect> Core<S> {
         let idempotent = matches!(self.method, "GET" | "HEAD" | "PUT" | "DELETE");
         let no_body = self.method == "HEAD";
         let nodes = self.nodes.len();
+        let safe = idempotent || reads(&self.target);
         let mut tries = 0;
         let mut stale_retry = true;
         loop {
@@ -516,6 +528,10 @@ impl<S: Connect> Core<S> {
             self.write_request(body, ndjson, packed);
             let Core { io, req, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            if !safe && !fresh && io.rest.is_long() && !io.stream.idle_ok() {
+                self.drop_io();
+                continue;
+            }
             io.reset();
             let served = io.served;
             let r = async {
@@ -538,7 +554,7 @@ impl<S: Connect> Core<S> {
                     return Ok(h);
                 }
                 Err(e) => {
-                    let stale = !fresh && served > 0 && io.got == 0 && matches!(e, Error::Io(_));
+                    let stale = safe && !fresh && served > 0 && io.got == 0 && matches!(&e, Error::Io(e) if hung_up(e));
                     self.drop_io();
                     if stale && stale_retry {
                         // A kept-alive connection the server closed while it
