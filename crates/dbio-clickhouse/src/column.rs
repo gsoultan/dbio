@@ -1236,6 +1236,30 @@ impl Column {
         data.get(from..from + n.width).unwrap_or_default()
     }
 
+    /// The bytes of value `row` of node `k` if it is a plain column of type
+    /// `ty`, whose values are `N` bytes each: most reads end here. `None`
+    /// says nothing about the value, only that it takes the longer way.
+    #[inline(always)]
+    pub(crate) fn plain<const N: usize>(&self, data: &[u8], k: usize, row: usize, ty: Ty) -> Option<[u8; N]> {
+        let n = self.nodes.get(k)?;
+        if n.ty != ty || n.sparse || row >= OWN_ROW {
+            return None;
+        }
+        let from = n.off.wrapping_add(row.wrapping_mul(N));
+        data.get(from..)?.first_chunk::<N>().copied()
+    }
+
+    /// As [`plain`](Self::plain), for a `String` column.
+    #[inline(always)]
+    pub(crate) fn plain_string<'d>(&self, data: &'d [u8], k: usize, row: usize) -> Option<&'d [u8]> {
+        let n = self.nodes.get(k)?;
+        if n.ty != Ty::String || n.sparse || row >= OWN_ROW {
+            return None;
+        }
+        let &(s, l) = self.strs.get(n.off.wrapping_add(row))?;
+        data.get(s as usize..)?.get(..l as usize)
+    }
+
     /// A string value's bytes.
     #[inline(always)]
     pub(crate) fn string<'d>(&self, data: &'d [u8], n: &Node, row: usize) -> &'d [u8] {
