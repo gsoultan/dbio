@@ -20,6 +20,8 @@ fn config(port: u16) -> Config {
 fn verdict(e: &Error) -> Verdict {
     match e {
         Error::Io(_) | Error::Closed => Verdict::Net,
+        // ScyllaDB's word for a PREPARE that met a change of its table.
+        Error::Db(d) if d.message == "std::exception" => Verdict::Fine,
         // Starting: the roles or the replicas are not there yet.
         Error::Db(d)
             if [
