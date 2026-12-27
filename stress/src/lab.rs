@@ -157,19 +157,23 @@ impl Lab {
         (c != TROUBLE && self.now() > c + GRACE.as_millis() as u64).then_some(c)
     }
 
-    fn note(&self, what: String) {
+    /// Counts a failure; how many of its kind there have been.
+    fn note(&self, what: String) -> u64 {
         let mut m = self.errors.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() < 500 || m.contains_key(&what) {
-            *m.entry(what).or_default() += 1;
+        if m.len() >= 500 && !m.contains_key(&what) {
+            return u64::MAX;
         }
+        let n = m.entry(what).or_default();
+        *n += 1;
+        *n
     }
 
     pub fn bad(&self, what: String) {
         let n = self.bad.fetch_add(1, Relaxed);
-        if n < 200 {
+        let of_its_kind = self.note(format!("BAD {}", shape(&what)));
+        if n < 200 || of_its_kind < 4 {
             println!("BAD [{:>7.1}s] {what}", self.begun.elapsed().as_secs_f64());
         }
-        self.note(format!("BAD {}", shape(&what)));
     }
 
     fn begin(&self, w: usize, op: &'static str) {
@@ -489,7 +493,7 @@ pub fn run<D: Driver>(name: &str, port: u16, o: Options) -> u64 {
                         if let Err(e) = D::churn(c, &mut x) {
                             match D::verdict(&e) {
                                 Verdict::Bad => lab.bad(format!("churn: {e}")),
-                                _ => lab.note(format!("churn: {}", shape(&e.to_string()))),
+                                _ => drop(lab.note(format!("churn: {}", shape(&e.to_string())))),
                             }
                             conn = None;
                         }

@@ -566,11 +566,16 @@ fn broken_logins_are_refused() {
     bad.extend(b"Error validating the login");
     let e = Conn::connect_config(&config(true, serve(true, bad, vec![]))).unwrap_err();
     assert!(matches!(e, Error::Auth(ref m) if &**m == "Error validating the login"), "{e:?}");
-    // A SASL reply too long, a server that is not SASL, and one that hangs up.
-    for sasl in [vec![5, 0x7f, 0xff, 0xff, 0xff], b"HTTP/1.1 400 Bad\r\n\r\n".to_vec(), vec![]] {
+    // A SASL reply too long, and a server that is not SASL.
+    for sasl in [vec![5, 0x7f, 0xff, 0xff, 0xff], b"HTTP/1.1 400 Bad\r\n\r\n".to_vec()] {
         let e = Conn::connect_config(&config(true, serve(true, sasl, vec![]))).unwrap_err();
         assert!(matches!(e, Error::Protocol(_)), "{e:?}");
     }
+    // One that hangs up may only be restarting: an I/O error, for the caller
+    // to try again, that says what else may be wrong.
+    let e = Conn::connect_config(&config(true, serve(true, vec![], vec![]))).unwrap_err();
+    assert!(matches!(&e, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof), "{e:?}");
+    assert!(e.to_string().contains("NOSASL"), "{e}");
     // A session refused, an exception, a reply to another call, an old protocol.
     let mut t = T::default();
     status(&mut t, 3);

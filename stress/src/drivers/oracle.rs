@@ -25,8 +25,9 @@ fn verdict(e: &Error) -> Verdict {
             | 12521 | 12526 | 12528 | 12537 | 12541 | 12547 | 12564 | 12757 | 27101 | 28 | 18 | 20 | 1012 | 603 => {
                 Verdict::Down
             }
-            // Deadlock, busy, the table's definition changed.
-            60 | 54 | 8176 | 1410 | 8103 | 14411 | 1466 | 1555 => Verdict::Fine,
+            // Deadlock, busy, the table's definition changed, a column
+            // dropped for the one that takes its name a moment later.
+            904 | 60 | 54 | 8176 | 1410 | 8103 | 14411 | 1466 | 1555 => Verdict::Fine,
             _ => Verdict::Bad,
         },
         _ => Verdict::Bad,
@@ -49,6 +50,14 @@ fn setup(c: &mut Conn) -> Result<(), Error> {
 }
 
 fn churn(c: &mut Conn, x: &mut Ctx) -> Result<(), Error> {
+    // The change of a column below, cut short before its last step.
+    let v: i64 = c.query_scalar(
+        "SELECT COUNT(*) FROM user_tab_columns WHERE table_name = 'ST_CHURN' AND column_name = 'V'",
+        &(),
+    )?;
+    if v == 0 {
+        return c.execute("ALTER TABLE st_churn RENAME COLUMN v2 TO v", &()).map(drop);
+    }
     let has: i64 = c.query_scalar(
         "SELECT COUNT(*) FROM user_tab_columns WHERE table_name = 'ST_CHURN' AND column_name = 'EXTRA'",
         &(),
@@ -134,7 +143,8 @@ macro_rules! ops {
                     let Some(r) = $aw!(rows.next())? else { wrong!("no row {id}") };
                     same!(r.get::<i32, _>("ID")?, id, "id");
                     same!(r.get::<String, _>("NOTE")?, format!("n{id}"), "note");
-                    same!(r.get::<String, _>("V")?, (id * 3).to_string(), "v");
+                    let v = r.get::<String, _>("V").or_else(|_| r.get("V2"));
+                    same!(v?, (id * 3).to_string(), "v");
                     if $aw!(rows.next())?.is_some() {
                         wrong!("two rows {id}");
                     }
