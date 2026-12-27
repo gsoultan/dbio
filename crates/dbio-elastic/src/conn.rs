@@ -4,11 +4,11 @@
 //! A client keeps one connection, to one node of the cluster, and sends
 //! each request on it. A node that cannot be reached is passed over for the
 //! dead timeout and the request sent to the next: any request whose
-//! connection never opened, and a GET, HEAD, PUT or DELETE, which run the
-//! same however many times they arrive, also when the connection fails or
-//! the node answers 502, 503 or 504. A POST is never sent twice, but for a
-//! search, whose answer is all it is for, on a kept-alive connection the
-//! node closed while idle.
+//! connection never opened, and a GET or a HEAD also when the connection
+//! fails or the node answers 502, 503 or 504. A search, though a POST, is
+//! sent again when a kept-alive connection turns out closed. A write that may have run is never sent twice, not even a PUT or a
+//! DELETE: the second answer would be that the document is there already, or
+//! is not there, and what another client wrote meanwhile would be undone.
 //!
 //! Each response is read whole into the connection's buffer and parsed
 //! where it lies; what the client returns borrows it until the next
@@ -500,7 +500,7 @@ impl<S: Connect> Core<S> {
     }
 
     async fn send_loop(&mut self, body: Option<&[u8]>, ndjson: bool, packed: bool) -> Result<Head> {
-        let idempotent = matches!(self.method, "GET" | "HEAD" | "PUT" | "DELETE");
+        let idempotent = matches!(self.method, "GET" | "HEAD");
         let no_body = self.method == "HEAD";
         let nodes = self.nodes.len();
         let safe = idempotent || reads(&self.target);
