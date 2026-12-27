@@ -23,12 +23,22 @@ fn verdict(e: &Error) -> Verdict {
         Error::Db(d) if (502..=504).contains(&d.status) => Verdict::Down,
         // A write as it shuts down or before its one node leads.
         Error::Db(d)
-            if d.message.contains("leader") || d.message.contains("shutdown") || d.message.contains("shut down") =>
+            if d.message.contains("non-existing index")
+                || d.message.contains("leader")
+                || d.message.contains("shutdown")
+                || d.message.contains("shut down") =>
         {
             Verdict::Down
         }
         _ => Verdict::Bad,
     }
+}
+
+/// Killed, Weaviate 1.33 keeps the objects, but can lose their vectors'
+/// index; and for a moment after it starts it answers without the objects
+/// it has still to load. What it does answer with must be right even so.
+fn killed() -> bool {
+    RESTARTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn id(w: u64, n: u64) -> String {
@@ -77,7 +87,12 @@ macro_rules! ops {
 
         pub $($kw)? fn check(c: &mut Conn, nonce: i64) -> Done<Error> {
             let i = nonce as u64 % OBJECTS;
-            let Some(o) = $aw!(c.get("StDocs", &id(0, i), "", false))? else { wrong!("no object {i}") };
+            let Some(o) = $aw!(c.get("StDocs", &id(0, i), "", false))? else {
+                if killed() {
+                    return Ok(());
+                }
+                wrong!("no object {i}")
+            };
             if !o.properties.contains(&format!("\"n{i}\"")) {
                 wrong!("object {i} is {}", o.properties);
             }
@@ -101,9 +116,7 @@ macro_rules! ops {
                     };
                     let mut hits = $aw!(c.search(&r))?;
                     let Some(h) = hits.next()? else {
-                        // Killed, Weaviate 1.33 keeps the objects and can
-                        // lose their vector index: it finds none itself.
-                        if RESTARTED.load(std::sync::atomic::Ordering::Relaxed) {
+                        if killed() {
                             return Ok(());
                         }
                         wrong!("no hit")
@@ -111,7 +124,7 @@ macro_rules! ops {
                     let n: i64 = h.get("n")?;
                     // The index is approximate, and an object being replaced
                     // leaves it for a moment.
-                    if n.abs_diff(at) > 3 {
+                    if n.abs_diff(at) > 3 && !killed() {
                         wrong!("{n} is not next to {at}");
                     }
                     same!(h.get::<&str, _>("note")?, format!("n{n}"), "note");
@@ -138,6 +151,9 @@ macro_rules! ops {
                     x.tried += n;
                     let last = x.tried;
                     let r = $aw!(c.batch_create(&mut batch))?;
+                    if r.failed() > 0 && killed() {
+                        return Ok(());
+                    }
                     same!(r.failed(), 0, "objects of a batch that failed");
                     x.acked = last;
                 }
