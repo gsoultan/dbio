@@ -1,8 +1,13 @@
 //! Hive. A write takes it seconds, so few of the operations are one.
 
-use crate::lab::{CONNECT, Ctx, Done, Driver, IO, Verdict};
+use crate::lab::{CONNECT, Ctx, Done, Driver, Verdict};
 use crate::rng::text;
 use dbio_hive::{Config, Conn, Error};
+use std::time::Duration;
+
+/// Hive compiles one statement at a time, so a plain query can wait for
+/// seconds behind the others.
+const IO: Duration = Duration::from_secs(15);
 
 pub struct It;
 
