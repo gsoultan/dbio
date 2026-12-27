@@ -1,0 +1,16 @@
+[package]
+name = "dbio-stress"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Hours of load on the dbio drivers through a proxy that breaks connections, while the server restarts and its tables change."
+
+[dependencies]
+dbio-core = { workspace = true, features = ["kinetio"] }
+dbio-postgres = { workspace = true, features = ["kinetio"] }
+dbio-mysql = { workspace = true, features = ["kinetio"] }
+dbio-mssql = { workspace = true, features = ["kinetio"] }
+dbio-oracle = { path = "../crates/dbio-oracle", features = ["kinetio"] }
+kinetio = { workspace = true, default-features = true }
+# A reset (RST) rather than an orderly close: std cannot set SO_LINGER.
+socket2 = "0.6"

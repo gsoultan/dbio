@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # Every crate under crates/ is a member, so a new driver adds itself.
-members = ["crates/*", "bench", "bench/harness"]
+members = ["crates/*", "bench", "bench/harness", "stress"]
 
 [workspace.package]
 version = "0.1.1"
@@ -28,3 +28,13 @@ panic = "unwind"
 [profile.bench]
 lto = "fat"
 codegen-units = 1
+
+# The stress test (`stress/`): fast enough to load a server, with the checks
+# a release build leaves out.
+[profile.stress]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+debug = 1
+debug-assertions = true
+overflow-checks = true

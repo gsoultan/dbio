@@ -7,6 +7,8 @@ use dbio_core::buf::BufMut;
 /// every extended-protocol statement, as constant bytes.
 pub(crate) const EXECUTE_SYNC: &[u8] = b"E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04";
 pub(crate) const EXECUTE: &[u8] = b"E\0\0\0\x09\0\0\0\0\0";
+/// Describe of the unnamed portal: the rows a bound statement will return.
+pub(crate) const DESCRIBE_PORTAL: &[u8] = b"D\0\0\0\x06P\0";
 pub(crate) const SYNC: &[u8] = b"S\0\0\0\x04";
 pub(crate) const FLUSH: &[u8] = b"H\0\0\0\x04";
 pub(crate) const TERMINATE: &[u8] = b"X\0\0\0\x04";

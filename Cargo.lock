@@ -479,6 +479,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbio-stress"
+version = "0.0.0"
+dependencies = [
+ "dbio-core",
+ "dbio-mssql",
+ "dbio-mysql",
+ "dbio-oracle",
+ "dbio-postgres",
+ "kinetio",
+ "socket2",
+]
+
+[[package]]
 name = "dbio-trino"
 version = "0.1.1"
 dependencies = [
