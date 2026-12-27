@@ -266,6 +266,14 @@ fn stale_cursor(code: u32) -> bool {
     matches!(code, 1001 | 1003 | 1007 | 932)
 }
 
+/// Errors that leave a cached cursor fit to run again: a constraint turned
+/// a row down. After any other the statement is parsed afresh: the server
+/// may have been parsing it again when it failed (a column was gone), and
+/// its process crashes if that half-made cursor is run and fetched from.
+fn keeps_cursor(code: u32) -> bool {
+    matches!(code, 1 | 1400 | 1407 | 2290 | 2291 | 2292)
+}
+
 impl<S: Connect> Core<S> {
     /// Connects with a [`Config`], following the listener's redirects.
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
@@ -1275,8 +1283,10 @@ impl<S: Connect> Core<S> {
                     if self.parsing {
                         self.parsed()?;
                     }
-                    if self.reply.err.is_none() {
-                        self.affected = self.reply.rows;
+                    match self.reply.err.as_ref().map(|e| e.code) {
+                        None => self.affected = self.reply.rows,
+                        Some(code) if keeps_cursor(code) => {}
+                        Some(_) => self.forget_cursor()?,
                     }
                 }
                 Ev::Out => {
@@ -1299,6 +1309,19 @@ impl<S: Connect> Core<S> {
         Ok(Tok::End)
     }
 
+    /// Closes the cached statement's cursor with the next request; its next
+    /// run parses it again.
+    #[cold]
+    fn forget_cursor(&mut self) -> Result<()> {
+        if let Source::Stmt(slot) = self.src {
+            let cursor = std::mem::take(&mut self.cache.info_mut(slot)?.cursor);
+            if cursor != 0 {
+                self.close.push(cursor);
+            }
+        }
+        Ok(())
+    }
+
     /// At the end of the reply to a statement's parse: its cursor is kept
     /// with the statement in the cache, or closed when done.
     #[cold]
@@ -1307,9 +1330,6 @@ impl<S: Connect> Core<S> {
         let cursor = self.reply.cursor;
         self.needs_define = self.columns().iter().any(|c| needs_define(c.info.ty));
         if let Some(slot) = self.pending.take() {
-            // A statement that failed as it ran keeps its cursor; one that
-            // did not parse is found out on its next run (ORA-1003) and
-            // parsed again.
             if cursor != 0 {
                 let needs = self.needs_define;
                 let info = self.cache.info_mut(slot)?;
