@@ -424,7 +424,7 @@ mod tests {
             let p = LocalPool::new(Silent::default(), config);
             let held = p.get().await.unwrap();
             let mut gone = Box::pin(p.get());
-            let mut next = Box::pin(p.get());
+            let mut next = std::pin::pin!(p.get());
             let mut cx = Context::from_waker(Waker::noop());
             assert!(gone.as_mut().poll(&mut cx).is_pending());
             assert!(next.as_mut().poll(&mut cx).is_pending());

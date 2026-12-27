@@ -67,7 +67,12 @@ fn churn(c: &mut Conn, x: &mut Ctx) -> Result<(), Error> {
             c.execute("RENAME TABLE st_churn TO st_old, st_new TO st_churn", &())?
         }
         7 => c.execute("FLUSH TABLES st_churn", &()).or(Ok::<_, Error>(0))?,
-        _ => c.execute("DELETE FROM st_load", &())?,
+        _ => {
+            // Not DELETE, whose locks keep LOAD DATA waiting; nor for long
+            // behind a load whose client went silent, with others behind it.
+            c.execute("SET lock_wait_timeout = 1", &())?;
+            c.execute("TRUNCATE st_load", &())?
+        }
     };
     Ok(())
 }
