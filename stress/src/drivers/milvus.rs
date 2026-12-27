@@ -28,6 +28,8 @@ fn verdict(e: &Error) -> Verdict {
             Verdict::Down
         }
         Error::Db(d) if [1, 2, 4, 14].contains(&d.code) || [101, 503, 901].contains(&d.code) => Verdict::Down,
+        // Flushes are limited to one every ten seconds.
+        Error::Db(d) if d.code == 8 => Verdict::Fine,
         _ => Verdict::Bad,
     }
 }

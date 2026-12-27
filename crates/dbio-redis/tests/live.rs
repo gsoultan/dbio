@@ -433,6 +433,36 @@ fn shared_connection_across_threads() {
     let _: i64 = c.cmd(&("DEL", hits)).unwrap();
 }
 
+/// A connection with work left on it is settled before it is shared: its
+/// replies are not taken for the first commands'.
+#[test]
+fn shared_connection_of_one_with_work_left() {
+    use dbio_redis::SharedConn;
+    let Some(mut c) = conn() else { return };
+    {
+        let mut sub = c.subscriber().unwrap();
+        sub.subscribe(&["dbio:t:shared:channel"]).unwrap();
+        // Its drop would have unsubscribed.
+        std::mem::forget(sub);
+    }
+    let c = SharedConn::new(c);
+    for i in 0..5 {
+        assert_eq!(c.cmd::<String, _>(&("ECHO", i.to_string())).unwrap(), i.to_string());
+    }
+    let mut c = conn().unwrap();
+    let mut p = c.pipeline().unwrap();
+    for i in 0..5 {
+        p.cmd(&("ECHO", format!("left {i}")));
+    }
+    let mut r = p.send().unwrap();
+    assert_eq!(r.next::<String>().unwrap(), "left 0");
+    drop(r);
+    let c = SharedConn::new(c);
+    for i in 0..5 {
+        assert_eq!(c.cmd::<String, _>(&("ECHO", i.to_string())).unwrap(), i.to_string());
+    }
+}
+
 #[test]
 fn shared_connection_closed_under_its_threads() {
     use dbio_redis::SharedConn;

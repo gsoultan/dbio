@@ -68,7 +68,10 @@ fn churn(c: &mut Conn, x: &mut Ctx) -> Result<(), Error> {
                 "UPDATE st_churn SET v2 = v".into(),
                 "ALTER TABLE st_churn DROP COLUMN v".into(),
             ] {
-                c.execute(&sql, &())?;
+                match c.execute(&sql, &()) {
+                    Err(Error::Db(e)) if e.code == 1430 => {}
+                    r => drop(r?),
+                }
             }
             "ALTER TABLE st_churn RENAME COLUMN v2 TO v".into()
         }
@@ -76,8 +79,9 @@ fn churn(c: &mut Conn, x: &mut Ctx) -> Result<(), Error> {
         _ => "DELETE FROM st_many".into(),
     };
     match c.execute(&sql, &()) {
-        // A width it cannot shrink to, or a CLOB that takes none.
-        Err(Error::Db(e)) if [1441, 22859, 22858].contains(&e.code) => Ok(()),
+        // A width it cannot shrink to, or a CLOB that takes none; a column
+        // left by a change cut short.
+        Err(Error::Db(e)) if [1441, 22859, 22858, 1430].contains(&e.code) => Ok(()),
         r => r.map(drop),
     }
 }

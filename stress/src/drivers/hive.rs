@@ -11,7 +11,7 @@ impl Driver for It {
 }
 
 fn config(port: u16) -> Config {
-    let mut c: Config = "hive://dbio@127.0.0.1/default".parse().expect("a config");
+    let mut c: Config = "hive://127.0.0.1/default".parse().expect("a config");
     c.host("127.0.0.1", port).connect_timeout(Some(CONNECT)).io_timeout(Some(IO)).fetch_size(500);
     c
 }
