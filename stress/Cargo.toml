@@ -2,6 +2,7 @@
 name = "dbio-stress"
 version = "0.0.0"
 edition = "2024"
+rust-version.workspace = true
 publish = false
 description = "Hours of load on the dbio drivers through a proxy that breaks connections, while the server restarts and its tables change."
 
@@ -17,6 +18,15 @@ dbio-neo4j = { path = "../crates/dbio-neo4j", features = ["kinetio"] }
 dbio-arangodb = { path = "../crates/dbio-arangodb", features = ["kinetio"] }
 dbio-redis = { path = "../crates/dbio-redis", features = ["kinetio"] }
 dbio-mongo = { path = "../crates/dbio-mongo", features = ["kinetio"] }
+dbio-trino = { path = "../crates/dbio-trino", features = ["kinetio"] }
+dbio-druid = { path = "../crates/dbio-druid", features = ["kinetio"] }
+dbio-hive = { path = "../crates/dbio-hive", features = ["kinetio"] }
+dbio-elastic = { path = "../crates/dbio-elastic", features = ["kinetio"] }
+dbio-qdrant = { path = "../crates/dbio-qdrant", features = ["kinetio"] }
+dbio-milvus = { path = "../crates/dbio-milvus", features = ["kinetio"] }
+dbio-weaviate = { path = "../crates/dbio-weaviate", features = ["kinetio"] }
+dbio-nebula = { path = "../crates/dbio-nebula", features = ["kinetio"] }
+dbio-gremlin = { path = "../crates/dbio-gremlin", features = ["kinetio"] }
 kinetio = { workspace = true, default-features = true }
 # A reset (RST) rather than an orderly close: std cannot set SO_LINGER.
 socket2 = "0.6"

@@ -86,13 +86,23 @@ mod sql;
 mod arangodb;
 mod cassandra;
 mod clickhouse;
+mod cockroach;
+mod druid;
+mod elastic;
+mod gremlin;
+mod hive;
+mod milvus;
 mod mongo;
 mod mssql;
 mod mysql;
+mod nebula;
 mod neo4j;
 mod oracle;
 mod postgres;
+mod qdrant;
 mod redis;
+mod trino;
+mod weaviate;
 
 drivers! {
     "postgres" postgres 5432,
@@ -107,4 +117,15 @@ drivers! {
     "clickhouse" clickhouse 9000,
     "neo4j" neo4j 7687,
     "arangodb" arangodb 8529,
+    "cockroach" cockroach 26257,
+    "trino" trino 8080,
+    "druid" druid 8888,
+    "hive" hive 10000,
+    "elasticsearch" elastic 9200,
+    "opensearch" elastic 9201,
+    "qdrant" qdrant 6334,
+    "milvus" milvus 19530,
+    "weaviate" weaviate 8080,
+    "nebula" nebula 9669,
+    "gremlin" gremlin 8182,
 }

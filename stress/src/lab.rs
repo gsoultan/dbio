@@ -407,9 +407,21 @@ pub fn run<D: Driver>(name: &str, port: u16, o: Options) -> u64 {
     }));
     let proxy = Proxy::start(format!("127.0.0.1:{port}"), o.seed);
     let manager = D::blocking(port);
-    let mut c = direct::<D>(&manager, Duration::from_secs(240)).unwrap_or_else(|e| panic!("no server: {e}"));
-    D::setup(&mut c).unwrap_or_else(|e| panic!("setup: {e}"));
-    drop(c);
+    // Tried until the server has come up and what it makes shows.
+    let setup = || -> Result<(), String> {
+        let mut c = manager.connect().map_err(|e| format!("connect: {e}"))?;
+        D::setup(&mut c).map_err(|e| format!("setup: {e}"))?;
+        match D::check(&mut c, 7) {
+            Ok(()) => Ok(()),
+            Err(Fail::Err(e)) => Err(e.to_string()),
+            Err(Fail::Wrong(e)) => Err(e),
+        }
+    };
+    while let Err(e) = setup() {
+        assert!(begun.elapsed() < Duration::from_secs(240), "no server: {e}");
+        println!("not ready: {e}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
     let cores = 2;
     let workers = o.threads + cores * o.tasks;
     let lab = Arc::new(Lab {

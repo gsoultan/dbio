@@ -107,7 +107,13 @@ pub(crate) struct Core<S> {
     tablet: Option<(usize, usize)>,
     /// Whether the last statement changed the schema.
     pub(crate) schema_changed: bool,
+    /// Whether each statement's result columns have an id, so rows can come
+    /// without them until they change: v5, or ScyllaDB's extension of v4.
+    meta_ids: bool,
 }
+
+/// ScyllaDB's offer of v5's metadata ids on v4.
+const USE_METADATA_ID: &str = "SCYLLA_USE_METADATA_ID";
 
 impl<S> std::fmt::Debug for Core<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -229,6 +235,7 @@ impl<S: Connect> Core<S> {
             trace_id: None,
             tablet: None,
             schema_changed: false,
+            meta_ids: version >= 5,
         };
         c.io.version = version;
         let r = async {
@@ -268,17 +275,27 @@ impl<S: Connect> Core<S> {
             .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
             .filter(|_| self.shard.is_some())
             .unwrap_or(0);
+        // Newer ScyllaDB offers v5's ids of result columns on v4 too.
+        let ids = self.io.version < 5 && supported(self.frame_body(), USE_METADATA_ID.as_bytes()).is_some();
+        self.meta_ids |= ids;
         self.begin(OP_STARTUP);
-        let mut pairs: [(&str, &str); 4] = [
+        let mut pairs: [(&str, &str); 5] = [
             ("CQL_VERSION", "3.0.0"),
             ("DRIVER_NAME", "dbio"),
             ("DRIVER_VERSION", env!("CARGO_PKG_VERSION")),
             ("", ""),
+            ("", ""),
         ];
         let mut n = 3;
         if let Some(c) = config.compression {
-            pairs[3] = ("COMPRESSION", c.name());
-            n = 4;
+            pairs[n] = ("COMPRESSION", c.name());
+            n += 1;
+        }
+        if ids {
+            if let Some(p) = pairs.get_mut(n) {
+                *p = (USE_METADATA_ID, "");
+                n += 1;
+            }
         }
         self.io.wbuf.put_short(n as u16);
         for (k, v) in pairs.iter().take(n) {
@@ -617,7 +634,7 @@ impl<S: Connect> Core<S> {
                 let h = meta.read_rows(&mut r)?;
                 let columns = meta.len();
                 if let (Some(id), Src::Stmt(slot)) = (h.new_metadata_id, src) {
-                    // v5: the table changed, and the node sent the new
+                    // The table changed, and the node sent the new
                     // columns with the id to execute with from now on.
                     let p = self.cache.get_mut(slot)?;
                     p.meta_id.clear();
@@ -691,7 +708,7 @@ impl<S: Connect> Core<S> {
             return Err(Error::Protocol("an unexpected reply to PREPARE"));
         }
         let id = r.short_bytes().ok_or(MALFORMED)?.to_vec();
-        let meta_id = if self.io.version >= 5 { r.short_bytes().ok_or(MALFORMED)?.to_vec() } else { Vec::new() };
+        let meta_id = if self.meta_ids { r.short_bytes().ok_or(MALFORMED)?.to_vec() } else { Vec::new() };
         let mut params = Meta::default();
         params.read_prepared(&mut r)?;
         let mut result = Meta::default();
@@ -766,10 +783,13 @@ impl<S: Connect> Core<S> {
             w.clear();
             header(w, self.io.version, OP_EXECUTE);
             w.put_short_bytes(&p.id);
-            if self.io.version >= 5 {
+            if self.meta_ids {
                 w.put_short_bytes(&p.meta_id);
             }
-            self.put_params(Some(n as u16), true);
+            // Without the id the node cannot say that the columns changed:
+            // it has to send them each time, or the rows of a table altered
+            // since would be read by the columns it had.
+            self.put_params(Some(n as u16), self.meta_ids);
             let p = self.cache.get(slot)?;
             params.encode(&p.params, &mut self.io.wbuf)?;
             self.put_params_tail();

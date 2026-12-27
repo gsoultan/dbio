@@ -166,11 +166,7 @@ fn serve(sh: Arc<Shared>, client: TcpStream, target: &str, up: Fate, down: Fate)
 fn pump(sh: &Shared, mut from: TcpStream, mut to: TcpStream, fate: Fate) {
     let mut buf = vec![0u8; 64 << 10];
     let mut done = 0u64;
-    loop {
-        let n = match from.read(&mut buf) {
-            Ok(n @ 1..) => n,
-            _ => break,
-        };
+    while let Ok(n @ 1..) = from.read(&mut buf) {
         let data = &buf[..n];
         let sent = match fate {
             Fate::Clean => to.write_all(data),

@@ -40,11 +40,12 @@ fn verdict(e: &Error) -> Verdict {
 }
 
 fn setup(c: &mut Conn) -> Result<(), Error> {
-    for t in ["st_ledger", "st_churn", "st_rows"] {
+    for t in ["st_ledger", "st_churn", "st_rows", "st_echo"] {
         c.execute(&format!("DROP TABLE IF EXISTS {t}"), &())?;
     }
     c.execute("CREATE TABLE st_ledger (w int, seq bigint, body text, PRIMARY KEY (w, seq)) WITH CLUSTERING ORDER BY (seq DESC)", &())?;
     c.execute("CREATE TABLE st_churn (id int PRIMARY KEY, v bigint, note text)", &())?;
+    c.execute("CREATE TABLE st_echo (w int PRIMARY KEY, s text)", &())?;
     c.execute("CREATE TABLE st_rows (p int, i int, s text, PRIMARY KEY (p, i))", &())?;
     for i in 0..100 {
         c.execute("INSERT INTO st_churn (id, v, note) VALUES (?, ?, ?)", &(i, i as i64 * 3, format!("n{i}")))?;
@@ -79,8 +80,9 @@ macro_rules! ops {
         use api::Conn;
 
         pub $($kw)? fn check(c: &mut Conn, nonce: i64) -> Done<Error> {
-            let v: i64 = $aw!(c.query_scalar("SELECT (bigint)? FROM system.local", &(nonce,)))?;
-            same!(v, nonce, "the server's answer");
+            let id = nonce.rem_euclid(100) as i32;
+            let v: i64 = $aw!(c.query_scalar("SELECT v FROM st_churn WHERE id = ?", &(id,)))?;
+            same!(v, id as i64 * 3, "the server's answer");
             Ok(())
         }
 
@@ -91,7 +93,8 @@ macro_rules! ops {
                 0 => {
                     x.op = "echo";
                     let s = text(seed, x.rng.len(1 << 20));
-                    let v: String = $aw!(c.query_scalar("SELECT (text)? FROM system.local", &(s.as_str(),)))?;
+                    $aw!(c.execute("INSERT INTO st_echo (w, s) VALUES (?, ?)", &(w, s.as_str())))?;
+                    let v: String = $aw!(c.query_scalar("SELECT s FROM st_echo WHERE w = ?", &(w,)))?;
                     same!(v, s, "text of {}", s.len());
                 }
                 1..=4 => {
@@ -155,8 +158,8 @@ macro_rules! ops {
                 12 => {
                     x.op = "many statements";
                     let k = x.rng.below(300) as i64;
-                    let v: i64 = $aw!(c.query_scalar(&format!("SELECT (bigint)? + (bigint){k} FROM system.local"), &(5i64,)))?;
-                    same!(v, 5 + k, "statement {k}");
+                    let v: i64 = $aw!(c.query_scalar(&format!("SELECT v FROM st_churn WHERE id = ? LIMIT {}", k + 1), &(5,)))?;
+                    same!(v, 15, "statement {k}");
                 }
                 _ => {
                     x.op = "churned";
