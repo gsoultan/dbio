@@ -144,6 +144,18 @@ jobs:
         env:
           MYSQL_URL: mysql://dbio:dbio@127.0.0.1:3307/dbio_test?allow-public-key-retrieval=true
 
+  # Each feature of the dbio crate brings in its own driver and no other, and
+  # builds alone.
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 ci/features.py
+
   # The oldest Rust the crates say they build on: Cargo.toml's rust-version.
   oldest-rust:
     runs-on: ubuntu-latest
