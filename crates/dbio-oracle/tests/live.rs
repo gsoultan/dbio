@@ -566,6 +566,7 @@ fn cached_queries_while_a_column_goes_and_comes_back() {
     let mut c = conn!();
     let t = table(&mut c, "id NUMBER, note CLOB, v VARCHAR2(40)");
     c.execute(&format!("INSERT INTO {t} VALUES (1, 'n', 'v')"), &()).unwrap();
+    c.execute("ALTER SESSION SET ddl_lock_timeout = 10", &()).unwrap();
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
         for k in 0..6 {
@@ -574,6 +575,14 @@ fn cached_queries_while_a_column_goes_and_comes_back() {
                 let mut c = Conn::connect(u).unwrap();
                 let q = format!("SELECT {} FROM {t} WHERE id = :1", ["id, note, v", "id, 'n' || id AS note, v"][k % 2]);
                 while !done.load(Relaxed) {
+                    // A change of the column, which keeps its cursor.
+                    match c.execute(&format!("UPDATE {t} SET v = :1 WHERE id = :2"), &("w", k as i64 + 2)) {
+                        Ok(_) | Err(Error::Db(_)) => {}
+                        Err(e) => {
+                            done.store(true, Relaxed);
+                            panic!("update: {e}");
+                        }
+                    }
                     match c.query_one::<(i64, String, Option<String>), _>(&q, &(1i64,)) {
                         Ok(row) => assert_eq!(row.0, 1),
                         // The column is gone, or the table changed under
