@@ -263,10 +263,13 @@ mod tests {
         let mut b = [0; 8];
         let e = block_on(std::future::poll_fn(|cx| s.poll_read(cx, &mut b))).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::TimedOut);
-        // More than the socket buffers hold, to a peer that reads nothing.
-        let e = block_on(write_all(&mut s, &vec![0; 64 << 20])).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::TimedOut);
         // Asking for what has arrived still tells "nothing" from a timeout.
         assert_eq!(Stream::try_read(&mut s, &mut b).unwrap_err().kind(), ErrorKind::WouldBlock);
+        // More than the socket buffers hold, to a peer that reads nothing. In
+        // pieces: Windows takes one send whole, whatever its size, while its
+        // buffer has any room.
+        let piece = vec![0; 1 << 20];
+        let e = (0..64).find_map(|_| block_on(write_all(&mut s, &piece)).err()).expect("no write timed out");
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
     }
 }
