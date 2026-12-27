@@ -889,3 +889,50 @@ fn blocking_speculative_race_is_bounded() {
     assert!(s.query_all::<(i32,), _>("SELECT * FROM t", &()).is_err());
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
 }
+
+/// A node that forgets a statement as soon as it is prepared, as a full
+/// cache or a table being altered makes it, `forgets` times in a row.
+fn forgetful(forgets: u32) -> Conn {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (mut rng, mut left) = (Rng(1), forgets);
+        while let Some((stream, opcode, body)) = request(&mut s) {
+            let (mut op, mut reply) = answer(opcode, &body, false, &mut rng);
+            if matches!(opcode, 0x0a | 0x0d) {
+                if left > 0 {
+                    left -= 1;
+                    op = 0x00;
+                    reply = 0x2500i32.to_be_bytes().to_vec();
+                    string(&mut reply, "not found");
+                    string(&mut reply, "0123456789abcdef");
+                } else {
+                    left = forgets;
+                }
+            }
+            if s.write_all(&frame(stream, op, &reply)).is_err() {
+                return;
+            }
+        }
+    });
+    let mut cfg: Config = format!("cassandra://127.0.0.1:{port}/").parse().unwrap();
+    cfg.protocol_version(4).io_timeout(Some(Duration::from_secs(5)));
+    Conn::connect_config(&cfg).unwrap()
+}
+
+/// A statement the node keeps forgetting is prepared until it runs, but
+/// not for ever.
+#[test]
+fn a_statement_forgotten_again_runs() {
+    let mut c = forgetful(3);
+    for _ in 0..3 {
+        c.execute("SELECT * FROM t WHERE id = ?", &(1,)).unwrap();
+        let mut b = c.batch(BatchKind::Logged);
+        b.add("INSERT INTO t (id) VALUES (?)", &(1,)).add("INSERT INTO t (id) VALUES (?)", &(2,));
+        b.send().unwrap();
+    }
+    let mut c = forgetful(u32::MAX);
+    assert_eq!(c.execute("SELECT * FROM t WHERE id = ?", &(1,)).unwrap_err().code(), Some(0x2500));
+    assert!(!c.is_closed());
+}

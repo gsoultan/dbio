@@ -767,7 +767,7 @@ impl<S: Connect> Core<S> {
             self.res.opcode = OP_QUERY;
             return Ok(kind);
         }
-        let mut retried = false;
+        let mut retries = 0;
         loop {
             let slot = self.prepared(cql).await?;
             let p = self.cache.get(slot)?;
@@ -793,10 +793,10 @@ impl<S: Connect> Core<S> {
                     self.res.opcode = OP_EXECUTE;
                     return Ok(kind);
                 }
-                Err(e) if !retried && e.code() == Some(code::UNPREPARED) => {
+                Err(e) if retries < REPREPARES && e.code() == Some(code::UNPREPARED) => {
                     // The node forgot the statement, or the table changed:
                     // prepare it again and run it again. It did not run.
-                    retried = true;
+                    retries += 1;
                     self.cache.remove(slot);
                 }
                 Err(e) => return Err(e),
@@ -1041,7 +1041,7 @@ impl<S: Connect> Core<S> {
             }
         }
         finish(&mut self.bbuf)?;
-        let mut retried = false;
+        let mut retries = 0;
         loop {
             // The batch is sent from `io.wbuf`, which it is swapped into so
             // the buffers keep their capacity.
@@ -1059,11 +1059,11 @@ impl<S: Connect> Core<S> {
                     self.res = Res::NONE;
                     return applied;
                 }
-                Err(e) if !retried && e.code() == Some(code::UNPREPARED) => {
+                Err(e) if retries < REPREPARES && e.code() == Some(code::UNPREPARED) => {
                     // The node forgot a statement: prepare each again. A
                     // statement's id is a digest of its text, so the batch
                     // as written stands, unless the node says otherwise.
-                    retried = true;
+                    retries += 1;
                     for i in 0..self.bslots.len() {
                         let Some(&slot) = self.bslots.get(i) else { break };
                         let (old, cql) = match self.cache.get(slot) {
@@ -1085,6 +1085,11 @@ impl<S: Connect> Core<S> {
         }
     }
 }
+
+/// How many times a statement the node says it does not have is prepared
+/// again and run again. Once is not enough: a full cache on the node, or a
+/// table being altered, can lose it again between the two.
+const REPREPARES: u32 = 8;
 
 /// What a node pushes to a connection registered for events.
 #[derive(Clone, Debug, PartialEq, Eq)]
