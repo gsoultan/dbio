@@ -219,7 +219,9 @@ impl Lab {
                 }
             }
             e if calm => self.bad(format!("{who} pool in the calm: {e}")),
-            e => self.note(format!("pool: {e}")),
+            e => {
+                self.note(format!("pool: {e}"));
+            }
         }
     }
 }
@@ -493,7 +495,9 @@ pub fn run<D: Driver>(name: &str, port: u16, o: Options) -> u64 {
                         if let Err(e) = D::churn(c, &mut x) {
                             match D::verdict(&e) {
                                 Verdict::Bad => lab.bad(format!("churn: {e}")),
-                                _ => drop(lab.note(format!("churn: {}", shape(&e.to_string())))),
+                                _ => {
+                                    lab.note(format!("churn: {}", shape(&e.to_string())));
+                                }
                             }
                             conn = None;
                         }
