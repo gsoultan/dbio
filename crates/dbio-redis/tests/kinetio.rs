@@ -189,6 +189,46 @@ fn cdc_streams() {
     });
 }
 
+/// Under steady load the commands of many tasks share writes: a task handed
+/// its reply does not send its next command alone while more replies of the
+/// same read are still to be handed out.
+#[test]
+fn shared_connection_groups_writes_under_load() {
+    use dbio_redis::kinetio::SharedConn;
+    const TASKS: u64 = 64;
+    const EACH: u64 = 50;
+    /// How many reads the server has made of its clients' sockets.
+    async fn reads(c: &SharedConn) -> u64 {
+        let info: String = c.cmd(&("INFO", "stats")).await.unwrap();
+        info.lines().find_map(|l| l.strip_prefix("total_reads_processed:")).unwrap().trim().parse().unwrap()
+    }
+    run(|u| async move {
+        let c = SharedConn::connect(&u).await.unwrap();
+        // Other tests use the server too: the quietest of a few tries.
+        let mut least = u64::MAX;
+        for _ in 0..5 {
+            let before = reads(&c).await;
+            let tasks: Vec<_> = (0..TASKS)
+                .map(|t| {
+                    let c = c.clone();
+                    kinetio::spawn(async move {
+                        for i in 0..EACH {
+                            let said = format!("{t}:{i}");
+                            assert_eq!(c.cmd::<String, _>(&("ECHO", &said)).await.unwrap(), said);
+                        }
+                    })
+                })
+                .collect();
+            for t in tasks {
+                t.await.unwrap();
+            }
+            least = least.min(reads(&c).await - before);
+        }
+        eprintln!("{least} reads for {} commands", TASKS * EACH);
+        assert!(least <= TASKS * EACH / 8, "{least} reads for {} commands", TASKS * EACH);
+    });
+}
+
 #[test]
 fn shared_connection_pipelines_its_tasks() {
     use dbio_redis::kinetio::SharedConn;
