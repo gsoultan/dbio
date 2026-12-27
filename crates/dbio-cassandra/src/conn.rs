@@ -287,15 +287,10 @@ impl<S: Connect> Core<S> {
             ("", ""),
         ];
         let mut n = 3;
-        if let Some(c) = config.compression {
-            pairs[n] = ("COMPRESSION", c.name());
+        let more = [config.compression.map(|c| ("COMPRESSION", c.name())), ids.then_some((USE_METADATA_ID, ""))];
+        for (at, p) in pairs.iter_mut().skip(3).zip(more.into_iter().flatten()) {
+            *at = p;
             n += 1;
-        }
-        if ids {
-            if let Some(p) = pairs.get_mut(n) {
-                *p = (USE_METADATA_ID, "");
-                n += 1;
-            }
         }
         self.io.wbuf.put_short(n as u16);
         for (k, v) in pairs.iter().take(n) {

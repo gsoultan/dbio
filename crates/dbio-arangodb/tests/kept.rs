@@ -1,7 +1,7 @@
 //! What a request does when the server hangs up: no server needed.
 
-use dbio_arangodb::{Config, Conn, WriteOptions};
-use std::time::Duration;
+use dbio_arangodb::{Config, Conn, Manager, Pool, PoolConfig, TransactionOptions, WriteOptions};
+use std::time::{Duration, Instant};
 
 #[path = "../../dbio-core/tests/kept/mod.rs"]
 mod kept;
@@ -17,6 +17,9 @@ fn answer(line: &str) -> String {
         () if line.contains("/_api/version") => r#"{"server":"arango","version":"3.12.0"}"#,
         () if line.contains("/_api/cursor/77") => r#"{"result":[2],"hasMore":false,"error":false,"code":200}"#,
         () if line.contains("/_api/cursor") => r#"{"result":[1],"hasMore":true,"id":"77","error":false,"code":201}"#,
+        () if line.contains("/_api/transaction") => {
+            r#"{"result":{"id":"9","status":"running"},"error":false,"code":201}"#
+        }
         () => r#"{"_id":"c/1","_key":"1","_rev":"r"}"#,
     }
     .into()
@@ -42,4 +45,27 @@ fn a_lost_batch_is_an_error() {
     assert!(rows.next().unwrap().is_some());
     assert!(rows.next().is_err());
     assert_eq!(s.count("POST /_db/_system/_api/cursor/77"), 1);
+}
+
+/// A connection given back with its transaction open has it aborted by the
+/// thread that gives it back: a server slow to answer holds up no other.
+#[test]
+fn an_abandoned_transaction_holds_up_no_one_else() {
+    let s = kept::Server::http(kept::Fail::Silent("DELETE"), answer);
+    let mut c = Config::new();
+    c.host("127.0.0.1", s.port).read_timeout(Duration::from_millis(1500));
+    let pool = &Pool::new(Manager::new(c), PoolConfig { max_size: 4, ..Default::default() });
+    std::thread::scope(|t| {
+        t.spawn(move || {
+            pool.get().unwrap().begin_transaction(&TransactionOptions::default()).unwrap();
+            // The one given back, or a new one if it was let go.
+            drop(pool.get().unwrap());
+        });
+        while s.count("DELETE") == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let begun = Instant::now();
+        pool.get().unwrap().version().unwrap();
+        assert!(begun.elapsed() < Duration::from_millis(700), "waited {:?}", begun.elapsed());
+    });
 }
