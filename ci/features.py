@@ -13,7 +13,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-NOT_DRIVERS = {"dbio", "dbio-core", "dbio-bench", "dbio-bench-harness"}
+NOT_DRIVERS = {"dbio", "dbio-core", "dbio-bench", "dbio-bench-harness", "dbio-stress"}
 # A driver built on another one.
 NEEDS = {"cockroach": {"postgres"}}
 # Drivers that have TLS without the tls feature: the login needs it.
