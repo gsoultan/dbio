@@ -216,7 +216,7 @@ macro_rules! insert_api {
         /// [`Config::insert_block_rows`] of them.
         #[inline]
         pub $($kw)? fn append<R: InsertRow + ?Sized>(&mut self, row: &R) -> Result<()> {
-            $aw!(self.conn.core.insert_row(row))
+            if self.conn.core.insert_row(row)? { $aw!(self.conn.core.flush_insert()) } else { Ok(()) }
         }
 
         /// The columns the server takes, in order.

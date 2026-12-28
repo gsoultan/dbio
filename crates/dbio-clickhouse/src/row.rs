@@ -33,13 +33,13 @@ impl<'r> Row<'r> {
     }
 
     /// The value of a column, by position or by name, converted to `T`.
-    #[inline]
+    #[inline(always)]
     pub fn get<T: FromSql<'r>, I: ColumnIndex>(&self, idx: I) -> Result<T> {
         T::from_value(self.value(idx)?)
     }
 
     /// The value of a column, to convert later or to walk.
-    #[inline]
+    #[inline(always)]
     pub fn value<I: ColumnIndex>(&self, idx: I) -> Result<Value<'r>> {
         // A match, not `ok_or`, which would build and drop an error on
         // every call.
