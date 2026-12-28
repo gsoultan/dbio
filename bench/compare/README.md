@@ -1,7 +1,9 @@
 # dbio beside other Rust drivers
 
 The same SQL, data and machine for dbio and the drivers Rust users have
-today. Measured on 27 December 2026, dbio at b53a310 (0.1.1).
+today. Measured on 27 December 2026, dbio at b53a310 (0.1.1); Redis and
+ClickHouse again on 28 December, dbio at 265276e, after the two losses this
+comparison found there were worked on.
 
 | database | server | compared with |
 | :--- | :--- | :--- |
@@ -17,37 +19,32 @@ today. Measured on 27 December 2026, dbio at b53a310 (0.1.1).
 
 Compared like for like (dbio's kinetio API with the async drivers, its
 blocking API with the blocking ones, each against the best rival), dbio
-used at least 3% less client CPU in 46 of 54 comparisons, was within 3% in
-3, and used more in 5. On wall time it was at least 3% faster in 46, within
-3% in 4 and slower in 4.
+used at least 3% less client CPU in 50 of 54 comparisons, was within 3% in
+2, and used more in 2. On wall time it was at least 3% faster in 48, within
+3% in 4 and slower in 2.
 
 **Where dbio loses:**
 
 | workload | dbio-kinetio CPU | rival CPU | dbio-kinetio wall | rival wall | rival |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| ClickHouse Rows100000 | 6.35 ms | **2.83 ms** | 11.02 ms | **9.06 ms** | clickhouse |
-| ClickHouse Insert10000 | 586.0 µs | **341.6 µs** | **1.72 ms** | 1.83 ms | clickhouse |
-| Redis Shared64 | 2.3 µs | **1.5 µs** | 2.4 µs | **1.9 µs** | redis, async |
-| ClickHouse Rows1000 | 147.7 µs | **133.0 µs** | **1.74 ms** | 2.03 ms | clickhouse |
+| ClickHouse Insert10000 | 505.4 µs | **363.0 µs** | **1.76 ms** | 2.01 ms | clickhouse |
 | ScyllaDB Rows1000 | 128.5 µs | **118.2 µs** | 1.13 ms | **1.06 ms** | scylla |
-| PostgreSQL Concurrent16 (level) | 12.4 µs | 12.3 µs | 12.9 µs | **12.5 µs** | tokio-postgres |
+| ClickHouse Rows100000 (level) | 2.87 ms | **2.79 ms** | **6.68 ms** | 9.42 ms | clickhouse |
+| PostgreSQL Concurrent16 (level) | 12.4 µs | **12.3 µs** | 12.9 µs | **12.5 µs** | tokio-postgres |
 
-- The blocking API loses the two large ClickHouse workloads by as much
-  (6.00 ms and 590.8 µs of CPU). It is level on ClickHouse Rows1000, and on
-  ScyllaDB Rows1000 it uses 3% less CPU but takes 5% longer.
-- Redis Shared64 has a known cause. dbio's `SharedConn` reads replies many at
-  a time but, under steady load, writes about one command per system call:
-  each task that takes its turn to read first flushes what is queued, which
-  by then is one command. `strace` counted 153,503 writes against 2,683
-  reads. redis-rs batches its writes.
-- The ClickHouse gap is not explained yet. Both sides make about as many
-  reads, so it is work in the process, not system calls. The two also speak
-  different protocols (below).
+- The blocking API uses 21% more CPU than the clickhouse crate on ClickHouse
+  Insert10000 and 11% less on Rows100000. On ScyllaDB Rows1000 it uses 3%
+  less CPU but takes 5% longer.
+- Two losses of the first run are gone. Redis Shared64 took 1.5 times
+  redis-rs's CPU, because `SharedConn` wrote about one command per system
+  call under load; it now groups them. ClickHouse Rows100000 took 2.2 times
+  the clickhouse crate's CPU, because every value went through the general
+  decoder; plain numbers, times and strings now have a direct path.
 - With 16 connections busy on one thread, dbio's lead over tokio-postgres is
   gone: a one-connection result does not carry over to a busy pool.
 
 **Where the lead is small:** single-row reads and single writes. A round trip
-is mostly the kernel's work, so QueryRow, Exec, Get and Set differ by 2 to
+is mostly the kernel's work, so QueryRow, Exec, Get and Set differ by 4 to
 25% in CPU (SQL Server, MongoDB and ScyllaDB by more), and wall time by a few
 percent.
 
@@ -60,7 +57,8 @@ APIs as much as code: see the notes there.
 - One connection and one caller, except Concurrent16 (16 tasks, a connection
   each) and Shared64 (64 tasks on one connection), whose numbers are per
   statement.
-- Client and server on the same 4-core Linux machine (Xeon, 2.3 GHz), over
+- Client and server on the same 4-core Linux machine (Xeon at 2.3 GHz, and at
+  2.1 GHz for the second Redis and ClickHouse run), over
   127.0.0.1 without TLS, each server in a container on the host's network
   with the others stopped.
 - Every async driver has one thread: a current-thread tokio runtime, or one
@@ -76,10 +74,10 @@ APIs as much as code: see the notes there.
 - All use the system allocator (glibc) and the same release profile (fat
   LTO, one codegen unit).
 
-**How far to trust a cell.** In 243 of 288 cells the five samples stayed
+**How far to trust a cell.** In 255 of 288 cells the five samples stayed
 within 30% of each other, lowest to highest. The worst were SQL Server's
-1,000-row wall times (up to 1.9 times apart) and redis-rs's async 256 KiB
-writes (2.8 times). Read a gap under about 10% as a tie.
+1,000-row wall times (up to 1.9 times apart). Read a gap under about 10% as a
+tie, and compare drivers within a table, not one database with another.
 
 These numbers are not comparable with those in [BENCHMARKS.md](../../BENCHMARKS.md):
 the workloads differ in small ways and the machine is another one.
@@ -168,25 +166,25 @@ returns a `Vec<u8>`, and fred `Bytes`.
 
 | client CPU | dbio | redis | dbio-kinetio | redis-async | fred |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Get | **15.9 µs** | 16.2 µs | 16.5 µs | 19.8 µs | 21.7 µs |
-| Set | **16.2 µs** | 17.5 µs | 16.5 µs | 19.5 µs | 20.7 µs |
-| Get256K | **38.7 µs** | 65.2 µs | 40.0 µs | 62.2 µs | 59.8 µs |
-| Set256K | **47.2 µs** | 165.5 µs | 48.1 µs | 93.0 µs | 59.7 µs |
-| Pipeline100 | **25.4 µs** | 53.0 µs | 27.3 µs | 57.7 µs | 259.6 µs |
-| MGet100 | **20.7 µs** | 40.3 µs | 23.5 µs | 44.2 µs | 53.1 µs |
-| HGetAll50 | **18.8 µs** | 42.2 µs | 20.2 µs | 46.0 µs | 52.1 µs |
-| Shared64 |  |  | 2.3 µs | **1.5 µs** | 2.0 µs |
+| Get | **16.8 µs** | 17.6 µs | 17.9 µs | 20.8 µs | 22.2 µs |
+| Set | **16.6 µs** | 17.3 µs | 17.1 µs | 20.7 µs | 22.2 µs |
+| Get256K | **47.1 µs** | 77.5 µs | 51.4 µs | 75.3 µs | 75.1 µs |
+| Set256K | **54.9 µs** | 170.2 µs | 58.1 µs | 199.7 µs | 71.9 µs |
+| Pipeline100 | **27.6 µs** | 51.5 µs | 29.1 µs | 60.6 µs | 275.0 µs |
+| MGet100 | **21.5 µs** | 41.9 µs | 22.5 µs | 44.8 µs | 56.2 µs |
+| HGetAll50 | **19.9 µs** | 44.2 µs | 20.0 µs | 46.8 µs | 54.5 µs |
+| Shared64 |  |  | **0.5 µs** | 1.4 µs | 2.0 µs |
 
 | wall | dbio | redis | dbio-kinetio | redis-async | fred |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Get | **36.1 µs** | 36.9 µs | 36.2 µs | 39.9 µs | 41.5 µs |
-| Set | 37.2 µs | 38.7 µs | **36.8 µs** | 40.7 µs | 40.6 µs |
-| Get256K | 81.6 µs | 95.3 µs | **74.1 µs** | 91.6 µs | 87.8 µs |
-| Set256K | **72.0 µs** | 201.8 µs | 72.2 µs | 134.0 µs | 87.0 µs |
-| Pipeline100 | **102.9 µs** | 131.1 µs | 105.5 µs | 132.7 µs | 262.4 µs |
-| MGet100 | **60.9 µs** | 80.3 µs | 63.4 µs | 84.3 µs | 91.9 µs |
-| HGetAll50 | **42.5 µs** | 66.4 µs | 44.2 µs | 70.3 µs | 75.8 µs |
-| Shared64 |  |  | 2.4 µs | **1.9 µs** | 2.7 µs |
+| Get | **36.7 µs** | 37.7 µs | 37.5 µs | 40.5 µs | 41.2 µs |
+| Set | **36.6 µs** | 37.7 µs | 37.0 µs | 41.8 µs | 42.3 µs |
+| Get256K | **77.9 µs** | 106.9 µs | 80.5 µs | 103.8 µs | 101.1 µs |
+| Set256K | **82.6 µs** | 202.1 µs | 85.9 µs | 234.6 µs | 104.4 µs |
+| Pipeline100 | **102.9 µs** | 127.6 µs | 105.3 µs | 133.8 µs | 276.8 µs |
+| MGet100 | 62.1 µs | 81.1 µs | **61.9 µs** | 85.5 µs | 96.3 µs |
+| HGetAll50 | 43.3 µs | 67.6 µs | **42.8 µs** | 70.2 µs | 77.0 µs |
+| Shared64 |  |  | **1.2 µs** | 1.8 µs | 2.7 µs |
 
 | allocations | dbio | redis | dbio-kinetio | redis-async | fred |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -284,17 +282,17 @@ fastest setting). Neither compresses.
 
 | client CPU | dbio | dbio-kinetio | clickhouse |
 | :--- | ---: | ---: | ---: |
-| QueryRow | **81.4 µs** | 101.5 µs | 103.5 µs |
-| Rows1000 | **132.5 µs** | 147.7 µs | 133.0 µs |
-| Rows100000 | 6.00 ms | 6.35 ms | **2.83 ms** |
-| Insert10000 | 590.8 µs | 586.0 µs | **341.6 µs** |
+| QueryRow | **95.9 µs** | 114.7 µs | 121.3 µs |
+| Rows1000 | **113.8 µs** | 124.4 µs | 142.7 µs |
+| Rows100000 | **2.47 ms** | 2.87 ms | 2.79 ms |
+| Insert10000 | 440.4 µs | 505.4 µs | **363.0 µs** |
 
 | wall | dbio | dbio-kinetio | clickhouse |
 | :--- | ---: | ---: | ---: |
-| QueryRow | **2.08 ms** | 2.16 ms | 2.34 ms |
-| Rows1000 | **1.71 ms** | 1.74 ms | 2.03 ms |
-| Rows100000 | 10.60 ms | 11.02 ms | **9.06 ms** |
-| Insert10000 | 1.73 ms | **1.72 ms** | 1.83 ms |
+| QueryRow | 2.47 ms | **2.46 ms** | 2.59 ms |
+| Rows1000 | 2.01 ms | **1.92 ms** | 2.17 ms |
+| Rows100000 | **6.16 ms** | 6.68 ms | 9.42 ms |
+| Insert10000 | **1.71 ms** | 1.76 ms | 2.01 ms |
 
 | allocations | dbio | dbio-kinetio | clickhouse |
 | :--- | ---: | ---: | ---: |
