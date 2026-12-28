@@ -43,8 +43,8 @@ tx.commit()?;
 default, and a driver that is not named is not compiled:
 
 ```toml
-dbio = { version = "0.1", features = ["redis", "clickhouse"] }                         # and PostgreSQL
-dbio = { version = "0.1", default-features = false, features = ["redis", "kinetio"] }  # Redis alone
+dbio = { version = "0.2", features = ["redis", "clickhouse"] }                         # and PostgreSQL
+dbio = { version = "0.2", default-features = false, features = ["redis", "kinetio"] }  # Redis alone
 ```
 
 A driver is then a module of its feature's name, the same as its crate:
@@ -88,7 +88,7 @@ kinetio::block_on(async {
 ```
 
 The blocking API is always there. To build it alone, without the runtime,
-turn the default features off: `dbio-postgres = { version = "0.1",
+turn the default features off: `dbio-postgres = { version = "0.2",
 default-features = false }`.
 
 A connection belongs to the kinetio core that opened it; give each core its
