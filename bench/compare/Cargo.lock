@@ -15,6 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -646,7 +647,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dbio-cassandra"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dbio-core",
  "kinetio",
@@ -654,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-clickhouse"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dbio-core",
  "kinetio",
@@ -692,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.2.17",
  "kinetio",
@@ -702,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-mongo"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -713,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-mssql"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dbio-core",
  "rustls",
@@ -721,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-mysql"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -734,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-postgres"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -744,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "dbio-redis"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dbio-core",
 ]

@@ -5,7 +5,7 @@
 //! is not compiled.
 //!
 //! ```toml
-//! dbio = { version = "0.1", features = ["redis", "clickhouse"] }
+//! dbio = { version = "0.2", features = ["redis", "clickhouse"] }
 //! ```
 //!
 //! | feature | crate | database |
