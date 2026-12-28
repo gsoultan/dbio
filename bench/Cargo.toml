@@ -5,8 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-dbio-postgres = { workspace = true, features = ["kinetio"] }
-dbio-mysql = { workspace = true, features = ["kinetio"] }
-dbio-mssql = { workspace = true, features = ["kinetio"] }
+dbio-postgres = { workspace = true, default-features = true }
+dbio-mysql = { workspace = true, default-features = true }
+dbio-mssql = { workspace = true, default-features = true }
 dbio-bench-harness.workspace = true
 kinetio = { workspace = true, default-features = true }
