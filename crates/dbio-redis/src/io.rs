@@ -107,19 +107,37 @@ impl<S: Transport> Io<S> {
         loop {
             let avail = self.rbuf.get(self.rpos..self.rend).unwrap_or_default();
             match scan.run(avail, self.max_reply)? {
-                Step::Done(n) => {
-                    let start = self.rpos;
-                    self.rpos += n;
-                    if n <= READ_BUF {
-                        self.small = self.small.saturating_add(1);
-                    } else {
-                        self.small = 0;
-                    }
-                    return Ok((start, start + n));
-                }
+                Step::Done(n) => return Ok(self.taken(n)),
                 Step::More(need) => self.fill(need).await?,
             }
         }
+    }
+
+    /// The next reply if all of it is buffered already: never waits.
+    #[cfg(feature = "kinetio")]
+    #[inline]
+    pub(crate) fn buffered_reply(&mut self) -> Result<Option<(usize, usize)>> {
+        if !self.has_buffered() {
+            return Ok(None);
+        }
+        let avail = self.rbuf.get(self.rpos..self.rend).unwrap_or_default();
+        match Scan::new().run(avail, self.max_reply)? {
+            Step::Done(n) => Ok(Some(self.taken(n))),
+            Step::More(_) => Ok(None),
+        }
+    }
+
+    /// Steps past a whole reply of `n` bytes, returning where it lies.
+    #[inline]
+    fn taken(&mut self, n: usize) -> (usize, usize) {
+        let start = self.rpos;
+        self.rpos += n;
+        if n <= READ_BUF {
+            self.small = self.small.saturating_add(1);
+        } else {
+            self.small = 0;
+        }
+        (start, start + n)
     }
 
     /// Reads until at least `need` bytes are buffered from `rpos`, growing

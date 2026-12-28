@@ -348,6 +348,19 @@ impl<S: dbio_core::transport::Transport> Core<S> {
         }
     }
 
+    /// As [`read`](Self::read), for a reply that has arrived whole: `None`
+    /// means the next one has to be waited for.
+    #[cfg(feature = "kinetio")]
+    pub(crate) fn read_buffered(&mut self) -> Result<Option<(usize, usize)>> {
+        loop {
+            match self.io.buffered_reply() {
+                Ok(Some((s, e))) if self.io.body(s, e).first() == Some(&b'>') => self.on_push(s, e),
+                Ok(span) => return Ok(span),
+                Err(e) => return Err(self.fatal(e)),
+            }
+        }
+    }
+
     /// A push between replies: an invalidation reaches the cache, the rest
     /// are dropped.
     #[cold]

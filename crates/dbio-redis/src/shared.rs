@@ -2,10 +2,11 @@
 //! pipelined without being asked: auto-pipelining.
 
 use crate::config::Config;
-use crate::conn::error_of;
+use crate::conn::{Core, error_of};
 use crate::error::{Error, Result};
 use crate::kinetio::Conn;
 use crate::resp::{self, Args, FromReply, Reply};
+use dbio_core::kinetio::KStream;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -232,8 +233,8 @@ impl SharedConn {
         self.wait_and_read::<T>(n).await
     }
 
-    /// Waits for command `n`'s turn, then writes what is queued and reads
-    /// replies up to and including `n`'s.
+    /// Waits for command `n`'s turn, then reads replies up to and including
+    /// `n`'s.
     async fn wait_and_read<T: for<'a> FromReply<'a>>(&self, n: u64) -> Result<T> {
         let core = poll_fn(|cx| {
             let Ok(mut s) = self.st.try_borrow_mut() else { return Poll::Ready(Err(Error::Closed)) };
@@ -254,24 +255,14 @@ impl SharedConn {
         .await?;
         let mut reading = Reading { st: &self.st, conn: Some(core) };
         let Some(core) = reading.conn.as_mut().map(|c| &mut c.core) else { return Err(Error::Closed) };
-        // Work a plain connection left; then the queued commands go out in
-        // one write, this one among them.
+        // Work a plain connection left.
         core.check().await?;
-        {
-            let mut s = self.st.try_borrow_mut().map_err(|_| Error::Closed)?;
-            core.io.wbuf.extend_from_slice(&s.queued);
-            s.queued.clear();
-        }
-        if !core.io.wbuf.is_empty() {
-            let w = core.io.flush().await;
-            w.map_err(|e| core.fatal(e))?;
-        }
         loop {
             let k = {
                 let s = self.st.try_borrow().map_err(|_| Error::Closed)?;
                 s.read
             };
-            let (b, e) = core.read().await?;
+            let (b, e) = self.next_reply(core).await?;
             self.st.try_borrow_mut().map_err(|_| Error::Closed)?.advance();
             if k == n {
                 let body = core.io.body(b, e);
@@ -286,34 +277,35 @@ impl SharedConn {
         }
     }
 
+    /// The next reply. The queued commands are written only when it has to be
+    /// waited for: the replies of one read are handed out first, so the
+    /// commands their tasks queue next go out in one write, not one each.
+    async fn next_reply(&self, core: &mut Core<KStream>) -> Result<(usize, usize)> {
+        if let Some(span) = core.read_buffered()? {
+            return Ok(span);
+        }
+        {
+            let mut s = self.st.try_borrow_mut().map_err(|_| Error::Closed)?;
+            core.io.wbuf.extend_from_slice(&s.queued);
+            s.queued.clear();
+        }
+        if !core.io.wbuf.is_empty() {
+            let w = core.io.flush().await;
+            w.map_err(|e| core.fatal(e))?;
+        }
+        core.read().await
+    }
+
     /// Reads the replies of abandoned commands that come next, so the next
     /// task's turn is not left to a task that is gone.
     async fn skip_abandoned(&self, reading: &mut Reading<'_>) {
         let Some(core) = reading.conn.as_mut().map(|c| &mut c.core) else { return };
         loop {
-            let next = {
-                let Ok(mut s) = self.st.try_borrow_mut() else { return };
-                match s.slots.front() {
-                    Some(Slot::Abandoned) => {
-                        // It may not have been written yet.
-                        core.io.wbuf.extend_from_slice(&s.queued);
-                        s.queued.clear();
-                        true
-                    }
-                    _ => false,
-                }
+            let next = match self.st.try_borrow() {
+                Ok(s) => matches!(s.slots.front(), Some(Slot::Abandoned)),
+                Err(_) => return,
             };
-            if !next {
-                return;
-            }
-            if !core.io.wbuf.is_empty() {
-                let w = core.io.flush().await;
-                if let Err(e) = w {
-                    core.fatal(e);
-                    return;
-                }
-            }
-            if core.read().await.is_err() {
+            if !next || self.next_reply(core).await.is_err() {
                 return;
             }
             if let Ok(mut s) = self.st.try_borrow_mut() {
