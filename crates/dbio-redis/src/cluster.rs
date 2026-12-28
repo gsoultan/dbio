@@ -440,7 +440,7 @@ impl<N: NodeConn> ClusterCore<N> {
     /// Node `i`'s connection, opened if it has none or a closed one.
     pub(crate) async fn conn(&mut self, i: usize) -> Result<&mut N> {
         let Some(node) = self.nodes.get_mut(i) else { return Err(Error::Closed) };
-        if node.conn.as_mut().is_none_or(|c| c.core().broken) {
+        if node.conn.as_mut().is_none_or(|c| c.core().is_closed()) {
             node.conn = None;
             let host = Host::Tcp(node.host.clone(), node.port);
             let mut core = Core::<N::S>::connect_at(&self.config, &host, Login::of(&self.config)).await?;
@@ -834,16 +834,21 @@ impl<N: NodeConn> ClusterCore<N> {
         let Some(conn) = nodes.get_mut(node).and_then(|n| n.conn.as_mut()) else { return Err(Error::Closed) };
         let core = conn.core();
         core.check().await?;
-        let mark = core.io.wbuf.len();
+        let mut sent = 0;
         for q in batch.queued.iter_mut().filter(|q| q.node == node && !q.sent && !q.again) {
             core.io.wbuf.extend_from_slice(batch.cmds.get(q.start..q.end).unwrap_or_default());
             q.sent = true;
+            sent += 1;
         }
-        if core.io.wbuf.len() == mark {
+        if sent == 0 {
             return Ok(());
         }
         let w = core.io.flush().await;
-        w.map_err(|e| core.fatal(e))
+        w.map_err(|e| core.fatal(e))?;
+        // Dropped while another node is written to or read, this one has
+        // replies on their way that its next command must not take for its own.
+        core.owed += sent;
+        Ok(())
     }
 
     /// Reads node `node`'s replies, in the order its commands went out.
@@ -859,6 +864,7 @@ impl<N: NodeConn> ClusterCore<N> {
             q.sent = false;
             q.node = usize::MAX;
             let (s, e) = core.read().await?;
+            core.owed = core.owed.saturating_sub(1);
             let body = core.io.body(s, e);
             if let Some(Error::Server(err)) = error_of(body) {
                 if matches!(err.kind.as_str(), "MOVED" | "ASK" | "TRYAGAIN" | "CLUSTERDOWN" | "LOADING" | "MASTERDOWN")

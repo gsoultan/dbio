@@ -1,7 +1,7 @@
 //! Statements and the cache of them.
 
 use crate::row::Column;
-use crate::types::{Format, Oid};
+use crate::types::{Oid, binary_result};
 use dbio_core::hash::FxHashMap;
 
 /// What the server said a statement takes and returns.
@@ -23,13 +23,14 @@ impl StmtInfo {
         !self.name.is_empty()
     }
 
+    /// The formats to ask for `columns` in: binary where it is read best.
     pub(crate) fn compact_formats(columns: &[Column]) -> Box<[i16]> {
-        if columns.iter().all(|c| c.format == Format::Text) {
+        if !columns.iter().any(|c| binary_result(c.type_oid)) {
             Box::new([])
-        } else if columns.iter().all(|c| c.format == Format::Binary) {
+        } else if columns.iter().all(|c| binary_result(c.type_oid)) {
             Box::new([1])
         } else {
-            columns.iter().map(|c| c.format as i16).collect()
+            columns.iter().map(|c| i16::from(binary_result(c.type_oid))).collect()
         }
     }
 }
@@ -38,6 +39,8 @@ struct Slot {
     info: Option<StmtInfo>,
     last_used: u64,
     pinned: bool,
+    /// The server refused it since: see [`Cache::mark_stale`].
+    stale: bool,
     /// Distinguishes the statements a slot has held, so a [`Statement`]
     /// handle to a deallocated one is refused rather than running another.
     generation: u64,
@@ -63,6 +66,9 @@ pub(crate) struct Cache {
     /// While a batch is built, the statements it refers to must not be
     /// evicted: none used at or after this clock value is.
     pub(crate) guard: u64,
+    /// The server-side names of statements that went stale, each to be
+    /// closed along with a statement described later.
+    pub(crate) replaced: Vec<Box<str>>,
 }
 
 impl Cache {
@@ -75,6 +81,7 @@ impl Cache {
             clock: 0,
             next_name: 0,
             guard: u64::MAX,
+            replaced: Vec::new(),
         }
     }
 
@@ -87,7 +94,13 @@ impl Cache {
     pub(crate) fn lookup(&mut self, sql: &str) -> Option<u32> {
         let &slot = self.map.get(sql)?;
         self.clock += 1;
-        self.slots.get_mut(slot as usize)?.last_used = self.clock;
+        let s = self.slots.get_mut(slot as usize)?;
+        if s.stale {
+            let name = self.remove(slot);
+            self.replaced.extend(name);
+            return None;
+        }
+        s.last_used = self.clock;
         Some(slot)
     }
 
@@ -152,14 +165,29 @@ impl Cache {
             self.map.remove(&*info.sql);
         }
         s.pinned = false;
+        s.stale = false;
         self.free.push(slot);
         info.named().then_some(info.name)
     }
 
-    /// Removes the cached statement for `sql`, if any.
-    pub(crate) fn forget(&mut self, sql: &str) -> Option<Box<str>> {
-        let slot = *self.map.get(sql)?;
-        self.remove(slot)
+    /// Notes that the server refused a statement as gone stale: the next
+    /// [`lookup`](Self::lookup) does not find it. It stays until then, for
+    /// a batch that runs it more than once.
+    pub(crate) fn mark_stale(&mut self, slot: u32) {
+        if let Some(s) = self.slots.get_mut(slot as usize) {
+            // One from `prepare` is the caller's to let go of.
+            s.stale = !s.pinned;
+        }
+    }
+
+    /// Takes over the columns the server describes in place of those cached.
+    #[cold]
+    pub(crate) fn set_columns(&mut self, slot: u32, columns: Box<[Column]>) {
+        if let Some(info) = self.slots.get_mut(slot as usize).and_then(|s| s.info.as_mut()) {
+            // Asked for next time in the formats read best.
+            info.result_formats = StmtInfo::compact_formats(&columns);
+            info.columns = columns;
+        }
     }
 
     pub(crate) fn insert(&mut self, info: StmtInfo, pinned: bool) -> u32 {
@@ -173,7 +201,7 @@ impl Cache {
                 i
             }
             None => {
-                self.slots.push(Slot { info: Some(info), last_used: self.clock, pinned, generation: 0 });
+                self.slots.push(Slot { info: Some(info), last_used: self.clock, pinned, stale: false, generation: 0 });
                 (self.slots.len() - 1) as u32
             }
         };
@@ -185,7 +213,7 @@ impl Cache {
 
     /// Forgets everything, as after `DISCARD ALL` or a reconnect.
     pub(crate) fn clear(&mut self) -> Vec<Box<str>> {
-        let mut names = Vec::new();
+        let mut names = std::mem::take(&mut self.replaced);
         for i in 0..self.slots.len() {
             if self.slots.get(i).is_some_and(|s| s.info.is_some()) {
                 if let Some(n) = self.remove(i as u32) {

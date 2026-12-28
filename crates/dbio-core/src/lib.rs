@@ -33,6 +33,7 @@ pub mod connect;
 pub mod gss;
 pub mod gzip;
 pub mod hash;
+pub mod kept;
 #[cfg(feature = "kinetio")]
 pub mod kinetio;
 #[cfg(feature = "kinetio")]

@@ -3,8 +3,8 @@
 use crate::error::{Error, Result};
 use dbio_core::url::percent_decode;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// The graph service's default port.
@@ -44,6 +44,41 @@ pub struct Config {
     /// The host the next connection tries first, so connections spread
     /// over the hosts; shared by the config's clones.
     pub(crate) next: Arc<AtomicUsize>,
+    /// Sessions whose connections could not sign out; shared as `next` is.
+    pub(crate) left: Arc<Left>,
+}
+
+/// Sessions left open on the servers: a connection that broke, or was given
+/// up part-way through an exchange, cannot sign out, and the server would
+/// keep its session for hours and count it against how many it lets a client
+/// have (300 by default). The next connection to the host signs them out.
+#[derive(Debug, Default)]
+pub(crate) struct Left(Mutex<Vec<(Arc<str>, u16, i64)>>);
+
+/// The most sessions remembered; past it the oldest are forgotten.
+const LEFT_MAX: usize = 1024;
+
+impl Left {
+    fn list(&self) -> MutexGuard<'_, Vec<(Arc<str>, u16, i64)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn add(&self, host: &Arc<str>, port: u16, session: i64) {
+        let mut l = self.list();
+        if l.len() >= LEFT_MAX {
+            l.remove(0);
+        }
+        l.push((host.clone(), port, session));
+    }
+
+    /// The sessions left on a host. They stay listed until [`Left::gone`].
+    pub(crate) fn on(&self, host: &str, port: u16) -> Vec<i64> {
+        self.list().iter().filter(|(h, p, _)| &**h == host && *p == port).map(|l| l.2).collect()
+    }
+
+    pub(crate) fn gone(&self, host: &str, port: u16, sessions: &[i64]) {
+        self.list().retain(|(h, p, s)| &**h != host || *p != port || !sessions.contains(s));
+    }
 }
 
 impl Default for Config {
@@ -68,6 +103,7 @@ impl Config {
             max_message: MAX_MESSAGE,
             client_version: None,
             next: Arc::new(AtomicUsize::new(0)),
+            left: Arc::default(),
         }
     }
 

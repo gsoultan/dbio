@@ -753,7 +753,11 @@ impl<S: Connect> Core<S> {
     pub(crate) async fn describe(&mut self, sql: &str, pin: bool) -> Result<u32> {
         self.check()?;
         let named = pin || self.cache.keeps_named();
-        let evicted = if pin { None } else { self.cache.evict().flatten() };
+        // A statement gone stale is closed on the server in passing too.
+        let evicted = match self.cache.replaced.pop() {
+            None if !pin => self.cache.evict().flatten(),
+            r => r,
+        };
         let name = self.cache.new_name(named);
         let w = &mut self.io.wbuf;
         if let Some(old) = &evicted {
@@ -780,7 +784,7 @@ impl<S: Connect> Core<S> {
         let (tag, s, e) = self.recv().await?;
         let columns = match tag {
             b'n' => Box::default(),
-            b'T' => match parse_row_description(self.body(s, e)) {
+            b'T' => match parse_row_description(self.body(s, e), false) {
                 Some(c) => c,
                 None => {
                     self.broken = true;
@@ -865,6 +869,29 @@ impl<S: Connect> Core<S> {
             w.put_i16(f);
         }
         w.patch_len(at);
+        if !info.named() {
+            // Parsed again, it may return other columns than it did: a table
+            // changed. Nothing but the server's own description says so.
+            w.extend_from_slice(proto::DESCRIBE_PORTAL);
+        }
+        Ok(())
+    }
+
+    /// Takes over the description at `(s, e)` of the rows an unnamed
+    /// statement is about to return, if it is not the one cached.
+    #[inline]
+    pub(crate) fn take_portal(&mut self, slot: u32, tag: u8, s: usize, e: usize) -> Result<()> {
+        let body = self.io.body(s, e);
+        let cached = &self.cache.info(slot)?.columns;
+        if if tag == b'T' { same_columns(body, cached) } else { cached.is_empty() } {
+            return Ok(());
+        }
+        let columns = if tag == b'T' { parse_row_description(body, true) } else { Some(Box::default()) };
+        let Some(columns) = columns else {
+            self.broken = true;
+            return Err(Error::Protocol("malformed RowDescription"));
+        };
+        self.cache.set_columns(slot, columns);
         Ok(())
     }
 
@@ -889,13 +916,20 @@ impl<S: Connect> Core<S> {
         if !named {
             self.expect(b'1').await?;
         }
-        self.expect(b'2').await.map(drop)
+        self.expect(b'2').await?;
+        if named {
+            return Ok(());
+        }
+        match self.recv().await? {
+            (tag @ (b'T' | b'n'), s, e) => self.take_portal(slot, tag, s, e),
+            (tag, s, e) => Err(self.unexpected(tag, s, e).await),
+        }
     }
 
-    /// Runs a statement, retrying once with a fresh description if the
+    /// Runs a statement, trying again with a fresh description if the
     /// server says the cached statement went stale, as after `DISCARD ALL`
     /// or a change to a table a `SELECT *` reads, when doing so cannot run
-    /// anything twice.
+    /// anything twice. The table may change again meanwhile, so a few times.
     #[inline]
     pub(crate) async fn run<P: Params + ?Sized>(&mut self, stmt: StatementRef<'_>, params: &P) -> Result<u32> {
         let sql = match stmt {
@@ -905,18 +939,20 @@ impl<S: Connect> Core<S> {
                 return self.start(slot, params).await.map(|()| slot);
             }
         };
-        let slot = self.slot_for(sql).await?;
-        match self.start(slot, params).await {
-            Ok(()) => Ok(slot),
-            Err(Error::Db(e)) if stale(&e) => {
-                self.cache.forget(sql);
-                if self.tx_depth > 0 || self.status != b'I' {
-                    return Err(Error::Db(e));
+        let mut tries = 0;
+        loop {
+            let slot = self.slot_for(sql).await?;
+            match self.start(slot, params).await {
+                Ok(()) => return Ok(slot),
+                Err(Error::Db(e)) if stale(&e) => {
+                    self.cache.mark_stale(slot);
+                    tries += 1;
+                    if tries == STALE_TRIES || self.tx_depth > 0 || self.status != b'I' {
+                        return Err(Error::Db(e));
+                    }
                 }
-                let slot = self.describe(sql, false).await?;
-                self.start(slot, params).await.map(|()| slot)
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -1256,13 +1292,41 @@ impl<S: Connect> Core<S> {
     }
 }
 
-fn stale(e: &DbError) -> bool {
+/// How often a statement is described afresh before its error is returned.
+const STALE_TRIES: u32 = 4;
+
+/// Whether an error met before a cached statement began to run says that
+/// what is cached no longer holds.
+pub(crate) fn stale(e: &DbError) -> bool {
     // 26000: the prepared statement is gone (DISCARD ALL, a pooler).
-    // 0A000 with this message: the result's shape changed under a cached plan.
-    e.code == "26000" || (e.code == "0A000" && e.message.contains("cached plan must not change result type"))
+    // 0A000: the result's shape changed under a cached plan. The message
+    // says so, but in the server's language.
+    // 08P01: an unnamed statement, bound for another number of columns.
+    // Class 42: a column or an operator is not there for the types the
+    // parameters had.
+    matches!(&*e.code, "26000" | "0A000" | "08P01") || e.code.starts_with("42")
 }
 
-fn parse_row_description(body: &[u8]) -> Option<Box<[Column]>> {
+/// Whether a portal's RowDescription is the one `columns` was made from.
+fn same_columns(body: &[u8], columns: &[Column]) -> bool {
+    let mut r = Reader::new(body);
+    if r.i16().map(i64::from) != Some(columns.len() as i64) {
+        return false;
+    }
+    columns.iter().all(|c| {
+        r.cstr() == Some(c.name.as_bytes())
+            && r.u32() == Some(c.table_oid)
+            && r.i16() == Some(c.column_id)
+            && r.u32() == Some(c.type_oid)
+            && r.i16().is_some()
+            && r.i32().is_some()
+            && r.i16() == Some(c.format as i16)
+    })
+}
+
+/// The columns of a RowDescription. A statement's names no formats: they
+/// are the ones it will be asked for. A portal's (`bound`) are what comes.
+fn parse_row_description(body: &[u8], bound: bool) -> Option<Box<[Column]>> {
     let mut r = Reader::new(body);
     let n = r.i16()?;
     let mut cols = Vec::with_capacity(n.max(0) as usize);
@@ -1273,8 +1337,9 @@ fn parse_row_description(body: &[u8]) -> Option<Box<[Column]>> {
         let type_oid = r.u32()?;
         let _typlen = r.i16()?;
         let _typmod = r.i32()?;
-        let _format = r.i16()?;
-        let format = if binary_result(type_oid) { Format::Binary } else { Format::Text };
+        let format = r.i16()?;
+        let binary = if bound { format == 1 } else { binary_result(type_oid) };
+        let format = if binary { Format::Binary } else { Format::Text };
         cols.push(Column { name, type_oid, table_oid, column_id, format });
     }
     Some(cols.into_boxed_slice())

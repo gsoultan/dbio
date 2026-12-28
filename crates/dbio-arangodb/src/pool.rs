@@ -32,16 +32,15 @@ impl Manage for Manager {
     }
 
     fn is_valid(&self, conn: &mut Conn, idle: Duration) -> bool {
-        // A transaction left open is not the next borrower's: it is
-        // aborted, or the client let go if that fails.
-        if !conn.transaction_id().is_empty() && conn.abort().is_err() {
-            return false;
-        }
         !conn.is_closed() && (idle < CHECK_AFTER || conn.check_conn())
     }
 
     fn is_broken(&self, conn: &mut Conn) -> bool {
-        conn.core.is_closed()
+        // A transaction left open is not the next borrower's: it is
+        // aborted, or the client let go if that fails. Here rather than in
+        // `is_valid`, which runs with the pool locked: an abort is a round
+        // trip, and a slow server would hold up every other borrower.
+        conn.core.is_closed() || (!conn.transaction_id().is_empty() && conn.abort().is_err())
     }
 }
 

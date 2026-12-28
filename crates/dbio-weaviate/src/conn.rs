@@ -20,6 +20,7 @@ use crate::row::Cell;
 use crate::search::{GetRequest, Hit, HitPos, Hits, hits, read_hit};
 use crate::value::json_string;
 use dbio_core::connect::Connect;
+use dbio_core::kept::hung_up;
 use std::time::{Duration, Instant};
 
 /// The longest error body read.
@@ -288,9 +289,10 @@ impl<S: Connect> Core<S> {
     }
 
     /// Sends the request begun, with `body`, and reads its response's head.
-    /// A kept-alive connection the server closed while idle is opened again
-    /// and the request sent once more.
+    /// On a kept-alive connection the server closed while idle, a request
+    /// that changes nothing is sent once more: see [`dbio_core::kept`].
     async fn send(&mut self, body: Option<&[u8]>) -> Result<Head> {
+        let safe = matches!(self.method, "GET" | "HEAD") || self.target.ends_with(b"/v1/graphql");
         let mut stale_retry = true;
         self.write_request(body);
         loop {
@@ -301,6 +303,10 @@ impl<S: Connect> Core<S> {
             }
             let Core { io, req, method, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            if !safe && !fresh && io.rest.is_long() && !io.stream.idle_ok() {
+                self.drop_io();
+                continue;
+            }
             io.reset();
             let served = io.served;
             let no_body = *method == "HEAD";
@@ -315,7 +321,7 @@ impl<S: Connect> Core<S> {
                     return Ok(h);
                 }
                 Err(e) => {
-                    let stale = !fresh && served > 0 && io.got == 0 && matches!(e, Error::Io(_));
+                    let stale = safe && !fresh && served > 0 && io.got == 0 && matches!(&e, Error::Io(e) if hung_up(e));
                     self.drop_io();
                     if stale && stale_retry {
                         stale_retry = false;

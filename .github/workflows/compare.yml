@@ -1,0 +1,31 @@
+# bench/compare is a workspace of its own, which no other job builds: this
+# keeps it compiling as the drivers' APIs change. It runs no benchmark.
+name: compare
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - bench/compare/**
+    - crates/**
+    - .github/workflows/compare.yml
+  pull_request:
+    paths:
+    - bench/compare/**
+    - crates/**
+    - .github/workflows/compare.yml
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: bench/compare
+    - run: cargo clippy --locked -- -D warnings
+      working-directory: bench/compare

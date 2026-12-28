@@ -948,3 +948,83 @@ fn target_session_attrs_with_a_standby() {
     }
     assert!(!both(&p, &p, T::PreferStandby), "a primary when no standby answers");
 }
+
+/// Tables that change under statements the connection has cached, on every
+/// path that runs one: the stress test found each of these.
+#[test]
+fn tables_change_under_cached_statements() {
+    let Some(u) = url() else { return };
+    for capacity in [0, 100] {
+        let mut cfg: Config = u.parse().unwrap();
+        cfg.statement_cache_capacity(capacity);
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        let mut other = Conn::connect(&u).unwrap();
+        let t = table(&mut c, "id int4, v int4");
+        c.execute(&format!("INSERT INTO {t} VALUES (1, 1234)"), &()).unwrap();
+        let q = format!("SELECT * FROM {t}");
+        assert_eq!(c.query_one::<(i32, i32), _, _>(q.as_str(), &()).unwrap(), (1, 1234));
+
+        // Another type, whose four bytes could be read as the old one.
+        other.batch_execute(&format!("ALTER TABLE {t} ALTER COLUMN v TYPE text")).unwrap();
+        let (_, v): (i32, String) = c.query_one(q.as_str(), &()).unwrap();
+        assert_eq!(v, "1234", "capacity {capacity}");
+        // Another number of columns, some with no binary form here.
+        other.batch_execute(&format!("ALTER TABLE {t} ADD COLUMN m money DEFAULT 5")).unwrap();
+        let mut rows = c.query(q.as_str(), &()).unwrap();
+        let r = rows.next().unwrap().unwrap();
+        assert_eq!((r.len(), r.get::<&str, _>("v").unwrap()), (3, "1234"));
+        drop(rows);
+        other.batch_execute(&format!("ALTER TABLE {t} DROP COLUMN m")).unwrap();
+
+        // A parameter's type.
+        let q = format!("SELECT id FROM {t} WHERE v = $1");
+        assert_eq!(c.query_scalar::<i32, _, _>(q.as_str(), &("1234",)).unwrap(), 1);
+        other.batch_execute(&format!("ALTER TABLE {t} ALTER COLUMN v TYPE int8 USING v::int8")).unwrap();
+        assert_eq!(c.query_scalar::<i32, _, _>(q.as_str(), &(1234i64,)).unwrap(), 1);
+
+        // In a batch the statement may fail once, not every time after.
+        let q = format!("SELECT * FROM {t} ");
+        let run = |c: &mut Conn, pipeline: bool| {
+            let mut b = if pipeline { c.pipeline() } else { c.batch() };
+            b.add("SELECT 1", &()).add(&q, &());
+            let mut r = b.send().unwrap();
+            assert_eq!(r.query_scalar::<i32>().unwrap(), 1);
+            let mut n = 0;
+            r.for_each(|row| {
+                n = row.len();
+                assert_eq!(row.get::<i32, _>("id")?, 1);
+                Ok(())
+            })?;
+            r.finish()?;
+            Ok::<_, Error>(n)
+        };
+        for (i, pipeline) in [false, true, false, true].into_iter().enumerate() {
+            other.batch_execute(&format!("ALTER TABLE {t} ADD COLUMN x{i} int DEFAULT {i}")).unwrap();
+            if let Err(e) = run(&mut c, pipeline) {
+                assert_eq!(e.code(), Some(if capacity == 0 { "08P01" } else { "0A000" }), "{e}");
+            }
+            assert_eq!(run(&mut c, pipeline).unwrap(), 3 + i, "capacity {capacity}");
+        }
+
+        // The statements replaced are closed on the server.
+        let kept: i64 = c
+            .query_scalar(
+                "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%' || $1 || '%'",
+                &(t.as_str(),),
+            )
+            .unwrap();
+        assert!(kept <= 5, "{kept} statements on the server");
+        c.batch_execute(&format!("DROP TABLE {t}")).unwrap();
+    }
+}
+
+#[test]
+fn copy_of_no_rows() {
+    let mut c = conn!();
+    let t = table(&mut c, "id int");
+    assert_eq!(c.copy_in_rows(&[t.as_str()], &["id"], std::iter::empty::<(i32,)>()).unwrap(), 0);
+    let mut tx = c.transaction().unwrap();
+    assert_eq!(tx.copy_in_rows(&[t.as_str()], &["id"], std::iter::empty::<(i32,)>()).unwrap(), 0);
+    tx.commit().unwrap();
+    c.batch_execute(&format!("DROP TABLE {t}")).unwrap();
+}

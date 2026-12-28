@@ -712,3 +712,66 @@ fn meta_and_scans_read_and_break_safely() {
         let _ = scan_all(meta);
     }
 }
+
+/// A connection that broke cannot sign out: the server would keep its
+/// session for hours. The next one of the same config signs it out, before
+/// it logs in, and only once.
+#[test]
+fn a_session_left_open_is_signed_out_by_the_next() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    // Each connection's calls: the method, and for a signout the session.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (n, sock) in l.incoming().enumerate() {
+            let (mut sock, tx) = (sock.unwrap(), tx.clone());
+            std::thread::spawn(move || {
+                let mut calls = Vec::new();
+                let mut h = [0u8; 4];
+                while sock.read_exact(&mut h).is_ok() {
+                    let mut body = vec![0; u32::from_be_bytes(h) as usize];
+                    sock.read_exact(&mut body).unwrap();
+                    let at = 8 + body[7] as usize;
+                    let name = String::from_utf8_lossy(&body[8..at]).into_owned();
+                    let seq = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                    if name == "signout" {
+                        let id = i64::from_be_bytes(body[at + 7..at + 15].try_into().unwrap());
+                        calls.push(format!("signout {id}"));
+                        continue;
+                    }
+                    let mut t = T::default();
+                    reply(&mut t, &name, seq);
+                    t.f(I32, 1).i32(0);
+                    if name == "authenticate" {
+                        t.f(I64, 3).i64(100 + n as i64);
+                    }
+                    t.stop().stop();
+                    calls.push(name.clone());
+                    // The first two hang up on their first statement.
+                    if name == "execute" && n < 2 || sock.write_all(&frame(&t.take())).is_err() {
+                        break;
+                    }
+                }
+                tx.send((n, calls)).unwrap();
+            });
+        }
+    });
+    let cfg = config(port);
+    let mut a = Conn::connect_config(&cfg).unwrap();
+    let mut b = Conn::connect_config(&cfg.clone()).unwrap();
+    assert!(a.execute("YIELD 1", &()).is_err());
+    drop(a);
+    assert!(b.execute("YIELD 1", &()).is_err());
+    drop(b);
+    for _ in 0..2 {
+        let mut c = Conn::connect_config(&cfg).unwrap();
+        c.execute("YIELD 1", &()).unwrap();
+    }
+    let mut calls: Vec<(usize, Vec<String>)> = rx.iter().take(4).collect();
+    calls.sort();
+    let calls: Vec<_> = calls.into_iter().map(|c| c.1).collect();
+    assert_eq!(calls[0], ["authenticate", "execute"]);
+    assert_eq!(calls[1], ["authenticate", "execute"]);
+    assert_eq!(calls[2], ["signout 100", "signout 101", "authenticate", "execute", "signout 102"]);
+    assert_eq!(calls[3], ["authenticate", "execute", "signout 103"]);
+}

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # Every crate under crates/ is a member, so a new driver adds itself.
-members = ["crates/*", "bench", "bench/harness"]
+members = ["crates/*", "bench", "bench/harness", "stress"]
 
 [workspace.package]
 version = "0.1.1"
@@ -12,9 +12,28 @@ repository = "https://github.com/gsoultan/dbio"
 
 [workspace.dependencies]
 dbio-core = { path = "crates/dbio-core", version = "0.1.1" }
-dbio-postgres = { path = "crates/dbio-postgres", version = "0.1.1" }
-dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.1" }
-dbio-mssql = { path = "crates/dbio-mssql", version = "0.1.1" }
+# The drivers, without their default features: a crate that uses one turns on
+# what it needs, so the blocking API alone never brings in the runtime.
+dbio-arangodb = { path = "crates/dbio-arangodb", version = "0.1.1", default-features = false }
+dbio-cassandra = { path = "crates/dbio-cassandra", version = "0.1.1", default-features = false }
+dbio-clickhouse = { path = "crates/dbio-clickhouse", version = "0.1.1", default-features = false }
+dbio-cockroach = { path = "crates/dbio-cockroach", version = "0.1.1", default-features = false }
+dbio-druid = { path = "crates/dbio-druid", version = "0.1.1", default-features = false }
+dbio-elastic = { path = "crates/dbio-elastic", version = "0.1.1", default-features = false }
+dbio-gremlin = { path = "crates/dbio-gremlin", version = "0.1.1", default-features = false }
+dbio-hive = { path = "crates/dbio-hive", version = "0.1.1", default-features = false }
+dbio-milvus = { path = "crates/dbio-milvus", version = "0.1.1", default-features = false }
+dbio-mongo = { path = "crates/dbio-mongo", version = "0.1.1", default-features = false }
+dbio-mssql = { path = "crates/dbio-mssql", version = "0.1.1", default-features = false }
+dbio-mysql = { path = "crates/dbio-mysql", version = "0.1.1", default-features = false }
+dbio-nebula = { path = "crates/dbio-nebula", version = "0.1.1", default-features = false }
+dbio-neo4j = { path = "crates/dbio-neo4j", version = "0.1.1", default-features = false }
+dbio-oracle = { path = "crates/dbio-oracle", version = "0.1.1", default-features = false }
+dbio-postgres = { path = "crates/dbio-postgres", version = "0.1.1", default-features = false }
+dbio-qdrant = { path = "crates/dbio-qdrant", version = "0.1.1", default-features = false }
+dbio-redis = { path = "crates/dbio-redis", version = "0.1.1", default-features = false }
+dbio-trino = { path = "crates/dbio-trino", version = "0.1.1", default-features = false }
+dbio-weaviate = { path = "crates/dbio-weaviate", version = "0.1.1", default-features = false }
 dbio-bench-harness = { path = "bench/harness" }
 # The async runtime the async API runs on: thread per core, io_uring (or
 # epoll) on Linux, kqueue on macOS, I/O completion ports on Windows.
@@ -28,3 +47,13 @@ panic = "unwind"
 [profile.bench]
 lto = "fat"
 codegen-units = 1
+
+# The stress test (`stress/`): fast enough to load a server, with the checks
+# a release build leaves out.
+[profile.stress]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+debug = 1
+debug-assertions = true
+overflow-checks = true
