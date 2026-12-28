@@ -7,19 +7,156 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[package.metadata.docs.rs]
+# Everything but gssapi, which needs the system's Kerberos library.
+features = [
+    "arangodb",
+    "cassandra",
+    "clickhouse",
+    "cockroach",
+    "druid",
+    "elastic",
+    "gremlin",
+    "hive",
+    "milvus",
+    "mongo",
+    "mssql",
+    "mysql",
+    "nebula",
+    "neo4j",
+    "oracle",
+    "postgres",
+    "qdrant",
+    "redis",
+    "trino",
+    "weaviate",
+    "tls",
+    "always-encrypted",
+    "csfle-gcp",
+    "socket2",
+]
+
 [features]
 default = ["postgres", "kinetio"]
+
+# One feature per driver. A driver that is not named is not compiled.
+# mysql keeps its password login without TLS (rsa) and mssql its encrypted
+# login (tls), as those crates have them by default.
+arangodb = ["dep:dbio-arangodb"]
+cassandra = ["dep:dbio-cassandra"]
+clickhouse = ["dep:dbio-clickhouse"]
+cockroach = ["dep:dbio-cockroach"]
+druid = ["dep:dbio-druid"]
+elastic = ["dep:dbio-elastic"]
+gremlin = ["dep:dbio-gremlin"]
+hive = ["dep:dbio-hive"]
+milvus = ["dep:dbio-milvus"]
+mongo = ["dep:dbio-mongo"]
+mssql = ["dep:dbio-mssql", "dbio-mssql/tls"]
+mysql = ["dep:dbio-mysql", "dbio-mysql/rsa"]
+nebula = ["dep:dbio-nebula"]
+neo4j = ["dep:dbio-neo4j"]
+oracle = ["dep:dbio-oracle"]
 postgres = ["dep:dbio-postgres"]
-mysql = ["dep:dbio-mysql"]
-mssql = ["dep:dbio-mssql"]
-# TLS for the enabled drivers (rustls).
-tls = ["dbio-postgres?/tls", "dbio-mysql?/tls", "dbio-mssql?/tls"]
-# The async API on the kinetio runtime for the enabled drivers (Linux,
-# macOS, Windows), on by default.
-kinetio = ["dbio-postgres?/kinetio", "dbio-mysql?/kinetio", "dbio-mssql?/kinetio"]
+qdrant = ["dep:dbio-qdrant"]
+redis = ["dep:dbio-redis"]
+trino = ["dep:dbio-trino"]
+weaviate = ["dep:dbio-weaviate"]
+
+# The features below apply to the drivers that are enabled, and enable none.
+
+# TLS (rustls).
+tls = [
+    "dbio-arangodb?/tls",
+    "dbio-cassandra?/tls",
+    "dbio-clickhouse?/tls",
+    "dbio-cockroach?/tls",
+    "dbio-druid?/tls",
+    "dbio-elastic?/tls",
+    "dbio-gremlin?/tls",
+    "dbio-hive?/tls",
+    "dbio-milvus?/tls",
+    "dbio-mongo?/tls",
+    "dbio-mssql?/tls",
+    "dbio-mysql?/tls",
+    "dbio-nebula?/tls",
+    "dbio-neo4j?/tls",
+    "dbio-oracle?/tls",
+    "dbio-postgres?/tls",
+    "dbio-qdrant?/tls",
+    "dbio-redis?/tls",
+    "dbio-trino?/tls",
+    "dbio-weaviate?/tls",
+]
+# The async API on the kinetio runtime (Linux, macOS, Windows), on by
+# default. `default-features = false` builds the blocking API alone.
+kinetio = [
+    "dbio-arangodb?/kinetio",
+    "dbio-cassandra?/kinetio",
+    "dbio-clickhouse?/kinetio",
+    "dbio-cockroach?/kinetio",
+    "dbio-druid?/kinetio",
+    "dbio-elastic?/kinetio",
+    "dbio-gremlin?/kinetio",
+    "dbio-hive?/kinetio",
+    "dbio-milvus?/kinetio",
+    "dbio-mongo?/kinetio",
+    "dbio-mssql?/kinetio",
+    "dbio-mysql?/kinetio",
+    "dbio-nebula?/kinetio",
+    "dbio-neo4j?/kinetio",
+    "dbio-oracle?/kinetio",
+    "dbio-postgres?/kinetio",
+    "dbio-qdrant?/kinetio",
+    "dbio-redis?/kinetio",
+    "dbio-trino?/kinetio",
+    "dbio-weaviate?/kinetio",
+]
+# Kerberos logins through the cross-krb5 crate; on Unix it links the system's
+# Kerberos library (libkrb5-dev to build).
+gssapi = [
+    "dbio-druid?/gssapi",
+    "dbio-hive?/gssapi",
+    "dbio-mongo?/gssapi",
+    "dbio-mssql?/gssapi",
+    "dbio-oracle?/gssapi",
+    "dbio-postgres?/gssapi",
+    "dbio-trino?/gssapi",
+]
+# SQL Server's Always Encrypted.
+always-encrypted = [
+    "dbio-mssql?/always-encrypted",
+]
+# MongoDB's client-side field level encryption, and GCP service account keys
+# for it.
+csfle = [
+    "dbio-mongo?/csfle",
+]
+csfle-gcp = ["csfle", "dbio-mongo?/csfle-gcp"]
+# ScyllaDB's shard-aware port on the blocking API.
+socket2 = [
+    "dbio-cassandra?/socket2",
+]
 
 [dependencies]
 dbio-core.workspace = true
-dbio-postgres = { workspace = true, optional = true }
-dbio-mysql = { workspace = true, optional = true }
+dbio-arangodb = { workspace = true, optional = true }
+dbio-cassandra = { workspace = true, optional = true }
+dbio-clickhouse = { workspace = true, optional = true }
+dbio-cockroach = { workspace = true, optional = true }
+dbio-druid = { workspace = true, optional = true }
+dbio-elastic = { workspace = true, optional = true }
+dbio-gremlin = { workspace = true, optional = true }
+dbio-hive = { workspace = true, optional = true }
+dbio-milvus = { workspace = true, optional = true }
+dbio-mongo = { workspace = true, optional = true }
 dbio-mssql = { workspace = true, optional = true }
+dbio-mysql = { workspace = true, optional = true }
+dbio-nebula = { workspace = true, optional = true }
+dbio-neo4j = { workspace = true, optional = true }
+dbio-oracle = { workspace = true, optional = true }
+dbio-postgres = { workspace = true, optional = true }
+dbio-qdrant = { workspace = true, optional = true }
+dbio-redis = { workspace = true, optional = true }
+dbio-trino = { workspace = true, optional = true }
+dbio-weaviate = { workspace = true, optional = true }

@@ -12,10 +12,10 @@ benchmarks.
 | [`dbio-mysql`](crates/dbio-mysql) | MySQL and MariaDB |
 | [`dbio-mssql`](crates/dbio-mssql) | SQL Server and Azure SQL |
 | [`dbio-core`](crates/dbio-core) | what every driver shares: encoding buffers, a statement-cache hasher, connection pools, the transports (std sockets and kinetio) and their TLS |
-| [`dbio`](crates/dbio) | re-exports the drivers behind features |
+| [`dbio`](crates/dbio) | every driver, each behind a feature ([below](#one-crate-or-one-per-driver)) |
 
-More drivers follow caduceus's: Redis, Oracle, ClickHouse, MongoDB,
-Cassandra and the rest, in the order of [ROADMAP.md](ROADMAP.md). Each is a
+The other drivers are Redis, Oracle, ClickHouse, MongoDB, Cassandra and the
+rest of caduceus's databases, listed in [ROADMAP.md](ROADMAP.md). Each is a
 crate of its own under [`crates/`](crates), and its README, beside its
 code, says what it supports, how it measures against caduceus and what is
 still to come.
@@ -36,6 +36,27 @@ let mut tx = conn.transaction()?;      // BEGIN rides with the first statement
 tx.execute("UPDATE accounts SET balance = balance - $1 WHERE id = $2", &(100i64, 1i64))?;
 tx.commit()?;
 ```
+
+## One crate or one per driver
+
+`dbio` has all 20 drivers, each behind a feature. Only `postgres` is on by
+default, and a driver that is not named is not compiled:
+
+```toml
+dbio = { version = "0.1", features = ["redis", "clickhouse"] }                         # and PostgreSQL
+dbio = { version = "0.1", default-features = false, features = ["redis", "kinetio"] }  # Redis alone
+```
+
+A driver is then a module of its feature's name, the same as its crate:
+`dbio::redis::Conn` is `dbio_redis::Conn`. The drivers are `arangodb`,
+`cassandra`, `clickhouse`, `cockroach`, `druid`, `elastic`, `gremlin`,
+`hive`, `milvus`, `mongo`, `mssql`, `mysql`, `nebula`, `neo4j`, `oracle`,
+`postgres`, `qdrant`, `redis`, `trino` and `weaviate`.
+
+The other features apply to every enabled driver that has them, and enable no
+driver: `kinetio` (the async API, on by default), `tls`, `gssapi`
+(Kerberos), `always-encrypted` (SQL Server), `csfle` and `csfle-gcp`
+(MongoDB) and `socket2` (ScyllaDB's shard-aware port on the blocking API).
 
 ## Blocking or async, one protocol implementation
 

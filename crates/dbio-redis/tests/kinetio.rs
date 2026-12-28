@@ -93,6 +93,7 @@ fn cancelled_futures_close_the_connection() {
         let mut c = Conn::connect(&u).await.unwrap();
         let r = kinetio::time::timeout(Duration::from_millis(50), c.cmd::<(), _>(&("BLPOP", "dbio:k:never", 5))).await;
         assert!(r.is_err());
+        assert!(c.is_closed(), "known without a command to find it out");
         assert!(matches!(c.ping().await, Err(Error::Closed)));
         assert!(c.is_closed());
 

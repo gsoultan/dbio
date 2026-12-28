@@ -7,7 +7,7 @@
 //! read them. A window ends at a statement and with a Flush, so that the
 //! server sends the replies it holds while it waits for the next one.
 
-use crate::conn::Core;
+use crate::conn::{Core, stale};
 use crate::error::{DbError, Error, Result};
 use crate::proto;
 use crate::row::{FromRow, Params, Row, split_data_row};
@@ -198,20 +198,26 @@ impl<S: Connect> RawBatch<'_, S> {
             }
         }
         self.next += 1;
-        if !self.conn.cache.info(slot)?.named() {
+        let named = self.conn.cache.info(slot)?.named();
+        for &want in if named { &b"2"[..] } else { &b"12T"[..] } {
             let (tag, s, e) = self.conn.recv().await?;
             match tag {
-                b'1' => {}
-                b'E' => return Err(self.abort(s, e).await),
+                b'E' => {
+                    let err = self.abort(s, e).await;
+                    if let Error::Db(e) = &err {
+                        if stale(e) {
+                            // It failed here, but need not the next time.
+                            self.conn.cache.mark_stale(slot);
+                        }
+                    }
+                    return Err(err);
+                }
+                b'T' | b'n' if want == b'T' => self.conn.take_portal(slot, tag, s, e)?,
+                t if t == want => {}
                 _ => return Err(self.conn.unexpected(tag, s, e).await),
             }
         }
-        let (tag, s, e) = self.conn.recv().await?;
-        match tag {
-            b'2' => Ok(slot),
-            b'E' => Err(self.abort(s, e).await),
-            _ => Err(self.conn.unexpected(tag, s, e).await),
-        }
+        Ok(slot)
     }
 
     async fn abort(&mut self, s: usize, e: usize) -> Error {

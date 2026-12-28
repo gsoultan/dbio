@@ -1277,6 +1277,8 @@ impl<S: Connect> Core<S> {
                     }
                     if self.reply.err.is_none() {
                         self.affected = self.reply.rows;
+                    } else {
+                        self.forget_query()?;
                     }
                 }
                 Ev::Out => {
@@ -1299,6 +1301,22 @@ impl<S: Connect> Core<S> {
         Ok(Tok::End)
     }
 
+    /// After an error, a cached query's cursor is closed with the next
+    /// request and its next run parses it again. The server may have been
+    /// parsing it again when it failed (a column was gone), and its process
+    /// crashes when that half-made cursor is run and fetched from. A
+    /// statement that is not a query keeps its cursor.
+    #[cold]
+    fn forget_query(&mut self) -> Result<()> {
+        if let Source::Stmt(slot) = self.src {
+            let info = self.cache.info_mut(slot)?;
+            if info.cursor != 0 && statement_kind(&info.sql) == Kind::Query {
+                self.close.push(std::mem::take(&mut info.cursor));
+            }
+        }
+        Ok(())
+    }
+
     /// At the end of the reply to a statement's parse: its cursor is kept
     /// with the statement in the cache, or closed when done.
     #[cold]
@@ -1307,9 +1325,6 @@ impl<S: Connect> Core<S> {
         let cursor = self.reply.cursor;
         self.needs_define = self.columns().iter().any(|c| needs_define(c.info.ty));
         if let Some(slot) = self.pending.take() {
-            // A statement that failed as it ran keeps its cursor; one that
-            // did not parse is found out on its next run (ORA-1003) and
-            // parsed again.
             if cursor != 0 {
                 let needs = self.needs_define;
                 let info = self.cache.info_mut(slot)?;

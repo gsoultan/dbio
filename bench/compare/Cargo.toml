@@ -1,0 +1,41 @@
+# dbio beside the Rust drivers people use today, on the same SQL. A workspace
+# of its own, so none of these dependencies reach dbio's Cargo.lock.
+[workspace]
+
+[package]
+name = "dbio-compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dbio-postgres = { path = "../../crates/dbio-postgres" }
+dbio-mysql = { path = "../../crates/dbio-mysql" }
+dbio-mssql = { path = "../../crates/dbio-mssql" }
+dbio-redis = { path = "../../crates/dbio-redis" }
+dbio-mongo = { path = "../../crates/dbio-mongo" }
+dbio-cassandra = { path = "../../crates/dbio-cassandra" }
+dbio-clickhouse = { path = "../../crates/dbio-clickhouse" }
+kinetio = "0.3.1"
+
+tokio = { version = "1.55", features = ["rt", "net", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+time = "0.3"
+
+postgres = "0.19.15"
+tokio-postgres = "0.7.19"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "mysql", "time"] }
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "time"] }
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "time"] }
+redis = { version = "1.8.6", features = ["tokio-comp"] }
+fred = "10.1.0"
+tiberius = { version = "0.13.0", default-features = false, features = ["tds73", "time"] }
+mongodb = "3.11.0"
+scylla = "1.10.0"
+clickhouse = { version = "0.15.3", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

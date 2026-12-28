@@ -4,6 +4,7 @@
 
 use crate::error::{Error, Result};
 use dbio_core::connect::Connect;
+use dbio_core::kept::Rest;
 use dbio_core::transport;
 use std::io;
 use std::time::Instant;
@@ -47,6 +48,8 @@ pub(crate) struct Io<S> {
     pub(crate) deadline: Option<Instant>,
     /// Requests answered on this connection.
     pub(crate) served: u64,
+    /// Since when the connection rests.
+    pub(crate) rest: Rest,
 }
 
 impl<S: Connect> Io<S> {
@@ -62,6 +65,7 @@ impl<S: Connect> Io<S> {
             interrupted: false,
             deadline: None,
             served: 0,
+            rest: Rest::new(),
         }
     }
 
@@ -117,6 +121,7 @@ impl<S: Connect> Io<S> {
         if r.is_ok() {
             self.interrupted = false;
             self.served += 1;
+            self.rest = Rest::new();
         }
         r
     }

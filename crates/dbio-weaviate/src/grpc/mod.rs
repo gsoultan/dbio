@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::filter::{FilterValue, Op, Where};
 use crate::search::{Bm25, Hybrid, NearObject, NearVector};
 use dbio_core::connect::Connect;
+use dbio_core::kept::{grpc_reads, hung_up};
 use h2::{Bufs, H2};
 use proto::Fields;
 pub use proto::Floats;
@@ -138,10 +139,11 @@ impl<S: Connect> GrpcCore<S> {
     }
 
     /// Calls `path` with the request in `req`; returns the response
-    /// message. A call the server did not process, or one on a kept-alive
-    /// connection the server closed while idle, is sent once more on
-    /// another connection.
+    /// message. A call the server did not process, or one that only reads on a
+    /// kept-alive connection the server closed while idle, is sent once
+    /// more on another connection: see [`dbio_core::kept`].
     async fn call(&mut self, path: &[u8]) -> Result<&[u8]> {
+        let safe = grpc_reads(path);
         let mut retry = true;
         loop {
             let fresh = self.io.is_none();
@@ -150,6 +152,10 @@ impl<S: Connect> GrpcCore<S> {
             }
             let GrpcCore { io, req, config, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            if !safe && !fresh && !io.open_still() {
+                self.drop_io();
+                continue;
+            }
             let served = io.served;
             match io.call(path, req, config.max_response).await {
                 Ok(page) => {
@@ -163,7 +169,8 @@ impl<S: Connect> GrpcCore<S> {
                     return Err(e);
                 }
                 Err(e) => {
-                    let again = io.refused || (!fresh && served > 0 && io.got == 0 && matches!(e, Error::Io(_)));
+                    let again = io.refused
+                        || (safe && !fresh && served > 0 && io.got == 0 && matches!(&e, Error::Io(e) if hung_up(e)));
                     self.drop_io();
                     if again && retry {
                         retry = false;

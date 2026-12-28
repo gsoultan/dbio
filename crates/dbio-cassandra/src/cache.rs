@@ -7,12 +7,13 @@ use dbio_core::hash::FxHashMap;
 #[derive(Debug)]
 pub(crate) struct Prepared {
     pub(crate) id: Vec<u8>,
-    /// v5: the id of the result's columns, sent with each execution.
+    /// The id of the result's columns, sent with each execution, on v5 and
+    /// where ScyllaDB offers it on v4.
     pub(crate) meta_id: Vec<u8>,
     pub(crate) cql: Box<str>,
     pub(crate) params: Meta,
-    /// The result's columns: rows come without them, as the statement's
-    /// executions ask the server to leave them out.
+    /// The result's columns: with `meta_id` rows come without them, until
+    /// they change.
     pub(crate) result: Meta,
     last_used: u64,
 }

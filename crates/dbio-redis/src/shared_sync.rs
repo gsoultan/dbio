@@ -266,7 +266,18 @@ impl SharedConn {
     /// replies, and hands each to its slot under one lock, waking only the
     /// threads whose replies came and the next leader.
     fn lead<'a>(&'a self, mut s: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>> {
-        let Some(mut conn) = s.conn.take() else { return Ok(s) };
+        let Some(conn) = s.conn.take() else { return Ok(s) };
+        let mut leading = Leading { inner: &self.inner, conn: Some(conn) };
+        if leading.conn.as_ref().is_some_and(|c| !c.core.is_idle()) {
+            // Work a plain connection left (a subscriber, replies unread):
+            // done with before a command goes out, or its replies would be
+            // taken for the command's.
+            drop(s);
+            if let Some(c) = leading.conn.as_mut() {
+                block_on(c.core.check())?;
+            }
+            s = self.lock()?;
+        }
         let from = s.base + s.slots.iter().take_while(|x| !matches!(x, Slot::Queued(_))).count() as u64;
         let to = s.base + s.slots.len() as u64;
         for n in from..to {
@@ -276,7 +287,9 @@ impl SharedConn {
                 }
             }
         }
-        conn.core.io.wbuf.extend_from_slice(&s.queued);
+        if let Some(c) = leading.conn.as_mut() {
+            c.core.io.wbuf.extend_from_slice(&s.queued);
+        }
         s.queued.clear();
         // Buffers for the replies, from the spares.
         let mut staging = std::mem::take(&mut s.staging);
@@ -284,7 +297,6 @@ impl SharedConn {
             staging.push(s.spare.pop().unwrap_or_default());
         }
         drop(s);
-        let mut leading = Leading { inner: &self.inner, conn: Some(conn) };
         let r = Self::round_trip(&mut leading, &mut staging);
         let mut s = self.lock()?;
         let mut wake = std::mem::take(&mut s.wake);
@@ -323,8 +335,6 @@ impl SharedConn {
         let Some(conn) = leading.conn.as_mut() else { return Err(Error::Closed) };
         let core = &mut conn.core;
         block_on(async {
-            // Work a plain connection left (a subscriber, replies unread).
-            core.settle().await?;
             if !core.io.wbuf.is_empty() {
                 let w = core.io.flush().await;
                 w.map_err(|e| core.fatal(e))?;

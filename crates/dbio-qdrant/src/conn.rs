@@ -18,6 +18,7 @@ use crate::query::{AliasChange, Aliases, Batches, Groups, Query, write_alias_cha
 use crate::shard::{self, ShardKey, ShardKeyOptions, ShardKeys, Snapshot, Snapshots};
 use crate::value::{Value, sub, write_map};
 use dbio_core::connect::Connect;
+use dbio_core::kept::{grpc_reads, hung_up};
 
 /// A client: its connection, and the response it lends.
 pub(crate) struct Core<S> {
@@ -142,10 +143,11 @@ impl<S: Connect> Core<S> {
     }
 
     /// Calls `path` with the request in `req`; returns the response
-    /// message. A call the server did not process, or one on a kept-alive
-    /// connection the server closed while idle, is sent once more on
-    /// another connection.
+    /// message. A call the server did not process, or one that only reads on a
+    /// kept-alive connection the server closed while idle, is sent once
+    /// more on another connection: see [`dbio_core::kept`].
     async fn call(&mut self, path: &[u8]) -> Result<&[u8]> {
+        let safe = grpc_reads(path);
         let mut retry = true;
         loop {
             let fresh = self.io.is_none();
@@ -154,6 +156,10 @@ impl<S: Connect> Core<S> {
             }
             let Core { io, req, config, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            if !safe && !fresh && !io.open_still() {
+                self.drop_io();
+                continue;
+            }
             let served = io.served;
             match io.call(path, req, config.max_response).await {
                 Ok(page) => {
@@ -167,7 +173,8 @@ impl<S: Connect> Core<S> {
                     return Err(e);
                 }
                 Err(e) => {
-                    let again = io.refused || (!fresh && served > 0 && io.got == 0 && matches!(e, Error::Io(_)));
+                    let again = io.refused
+                        || (safe && !fresh && served > 0 && io.got == 0 && matches!(&e, Error::Io(e) if hung_up(e)));
                     self.drop_io();
                     if again && retry {
                         retry = false;
@@ -183,14 +190,19 @@ impl<S: Connect> Core<S> {
     /// Makes several calls with all of them in flight at once: those of
     /// `calls`, or with `path`, those whose requests lie in `req` at
     /// `spans`. `each` is given every call's index and response message,
-    /// in order. Sent again on another connection only when the server
-    /// closed a kept-alive connection before it read any of them.
+    /// in order. Sent again on another connection only when they all
+    /// only read and the server closed a kept-alive connection before it
+    /// answered any of them.
     async fn call_many(
         &mut self,
         path: Option<&[u8]>,
         calls: &[(&str, &[u8])],
         each: &mut dyn FnMut(usize, Result<&[u8]>),
     ) -> Result<()> {
+        let safe = match path {
+            Some(p) => grpc_reads(p),
+            None => calls.iter().all(|(p, _)| grpc_reads(p.as_bytes())),
+        };
         let mut retry = true;
         loop {
             let fresh = self.io.is_none();
@@ -199,6 +211,10 @@ impl<S: Connect> Core<S> {
             }
             let Core { io, req, spans, config, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            if !safe && !fresh && !io.open_still() {
+                self.drop_io();
+                continue;
+            }
             let served = io.served;
             let r = match path {
                 Some(path) => io.calls(&Same { path, req, spans }, config.max_response, each).await,
@@ -212,7 +228,12 @@ impl<S: Connect> Core<S> {
                     return Ok(());
                 }
                 Err(e) => {
-                    let again = !fresh && served > 0 && io.served == served && io.got == 0 && matches!(e, Error::Io(_));
+                    let again = safe
+                        && !fresh
+                        && served > 0
+                        && io.served == served
+                        && io.got == 0
+                        && matches!(&e, Error::Io(e) if hung_up(e));
                     self.drop_io();
                     if again && retry {
                         retry = false;

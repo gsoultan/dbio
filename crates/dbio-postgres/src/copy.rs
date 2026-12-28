@@ -99,6 +99,8 @@ impl<S: Connect> Core<S> {
             ") FROM STDIN (FORMAT binary)",
         ])?;
         w.typed = true;
+        // Here rather than with the first row: there may be none.
+        w.start_binary();
         for row in rows {
             if let Err(e) = w.write_row(&row).await {
                 w.abort().await;
@@ -175,13 +177,16 @@ impl<S: Connect> RawCopyIn<'_, S> {
         Ok(())
     }
 
-    pub(crate) async fn write_row<P: Params + ?Sized>(&mut self, row: &P) -> Result<()> {
-        let w = &mut self.conn.io.wbuf;
+    fn start_binary(&mut self) {
         if !self.binary_started {
-            w.extend_from_slice(BINARY_HEADER);
+            self.conn.io.wbuf.extend_from_slice(BINARY_HEADER);
             self.binary_started = true;
         }
-        let mark = w.len();
+    }
+
+    pub(crate) async fn write_row<P: Params + ?Sized>(&mut self, row: &P) -> Result<()> {
+        self.start_binary();
+        let mark = self.conn.io.wbuf.len();
         let n = row.count();
         let conn = &mut *self.conn;
         if self.typed && n != conn.copy_types.len() {

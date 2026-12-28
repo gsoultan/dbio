@@ -14,6 +14,7 @@ use crate::http::{Io, put_usize, query_escape};
 use crate::json;
 use crate::row::{Binder, Cell, Column, FromRow, Params, Row, split_row};
 use dbio_core::connect::Connect;
+use dbio_core::kept::hung_up;
 use dbio_core::url::percent_decode;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -682,10 +683,14 @@ impl<S: Connect + Pause> Core<S> {
     }
 
     /// Sends the request written and reads its response, whatever its
-    /// status. A kept-alive connection the coordinator closed while idle
-    /// is opened again and the request sent once more. `session` takes
+    /// status. On a kept-alive connection the coordinator closed while idle,
+    /// a request that changes nothing is sent once more: see
+    /// [`dbio_core::kept`]. `session` takes
     /// what a success changes in the session.
     async fn exchange(&mut self, session_headers: bool) -> Result<u16> {
+        // A page may be asked for twice (the coordinator keeps the last);
+        // a statement posted twice runs twice.
+        let safe = self.req.starts_with(b"GET ");
         let mut stale_retry = true;
         loop {
             self.check()?;
@@ -697,6 +702,10 @@ impl<S: Connect + Pause> Core<S> {
             }
             let Core { io, session, req, prefix, challenge, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            if !safe && !fresh && io.rest.is_long() && !io.stream.idle_ok() {
+                self.drop_io();
+                continue;
+            }
             io.reset();
             let served = io.served;
             challenge.clear();
@@ -724,7 +733,7 @@ impl<S: Connect + Pause> Core<S> {
                     return Ok(head.status);
                 }
                 Err(e) => {
-                    let stale = !fresh && served > 0 && io.got == 0 && matches!(e, Error::Io(_));
+                    let stale = safe && !fresh && served > 0 && io.got == 0 && matches!(&e, Error::Io(e) if hung_up(e));
                     self.drop_io();
                     if stale && stale_retry {
                         stale_retry = false;
