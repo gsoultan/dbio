@@ -129,6 +129,12 @@ impl<'r> Value<'r> {
         self.col.node(self.k).map_or("?", |n| n.ty.name())
     }
 
+    /// [`Column::plain`] for this value.
+    #[inline(always)]
+    fn plain<const N: usize>(&self, ty: Ty) -> Option<[u8; N]> {
+        self.col.plain(self.data, self.k, self.row, ty)
+    }
+
     #[inline(always)]
     fn fixed(&self, n: &Node, row: usize) -> &'r [u8] {
         let col: &'r Column = self.col;
@@ -240,7 +246,7 @@ fn wide(b: &[u8], signed: bool) -> Option<Int> {
     }
 }
 
-#[inline]
+#[inline(never)]
 fn int_of(v: &Value<'_>, rust: &'static str) -> Result<Int> {
     let (n, row) = v.leaf(rust)?;
     let b = v.fixed(n, row);
@@ -263,50 +269,76 @@ fn int_of(v: &Value<'_>, rust: &'static str) -> Result<Int> {
 }
 
 macro_rules! from_int {
-    ($($t:ty),+) => {$(
+    ($($t:ident $($native:ident)?),+) => {$(
         impl FromSql<'_> for $t {
-            #[inline]
+            #[inline(always)]
             fn from_value(v: Value<'_>) -> Result<Self> {
-                let r = match int_of(&v, stringify!($t))? {
-                    Int::S(x) => <$t>::try_from(x).ok(),
-                    Int::U(x) => <$t>::try_from(x).ok(),
-                };
-                r.ok_or_else(|| Error::conversion(v.root_name(), stringify!($t), "out of range"))
+                #[inline(never)]
+                fn any(v: Value<'_>) -> Result<$t> {
+                    let r = match int_of(&v, stringify!($t))? {
+                        Int::S(x) => <$t>::try_from(x).ok(),
+                        Int::U(x) => <$t>::try_from(x).ok(),
+                    };
+                    r.ok_or_else(|| Error::conversion(v.root_name(), stringify!($t), "out of range"))
+                }
+                $(if let Some(b) = v.plain(Ty::$native) {
+                    return Ok(<$t>::from_le_bytes(b));
+                })?
+                any(v)
             }
         }
     )+};
 }
-from_int!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
+from_int!(
+    i8 Int8, i16 Int16, i32 Int32, i64 Int64, i128 Int128, isize, u8 UInt8, u16 UInt16, u32 UInt32, u64 UInt64, u128 UInt128,
+    usize
+);
 
 impl FromSql<'_> for f64 {
-    #[inline]
+    #[inline(always)]
     fn from_value(v: Value<'_>) -> Result<Self> {
-        let (n, row) = v.leaf("f64")?;
-        let b = v.fixed(n, row);
-        match n.ty {
-            Ty::Float64 => Ok(f64::from_le_bytes(le(b))),
-            Ty::Float32 => Ok(f32::from_le_bytes(le(b)) as f64),
-            Ty::BFloat16 => Ok(f32::from_bits((u16::from_le_bytes(le(b)) as u32) << 16) as f64),
-            // A decimal, to the nearest float.
-            Ty::Decimal32 | Ty::Decimal64 | Ty::Decimal128 | Ty::Decimal256 => {
-                let d = Decimal::from_value(v)?;
-                Ok(d.mantissa as f64 / 10f64.powi(d.scale as i32))
-            }
-            t => Err(Error::conversion(t.name(), "f64", "not a float")),
+        if let Some(b) = v.plain(Ty::Float64) {
+            return Ok(f64::from_le_bytes(b));
         }
+        f64_of(v)
+    }
+}
+
+#[inline(never)]
+fn f64_of(v: Value<'_>) -> Result<f64> {
+    let (n, row) = v.leaf("f64")?;
+    let b = v.fixed(n, row);
+    match n.ty {
+        Ty::Float64 => Ok(f64::from_le_bytes(le(b))),
+        Ty::Float32 => Ok(f32::from_le_bytes(le(b)) as f64),
+        Ty::BFloat16 => Ok(f32::from_bits((u16::from_le_bytes(le(b)) as u32) << 16) as f64),
+        // A decimal, to the nearest float.
+        Ty::Decimal32 | Ty::Decimal64 | Ty::Decimal128 | Ty::Decimal256 => {
+            let d = Decimal::from_value(v)?;
+            Ok(d.mantissa as f64 / 10f64.powi(d.scale as i32))
+        }
+        t => Err(Error::conversion(t.name(), "f64", "not a float")),
     }
 }
 
 impl FromSql<'_> for f32 {
-    #[inline]
+    #[inline(always)]
     fn from_value(v: Value<'_>) -> Result<Self> {
-        let (n, row) = v.leaf("f32")?;
-        let b = v.fixed(n, row);
-        match n.ty {
-            Ty::Float32 => Ok(f32::from_le_bytes(le(b))),
-            Ty::BFloat16 => Ok(f32::from_bits((u16::from_le_bytes(le(b)) as u32) << 16)),
-            t => Err(Error::conversion(t.name(), "f32", "not a Float32")),
+        if let Some(b) = v.plain(Ty::Float32) {
+            return Ok(f32::from_le_bytes(b));
         }
+        f32_of(v)
+    }
+}
+
+#[inline(never)]
+fn f32_of(v: Value<'_>) -> Result<f32> {
+    let (n, row) = v.leaf("f32")?;
+    let b = v.fixed(n, row);
+    match n.ty {
+        Ty::Float32 => Ok(f32::from_le_bytes(le(b))),
+        Ty::BFloat16 => Ok(f32::from_bits((u16::from_le_bytes(le(b)) as u32) << 16)),
+        t => Err(Error::conversion(t.name(), "f32", "not a Float32")),
     }
 }
 
@@ -323,8 +355,16 @@ impl FromSql<'_> for bool {
 
 /// The bytes of a text value: a string, a fixed string without its zero
 /// padding, JSON's text, or an enum's name.
-#[inline]
+#[inline(always)]
 fn bytes_of<'r>(v: &Value<'r>, rust: &'static str) -> Result<&'r [u8]> {
+    match v.col.plain_string(v.data, v.k, v.row) {
+        Some(b) => Ok(b),
+        None => bytes_of_any(v, rust),
+    }
+}
+
+#[inline(never)]
+fn bytes_of_any<'r>(v: &Value<'r>, rust: &'static str) -> Result<&'r [u8]> {
     let (n, row) = v.leaf(rust)?;
     let col: &'r Column = v.col;
     match n.ty {
@@ -346,7 +386,7 @@ fn bytes_of<'r>(v: &Value<'r>, rust: &'static str) -> Result<&'r [u8]> {
 }
 
 impl<'r> FromSql<'r> for &'r str {
-    #[inline]
+    #[inline(always)]
     fn from_value(v: Value<'r>) -> Result<Self> {
         std::str::from_utf8(bytes_of(&v, "&str")?).map_err(|_| Error::conversion(v.root_name(), "&str", "not UTF-8"))
     }
@@ -555,26 +595,58 @@ fn pow10(s: u8) -> i64 {
     POW10.get(s as usize).copied().unwrap_or(1)
 }
 
-impl FromSql<'_> for Timestamp {
-    #[inline]
-    fn from_value(v: Value<'_>) -> Result<Self> {
-        let (n, row) = v.leaf("Timestamp")?;
-        let b = v.fixed(n, row);
-        Ok(match n.ty {
-            Ty::DateTime => Timestamp { secs: u32::from_le_bytes(le(b)) as i64, nanos: 0 },
-            Ty::DateTime64 => {
-                let ticks = i64::from_le_bytes(le(b));
-                let unit = pow10(n.scale);
-                Timestamp {
-                    secs: ticks.div_euclid(unit),
-                    nanos: (ticks.rem_euclid(unit) * pow10(9 - n.scale.min(9))) as u32,
-                }
-            }
-            Ty::Date => Timestamp { secs: u16::from_le_bytes(le(b)) as i64 * 86400, nanos: 0 },
-            Ty::Date32 => Timestamp { secs: i32::from_le_bytes(le(b)) as i64 * 86400, nanos: 0 },
-            t => return Err(Error::conversion(t.name(), "Timestamp", "not a date or time")),
-        })
+impl Timestamp {
+    /// From a `DateTime64` of precision `scale`. The usual ones divide by a
+    /// constant, which costs a multiplication.
+    #[inline(always)]
+    fn from_ticks(ticks: i64, scale: u8) -> Self {
+        let split = |unit: i64, nanos: i64| Timestamp {
+            secs: ticks.div_euclid(unit),
+            nanos: (ticks.rem_euclid(unit) * nanos) as u32,
+        };
+        match scale {
+            3 => split(1_000, 1_000_000),
+            6 => split(1_000_000, 1_000),
+            9 => split(1_000_000_000, 1),
+            s => split(pow10(s), pow10(9 - s.min(9))),
+        }
     }
+
+    /// As a `DateTime64` of precision `scale`, or `None` out of its range.
+    #[inline(always)]
+    fn ticks(self, scale: u8) -> Option<i64> {
+        let join = |unit: i64, nanos: i64| self.secs.checked_mul(unit)?.checked_add(i64::from(self.nanos) / nanos);
+        match scale {
+            3 => join(1_000, 1_000_000),
+            6 => join(1_000_000, 1_000),
+            9 => join(1_000_000_000, 1),
+            s => join(pow10(s), pow10(9 - s.min(9))),
+        }
+    }
+}
+
+impl FromSql<'_> for Timestamp {
+    #[inline(always)]
+    fn from_value(v: Value<'_>) -> Result<Self> {
+        if let Some(b) = v.plain(Ty::DateTime64) {
+            let scale = v.col.node(v.k).map_or(0, |n| n.scale);
+            return Ok(Timestamp::from_ticks(i64::from_le_bytes(b), scale));
+        }
+        timestamp_of(v)
+    }
+}
+
+#[inline(never)]
+fn timestamp_of(v: Value<'_>) -> Result<Timestamp> {
+    let (n, row) = v.leaf("Timestamp")?;
+    let b = v.fixed(n, row);
+    Ok(match n.ty {
+        Ty::DateTime => Timestamp { secs: u32::from_le_bytes(le(b)) as i64, nanos: 0 },
+        Ty::DateTime64 => Timestamp::from_ticks(i64::from_le_bytes(le(b)), n.scale),
+        Ty::Date => Timestamp { secs: u16::from_le_bytes(le(b)) as i64 * 86400, nanos: 0 },
+        Ty::Date32 => Timestamp { secs: i32::from_le_bytes(le(b)) as i64 * 86400, nanos: 0 },
+        t => return Err(Error::conversion(t.name(), "Timestamp", "not a date or time")),
+    })
 }
 
 impl FromSql<'_> for SystemTime {
@@ -1265,6 +1337,9 @@ pub(crate) struct EncCol {
     pub(crate) send_type: String,
     pub(crate) bufs: Vec<Vec<u8>>,
     pub(crate) counts: Vec<usize>,
+    /// Where a column of one node stood before the row being written: its
+    /// buffer's length and its count.
+    pub(crate) mark: (usize, usize),
 }
 
 impl EncCol {
@@ -1349,15 +1424,41 @@ pub struct Enc<'a> {
     pub(crate) k: usize,
 }
 
+/// What writing a value needs to know of its node.
+#[derive(Clone, Copy)]
+struct Shape {
+    ty: Ty,
+    width: usize,
+    scale: u8,
+    end: usize,
+}
+
 impl Enc<'_> {
     #[inline(always)]
-    fn node(&self) -> Node {
-        self.col.col.nodes.get(self.k).copied().unwrap_or(Node::dummy())
+    fn node(&self) -> Shape {
+        // Not a copy of the node, which is large, for each value written.
+        self.col.col.nodes.get(self.k).map_or(Shape { ty: Ty::Nothing, width: 1, scale: 0, end: 0 }, |n| Shape {
+            ty: n.ty,
+            width: n.width,
+            scale: n.scale,
+            end: n.end,
+        })
     }
 
     #[inline(always)]
     fn ty(&self) -> Ty {
-        self.node().ty
+        self.col.col.nodes.get(self.k).map_or(Ty::Nothing, |n| n.ty)
+    }
+
+    /// Writes a value the column holds as these very bytes, when its type is
+    /// `ty`: most values end here. `false` if it is not.
+    #[inline(always)]
+    fn native<const N: usize>(&mut self, ty: Ty, b: [u8; N]) -> bool {
+        if self.ty() != ty {
+            return false;
+        }
+        self.put(&b);
+        true
     }
 
     #[inline(always)]
@@ -1378,6 +1479,14 @@ impl Enc<'_> {
         if let Some(c) = self.col.counts.get_mut(self.k) {
             *c += 1;
         }
+    }
+
+    fn enum_name(&self, v: i16) -> Option<&str> {
+        self.col.col.enum_name(self.col.col.nodes.get(self.k)?, v)
+    }
+
+    fn enum_value(&self, name: &[u8]) -> Option<i16> {
+        self.col.col.enum_value(self.col.col.nodes.get(self.k)?, name)
     }
 
     fn mismatch(&self, rust: &'static str) -> Error {
@@ -1492,7 +1601,7 @@ impl Enc<'_> {
                     Int::S(x) => i16::try_from(x).map_err(|_| range())?,
                     Int::U(x) => i16::try_from(x).map_err(|_| range())?,
                 };
-                if e.col.col.enum_name(&n, x).is_none() {
+                if e.enum_name(x).is_none() {
                     return Err(Error::conversion(n.ty.name(), rust, "a value the enum does not name"));
                 }
                 if n.ty == Ty::Enum8 {
@@ -1525,9 +1634,7 @@ impl Enc<'_> {
             }
             Ty::Enum8 | Ty::Enum16 => {
                 let x = e
-                    .col
-                    .col
-                    .enum_value(&n, s)
+                    .enum_value(s)
                     .ok_or_else(|| Error::conversion(n.ty.name(), rust, "a name the enum does not have"))?;
                 if n.ty == Ty::Enum8 {
                     e.put(&(x as i8).to_le_bytes());
@@ -1550,12 +1657,7 @@ impl Enc<'_> {
                 e.put(&s.to_le_bytes());
             }
             Ty::DateTime64 => {
-                let unit = pow10(n.scale);
-                let ticks = t
-                    .secs
-                    .checked_mul(unit)
-                    .and_then(|x| x.checked_add(t.nanos as i64 / pow10(9 - n.scale.min(9))))
-                    .ok_or_else(range)?;
+                let ticks = t.ticks(n.scale).ok_or_else(range)?;
                 e.put(&ticks.to_le_bytes());
             }
             Ty::Date => {
@@ -1580,14 +1682,6 @@ impl Enc<'_> {
             t => return Err(Error::conversion(t.name(), rust, "the column's type does not take a float")),
         }
         Ok(())
-    }
-}
-
-impl Node {
-    fn dummy() -> Node {
-        let mut n = Node::new(Ty::Nothing, usize::MAX);
-        n.width = 1;
-        n
     }
 }
 
@@ -1656,7 +1750,7 @@ fn write_int(out: &mut Vec<u8>, v: Int) {
 }
 
 macro_rules! to_int {
-    ($($t:ty, $wide:ident, $name:expr);+ $(;)?) => {$(
+    ($($t:ident $($native:ident)?, $wide:ident, $name:expr);+ $(;)?) => {$(
         impl ToSql for $t {
             #[inline]
             fn to_param(&self, p: &mut Param<'_>) -> Result<()> {
@@ -1665,14 +1759,18 @@ macro_rules! to_int {
             }
             #[inline]
             fn encode(&self, e: &mut Enc<'_>) -> Result<()> {
+                $(if e.native(Ty::$native, self.to_le_bytes()) {
+                    return Ok(());
+                })?
                 e.int(Int::$wide(*self as _), stringify!($t))
             }
         }
     )+};
 }
 to_int!(
-    i8, S, "Int64"; i16, S, "Int64"; i32, S, "Int64"; i64, S, "Int64"; isize, S, "Int64"; i128, S, "Int128";
-    u8, U, "UInt64"; u16, U, "UInt64"; u32, U, "UInt64"; u64, U, "UInt64"; usize, U, "UInt64"; u128, U, "UInt128";
+    i8 Int8, S, "Int64"; i16 Int16, S, "Int64"; i32 Int32, S, "Int64"; i64 Int64, S, "Int64"; isize, S, "Int64";
+    i128 Int128, S, "Int128"; u8 UInt8, U, "UInt64"; u16 UInt16, U, "UInt64"; u32 UInt32, U, "UInt64";
+    u64 UInt64, U, "UInt64"; usize, U, "UInt64"; u128 UInt128, U, "UInt128";
 );
 
 impl ToSql for bool {
@@ -1708,7 +1806,11 @@ impl ToSql for f64 {
         p.number("Float64", |o| write_float(o, *self));
         Ok(())
     }
+    #[inline]
     fn encode(&self, e: &mut Enc<'_>) -> Result<()> {
+        if e.native(Ty::Float64, self.to_le_bytes()) {
+            return Ok(());
+        }
         e.float(*self, "f64")
     }
 }
@@ -1718,7 +1820,11 @@ impl ToSql for f32 {
         p.number("Float32", |o| write_float(o, *self as f64));
         Ok(())
     }
+    #[inline]
     fn encode(&self, e: &mut Enc<'_>) -> Result<()> {
+        if e.native(Ty::Float32, self.to_le_bytes()) {
+            return Ok(());
+        }
         e.float(*self as f64, "f32")
     }
 }
@@ -2013,5 +2119,31 @@ mod tests {
         out.clear();
         Decimal::new(-5, 1).to_param(&mut Param::top(&mut out)).unwrap();
         assert_eq!((out.text.as_slice(), out.ty.as_slice()), (&b"-0.5"[..], &b"Decimal(38, 1)"[..]));
+    }
+}
+
+#[cfg(test)]
+mod ticks_tests {
+    use super::*;
+
+    /// The precisions that divide by a constant agree with the rest, and
+    /// both ways round, before 1970 too.
+    #[test]
+    fn ticks_of_every_precision() {
+        for scale in 0..=9u8 {
+            let unit = 10i64.pow(scale.into());
+            for ticks in
+                [0, 1, -1, unit - 1, unit, -unit, -unit - 1, 1_767_323_045 * unit + 7 % unit, i64::MAX, i64::MIN]
+            {
+                let t = Timestamp::from_ticks(ticks, scale);
+                assert_eq!(t.secs, ticks.div_euclid(unit), "{ticks} at {scale}");
+                assert_eq!(t.nanos as i64, ticks.rem_euclid(unit) * 10i64.pow(9 - u32::from(scale)));
+                if ticks != i64::MIN {
+                    assert_eq!(t.ticks(scale), Some(ticks), "{ticks} at {scale}");
+                }
+            }
+            let far = Timestamp { secs: i64::MAX, nanos: 0 };
+            assert_eq!(far.ticks(scale), (scale == 0).then_some(i64::MAX));
+        }
     }
 }

@@ -934,20 +934,19 @@ impl<S: Connect> Core<S> {
         Ok(())
     }
 
-    /// Appends a row to the insert's block, sending the block once it is
-    /// full. A row that fails leaves the block as it was.
-    pub(crate) async fn insert_row<R: InsertRow + ?Sized>(&mut self, row: &R) -> Result<()> {
+    /// Appends a row to the insert's block; `true` once it is full, for
+    /// [`flush_insert`](Self::flush_insert) to send. Most rows end here and
+    /// need no future. A row that fails leaves the block as it was.
+    #[inline]
+    pub(crate) fn insert_row<R: InsertRow + ?Sized>(&mut self, row: &R) -> Result<bool> {
         let n = self.enc_n;
         append_row(self.enc.get_mut(..n).unwrap_or_default(), &mut self.snap, row)?;
         self.insert_rows += 1;
-        if self.insert_rows >= self.insert_block_rows {
-            self.flush_insert().await?;
-        }
-        Ok(())
+        Ok(self.insert_rows >= self.insert_block_rows)
     }
 
     /// Sends the rows gathered as one block.
-    async fn flush_insert(&mut self) -> Result<()> {
+    pub(crate) async fn flush_insert(&mut self) -> Result<()> {
         let n = self.enc_n;
         let w = &mut self.io.wbuf;
         w.clear();
@@ -1001,9 +1000,11 @@ pub(crate) fn append_row<R: InsertRow + ?Sized>(
 ) -> Result<()> {
     let n = cols.len();
     snap.clear();
-    for c in cols.iter() {
-        for (b, &k) in c.bufs.iter().zip(&c.counts) {
-            snap.push((b.len(), k));
+    for c in cols.iter_mut() {
+        if let ([b], [k]) = (&c.bufs[..], &c.counts[..]) {
+            c.mark = (b.len(), *k);
+        } else {
+            snap.extend(c.bufs.iter().zip(&c.counts).map(|(b, &k)| (b.len(), k)));
         }
     }
     let mut w = RowWriter { cols: &mut *cols, i: 0 };
@@ -1013,6 +1014,11 @@ pub(crate) fn append_row<R: InsertRow + ?Sized>(
     if r.is_err() {
         let mut s = snap.iter();
         for c in cols.iter_mut() {
+            if let ([b], [k]) = (&mut c.bufs[..], &mut c.counts[..]) {
+                b.truncate(c.mark.0);
+                *k = c.mark.1;
+                continue;
+            }
             for (b, k) in c.bufs.iter_mut().zip(c.counts.iter_mut()) {
                 if let Some(&(len, count)) = s.next() {
                     b.truncate(len);
