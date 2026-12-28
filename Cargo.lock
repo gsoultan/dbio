@@ -479,6 +479,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbio-stress"
+version = "0.0.0"
+dependencies = [
+ "dbio-arangodb",
+ "dbio-cassandra",
+ "dbio-clickhouse",
+ "dbio-core",
+ "dbio-druid",
+ "dbio-elastic",
+ "dbio-gremlin",
+ "dbio-hive",
+ "dbio-milvus",
+ "dbio-mongo",
+ "dbio-mssql",
+ "dbio-mysql",
+ "dbio-nebula",
+ "dbio-neo4j",
+ "dbio-oracle",
+ "dbio-postgres",
+ "dbio-qdrant",
+ "dbio-redis",
+ "dbio-trino",
+ "dbio-weaviate",
+ "kinetio",
+ "socket2",
+]
+
+[[package]]
 name = "dbio-trino"
 version = "0.1.1"
 dependencies = [

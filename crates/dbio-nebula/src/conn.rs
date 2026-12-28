@@ -1,21 +1,40 @@
 //! The connection core: GraphService over framed Thrift, written once over
 //! any transport.
 
-use crate::config::{Config, Tls};
+use crate::config::{Config, Left, Tls};
 use crate::error::{DbError, Error, Result, code};
 use crate::io::Io;
 use crate::row::{FromRow, Params, Res, ResultSet, Row};
 use crate::thrift::{CALL, EXCEPTION, I32, I64, LIST, MAP, ONEWAY, REPLY, Reader, STRING, STRUCT, VERSION_1, Writer};
 use crate::value::value;
 use dbio_core::connect::Connect;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+
+/// A session on a server, 0 before the login. Dropped before it is signed
+/// out, it is left for the config's next connection to sign out.
+struct Session {
+    id: i64,
+    open: bool,
+    host: Arc<str>,
+    port: u16,
+    left: Arc<Left>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.open {
+            self.left.add(&self.host, self.port, self.id);
+        }
+    }
+}
 
 /// A connection's session and its last result.
 pub(crate) struct Core<S> {
     pub(crate) io: Io<S>,
     broken: bool,
-    session: i64,
+    session: Session,
     seq: i32,
     time_zone: String,
     time_zone_offset: i32,
@@ -27,7 +46,7 @@ pub(crate) struct Core<S> {
 impl<S> std::fmt::Debug for Core<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Conn")
-            .field("session", &self.session)
+            .field("session", &self.session.id)
             .field("space", &self.space)
             .field("closed", &self.broken)
             .finish_non_exhaustive()
@@ -71,7 +90,7 @@ impl<S: Connect> Core<S> {
         let mut c = Core {
             io: Io::new(stream, config.max_message),
             broken: false,
-            session: 0,
+            session: Session { id: 0, open: false, host: host.into(), port, left: config.left.clone() },
             seq: 0,
             time_zone: String::new(),
             time_zone_offset: 0,
@@ -84,7 +103,16 @@ impl<S: Connect> Core<S> {
             if let Some(v) = &config.client_version {
                 c.verify_client_version(v).await?;
             }
+            // Before the login, which they may be too many for.
+            let left = config.left.on(host, port);
+            for &session in &left {
+                c.write_signout(session);
+                c.io.send().await?;
+            }
             c.authenticate(config).await?;
+            if !left.is_empty() {
+                config.left.gone(host, port, &left);
+            }
             if !config.space.is_empty() {
                 let mut stmt = String::with_capacity(config.space.len() + 6);
                 stmt.push_str("USE ");
@@ -147,7 +175,7 @@ impl<S: Connect> Core<S> {
         self.res.clear();
         let with = params.count() > 0;
         let method = if with { "executeJsonWithParameter" } else { "executeJson" };
-        let session = self.session;
+        let session = self.session.id;
         let mut w = self.call(method, CALL);
         w.field(I64, 1);
         w.i64(session);
@@ -209,7 +237,8 @@ impl<S: Connect> Core<S> {
         if code != 0 {
             return Err(db_error(code, msg));
         }
-        self.session = session.ok_or(Error::Protocol("a login without a session"))?;
+        self.session.id = session.ok_or(Error::Protocol("a login without a session"))?;
+        self.session.open = self.session.id != 0;
         Ok(())
     }
 
@@ -219,7 +248,7 @@ impl<S: Connect> Core<S> {
         self.res.clear();
         let with = params.count() > 0;
         let method = if with { "executeWithParameter" } else { "execute" };
-        let session = self.session;
+        let session = self.session.id;
         let mut w = self.call(method, CALL);
         w.field(I64, 1);
         w.i64(session);
@@ -291,7 +320,7 @@ impl<S: Connect> Core<S> {
     }
 
     pub(crate) fn session_id(&self) -> i64 {
-        self.session
+        self.session.id
     }
 
     pub(crate) fn fatal(&mut self, e: Error) -> Error {
@@ -329,23 +358,27 @@ impl<S: Connect> Core<S> {
     }
 
     /// Writes a signout: a oneway call, with no reply.
-    fn signout(&mut self) -> bool {
-        if self.is_closed() || self.session == 0 {
-            return false;
-        }
-        let session = self.session;
+    fn write_signout(&mut self, session: i64) {
         let mut w = self.call("signout", ONEWAY);
         w.field(I64, 1);
         w.i64(session);
         w.stop();
         w.stop();
-        true
+    }
+
+    /// Writes the session's own signout, if it can still be sent.
+    fn signout(&mut self) -> bool {
+        let can = self.session.open && !self.is_closed();
+        if can {
+            self.write_signout(self.session.id);
+        }
+        can
     }
 
     /// Signs out and closes.
     pub(crate) async fn close(&mut self) {
-        if self.signout() {
-            let _ = self.io.send().await;
+        if self.signout() && self.io.send().await.is_ok() {
+            self.session.open = false;
         }
         self.close_now();
     }
@@ -353,8 +386,8 @@ impl<S: Connect> Core<S> {
     /// Signs out if the socket takes the call at once, so a dropped
     /// connection does not leave its session on the server, and closes.
     pub(crate) fn drop_close(&mut self) {
-        if self.signout() {
-            let _ = dbio_core::transport::poll_once(self.io.send());
+        if self.signout() && matches!(dbio_core::transport::poll_once(self.io.send()), Some(Ok(()))) {
+            self.session.open = false;
         }
         self.close_now();
     }

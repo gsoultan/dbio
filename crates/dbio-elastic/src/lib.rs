@@ -37,8 +37,9 @@
 //! A client keeps one connection, to one node; clients spread over the
 //! nodes. A node that cannot be reached is passed over for the dead timeout
 //! and the request sent to the next: any request whose connection never
-//! opened, and a GET, HEAD, PUT or DELETE also when its connection fails or
-//! the node answers 502, 503 or 504. A POST is never sent twice.
+//! opened, and a GET or HEAD also when its connection fails or
+//! the node answers 502, 503 or 504. A write that may have
+//! run is never sent twice.
 //!
 //! # Blocking and async
 //!

@@ -16,6 +16,7 @@ use crate::json;
 use crate::row::{Binder, Cell, Column, FromRow, Params, Row, split_row};
 use crate::value::json_string;
 use dbio_core::connect::Connect;
+use dbio_core::kept::hung_up;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -347,9 +348,14 @@ impl<S: Connect + Pause> Core<S> {
     }
 
     /// Sends the request written and reads its response's head, leaving
-    /// its body to be read. A kept-alive connection the server closed while
-    /// idle is opened again and the request sent once more.
+    /// its body to be read. On a kept-alive connection the server closed
+    /// while idle, a request that changes nothing is sent once more: see
+    /// [`dbio_core::kept`].
     async fn round(&mut self) -> Result<Head> {
+        // Of what is posted, `/druid/v2` and `/druid/v2/sql` only query;
+        // `/sql/task` and `/sql/statements` may write.
+        let safe =
+            [&b"GET "[..], b"POST /druid/v2/sql HTTP", b"POST /druid/v2 HTTP"].iter().any(|p| self.req.starts_with(p));
         let mut stale_retry = true;
         loop {
             self.check()?;
@@ -361,6 +367,10 @@ impl<S: Connect + Pause> Core<S> {
             }
             let Core { io, req, .. } = self;
             let Some(io) = io.as_mut() else { return Err(Error::Closed) };
+            if !safe && !fresh && io.rest.is_long() && !io.stream.idle_ok() {
+                self.drop_io();
+                continue;
+            }
             io.reset();
             let served = io.served;
             let r = async {
@@ -374,7 +384,7 @@ impl<S: Connect + Pause> Core<S> {
                     return Ok(h);
                 }
                 Err(e) => {
-                    let stale = !fresh && served > 0 && io.got == 0 && matches!(e, Error::Io(_));
+                    let stale = safe && !fresh && served > 0 && io.got == 0 && matches!(&e, Error::Io(e) if hung_up(e));
                     self.drop_io();
                     if stale && stale_retry {
                         stale_retry = false;

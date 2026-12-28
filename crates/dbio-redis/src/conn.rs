@@ -543,6 +543,10 @@ impl<S: dbio_core::transport::Transport> Core<S> {
         Ok(())
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.broken || self.io.interrupted
+    }
+
     pub(crate) fn is_idle(&self) -> bool {
         !self.broken && self.owed == 0 && self.subscribed == 0 && self.io.wbuf.is_empty() && !self.io.interrupted
     }

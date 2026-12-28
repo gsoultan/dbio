@@ -220,3 +220,18 @@ fn poll_stream() {
         assert!(s.next_timeout(std::time::Duration::from_millis(30)).await.unwrap().is_none());
     });
 }
+
+/// The server lets a client have 300 sessions by default and keeps one for
+/// hours after its connection is gone: statements given up part-way must not
+/// use them up.
+#[test]
+fn abandoned_statements_do_not_use_up_the_sessions() {
+    run(|u| async move {
+        let cfg: Config = u.parse().unwrap();
+        for i in 0..320 {
+            let mut c = Conn::connect_config(&cfg).await.unwrap_or_else(|e| panic!("after {i}: {e}"));
+            assert!(dbio_core::transport::poll_once(c.ping()).is_none());
+            assert!(c.is_closed());
+        }
+    });
+}

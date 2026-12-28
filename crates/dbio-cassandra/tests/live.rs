@@ -353,6 +353,37 @@ fn statements_follow_schema_changes() {
     c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
 }
 
+/// A change that leaves as many columns as there were, on each protocol
+/// version: v4 has no way to say that they are others.
+#[test]
+fn as_many_columns_but_others() {
+    let Some(u) = url() else { return };
+    for version in [4, 0] {
+        let mut config: Config = u.parse().unwrap();
+        config.protocol_version(version);
+        let mut c = Conn::connect_config(&config).unwrap();
+        let mut other = Conn::connect_config(&config).unwrap();
+        let t = table();
+        c.execute(&format!("CREATE TABLE {t} (id int PRIMARY KEY, a int, v bigint)"), &()).unwrap();
+        c.execute(&format!("INSERT INTO {t} (id, a, v) VALUES (1, 7, 3)"), &()).unwrap();
+        let sel = format!("SELECT * FROM {t} WHERE id = ?");
+        let names = |c: &mut Conn| {
+            let mut rows = c.query(&sel, &(1,)).unwrap();
+            let row = rows.next().unwrap().unwrap();
+            assert_eq!(row.get::<i64, _>("v").unwrap(), 3);
+            row.columns().iter().map(|c| c.name().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&mut c), ["id", "a", "v"]);
+        other.execute(&format!("ALTER TABLE {t} ADD z text"), &()).unwrap();
+        other.execute(&format!("ALTER TABLE {t} DROP a"), &()).unwrap();
+        // The other connection prepares it again, so this one's id is good.
+        assert_eq!(names(&mut other), ["id", "v", "z"]);
+        assert_eq!(names(&mut c), ["id", "v", "z"]);
+        assert_eq!(names(&mut c), ["id", "v", "z"]);
+        c.execute(&format!("DROP TABLE {t}"), &()).unwrap();
+    }
+}
+
 #[test]
 fn keyspaces() {
     let Some(mut c) = conn() else { return };

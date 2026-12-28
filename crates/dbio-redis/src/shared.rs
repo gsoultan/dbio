@@ -120,20 +120,18 @@ impl State {
     }
 }
 
-/// Marks a command abandoned if its task is dropped before its reply.
+/// Marks a command abandoned if its task ends before its reply is read:
+/// dropped, or by an error that leaves the connection open.
 struct Ticket<'a> {
     st: &'a RefCell<State>,
     n: u64,
-    done: bool,
 }
 
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        if self.done {
-            return;
-        }
         if let Ok(mut s) = self.st.try_borrow_mut() {
             let n = self.n;
+            // Read: it is done.
             if n < s.read {
                 return;
             }
@@ -219,7 +217,7 @@ impl SharedConn {
             s.slots.push_back(Slot::Queued);
             s.next - 1
         };
-        let mut ticket = Ticket { st: &self.st, n, done: false };
+        let _ticket = Ticket { st: &self.st, n };
         // Let the other tasks ready now queue theirs, to go in one write.
         let mut yielded = false;
         poll_fn(|cx| {
@@ -231,9 +229,7 @@ impl SharedConn {
             Poll::Pending
         })
         .await;
-        let r = self.wait_and_read::<T>(n).await;
-        ticket.done = true;
-        r
+        self.wait_and_read::<T>(n).await
     }
 
     /// Waits for command `n`'s turn, then writes what is queued and reads
@@ -260,7 +256,7 @@ impl SharedConn {
         let Some(core) = reading.conn.as_mut().map(|c| &mut c.core) else { return Err(Error::Closed) };
         // Work a plain connection left; then the queued commands go out in
         // one write, this one among them.
-        core.settle().await?;
+        core.check().await?;
         {
             let mut s = self.st.try_borrow_mut().map_err(|_| Error::Closed)?;
             core.io.wbuf.extend_from_slice(&s.queued);

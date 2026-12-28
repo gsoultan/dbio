@@ -143,6 +143,12 @@ impl<S> std::fmt::Debug for Core<S> {
     }
 }
 
+/// A server that hung up on a login: an I/O error, as it may only be
+/// restarting, that says what else it may be.
+fn hung_up(why: &'static str) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why))
+}
+
 impl<S: Connect> Core<S> {
     pub(crate) async fn connect_config(config: &Config) -> Result<Self> {
         let deadline = config.connect_timeout.and_then(|d| Instant::now().checked_add(d));
@@ -229,7 +235,7 @@ impl<S: Connect> Core<S> {
         let (status, payload) = match self.io.read_sasl().await {
             Ok(v) => v,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(Error::Protocol("the server hung up during the login; is it set to NOSASL?"));
+                return Err(hung_up("the server hung up during the login; is it set to NOSASL?"));
             }
             Err(e) => return Err(e),
         };
@@ -259,7 +265,7 @@ impl<S: Connect> Core<S> {
             let (status, payload) = match self.io.read_sasl().await {
                 Ok(v) => v,
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Err(Error::Protocol("the server hung up during the login; is it set to KERBEROS?"));
+                    return Err(hung_up("the server hung up during the login; is it set to KERBEROS?"));
                 }
                 Err(e) => return Err(e),
             };

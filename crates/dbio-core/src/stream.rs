@@ -199,7 +199,7 @@ impl Stream {
             Err(e) => return std::task::Poll::Ready(Err(e)),
         };
         if own.is_some_and(|t| t <= slice) {
-            return std::task::Poll::Ready(self.read(buf));
+            return std::task::Poll::Ready(self.read(buf).map_err(timed_out));
         }
         if let Err(e) = self.set_read_timeout(Some(slice)) {
             return std::task::Poll::Ready(Err(e));
@@ -215,24 +215,61 @@ impl Stream {
     }
 }
 
+/// Unix reports a blocking socket's timeout as `EAGAIN`, "Resource
+/// temporarily unavailable"; Windows, and the kinetio API, as `TimedOut`.
+#[inline]
+fn timed_out(e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::WouldBlock { std::io::ErrorKind::TimedOut.into() } else { e }
+}
+
 impl crate::transport::Transport for Stream {
     const BLOCKING: bool = true;
 
     #[inline]
     fn poll_read(&mut self, _: &mut std::task::Context<'_>, buf: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
         match READ_SLICE.with(std::cell::Cell::get) {
-            None => std::task::Poll::Ready(self.read(buf)),
+            None => std::task::Poll::Ready(self.read(buf).map_err(timed_out)),
             Some(slice) => self.read_sliced(buf, slice),
         }
     }
 
     #[inline]
     fn poll_write(&mut self, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
-        std::task::Poll::Ready(self.write(buf))
+        std::task::Poll::Ready(self.write(buf).map_err(timed_out))
     }
 
     #[inline]
     fn poll_flush(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(self.flush())
+        std::task::Poll::Ready(self.flush().map_err(timed_out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connect::Connect;
+    use crate::transport::{Transport, block_on, write_all};
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+
+    /// A blocking read or write that runs out of time says so, not that a
+    /// "resource is temporarily unavailable".
+    #[test]
+    fn a_timeout_is_timed_out() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut s = block_on(Stream::connect_tcp("127.0.0.1", port, None)).unwrap();
+        s.set_timeouts(Some(Duration::from_millis(20))).unwrap();
+        let mut b = [0; 8];
+        let e = block_on(std::future::poll_fn(|cx| s.poll_read(cx, &mut b))).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        // Asking for what has arrived still tells "nothing" from a timeout.
+        assert_eq!(Stream::try_read(&mut s, &mut b).unwrap_err().kind(), ErrorKind::WouldBlock);
+        // More than the socket buffers hold, to a peer that reads nothing. In
+        // pieces: Windows takes one send whole, whatever its size, while its
+        // buffer has any room.
+        let piece = vec![0; 1 << 20];
+        let e = (0..64).find_map(|_| block_on(write_all(&mut s, &piece)).err()).expect("no write timed out");
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
     }
 }
