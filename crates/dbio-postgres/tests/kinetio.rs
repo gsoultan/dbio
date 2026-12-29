@@ -225,6 +225,23 @@ fn pool_on_one_core() {
     });
 }
 
+/// A connection that the server ended while it was idle, as when the
+/// database restarts, is replaced before a caller gets it.
+#[test]
+fn a_pooled_connection_the_server_ended_is_replaced() {
+    run(|u| async move {
+        let p = pool(&u, PoolConfig { max_size: 1, ..Default::default() }).unwrap();
+        let ended: i32 = p.get().await.unwrap().query_scalar("SELECT pg_backend_pid()", &()).await.unwrap();
+        let mut c = Conn::connect(&u).await.unwrap();
+        c.execute("SELECT pg_terminate_backend($1)", &(ended,)).await.unwrap();
+        // A connection is looked at once it has been idle for a second.
+        kinetio::time::sleep(Duration::from_millis(1100)).await;
+        let pid: i32 = p.get().await.unwrap().query_scalar("SELECT pg_backend_pid()", &()).await.unwrap();
+        assert_ne!(pid, ended);
+        assert_eq!(p.state(), (1, 1));
+    });
+}
+
 #[cfg(feature = "tls")]
 #[test]
 fn tls() {
