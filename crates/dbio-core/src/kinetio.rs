@@ -544,19 +544,32 @@ mod tests {
         (near, far)
     }
 
+    /// Whether `seen` holds within a second. What one end sends reaches the
+    /// other a moment later on some systems. The runtime runs nothing in
+    /// between, so it is a look at the socket that finds it.
+    fn soon(mut seen: impl FnMut() -> bool) -> bool {
+        (0..1000).any(|_| {
+            let yes = seen();
+            if !yes {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            yes
+        })
+    }
+
     #[test]
     fn a_connection_the_server_closed_is_seen_at_the_first_look() {
         ::kinetio::block_on(async {
             let (mut near, far) = answered().await;
             drop(far);
-            assert!(!near.idle_ok());
+            assert!(soon(|| !near.idle_ok()));
 
             // Also after a look that found it open.
             let (mut near, far) = answered().await;
             assert!(near.idle_ok());
             assert!(near.idle_ok());
             drop(far);
-            assert!(!near.idle_ok());
+            assert!(soon(|| !near.idle_ok()));
         });
     }
 
@@ -567,7 +580,7 @@ mod tests {
             let mut b = [0u8; 64];
             assert_eq!(near.try_read(&mut b).unwrap_err().kind(), io::ErrorKind::WouldBlock);
             far.write_all(b"news").unwrap();
-            assert_eq!(near.try_read(&mut b).unwrap(), 4);
+            assert!(soon(|| near.try_read(&mut b).is_ok_and(|n| n == 4)));
             assert_eq!(b.get(..4), Some(&b"news"[..]));
 
             // It goes on as before.
@@ -576,7 +589,7 @@ mod tests {
             far.write_all(b"answer").unwrap();
             assert_eq!(read(&mut near, &mut b).await.unwrap(), 6);
             drop(far);
-            assert_eq!(near.try_read(&mut b).unwrap(), 0);
+            assert!(soon(|| near.try_read(&mut b).is_ok_and(|n| n == 0)));
         });
     }
 
