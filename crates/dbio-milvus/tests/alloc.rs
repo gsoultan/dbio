@@ -286,7 +286,7 @@ fn steady_state_allocates_nothing() {
             Search { field: "v", vectors: &[q], limit: 10, ..Default::default() },
             Search { field: "sv", sparse: &sq, limit: 10, ..Default::default() },
         ];
-        let ranker = if i % 2 == 0 { Ranker::Rrf(60) } else { Ranker::Weighted(&weights) };
+        let ranker = if i.is_multiple_of(2) { Ranker::Rrf(60) } else { Ranker::Weighted(&weights) };
         // Eventual consistency: the data is long written, and strong reads wait
         // for the next time tick, slowing the test and nothing else.
         let ev = Some(ConsistencyLevel::EVENTUALLY);

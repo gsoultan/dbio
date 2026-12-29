@@ -18,7 +18,7 @@ tls = ["dbio-core/tls"]
 kinetio = ["dbio-core/kinetio"]
 # caching_sha2_password's full login without TLS, which encrypts the
 # password under the server's RSA key.
-rsa = ["dep:rsa", "dep:sha1_10", "dep:rand_core"]
+rsa = ["dep:rsa"]
 
 [dependencies]
 dbio-core.workspace = true
@@ -26,9 +26,8 @@ dbio-core.workspace = true
 sha1 = "0.11"
 sha2 = "0.11"
 hmac = "0.13"
-rsa = { version = "0.9", optional = true }
-sha1_10 = { package = "sha1", version = "0.10", optional = true }
-rand_core = { version = "0.6", optional = true, default-features = false }
+# 0.10 or later: 0.9 is open to the Marvin attack (RUSTSEC-2023-0071).
+rsa = { version = "0.10", optional = true, default-features = false, features = ["std", "encoding"] }
 
 [dev-dependencies]
 # The kinetio runtime, for the async tests.

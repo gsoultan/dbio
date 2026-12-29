@@ -1294,7 +1294,7 @@ impl fmt::Display for Timestamp {
         if self.nanosecond != 0 {
             let mut ns = self.nanosecond;
             let mut digits = 9;
-            while ns % 10 == 0 {
+            while ns.is_multiple_of(10) {
                 ns /= 10;
                 digits -= 1;
             }

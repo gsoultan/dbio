@@ -301,7 +301,7 @@ fn nulls_and_names() {
         while let Some(r) = rows.next().unwrap() {
             let n: u64 = r.get("n").unwrap();
             let s: Option<&str> = r.get("s").unwrap();
-            assert_eq!(r.is_null(1), n % 2 == 0);
+            assert_eq!(r.is_null(1), n.is_multiple_of(2));
             assert_eq!(s.map(str::to_owned), (n % 2 == 1).then(|| n.to_string()));
             assert!(matches!(r.get::<u64, _>("missing"), Err(Error::ColumnNotFound)));
             assert!(r.get::<u64, _>(5usize).is_err());
@@ -962,7 +962,7 @@ fn sparse_columns() {
         c.for_each(&format!("SELECT id, v, s, f, d, tu, n FROM {t}"), &(), |r| {
             let id: u64 = r.get(0)?;
             let v: u64 = r.get(1)?;
-            assert_eq!(v, if id % 100 == 0 { id } else { 0 });
+            assert_eq!(v, if id.is_multiple_of(100) { id } else { 0 });
             sum += v;
             xs += (r.get::<&str, _>(2)? == "x") as u32;
             let f: &[u8] = r.get(3)?;

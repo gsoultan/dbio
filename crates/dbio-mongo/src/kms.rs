@@ -86,7 +86,7 @@ struct Gcp {
     #[cfg_attr(not(feature = "csfle-gcp"), allow(dead_code))]
     email: String,
     #[cfg(feature = "csfle-gcp")]
-    key: Option<rsa::RsaPrivateKey>,
+    key: Option<rsa::PrivateKey>,
     endpoint: String,
     token: Option<Token>,
 }
@@ -188,11 +188,11 @@ impl KmsProviders {
     pub fn gcp(mut self, email: &str, private_key: &[u8]) -> Result<Self> {
         use rsa::pkcs8::DecodePrivateKey;
         let key = match std::str::from_utf8(private_key) {
-            Ok(s) if s.contains("-----BEGIN") => rsa::RsaPrivateKey::from_pkcs8_pem(s).ok(),
-            Ok(s) => base64::decode(s.trim().as_bytes()).and_then(|d| rsa::RsaPrivateKey::from_pkcs8_der(&d).ok()),
+            Ok(s) if s.contains("-----BEGIN") => rsa::PrivateKey::from_pkcs8_pem(s).ok(),
+            Ok(s) => base64::decode(s.trim().as_bytes()).and_then(|d| rsa::PrivateKey::from_pkcs8_der(&d).ok()),
             Err(_) => None,
         }
-        .or_else(|| rsa::RsaPrivateKey::from_pkcs8_der(private_key).ok())
+        .or_else(|| rsa::PrivateKey::from_pkcs8_der(private_key).ok())
         .ok_or(Error::Config("a GCP private key that is not PKCS#8 RSA"))?;
         self.gcp = Some(Gcp {
             email: email.to_owned(),
@@ -707,11 +707,36 @@ impl KmsProviders {
     }
 }
 
+/// The operating system's random numbers, to blind RSA signing.
+#[cfg(feature = "csfle-gcp")]
+struct OsRng;
+
+#[cfg(feature = "csfle-gcp")]
+impl rsa::rand_core::TryRng for OsRng {
+    type Error = std::io::Error;
+    fn try_next_u32(&mut self) -> std::io::Result<u32> {
+        let mut b = [0; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn try_next_u64(&mut self) -> std::io::Result<u64> {
+        let mut b = [0; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::io::Result<()> {
+        dbio_core::random::fill_random(dest)
+    }
+}
+
+#[cfg(feature = "csfle-gcp")]
+impl rsa::rand_core::TryCryptoRng for OsRng {}
+
 /// A GCP access token for a service account: a JWT signed with its key,
 /// exchanged at the token endpoint.
 #[cfg(feature = "csfle-gcp")]
 async fn gcp_token<S: Connect>(g: &Gcp, timeout: Duration, ca: Option<&std::path::Path>) -> Result<Token> {
-    use rsa::signature::{SignatureEncoding, Signer};
+    use rsa::signature::{RandomizedSigner, SignatureEncoding};
     let key =
         g.key.as_ref().ok_or(Error::Auth("the GCP access token was refused, and there is no key to get another"))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -730,7 +755,10 @@ async fn gcp_token<S: Connect>(g: &Gcp, timeout: Duration, ca: Option<&std::path
     jwt.push('.');
     b64url(claims.as_bytes(), &mut jwt);
     let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key.clone());
-    let sig = signer.try_sign(jwt.as_bytes()).map_err(|_| Error::Auth("RSA refused to sign the GCP token request"))?;
+    // Blinded, so the time it takes says nothing of the key.
+    let sig = signer
+        .try_sign_with_rng(&mut OsRng, jwt.as_bytes())
+        .map_err(|_| Error::Auth("RSA refused to sign the GCP token request"))?;
     jwt.push('.');
     b64url(&sig.to_bytes(), &mut jwt);
     let form = format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}");
@@ -1185,7 +1213,7 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
             c => c,
         })
         .collect();
-    while t.len() % 4 != 0 {
+    while !t.len().is_multiple_of(4) {
         t.push('=');
     }
     base64::decode(t.as_bytes())

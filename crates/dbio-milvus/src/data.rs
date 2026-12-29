@@ -606,7 +606,7 @@ pub struct SparseRef<'a> {
 
 impl<'a> SparseRef<'a> {
     fn new(b: &'a [u8]) -> Result<Self> {
-        if b.len() % 8 != 0 {
+        if !b.len().is_multiple_of(8) {
             return Err(MALFORMED);
         }
         Ok(SparseRef { b })

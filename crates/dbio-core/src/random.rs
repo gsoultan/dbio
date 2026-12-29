@@ -11,8 +11,8 @@ pub fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
 ///
 /// Windows has no random device file, and the call it does have needs
 /// `unsafe`, which this crate forbids; `getrandom` makes that one call
-/// (`ProcessPrng`/`BCryptGenRandom`) and is already in the tree through
-/// `rsa`.
+/// (`ProcessPrng`/`BCryptGenRandom`) and is already in the tree for the
+/// SQL Server and MongoDB encryption.
 #[cfg(windows)]
 pub fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
     getrandom::getrandom(buf).map_err(Into::into)

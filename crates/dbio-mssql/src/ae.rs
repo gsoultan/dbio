@@ -49,7 +49,7 @@ pub trait KeyStoreProvider: Send + Sync {
 /// SHA-256), whatever the store's name.
 #[derive(Default)]
 pub struct RsaKeyStore {
-    keys: Vec<(String, rsa::RsaPrivateKey)>,
+    keys: Vec<(String, rsa::PrivateKey)>,
 }
 
 impl std::fmt::Debug for RsaKeyStore {
@@ -69,19 +69,19 @@ impl RsaKeyStore {
     pub fn add_pem(&mut self, master_key_path: &str, pem: &str) -> Result<&mut Self> {
         use rsa::pkcs1::DecodeRsaPrivateKey;
         use rsa::pkcs8::DecodePrivateKey;
-        let key = rsa::RsaPrivateKey::from_pkcs8_pem(pem)
-            .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(pem))
+        let key = rsa::PrivateKey::from_pkcs8_pem(pem)
+            .or_else(|_| rsa::PrivateKey::from_pkcs1_pem(pem))
             .map_err(|_| Error::Config("not an RSA private key in PEM"))?;
         Ok(self.add_key(master_key_path, key))
     }
 
     /// Adds `key` under `master_key_path`.
-    pub fn add_key(&mut self, master_key_path: &str, key: rsa::RsaPrivateKey) -> &mut Self {
+    pub fn add_key(&mut self, master_key_path: &str, key: rsa::PrivateKey) -> &mut Self {
         self.keys.push((master_key_path.to_lowercase(), key));
         self
     }
 
-    fn key(&self, path: &str) -> Option<&rsa::RsaPrivateKey> {
+    fn key(&self, path: &str) -> Option<&rsa::PrivateKey> {
         let path = path.to_lowercase();
         self.keys.iter().find(|k| k.0 == path).map(|k| &k.1)
     }
@@ -90,21 +90,22 @@ impl RsaKeyStore {
     /// `master_key_path`: the `ENCRYPTED_VALUE` of `CREATE COLUMN
     /// ENCRYPTION KEY`.
     pub fn encrypt_column_encryption_key(&self, master_key_path: &str, cek: &[u8]) -> Result<Vec<u8>> {
-        use rsa::signature::{SignatureEncoding, Signer};
+        use rsa::signature::{RandomizedSigner, SignatureEncoding};
         let key = self.key(master_key_path).ok_or(Error::Config("no key under that master key path"))?;
         let path = utf16le(&master_key_path.to_lowercase());
         let mut rng = OsRng;
         let ct = key
             .to_public_key()
-            .encrypt(&mut rng, rsa::Oaep::new::<sha1_10::Sha1>(), cek)
+            .encrypt(&mut rng, rsa::Oaep::<sha1::Sha1>::new(), cek)
             .map_err(|_| Error::Encryption("RSA-OAEP refused the key".into()))?;
         let mut out = vec![1u8];
         out.extend_from_slice(&(path.len() as u16).to_le_bytes());
         out.extend_from_slice(&(ct.len() as u16).to_le_bytes());
         out.extend_from_slice(&path);
         out.extend_from_slice(&ct);
-        let signer = rsa::pkcs1v15::SigningKey::<sha2_10::Sha256>::new(key.clone());
-        let sig = signer.try_sign(&out).map_err(|_| Error::Encryption("RSA refused to sign".into()))?;
+        let signer = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone());
+        let sig =
+            signer.try_sign_with_rng(&mut rng, &out).map_err(|_| Error::Encryption("RSA refused to sign".into()))?;
         out.extend_from_slice(&sig.to_vec());
         Ok(out)
     }
@@ -136,39 +137,50 @@ impl KeyStoreProvider for RsaKeyStore {
         let (_, rest) = rest.split_at_checked(path_len).ok_or_else(bad)?;
         let (ct, sig) = rest.split_at_checked(ct_len).ok_or_else(bad)?;
         let signed = encrypted_key.get(..encrypted_key.len() - sig.len()).ok_or_else(bad)?;
-        let verifier = rsa::pkcs1v15::VerifyingKey::<sha2_10::Sha256>::new(key.to_public_key());
+        let verifier = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(key.to_public_key());
         let sig = rsa::pkcs1v15::Signature::try_from(sig).map_err(|_| bad())?;
         verifier
             .verify(signed, &sig)
             .map_err(|_| "the column encryption key's signature does not match".to_string())?;
-        key.decrypt(rsa::Oaep::new::<sha1_10::Sha1>(), ct).map_err(|_| "RSA-OAEP could not unwrap the key".to_string())
+        // Blinded, so the time it takes says nothing of the key.
+        key.decrypt_blinded(&mut OsRng, rsa::Oaep::<sha1::Sha1>::new(), ct)
+            .map_err(|_| "RSA-OAEP could not unwrap the key".to_string())
     }
 }
 
 /// The operating system's random numbers, for RSA.
 struct OsRng;
 
-impl rsa::rand_core::RngCore for OsRng {
-    fn next_u32(&mut self) -> u32 {
+impl rsa::rand_core::TryRng for OsRng {
+    type Error = RngError;
+    fn try_next_u32(&mut self) -> std::result::Result<u32, RngError> {
         let mut b = [0; 4];
-        self.fill_bytes(&mut b);
-        u32::from_le_bytes(b)
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
     }
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> std::result::Result<u64, RngError> {
         let mut b = [0; 8];
-        self.fill_bytes(&mut b);
-        u64::from_le_bytes(b)
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        // getrandom fails only where no source exists at all.
-        let _ = getrandom::getrandom(dest);
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rsa::rand_core::Error> {
-        getrandom::getrandom(dest).map_err(|e| rsa::rand_core::Error::from(e.code()))
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), RngError> {
+        getrandom::getrandom(dest).map_err(|_| RngError)
     }
 }
 
-impl rsa::rand_core::CryptoRng for OsRng {}
+impl rsa::rand_core::TryCryptoRng for OsRng {}
+
+/// The operating system had no random numbers to give.
+#[derive(Debug)]
+struct RngError;
+
+impl std::fmt::Display for RngError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the operating system's random source failed")
+    }
+}
+
+impl std::error::Error for RngError {}
 
 fn utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()

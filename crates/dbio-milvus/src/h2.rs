@@ -325,7 +325,7 @@ impl<S: Connect> H2<S> {
 
     /// Applies the server's settings, and owes it their acknowledgement.
     fn settings(&mut self, s: usize, e: usize) -> Result<()> {
-        if (e - s) % 6 != 0 {
+        if !(e - s).is_multiple_of(6) {
             return Err(BAD);
         }
         for at in (s..e).step_by(6) {

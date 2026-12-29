@@ -88,8 +88,8 @@ pub(crate) fn encrypt_password(nonce: &[u8], password: &str, pem: &[u8]) -> Resu
     use rsa::pkcs1::DecodeRsaPublicKey;
     use rsa::pkcs8::DecodePublicKey;
     let pem = std::str::from_utf8(pem).map_err(|_| Error::Auth("the server's public key is not PEM"))?.trim();
-    let key = rsa::RsaPublicKey::from_public_key_pem(pem)
-        .or_else(|_| rsa::RsaPublicKey::from_pkcs1_pem(pem))
+    let key = rsa::PublicKey::from_public_key_pem(pem)
+        .or_else(|_| rsa::PublicKey::from_pkcs1_pem(pem))
         .map_err(|_| Error::Auth("the server's public key is not an RSA key in PEM"))?;
     let nonce = nonce20(nonce);
     if nonce.is_empty() {
@@ -100,7 +100,7 @@ pub(crate) fn encrypt_password(nonce: &[u8], password: &str, pem: &[u8]) -> Resu
         *b ^= n;
     }
     let mut rng = OsRandom::new().map_err(|_| Error::Auth("the operating system's random source failed"))?;
-    key.encrypt(&mut rng, rsa::Oaep::new::<sha1_10::Sha1>(), &plain)
+    key.encrypt(&mut rng, rsa::Oaep::<sha1::Sha1>::new(), &plain)
         .map_err(|_| Error::Auth("encrypting the password under the server's key failed"))
 }
 
@@ -129,18 +129,19 @@ impl OsRandom {
 }
 
 #[cfg(feature = "rsa")]
-impl rand_core::RngCore for OsRandom {
-    fn next_u32(&mut self) -> u32 {
+impl rsa::rand_core::TryRng for OsRandom {
+    type Error = std::convert::Infallible;
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
         let mut b = [0; 4];
-        self.fill_bytes(&mut b);
-        u32::from_ne_bytes(b)
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_ne_bytes(b))
     }
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
         let mut b = [0; 8];
-        self.fill_bytes(&mut b);
-        u64::from_ne_bytes(b)
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_ne_bytes(b))
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), Self::Error> {
         for chunk in dest.chunks_mut(32) {
             let mut h = Sha256::new();
             h.update(self.seed);
@@ -151,15 +152,12 @@ impl rand_core::RngCore for OsRandom {
                 *d = *b;
             }
         }
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
 #[cfg(feature = "rsa")]
-impl rand_core::CryptoRng for OsRandom {}
+impl rsa::rand_core::TryCryptoRng for OsRandom {}
 
 #[cfg(not(feature = "rsa"))]
 pub(crate) fn encrypt_password(_: &[u8], _: &str, _: &[u8]) -> Result<Vec<u8>> {

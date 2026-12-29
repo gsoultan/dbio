@@ -87,7 +87,7 @@ fn decompose(c: char, out: &mut Vec<char>) {
         let i = v - S_BASE;
         out.push(ch(L_BASE + i / N_COUNT));
         out.push(ch(V_BASE + i % N_COUNT / T_COUNT));
-        if i % T_COUNT != 0 {
+        if !i.is_multiple_of(T_COUNT) {
             out.push(ch(T_BASE + i % T_COUNT));
         }
         return;
@@ -174,7 +174,11 @@ fn compose_pair(a: char, b: char) -> Option<char> {
     if (L_BASE..L_BASE + L_COUNT).contains(&a) && (V_BASE..V_BASE + V_COUNT).contains(&b) {
         return char::from_u32(S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT);
     }
-    if (S_BASE..S_BASE + S_COUNT).contains(&a) && (a - S_BASE) % T_COUNT == 0 && b > T_BASE && b < T_BASE + T_COUNT {
+    if (S_BASE..S_BASE + S_COUNT).contains(&a)
+        && (a - S_BASE).is_multiple_of(T_COUNT)
+        && b > T_BASE
+        && b < T_BASE + T_COUNT
+    {
         return char::from_u32(a + (b - T_BASE));
     }
     let key = u64::from(a) << 21 | u64::from(b);
