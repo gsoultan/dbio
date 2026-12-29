@@ -23,6 +23,7 @@ use std::future::Future;
 #[cfg(feature = "tls")]
 use std::future::poll_fn;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::pin::Pin;
 #[cfg(feature = "tls")]
@@ -141,13 +142,36 @@ impl Transport for KStream {
     }
 }
 
+/// The addresses `host` stands for. An address literal is read here. A name
+/// is `look_up`'s, the system resolver's, which blocks for as long as the
+/// name servers take to answer: a helper thread waits for it, not this core,
+/// and the caller waits no longer than `timeout`.
+async fn resolve(
+    host: &str,
+    port: u16,
+    timeout: Option<Duration>,
+    look_up: impl FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let name = host.to_owned();
+    let answer = ::kinetio::spawn_blocking(move || look_up(&name, port));
+    match timeout {
+        Some(t) => ::kinetio::time::timeout(t, answer).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+        None => answer.await,
+    }
+}
+
+/// The system resolver's answer, waited for on the calling thread.
+fn system_look_up(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
 impl Connect for KStream {
     async fn connect_tcp(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<Self> {
-        use std::net::ToSocketAddrs;
         let mut last = None;
-        // Name resolution is the system resolver's, and blocks this core
-        // for its duration; an address literal resolves without a lookup.
-        for addr in (host, port).to_socket_addrs()? {
+        for addr in resolve(host, port, timeout, system_look_up).await? {
             let mut r = Err(io::ErrorKind::AddrInUse.into());
             for _ in 0..crate::connect::PORT_TRIES {
                 r = match timeout {
@@ -173,8 +197,8 @@ impl Connect for KStream {
     }
 
     async fn connect_tcp_from(host: &str, port: u16, local_port: u16, timeout: Option<Duration>) -> io::Result<Self> {
-        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-        let addr = (host, port).to_socket_addrs()?.next().ok_or(io::ErrorKind::NotFound)?;
+        let addrs = resolve(host, port, timeout, system_look_up).await?;
+        let addr = *addrs.first().ok_or(io::ErrorKind::NotFound)?;
         let local: SocketAddr = if addr.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, local_port).into()
         } else {
@@ -441,5 +465,65 @@ mod tls {
             let mut cx = Context::from_waker(std::task::Waker::noop());
             let _ = self.poll_send(&mut cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn here(port: u16) -> io::Result<Vec<SocketAddr>> {
+        Ok(vec![(Ipv4Addr::LOCALHOST, port).into()])
+    }
+
+    /// The name servers answer only once another task of the same core ran.
+    #[test]
+    fn a_core_goes_on_while_a_name_is_looked_up() {
+        ::kinetio::block_on(async {
+            let (went_on, answer) = mpsc::channel();
+            ::kinetio::spawn(async move { went_on.send(()).unwrap() });
+            let found = resolve("db.example", 5432, None, move |name, port| {
+                assert_eq!(name, "db.example");
+                answer.recv_timeout(Duration::from_secs(10)).map_err(|_| io::ErrorKind::TimedOut)?;
+                here(port)
+            });
+            assert_eq!(found.await.unwrap(), here(5432).unwrap());
+        });
+    }
+
+    #[test]
+    fn name_servers_that_say_nothing_are_given_up() {
+        ::kinetio::block_on(async {
+            let (over, silence) = mpsc::channel::<()>();
+            let found = resolve("db.example", 5432, Some(Duration::from_millis(20)), move |_, port| {
+                let _ = silence.recv();
+                here(port)
+            });
+            assert_eq!(found.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            drop(over);
+        });
+    }
+
+    #[test]
+    fn an_address_needs_no_look_up() {
+        ::kinetio::block_on(async {
+            for (host, ip) in
+                [("127.0.0.1", IpAddr::from(Ipv4Addr::LOCALHOST)), ("::1", IpAddr::from(Ipv6Addr::LOCALHOST))]
+            {
+                let found = resolve(host, 5432, None, |_, _| Err(io::ErrorKind::NotFound.into())).await.unwrap();
+                assert_eq!(found, [SocketAddr::new(ip, 5432)]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_name_connects() {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        ::kinetio::block_on(async {
+            KStream::connect_tcp("localhost", port, Some(Duration::from_secs(10))).await.unwrap();
+            assert!(KStream::connect_tcp("no-such-host.invalid", port, Some(Duration::from_secs(10))).await.is_err());
+        });
     }
 }
