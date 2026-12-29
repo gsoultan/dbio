@@ -265,7 +265,7 @@ pub struct Floats<'a> {
 
 impl<'a> Floats<'a> {
     pub(crate) fn new(b: &'a [u8]) -> Result<Self> {
-        if b.len() % 4 != 0 {
+        if !b.len().is_multiple_of(4) {
             return Err(MALFORMED);
         }
         Ok(Floats { b })

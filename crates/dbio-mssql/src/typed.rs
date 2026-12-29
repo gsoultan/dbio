@@ -558,7 +558,10 @@ fn narrow(out: &mut Vec<u8>, o0: usize) -> Result<()> {
 
 /// UTF-16LE at `out[at..at + n]` to ASCII, in place.
 fn squeeze(out: &mut Vec<u8>, at: usize, n: usize) -> Result<()> {
-    let end = at.checked_add(n).filter(|&e| e <= out.len() && n % 2 == 0).ok_or_else(|| cannot("a value cut short"))?;
+    let end = at
+        .checked_add(n)
+        .filter(|&e| e <= out.len() && n.is_multiple_of(2))
+        .ok_or_else(|| cannot("a value cut short"))?;
     for i in 0..n / 2 {
         let lo = get(out, at + 2 * i)?;
         let hi = get(out, at + 2 * i + 1)?;

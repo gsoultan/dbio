@@ -796,7 +796,7 @@ fn unquote(s: &str) -> Cow<'_, str> {
 
 fn hex(s: &str, out: &mut Vec<u8>) -> bool {
     let b = s.as_bytes();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         return false;
     }
     out.reserve(b.len() / 2);

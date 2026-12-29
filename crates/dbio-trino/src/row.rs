@@ -145,7 +145,7 @@ pub(crate) fn base64(s: &[u8], out: &mut Vec<u8>) -> bool {
             acc &= (1 << bits) - 1;
         }
     }
-    pad <= 2 && (s.len() % 4 == 0 || pad == 0)
+    pad <= 2 && (s.len().is_multiple_of(4) || pad == 0)
 }
 
 /// One row, borrowing the page the coordinator sent. It lives until the

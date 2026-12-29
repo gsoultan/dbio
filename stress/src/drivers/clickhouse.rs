@@ -14,7 +14,7 @@ fn config(port: u16) -> Config {
     let mut c: Config = "clickhouse://dbio:dbio@127.0.0.1/dbio_test".parse().expect("a config");
     c.host("127.0.0.1", port).connect_timeout(CONNECT).io_timeout(Some(IO));
     // One run in two, the blocks travel compressed.
-    c.compress(std::process::id() % 2 == 0);
+    c.compress(std::process::id().is_multiple_of(2));
     c
 }
 

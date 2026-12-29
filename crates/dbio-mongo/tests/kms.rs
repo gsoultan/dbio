@@ -52,7 +52,7 @@ fn field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 
 fn unb64url(s: &str) -> Vec<u8> {
     let mut t: String = s.replace('-', "+").replace('_', "/");
-    while t.len() % 4 != 0 {
+    while !t.len().is_multiple_of(4) {
         t.push('=');
     }
     base64::decode(t.as_bytes()).unwrap()

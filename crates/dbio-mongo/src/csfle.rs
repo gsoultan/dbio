@@ -139,7 +139,7 @@ fn seal(key: &DataKey, deterministic: bool, aad: &[u8], plain: &[u8], out: &mut 
 /// `out`; the tag is checked first, in constant time.
 fn open(key: &DataKey, aad: &[u8], data: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let bad = || Error::Bson("a value that does not decrypt: a wrong key, or tampered with");
-    if data.len() < BLOCK + BLOCK + TAG || (data.len() - TAG) % BLOCK != 0 {
+    if data.len() < BLOCK + BLOCK + TAG || !(data.len() - TAG).is_multiple_of(BLOCK) {
         return Err(bad());
     }
     let (iv_ct, want) = data.split_at(data.len() - TAG);

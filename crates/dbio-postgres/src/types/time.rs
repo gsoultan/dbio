@@ -58,7 +58,7 @@ pub(super) fn write_frac(out: &mut String, frac: i64) {
     if frac != 0 {
         let mut f = frac.unsigned_abs();
         let mut width = 6;
-        while f % 10 == 0 {
+        while f.is_multiple_of(10) {
             f /= 10;
             width -= 1;
         }
@@ -71,9 +71,9 @@ pub(super) fn write_offset(out: &mut String, east: i32) {
     let sign = if east < 0 { '-' } else { '+' };
     let a = east.unsigned_abs();
     let _ = write!(out, "{sign}{:02}", a / 3600);
-    if a % 3600 != 0 {
+    if !a.is_multiple_of(3600) {
         let _ = write!(out, ":{:02}", a % 3600 / 60);
-        if a % 60 != 0 {
+        if !a.is_multiple_of(60) {
             let _ = write!(out, ":{:02}", a % 60);
         }
     }

@@ -13,7 +13,7 @@ impl Driver for It {
 
 fn config(port: u16) -> Config {
     // One run in two speaks GraphBinary.
-    let binary = if std::process::id() % 2 == 0 { "?serializer=graphbinary" } else { "" };
+    let binary = if std::process::id().is_multiple_of(2) { "?serializer=graphbinary" } else { "" };
     let mut c: Config = format!("gremlin://127.0.0.1/gremlin{binary}").parse().expect("a config");
     c.host("127.0.0.1", port).connect_timeout(Some(CONNECT)).io_timeout(Some(IO));
     c

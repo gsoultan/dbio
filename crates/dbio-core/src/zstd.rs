@@ -1075,7 +1075,7 @@ mod tests {
                         *x ^= (seed >> 32) as u8 | 1;
                     }
                 }
-                if seed % 4 == 0 {
+                if seed.is_multiple_of(4) {
                     b.truncate((seed >> 40) as usize % (b.len() + 1));
                 }
                 let mut out = Vec::new();

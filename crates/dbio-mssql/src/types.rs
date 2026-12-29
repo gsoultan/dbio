@@ -825,7 +825,7 @@ impl Decimal {
     /// The value, if it is an integer.
     fn to_integral(self) -> Option<i128> {
         let p = 10u128.checked_pow(self.scale as u32)?;
-        if self.mantissa % p != 0 {
+        if !self.mantissa.is_multiple_of(p) {
             return None;
         }
         let v = i128::try_from(self.mantissa / p).ok()?;
@@ -1131,7 +1131,7 @@ impl Date {
     }
 
     fn valid(&self) -> bool {
-        let leap = self.year % 4 == 0 && (self.year % 100 != 0 || self.year % 400 == 0);
+        let leap = self.year.is_multiple_of(4) && (!self.year.is_multiple_of(100) || self.year.is_multiple_of(400));
         let max = match self.month {
             1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
             4 | 6 | 9 | 11 => 30,
