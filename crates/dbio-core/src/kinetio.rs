@@ -28,8 +28,13 @@ use std::path::Path;
 use std::pin::Pin;
 #[cfg(feature = "tls")]
 use std::task::ready;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::fd::{AsRawFd as AsRawSource, RawFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawSocket as AsRawSource, RawSocket};
 
 enum Inner {
     Tcp(PollStream<TcpStream>),
@@ -37,6 +42,34 @@ enum Inner {
     Unix(PollStream<UnixStream>),
     #[cfg(feature = "tls")]
     Tls(Box<tls::TlsIo>),
+}
+
+/// A socket lent to a `PollStream` other than its own.
+struct Lent<'a, S>(&'a S);
+
+#[cfg(unix)]
+impl<S: AsRawSource> AsRawSource for Lent<'_, S> {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+#[cfg(windows)]
+impl<S: AsRawSource> AsRawSource for Lent<'_, S> {
+    fn as_raw_socket(&self) -> RawSocket {
+        self.0.as_raw_socket()
+    }
+}
+
+/// The socket of `s` for one read that doesn't wait.
+///
+/// Once a read has filled less than its buffer, `s` takes the socket for
+/// empty: it asks the driver to say when more has come, and doesn't look
+/// before that. A caller that can't wait would take this for "nothing has
+/// come", even when the server closed the connection long ago. What this
+/// gives looks at the socket itself.
+fn look<S: AsRawSource>(s: &PollStream<S>) -> PollStream<Lent<'_, S>> {
+    PollStream::new(Lent(s.get_ref()))
 }
 
 /// A connection on the kinetio runtime: TCP, a Unix socket, or TLS over TCP.
@@ -283,25 +316,25 @@ impl Connect for KStream {
         // A read that would wait is the healthy answer. Anything read, or
         // the end of the stream, means the connection is unusable anyway.
         let mut b = [0u8; 1];
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        let r = match &mut self.inner {
-            Inner::Tcp(s) => s.poll_read(&mut cx, &mut b),
+        let mut cx = Context::from_waker(Waker::noop());
+        let r = match &self.inner {
+            Inner::Tcp(s) => look(s).poll_read(&mut cx, &mut b),
             #[cfg(unix)]
-            Inner::Unix(s) => s.poll_read(&mut cx, &mut b),
+            Inner::Unix(s) => look(s).poll_read(&mut cx, &mut b),
             #[cfg(feature = "tls")]
-            Inner::Tls(s) => s.sock.poll_read(&mut cx, &mut b),
+            Inner::Tls(s) => look(&s.sock).poll_read(&mut cx, &mut b),
         };
         r.is_pending()
     }
 
     fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut cx = Context::from_waker(Waker::noop());
         let r = match &mut self.inner {
-            Inner::Tcp(s) => s.poll_read(&mut cx, buf),
+            Inner::Tcp(s) => look(s).poll_read(&mut cx, buf),
             #[cfg(unix)]
-            Inner::Unix(s) => s.poll_read(&mut cx, buf),
+            Inner::Unix(s) => look(s).poll_read(&mut cx, buf),
             #[cfg(feature = "tls")]
-            Inner::Tls(s) => s.poll_read(&mut cx, buf),
+            Inner::Tls(s) => s.poll_arrived(&mut cx, buf),
         };
         match r {
             Poll::Ready(r) => r,
@@ -342,12 +375,12 @@ mod tls {
 
     /// The socket as `std::io` for rustls: a poll that would wait is
     /// `WouldBlock`, and has registered the task's waker.
-    struct Sock<'a, 'b> {
-        sock: &'a mut PollStream<TcpStream>,
+    struct Sock<'a, 'b, S: AsRawSource> {
+        sock: &'a mut PollStream<S>,
         cx: &'a mut Context<'b>,
     }
 
-    impl Read for Sock<'_, '_> {
+    impl<S: AsRawSource> Read for Sock<'_, '_, S> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             match self.sock.poll_read(self.cx, buf) {
                 Poll::Ready(r) => r,
@@ -356,7 +389,7 @@ mod tls {
         }
     }
 
-    impl Write for Sock<'_, '_> {
+    impl<S: AsRawSource> Write for Sock<'_, '_, S> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             match self.sock.poll_write(self.cx, buf) {
                 Poll::Ready(r) => r,
@@ -377,6 +410,20 @@ mod tls {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
             r => Poll::Ready(r),
         }
+    }
+
+    /// Reads TLS records into rustls and processes them; `Ok(0)` is the
+    /// end of the stream.
+    fn receive<S: AsRawSource>(
+        conn: &mut ClientConnection,
+        sock: &mut PollStream<S>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<usize>> {
+        let n = ready!(pending_on_block(conn.read_tls(&mut Sock { sock, cx })))?;
+        if n > 0 {
+            conn.process_new_packets().map_err(data_err)?;
+        }
+        Poll::Ready(Ok(n))
     }
 
     impl TlsIo {
@@ -406,14 +453,8 @@ mod tls {
             Poll::Ready(Ok(()))
         }
 
-        /// Reads TLS records into rustls and processes them; `Ok(0)` is the
-        /// end of the stream.
         fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-            let n = ready!(pending_on_block(self.conn.read_tls(&mut Sock { sock: &mut self.sock, cx })))?;
-            if n > 0 {
-                self.conn.process_new_packets().map_err(data_err)?;
-            }
-            Poll::Ready(Ok(n))
+            receive(&mut self.conn, &mut self.sock, cx)
         }
 
         pub(super) fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -429,6 +470,21 @@ mod tls {
         }
 
         pub(super) fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            self.poll_read_with(cx, buf, Self::poll_receive)
+        }
+
+        /// What has come, for a caller that can't wait: see [`look`].
+        pub(super) fn poll_arrived(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            self.poll_read_with(cx, buf, |s, cx| receive(&mut s.conn, &mut look(&s.sock), cx))
+        }
+
+        #[inline]
+        fn poll_read_with(
+            &mut self,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+            receive: impl Fn(&mut Self, &mut Context<'_>) -> Poll<io::Result<usize>>,
+        ) -> Poll<io::Result<usize>> {
             loop {
                 match self.conn.reader().read(buf) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -439,7 +495,7 @@ mod tls {
                 if let Poll::Ready(Err(e)) = self.poll_send(cx) {
                     return Poll::Ready(Err(e));
                 }
-                if ready!(self.poll_receive(cx))? == 0 {
+                if ready!(receive(self, cx))? == 0 {
                     // The reader now reports a clean close or a truncation.
                     continue;
                 }
@@ -462,7 +518,7 @@ mod tls {
 
         pub(super) fn close_notify(&mut self) {
             self.conn.send_close_notify();
-            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut cx = Context::from_waker(Waker::noop());
             let _ = self.poll_send(&mut cx);
         }
     }
@@ -471,7 +527,58 @@ mod tls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{read, write_all};
+    use std::io::{Read as _, Write as _};
     use std::sync::mpsc;
+
+    /// A connection that has had a short reply, which leaves its socket
+    /// taken for empty, and the server's end of it.
+    async fn answered() -> (KStream, std::net::TcpStream) {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut near = KStream::connect_tcp("127.0.0.1", port, None).await.unwrap();
+        let mut far = server.accept().unwrap().0;
+        far.write_all(b"reply").unwrap();
+        let mut b = [0u8; 64];
+        assert_eq!(read(&mut near, &mut b).await.unwrap(), 5);
+        (near, far)
+    }
+
+    #[test]
+    fn a_connection_the_server_closed_is_seen_at_the_first_look() {
+        ::kinetio::block_on(async {
+            let (mut near, far) = answered().await;
+            drop(far);
+            assert!(!near.idle_ok());
+
+            // Also after a look that found it open.
+            let (mut near, far) = answered().await;
+            assert!(near.idle_ok());
+            assert!(near.idle_ok());
+            drop(far);
+            assert!(!near.idle_ok());
+        });
+    }
+
+    #[test]
+    fn what_has_come_is_read_at_the_first_look() {
+        ::kinetio::block_on(async {
+            let (mut near, mut far) = answered().await;
+            let mut b = [0u8; 64];
+            assert_eq!(near.try_read(&mut b).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            far.write_all(b"news").unwrap();
+            assert_eq!(near.try_read(&mut b).unwrap(), 4);
+            assert_eq!(b.get(..4), Some(&b"news"[..]));
+
+            // It goes on as before.
+            write_all(&mut near, b"question").await.unwrap();
+            far.read_exact(&mut [0u8; 8]).unwrap();
+            far.write_all(b"answer").unwrap();
+            assert_eq!(read(&mut near, &mut b).await.unwrap(), 6);
+            drop(far);
+            assert_eq!(near.try_read(&mut b).unwrap(), 0);
+        });
+    }
 
     fn here(port: u16) -> io::Result<Vec<SocketAddr>> {
         Ok(vec![(Ipv4Addr::LOCALHOST, port).into()])
